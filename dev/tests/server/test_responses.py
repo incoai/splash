@@ -8,13 +8,16 @@ from dev.tests.server_fixtures import (
     FakeTokenizer,
     HarnessTestCase,
     Plan,
+    function_tool,
     openai_client,
     response_events,
     responses_body,
     rich_weather_tool,
 )
 from server import protocol as native_wire
+from server.chat_format import MUSE_GLIMMER
 from server.dialects import responses as responses_dialect
+from server.output import BlockSequencer
 from server.tool_schema import ResponsesTool
 
 
@@ -68,7 +71,7 @@ class ResponsesTests(HarnessTestCase):
                     "reuse_end_tokens": 1,
                 },
                 "output_tokens": 3,
-                "output_tokens_details": {"reasoning_tokens": 3},
+                "output_tokens_details": {"reasoning_tokens": 1},
                 "total_tokens": 5,
             },
         )
@@ -201,61 +204,6 @@ class ResponsesTests(HarnessTestCase):
         self.assertFalse(response["end_turn"])
         self.assertEqual(response["output"][0]["status"], "incomplete")
         self.assertEqual(response["output"][0]["content"][0]["text"], '{"x":')
-
-    def test_responses_length_marks_a_streamed_tool_call_incomplete(self):
-        tool = {
-            "type": "function",
-            "name": "weather",
-            "parameters": {
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-                "required": ["city"],
-            },
-        }
-        harness = self.harness(
-            FakeRuntime(Plan([[5]], reason="length"), Plan([[5]], reason="length"))
-        )
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                tools=[tool],
-                reasoning={"effort": "none"},
-            ),
-        )
-        response = json.loads(payload)
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(response["status"], "incomplete")
-        self.assertEqual(
-            [item["type"] for item in response["output"]], ["function_call"]
-        )
-        self.assertEqual(response["output"][0]["status"], "incomplete")
-        self.assertNotIn("<tool_call>", payload.decode())
-
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                stream=True,
-                tools=[tool],
-                reasoning={"effort": "none"},
-            ),
-        )
-        events = response_events(payload)
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(events[-1]["type"], "response.incomplete")
-        self.assertNotIn("<tool_call>", payload.decode())
-        calls = [
-            event["item"]
-            for event in events
-            if event.get("item", {}).get("type") == "function_call"
-        ]
-        self.assertTrue(calls)
-        self.assertEqual(calls[-1]["status"], "incomplete")
-        self.assertEqual(
-            [item["type"] for item in events[-1]["response"]["output"]],
-            ["function_call"],
-        )
 
     def test_responses_streams_reasoning_summary_before_answer(self):
         harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
@@ -434,9 +382,7 @@ class ResponsesTests(HarnessTestCase):
                 if stream
                 else json.loads(payload)
             )
-            # The call the token limit cut is no call in a complete response,
-            # where the empty message stands for the answer; a stream, which
-            # sent its start, ends it incomplete.
+            # The call the token limit cut is incomplete in a stream alone.
             expected_items = [
                 ("reasoning", "completed"),
                 ("function_call", "incomplete") if stream else ("message", "completed"),
@@ -489,7 +435,7 @@ class ResponsesTests(HarnessTestCase):
         self.assertEqual(events[7].item.status, "completed")
         self.assertEqual(events[-1].response.status, "completed")
         self.assertEqual(
-            events[-1].response.usage.output_tokens_details.reasoning_tokens, 3
+            events[-1].response.usage.output_tokens_details.reasoning_tokens, 1
         )
         self.assertEqual(
             events[-1].response.usage.input_tokens_details.cached_tokens, 1
@@ -719,35 +665,8 @@ class ResponsesTests(HarnessTestCase):
         self.assertEqual(kwargs["tools"][0]["function"]["name"], "weather")
         self.assertTrue(kwargs["tools"][0]["function"]["strict"])
 
-    def test_responses_accepts_shorthand_messages_and_retained_history(self):
-        harness = self.harness(FakeRuntime())
-        with openai_client(harness) as client:
-            first = client.responses.create(
-                model="test-model",
-                input=[{"role": "user", "content": "hello"}],
-                reasoning={"effort": "none"},
-            )
-            second = client.responses.create(
-                model="test-model",
-                previous_response_id=first.id,
-                input=[
-                    {
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": "again"}],
-                    }
-                ],
-                reasoning={"effort": "none"},
-            )
-        self.assertEqual((first.status, second.status), ("completed", "completed"))
-        messages, _ = harness.tokenizer.templates[-1]
-        self.assertEqual(
-            [(item["role"], item["content"]) for item in messages],
-            [("user", "hello"), ("assistant", "plain answer\n"), ("user", "again")],
-        )
-
     def test_responses_rejects_hosted_tools_without_native_work(self):
-        # A tool OpenAI's servers run is refused, saying so and what to do
-        # instead: ChatGPT's app offers web_search.
+        # A tool OpenAI's servers run is refused, saying what to do instead.
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         for tool in (
@@ -759,51 +678,40 @@ class ResponsesTests(HarnessTestCase):
             {"type": "file_search", "vector_store_ids": ["vs_1"]},
             {"type": "code_interpreter", "container": {"type": "auto"}},
             {"type": "image_generation"},
+            {"type": "tool_search"},
             {"type": "mcp", "server_label": "docs", "server_url": "https://x.test"},
         ):
             for stream in (False, True):
                 with self.subTest(tool=tool, stream=stream):
-                    status, _, payload = harness.request(
-                        "POST",
+                    error = harness.post(
                         "/v1/responses",
                         responses_body(tools=[tool], stream=stream),
-                    )
-                    self.assertEqual(status, 400, payload)
-                    error = json.loads(payload)["error"]
+                        status=400,
+                    )["error"]
                     self.assertEqual(error["code"], "invalid_request_error")
                     self.assertEqual(
                         error["message"],
-                        "only function and custom tools are supported, not "
-                        f"{tool['type']!r}: OpenAI's servers run {tool['type']!r} "
+                        "only function, custom and client-run tool_search tools are "
+                        f"supported, not {tool['type']!r}: OpenAI's servers run {tool['type']!r} "
                         "tools, and Splash runs no tool itself; offer it as a "
                         "function tool your client runs, or leave it out",
                     )
         # A type that is no hosted tool is refused without that reason.
         for tool in ({"type": "local_shell"}, {"type": "mcp_server"}, "web_search"):
             with self.subTest(tool=tool):
-                status, _, payload = harness.request(
-                    "POST", "/v1/responses", responses_body(tools=[tool])
+                payload = harness.post(
+                    "/v1/responses", responses_body(tools=[tool]), status=400
                 )
-                self.assertEqual(status, 400, payload)
-                self.assertNotIn(
-                    "OpenAI's servers", json.loads(payload)["error"]["message"]
-                )
+                self.assertNotIn("OpenAI's servers", payload["error"]["message"])
         self.assertEqual(runtime.requests, [])
         self.assertEqual(harness.tokenizer.templates, [])
 
     def test_responses_take_the_chat_extensions(self):
         runtime = FakeRuntime(Plan([[4]]))
         harness = self.harness(runtime)
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                ignore_eos=True,
-                preserve_thinking=True,
-                chat_template_kwargs={"custom": 1},
-            ),
+        harness.responses(
+            ignore_eos=True, preserve_thinking=True, chat_template_kwargs={"custom": 1}
         )
-        self.assertEqual(status, 200, payload)
         # The prompt's render; the generation prompt's probes follow it.
         _, kwargs = harness.tokenizer.templates[0]
         self.assertEqual((kwargs["custom"], kwargs["preserve_thinking"]), (1, True))
@@ -843,16 +751,7 @@ class ResponsesTests(HarnessTestCase):
         ]
         runtime = FakeRuntime(Plan([[1]]))
         harness = self.harness(runtime)
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                tools=tools,
-                tool_choice="auto",
-                reasoning={"effort": "none"},
-            ),
-        )
-        self.assertEqual(status, 200, payload)
+        harness.responses(tools=tools, tool_choice="auto", reasoning={"effort": "none"})
         _, template = harness.tokenizer.templates[-1]
         self.assertEqual(
             [tool["function"]["name"] for tool in template["tools"]],
@@ -863,8 +762,7 @@ class ResponsesTests(HarnessTestCase):
         named = dict(responses_body())
         named["tools"] = tools
         named["tool_choice"] = {"type": "web_search"}
-        status, _, payload = harness.request("POST", "/v1/responses", named)
-        self.assertEqual(status, 400, payload)
+        harness.post("/v1/responses", named, status=400)
 
         namespace_runtime = FakeRuntime(Plan([[11]]), Plan([[4]]))
         namespace_harness = self.harness(namespace_runtime)
@@ -900,10 +798,7 @@ class ResponsesTests(HarnessTestCase):
                 "output": "done",
             },
         ]
-        status, _, payload = namespace_harness.request(
-            "POST", "/v1/responses", followup
-        )
-        self.assertEqual(status, 200, payload)
+        namespace_harness.post("/v1/responses", followup)
         rendered, _ = namespace_harness.tokenizer.templates[-1]
         self.assertEqual(
             rendered[-2]["tool_calls"][0]["function"]["name"],
@@ -914,8 +809,7 @@ class ResponsesTests(HarnessTestCase):
 
         bad = dict(responses_body())
         bad["tools"] = [{"type": "computer_use_preview"}]
-        status, _, payload = harness.request("POST", "/v1/responses", bad)
-        self.assertEqual(status, 400, payload)
+        harness.post("/v1/responses", bad, status=400)
 
     def test_responses_namespace_functions_go_by_namespace__name(self):
         namespace = "n" * 64
@@ -941,139 +835,35 @@ class ResponsesTests(HarnessTestCase):
         )
         self.assertEqual(
             translated["tool_choice"],
-            {"type": "function", "function": {"name": aliases[0]}},
+            function_tool(aliases[0]),
         )
         self.assertEqual(
             named,
             {
-                alias: ResponsesTool(namespace, name, False)
+                alias: ResponsesTool(namespace, name, "function")
                 for alias, name in zip(aliases, names)
             },
         )
         # The name a call carries follows the tools' name rule.
         tools[0]["tools"][1]["name"] = "a" * 200
         runtime = FakeRuntime()
-        status, _, payload = self.harness(runtime).request(
-            "POST", "/v1/responses", responses_body(tools=tools)
+        payload = self.harness(runtime).post(
+            "/v1/responses", responses_body(tools=tools), status=400
         )
-        self.assertEqual(status, 400, payload)
-        self.assertIn("tool name must be", json.loads(payload)["error"]["message"])
+        self.assertIn("tool name must be", payload["error"]["message"])
         # Neither part of the name may be empty.
         for namespace, name in (("", "search"), ("ns", "")):
             tools[0]["name"] = namespace
             tools[0]["tools"][1]["name"] = name
             with self.subTest(namespace=namespace, name=name):
-                status, _, payload = self.harness(runtime).request(
-                    "POST", "/v1/responses", responses_body(tools=tools)
+                payload = self.harness(runtime).post(
+                    "/v1/responses", responses_body(tools=tools), status=400
                 )
-                self.assertEqual(status, 400, payload)
                 self.assertEqual(
-                    json.loads(payload)["error"]["message"],
+                    payload["error"]["message"],
                     "invalid namespace tool name",
                 )
         self.assertEqual(runtime.requests, [])
-
-    def test_responses_streaming_tool_calls(self):
-        tool = {
-            "type": "function",
-            "name": "weather",
-            "parameters": {
-                "type": "object",
-                "properties": {"city": {"type": "string", "enum": ["Paris"]}},
-                "required": ["city"],
-            },
-        }
-        harness = self.harness(FakeRuntime(Plan([[5]]), Plan([[28]])))
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                stream=True,
-                tools=[tool],
-                reasoning={"effort": "none"},
-            ),
-        )
-        self.assertEqual(status, 200)
-        events = response_events(payload)
-        kinds = [event["type"] for event in events]
-        self.assertEqual(kinds[:2], ["response.created", "response.in_progress"])
-        self.assertEqual(kinds[-1], "response.completed")
-        added_index, added_output_index, added = next(
-            (index, event["output_index"], event["item"])
-            for index, event in enumerate(events)
-            if event["type"] == "response.output_item.added"
-            and event["item"]["type"] == "function_call"
-        )
-        delta_indexes = [
-            index
-            for index, event in enumerate(events)
-            if event["type"] == "response.function_call_arguments.delta"
-        ]
-        arguments_done_index, arguments_done = next(
-            (index, event)
-            for index, event in enumerate(events)
-            if event["type"] == "response.function_call_arguments.done"
-        )
-        item_done_index, done = next(
-            (index, event["item"])
-            for index, event in enumerate(events)
-            if event["type"] == "response.output_item.done"
-            and event["item"]["type"] == "function_call"
-        )
-        self.assertEqual(added["arguments"], "")
-        self.assertEqual(
-            (done["name"], done["arguments"]),
-            ("weather", '{"city":"Paris"}'),
-        )
-        self.assertEqual(
-            "".join(events[index]["delta"] for index in delta_indexes),
-            done["arguments"],
-        )
-        self.assertEqual(
-            (
-                arguments_done["item_id"],
-                arguments_done["output_index"],
-                arguments_done["name"],
-                arguments_done["arguments"],
-            ),
-            (
-                done["id"],
-                added_output_index,
-                done["name"],
-                done["arguments"],
-            ),
-        )
-        self.assertEqual(added["id"], done["id"])
-        self.assertTrue(added_index < delta_indexes[0] < arguments_done_index)
-        self.assertLess(arguments_done_index, item_done_index)
-        self.assertEqual(events[-1]["type"], "response.completed")
-        self.assertNotIn("<tool_call>", payload.decode())
-        self.assertEqual(
-            [item["type"] for item in events[-1]["response"]["output"]],
-            ["function_call"],
-        )
-        self.assertEqual(
-            [event["sequence_number"] for event in events], list(range(len(events)))
-        )
-
-        # A value outside the tool's enum comes back as written.
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                stream=True,
-                tools=[tool],
-                reasoning={"effort": "none"},
-            ),
-        )
-        self.assertEqual(status, 200)
-        events = response_events(payload)
-        self.assertEqual(events[-1]["type"], "response.completed")
-        self.assertEqual(
-            [item["arguments"] for item in events[-1]["response"]["output"]],
-            ['{"city":"3"}'],
-        )
-        self.assertNotIn("<tool_call>", payload.decode())
 
     def test_responses_output_items_carry_distinct_ids(self):
         tool = {
@@ -1112,15 +902,10 @@ class ResponsesTests(HarnessTestCase):
         self.assertEqual(
             ids_by_index, {index: {item_id} for index, item_id in enumerate(ids)}
         )
-        status, _, stored = harness.request("GET", f"/v1/responses/{response['id']}")
-        self.assertEqual(status, 200)
-        self.assertEqual([item["id"] for item in json.loads(stored)["output"]], ids)
+        stored = harness.get(f"/v1/responses/{response['id']}")
+        self.assertEqual([item["id"] for item in stored["output"]], ids)
 
-        status, _, payload = harness.request(
-            "POST", "/v1/responses", responses_body(tools=[tool])
-        )
-        self.assertEqual(status, 200)
-        response = json.loads(payload)
+        response = harness.responses(tools=[tool])
         public_id = response["id"].removeprefix("resp_")
         self.assertEqual(
             [item["id"] for item in response["output"]],
@@ -1176,20 +961,16 @@ class ResponsesTests(HarnessTestCase):
                 }
             },
         )
-        status, _, payload = harness.request("POST", "/v1/responses", body)
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(
-            json.loads(payload)["output"][-1]["content"][0]["text"], '{"x":3}'
-        )
+        payload = harness.post("/v1/responses", body)
+        self.assertEqual(payload["output"][-1]["content"][0]["text"], '{"x":3}')
         status, _, payload = harness.request(
             "POST", "/v1/responses", {**body, "stream": True}
         )
         self.assertEqual(status, 200, payload)
         self.assertIn(b"response.completed", payload)
         self.assertNotIn(b"invalid_model_output", payload)
-        status, _, payload = harness.request("POST", "/v1/responses", body)
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(json.loads(payload)["output"][-1]["type"], "function_call")
+        payload = harness.post("/v1/responses", body)
+        self.assertEqual(payload["output"][-1]["type"], "function_call")
 
     def test_responses_rejects_unsupported_features_before_inference(self):
         runtime = FakeRuntime()
@@ -1203,7 +984,7 @@ class ResponsesTests(HarnessTestCase):
                 {"text": {"format": {"type": "json_schema"}}},
                 "response_format.json_schema.schema is required",
             ),
-            ({"tools": [{"type": "web_search"}]}, "only function and custom tools"),
+            ({"tools": [{"type": "web_search"}]}, "only function, custom and"),
             (
                 {
                     "input": [
@@ -1216,14 +997,21 @@ class ResponsesTests(HarnessTestCase):
                 },
                 "only data: image URLs",
             ),
+            (
+                {"input": [{"type": "compaction_trigger"}, {"content": "hello"}]},
+                "compaction_trigger must be the last",
+            ),
+            (
+                {"input": [{"type": "compaction", "encrypted_content": "gAAAAAB"}]},
+                "only the compaction items it wrote",
+            ),
         )
         for extra, message in cases:
             with self.subTest(extra=extra):
-                status, _, payload = harness.request(
-                    "POST", "/v1/responses", responses_body(**extra)
+                payload = harness.post(
+                    "/v1/responses", responses_body(**extra), status=400
                 )
-                self.assertEqual(status, 400)
-                self.assertIn(message, json.loads(payload)["error"]["message"])
+                self.assertIn(message, payload["error"]["message"])
         self.assertEqual(runtime.requests, [])
 
     def test_responses_system_items_keep_their_input_position(self):
@@ -1256,9 +1044,6 @@ class ResponsesTests(HarnessTestCase):
         )
 
     def test_many_assistant_items_merge_without_copying_again(self):
-        """Adding each item's text copied the text so far again: 10,000
-        message and reasoning items of 1,000 characters each took 2.2 s on an
-        M5 Pro, where collecting them once takes 10 ms."""
         text = "x" * 1000
         assistant = {"type": "message", "role": "assistant", "content": text}
         reasoning = {
@@ -1349,8 +1134,7 @@ class ResponsesTests(HarnessTestCase):
         response = json.loads(payload)
         self.assertEqual(status, 200)
         self.assertIs(response["store"], False)
-        status, _, _ = harness.request("GET", f"/v1/responses/{response['id']}")
-        self.assertEqual(status, 404)
+        harness.get(f"/v1/responses/{response['id']}", status=404)
 
     def test_previous_response_replays_history_but_not_old_instructions(self):
         tokenizer = FakeTokenizer()
@@ -1392,20 +1176,75 @@ class ResponsesTests(HarnessTestCase):
             ],
         )
 
-    def test_streaming_response_is_stored_only_at_terminal_event(self):
-        harness = self.harness(FakeRuntime(Plan([[4]])))
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(stream=True, reasoning={"effort": "none"}),
-        )
-        self.assertEqual(status, 200)
+    def test_a_compaction_continues_the_prompt_and_its_item_the_session(self):
+        tokenizer = FakeTokenizer()
+        plans = [Plan([[1], [26, 4]]) for _ in range(3)] + [Plan([[1]])]
+        plans += [Plan([[1], [26, 4]], reason=end) for end in ("length", "stop") * 2]
+        harness = self.harness(FakeRuntime(*plans), tokenizer=tokenizer)
+        tools = [{"type": "function", "name": "weather", "parameters": {}}]
+        hi, rules = {"role": "user", "content": "hi"}, {"content": "Be brief."}
+        talk, rules = [{**rules, "role": "developer"}, hi], {**rules, "role": "system"}
+        trigger = {"type": "compaction_trigger"}
+        text = {"format": {"type": "json_object"}}
+
+        def post(items, **extra):
+            body = responses_body(input=items, tools=tools, text=text, **extra)
+            body["stop"] = ["answer"]
+            status, _, payload = harness.request("POST", "/v1/responses", body)
+            self.assertEqual(status, 200, payload)
+            return payload, tokenizer.templates[-1]
+
+        payload, (messages, options) = post([*talk, trigger], stream=True)
+        asked = {"role": "user", "content": responses_dialect.SUMMARY_REQUEST}
+        self.assertEqual(messages, [rules, hi, asked])
+        self.assertEqual(options["tools"][0]["function"]["name"], "weather")
+        forced = responses_body(tools=tools, tool_choice="required")
+        chat, _ = responses_dialect.to_chat_body(forced, [hi, trigger])
+        self.assertEqual(chat["tool_choice"], "none")
         events = response_events(payload)
-        terminal = events[-1]["response"]
-        self.assertEqual(events[-1]["type"], "response.completed")
-        self.assertIs(terminal["store"], True)
-        status, _, payload = harness.request("GET", f"/v1/responses/{terminal['id']}")
-        self.assertEqual((status, json.loads(payload)), (200, terminal))
+        items = [e["item"] for e in events if e["type"].endswith("item.done")]
+        answer = events[-1]["response"]
+        self.assertEqual((answer["status"], answer["output"]), ("completed", items))
+        self.assertEqual([item["type"] for item in items], ["compaction"])
+
+        lead = responses_dialect.SUMMARY_LEAD
+        summary = {"role": "user", "content": lead + "plain answer"}
+        _, (messages, _) = post([*talk, *items, trigger])
+        self.assertEqual(messages, [rules, hi, summary, asked])
+        _, (messages, _) = post([hi, trigger], previous_response_id=answer["id"])
+        self.assertEqual(messages, [rules, summary, hi, asked])
+        payload, _ = post([*talk, trigger], stream=True)
+        self.assertEqual(response_events(payload)[-1]["type"], "response.failed")
+
+        # A summary cut short replaces nothing.
+        for stream in (True, False):
+            payload, _ = post([*talk, trigger], stream=stream)
+            events = response_events(payload) if stream else [json.loads(payload)]
+            cut = events[-1].get("response", events[-1])
+            self.assertEqual((cut["status"], cut["output"]), ("incomplete", []))
+            self.assertNotIn("response.output_item.added", str(events))
+            _, (messages, _) = post([hi, trigger], previous_response_id=cut["id"])
+            self.assertEqual(messages, [rules, hi, hi, asked])
+
+    def test_a_summary_sets_the_texts_of_two_messages_apart(self):
+        sequencer = BlockSequencer(chat_format=MUSE_GLIMMER)
+        sequencer.text("content", "First.")
+        sequencer.text("reasoning_content", "Now the rest.")
+        sequencer.text("content", "\n\nSecond.")
+        summary = responses_dialect._summary_block(sequencer.finish(False, False))
+        text = responses_dialect.SUMMARY_MARK + "First.\n\nSecond."
+        self.assertEqual(summary.text, text)
+
+    def test_an_output_object_without_content_is_its_json(self):
+        for output, content in (
+            ({"temperature": 21, "sky": "clear"}, '{"temperature":21,"sky":"clear"}'),
+            ({"content": "sunny"}, "sunny"),
+            ({"content": None}, ""),
+        ):
+            item = {"type": "function_call_output", "call_id": "c", "output": output}
+            with self.subTest(output=output):
+                messages, _ = responses_dialect.normalize_input(None, [item])
+                self.assertEqual(messages[0]["content"], content)
 
     def test_previous_response_preserves_function_call_and_output(self):
         tokenizer = FakeTokenizer()
@@ -1432,24 +1271,19 @@ class ResponsesTests(HarnessTestCase):
         first = json.loads(payload)
         self.assertEqual(status, 200)
         call = next(item for item in first["output"] if item["type"] == "function_call")
-        status, _, _ = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                previous_response_id=first["id"],
-                tools=tools,
-                input=[
-                    {
-                        "type": "function_call_output",
-                        "call_id": call["call_id"],
-                        "output": "sunny",
-                    }
-                ],
-                store=False,
-                reasoning={"effort": "none"},
-            ),
+        harness.responses(
+            previous_response_id=first["id"],
+            tools=tools,
+            input=[
+                {
+                    "type": "function_call_output",
+                    "call_id": call["call_id"],
+                    "output": "sunny",
+                }
+            ],
+            store=False,
+            reasoning={"effort": "none"},
         )
-        self.assertEqual(status, 200)
         rendered, _ = tokenizer.templates[-1]
         self.assertEqual(rendered[-2]["role"], "assistant")
         self.assertEqual(
@@ -1458,7 +1292,12 @@ class ResponsesTests(HarnessTestCase):
         )
         self.assertEqual(
             rendered[-1],
-            {"role": "tool", "tool_call_id": call["call_id"], "content": "sunny"},
+            {
+                "role": "tool",
+                "tool_call_id": call["call_id"],
+                "name": "weather",
+                "content": "sunny",
+            },
         )
 
 

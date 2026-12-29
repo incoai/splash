@@ -1,50 +1,40 @@
 #pragma once
 
-// Parameters of the hyper-connection kernels (kernels/shared/hyper_connection.metal,
-// ops/HyperConnection.cpp): a residual of `streams` parallel streams of
-// `hidden` fp32 values per row, which a mix normalizes, gates by a low-rank
-// projection of all of them and averages into a block's input, and to which
-// the block's output is added back, scaled by each stream's injection weight.
+// Parameters of the hyper-connection kernels, over `streams` parallel streams of `hidden` values per row.
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
 #include <stdint.h>
 #endif
 
-// Threads of the per-row kernels: one threadgroup per row.
+// The threads of a row's threadgroup, and of the mix norm's of a chunk's row.
 #define HYPER_CONNECTION_ROW_THREADS 256u
+#define HYPER_CONNECTION_LOADED_THREADS 512u
 // The most streams a mix reads.
 #define HYPER_CONNECTION_MAXIMUM_STREAMS 4u
-// The widths, in values per stream, the mix norm's kernels are compiled for
-// (ops::HyperConnection::addNorm; model/Qwen4Exp.hpp asserts each Qwen4
-// family's hidden size is one), each as X(width). For each width w and
-// HYPER_CONNECTION_MAXIMUM_STREAMS streams: hyper_connection_norm_streams1_w
-// and _streams2_w, a threadgroup of HYPER_CONNECTION_ROW_THREADS threads per
-// stream of one or two rows, for a mix of at most
-// HYPER_CONNECTION_NORM_STREAM_ROWS rows, and hyper_connection_norm_loaded_w,
-// a threadgroup of HYPER_CONNECTION_ROW_THREADS per row, for the rest; and
-// hyper_connection_combine_norm_streams1_w, _streams2_w and _loaded_w, which
-// first add the block output before the mix into the streams.
+// The widths, in values per stream, that the mix norm's kernels are compiled for.
 #define HYPER_CONNECTION_NORM_WIDTHS(X) X(2048) X(2560)
 #ifndef __METAL_VERSION__
-// Whether the mix norm's kernels are compiled for `hidden` values per stream.
 inline constexpr bool hyper_connection_norm_compiled(uint32_t hidden) {
 #define HYPER_CONNECTION_NORM_WIDTH_MATCHES(width) hidden == width ||
   return HYPER_CONNECTION_NORM_WIDTHS(HYPER_CONNECTION_NORM_WIDTH_MATCHES) false;
 #undef HYPER_CONNECTION_NORM_WIDTH_MATCHES
 }
 #endif
-// The most rows of a mix the streams kernels take, and the most rows each of
-// their threadgroups takes. An injecting mix of theirs binds a row's parts of
-// its injection dots, fp32 [rows][streams][streams], and a counter for each
-// group of rows (uint32, zero before and after).
+// The most rows of a mix, and of a threadgroup, that the per-stream norm kernels take. An injecting mix also binds
+// fp32 [rows][streams][streams] partials and a uint32 counter per group of rows, zero before and after.
 #define HYPER_CONNECTION_NORM_STREAM_ROWS 64u
 #define HYPER_CONNECTION_NORM_GROUP_ROWS 2u
 
-// A mix over `streams` streams of `hidden` values per row: its norm and
-// injection (norm), its low-rank gate (low, `rank` values) and its average
-// (mix); or the injection of a block's output (combine) and the streams'
-// start (init).
+// A coded mix's rows: int8 [whole row tiles][width] by gguf_int8_row_words, then at these offsets an fp32 scale for
+// each 32 of them, the stream's inverse RMS in it, and that inverse, fp32 [rows][streams].
+inline constexpr uint64_t hyper_code_scales(uint32_t width, uint32_t rows) {
+  return (uint64_t(rows) + 31) / 32 * 32 * width;
+}
+inline constexpr uint64_t hyper_code_inverses(uint32_t width, uint32_t rows) {
+  return hyper_code_scales(width, rows) / 8 * 9;
+}
+
 struct HyperConnectionParams {
   uint32_t rows;
   uint32_t hidden;
@@ -56,9 +46,7 @@ struct HyperConnectionParams {
 static_assert(sizeof(HyperConnectionParams) == 20,
               "hyper-connection parameters are 20 bytes on both sides");
 
-// The mean of each of `rows` rows of `streams` streams of `hidden` fp32
-// values (hyper_connection_stream_mean), written as bf16 at column `column`
-// of row `row` + r of rows of `stride` values.
+// Writes bf16 means at column `column` of row `row` + r, in rows of `stride` values.
 struct HyperStreamMeanParams {
   uint32_t rows;
   uint32_t hidden;

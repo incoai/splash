@@ -10,8 +10,7 @@ from dev.tools import check_kernel_memory
 
 ROOT = Path(__file__).resolve().parents[3]
 
-# Threadgroups that hand a value over in one dispatch, as the kernels' split
-# reduction does (kernels/common/split_reduce.h), and the ways to get it wrong.
+# As the kernels' split reduction does (common/split_reduce.h), and wrongly.
 KERNELS = """
 #include "metal/kernels/common/lane_table.h"
 #include "metal/kernels/common/split_reduce.h"

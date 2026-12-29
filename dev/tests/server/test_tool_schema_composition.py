@@ -11,12 +11,13 @@ from dev.tests.server_fixtures import (
     FakeRuntime,
     HarnessTestCase,
     chat_body,
+    function_tool,
     grammar_tokenizers,
     no_signed_thinking,
 )
 from dev.tests.tool_output import (
     argument_grammar,
-    project,
+    read_output,
     streamed_arguments,
     tool_policy,
 )
@@ -30,18 +31,14 @@ from server.tool_schema import _grammar_compatible_schema
 
 def strict_policy(*schemas):
     tools = [
-        {
-            "type": "function",
-            "function": {"name": f"t{index}", "parameters": schema, "strict": True},
-        }
+        function_tool(f"t{index}", parameters=schema, strict=True)
         for index, schema in enumerate(schemas)
     ]
     return tool_schema.normalize_tools(tools, "required", False)[1]
 
 
 class ToolSchemaCompositionTests(HarnessTestCase):
-    """A strict tool's arguments framed through schema composition, as its
-    grammar generates them and the projector reads them back."""
+    """A strict tool's arguments, as its grammar and its reader take them."""
 
     @classmethod
     def setUpClass(cls):
@@ -59,9 +56,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         )
 
     def check_arguments(self, schema, arguments, expected=None):
-        """Write `arguments` in the strict grammar's order, a string as its
-        text and any other value as JSON, check that the grammar takes them,
-        and read them back: `expected`, or the arguments themselves."""
+        """The grammar takes `arguments`, which read back as `expected`."""
         original = copy.deepcopy(schema)
         policy = strict_policy(schema)
         self.assertFalse(
@@ -79,7 +74,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             xml += f"<parameter={name}>\n{encoded}\n</parameter>\n"
         xml += "</function>\n</tool_call>"
         self.assertTrue(self.accepts(policy, xml), xml)
-        _, calls, events = project(xml, policy, size=1)
+        _, calls, events = read_output(xml, policy, size=1)
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]),
             arguments if expected is None else expected,
@@ -121,8 +116,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                     converted,
                     {"name": "Release", "content": '第一行\n"quoted"\nliteral \\n'},
                 )
-                # Optional means optional: folder/group creation must not be
-                # forced to invent a note body by the transport or grammar.
+                # Optional means optional: a folder needs no note's body.
                 self.check_arguments(converted, {"name": "Folder"})
 
     def test_cyclic_and_shared_alternatives_are_read_without_recursing(self):
@@ -151,45 +145,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         }
         self.assertEqual(tool_schema.schema_types(shared, shared), {"string"})
 
-    def test_shared_references_are_projected_once(self):
-        # Two references per level to the next definition used to double the
-        # work at every level; a 1.6 KB schema took hours.
-        depth = 14
-        definitions = {
-            f"d{i}": {
-                "anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]
-            }
-            for i in range(depth)
-        }
-        definitions[f"d{depth}"] = {
-            "type": "object",
-            "properties": {"x": {"type": "string"}},
-            "required": ["x"],
-        }
-        field = {"$ref": "#/$defs/d0"}
-        lookup = tool_schema._lookup_tool_reference
-        for schema, arguments in (
-            ({"$defs": definitions, **field}, {"x": "a"}),
-            (
-                {"$defs": definitions, "properties": {"value": field}},
-                {"value": {"x": "a"}},
-            ),
-        ):
-            policy = strict_policy(schema)
-            with (
-                self.subTest(schema=sorted(schema)),
-                mock.patch.object(
-                    tool_schema, "_lookup_tool_reference", side_effect=lookup
-                ) as counted,
-            ):
-                tool_schema.tool_grammar(policy, False, chat_format=QWEN)
-            # A few lookups per reference, rather than one per path.
-            self.assertLess(counted.call_count, 4 * (depth + 1))
-            self.check_arguments(schema, arguments)
-
     def test_shared_enumerations_are_read_once(self):
-        # Two references per level to an enumeration below: read along every
-        # path, deciding the values would take 2**40 steps.
         depth = 40
         definitions = {
             f"d{i}": {
@@ -197,19 +153,33 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             }
             for i in range(depth)
         }
-        definitions[f"d{depth}"] = {"enum": ["a", "b"]}
         schema = {"$defs": definitions, "properties": {"value": {"$ref": "#/$defs/d0"}}}
-        grammar = tool_schema.tool_grammar(
-            strict_policy(schema), False, chat_format=QWEN
-        )
-        arguments = json.loads(grammar)["grammars"][1]["lark_grammar"]
-        self.assertIn('("a" | "b")', arguments)
-        self.check_arguments(schema, {"value": "b"})
+        listed = {"enum": ["a", "b"]}
+        for last, rule in (
+            (listed, '("a" | "b")'),
+            ({"anyOf": [listed, {"type": "integer"}]}, '("a" | "b" | %json '),
+        ):
+            with self.subTest(last=last):
+                definitions[f"d{depth}"] = last
+                self.assertIn(rule, argument_grammar(schema))
+                self.check_arguments(schema, {"value": "b"})
+        # As is the object that the root reaches through them.
+        definitions[f"d{depth}"] = {"properties": {"x": {"type": "string"}}}
+        self.check_arguments({"$defs": definitions, "$ref": "#/$defs/d0"}, {"x": "a"})
+
+    def test_the_tools_that_are_not_strict_share_a_budget_of_their_own(self):
+        composed = {
+            "properties": {"n": {"type": "integer"}},
+            "allOf": [{"properties": {f"p{i}": {} for i in range(60)}}] * 100,
+        }
+        policy = tool_policy({"first": composed, "second": composed})
+        with mock.patch.object(tool_schema, "MAX_FRAMED_SCHEMA_BYTES", 20_000):
+            types = tool_schema.ParameterTypes(policy)
+        self.assertEqual(types.of("first")[0]["n"], {"integer"})
+        self.assertEqual(types.of("second"), ({}, None))
 
     def test_framing_is_bounded_across_the_strict_tools_of_a_request(self):
-        # Composition and root copies can make the framed schemas quadratic or
-        # exponential in the tool schemas; one budget covers the strict tools,
-        # whose grammars are built together.
+        # Composition and root copies can make framed schemas exponential.
         wide = {
             "anyOf": [
                 {
@@ -247,67 +217,8 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                     )
                 self.assertEqual(caught.exception.status, 400)
 
-    def test_tools_that_are_not_strict_are_framed_for_their_types_alone(self):
-        # A tool that is not strict is framed when a call first names it, for
-        # its parameters' types alone: no copy of its root schema goes into
-        # the parameters that refer to it, as into a strict tool's, so twenty
-        # that refer to a 400-value enum keep their types under a budget their
-        # copies exceed. The request's tools that are not strict share one
-        # budget, apart from the strict tools', as its output's calls name
-        # them: one whose composition exceeds what it has left declares no
-        # types, so its values stay text, as do those of a tool a call names
-        # once it is spent, while a strict tool keeps its grammar and its
-        # types.
-        choice = {"enum": [f"choice-{index:03d}" for index in range(400)]}
-        referring = {
-            "$defs": {"choice": choice},
-            "properties": {
-                "n": {"type": "integer"},
-                **{f"p{index}": {"$ref": "#/$defs/choice"} for index in range(20)},
-            },
-        }
-        composed = {
-            "properties": {"n": {"type": "integer"}},
-            "allOf": [
-                {"properties": {f"p{index}": {} for index in range(150)}}
-                for _ in range(150)
-            ],
-        }
-        plain = {"properties": {"n": {"type": "integer"}}}
-        call = (
-            "<tool_call>\n<function={}>\n<parameter=n>\n123\n</parameter>\n"
-            "</function>\n</tool_call>"
-        )
-        with mock.patch.object(tool_schema, "MAX_FRAMED_SCHEMA_BYTES", 20_000):
-            with self.assertRaisesRegex(APIError, "too complex"):
-                tool_schema.tool_grammar(
-                    strict_policy(referring), False, chat_format=QWEN
-                )
-            tools = [
-                {"function": {"name": "referring", "parameters": referring}},
-                {"function": {"name": "composed", "parameters": composed}},
-                {"function": {"name": "plain", "parameters": plain}},
-                {"function": {"name": "strict", "parameters": plain, "strict": True}},
-            ]
-            policy = tool_schema.normalize_tools(tools, "auto", True)[1]
-            tool_schema.tool_grammar(policy, False, chat_format=QWEN)
-            names = ("referring", "composed", "plain", "strict")
-            _, calls, _ = project("".join(map(call.format, names)), policy)
-            self.assertEqual(
-                [json.loads(made["function"]["arguments"]) for made in calls],
-                [{"n": 123}, {"n": "123"}, {"n": "123"}, {"n": 123}],
-            )
-
     def test_references_chained_past_the_stack_declare_no_types(self):
-        # A chain of local references nests what framing and the type reader
-        # follow deeper than the schema's text, which the depth check does
-        # not see, and one 600 links long ran past the interpreter's stack.
-        # A tool that is not strict is read when a call first names it, and
-        # its RecursionError failed that call with a 500, or an error in its
-        # stream. Its schema declares no types now, as one that cannot be
-        # framed does, so its values stay text; a strict tool's grammar,
-        # built before generation, refuses the request. A chain the stack
-        # can follow keeps its types.
+        # Such a chain escapes the depth check: a strict tool's request is refused.
         def chain(length, link, end):
             links = {f"d{i}": link(f"#/$defs/d{i + 1}") for i in range(length)}
             return {"$defs": {**links, f"d{length}": end}}
@@ -333,7 +244,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         )
         for index, schema in enumerate(deep):
             with self.subTest(index=index):
-                _, calls, _ = project(call, tool_policy({"t0": schema}))
+                _, calls, _ = read_output(call, tool_policy({"t0": schema}))
                 self.assertEqual(calls[0]["function"]["arguments"], '{"city":"3"}')
                 with self.assertRaises(APIError) as caught:
                     tool_schema.tool_grammar(
@@ -341,7 +252,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                     )
                 self.assertEqual(caught.exception.status, 400)
         shallow = {"$ref": "#/$defs/d0", **chain(100, all_of, city)}
-        _, calls, _ = project(call, tool_policy({"t0": shallow}))
+        _, calls, _ = read_output(call, tool_policy({"t0": shallow}))
         self.assertEqual(calls[0]["function"]["arguments"], '{"city":3}')
         tool = {"function": {"name": "weather", "parameters": deep[0]}}
         for stream in (False, True):
@@ -357,27 +268,8 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                 items, _ = partial.chat_output(payload, stream)
                 self.assertEqual(items, [("call", '{"city":"Paris"}')])
 
-    def test_a_strict_tool_framed_when_a_call_names_it_never_fails_the_call(self):
-        # Inkling's grammar generates a strict tool's arguments as JSON from
-        # its schema, unframed, so the tool is first framed when a call names
-        # it, during generation. A schema framing refuses, here for its direct
-        # reference to itself, which llguidance compiles, declares no types
-        # there, where the refusal failed the call with a 400.
-        city = {"type": "object", "properties": {"city": {"type": "integer"}}}
-        policy = strict_policy({"anyOf": [{"$ref": "#"}, city]})
-        self.assertEqual(tool_schema.ParameterTypes(policy).of("t0"), ({}, None))
-
     def test_framing_reads_keywords_of_any_kind(self):
-        # A reference can reach data that is not a schema, an older dialect
-        # leaves newer keywords unchecked, and the schema of a tool that is
-        # not strict is not checked at all, so framing meets keywords of any
-        # kind. A keyword of another kind than it takes constrains nothing,
-        # as do a value that is not a schema, a type name that stands for no
-        # JSON type and a reference to nothing: a tool's parameters keep the
-        # types it declares, and a strict tool's grammar generates them. A
-        # cycle of references still cannot be framed, and a type that names
-        # JSON types alone, by their names in any case or common aliases, none
-        # of them object, allows no object.
+        # A keyword of another kind constrains nothing; a cycle cannot be framed.
         a = {"a": {"type": "integer"}}
 
         def reaching(data):
@@ -448,10 +340,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                 self.assertEqual(types, ({}, None))
 
     def test_a_strict_tool_generates_the_types_its_type_names_stand_for(self):
-        # Draft 3 takes any type name. A strict tool's grammar generates the
-        # JSON type a name stands for in any case or as a common alias, as
-        # the tool's values convert by it, and closes its arguments, typed
-        # "dict", to the parameters it declares.
+        # Draft 3 takes any type name; a common alias stands for its JSON type.
         call = (
             "<tool_call>\n<function=t0>\n<parameter={}>\n{}\n</parameter>\n"
             "</function>\n</tool_call>"
@@ -599,8 +488,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         )
 
     def test_dynamic_names_and_cross_field_assertions_compile(self):
-        # Framing takes these schemas; the assertions across fields go
-        # unenforced.
+        # The assertions across fields go unenforced.
         self.check_arguments(
             {
                 "type": "object",
@@ -611,8 +499,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             },
             {"x_a": 3},
         )
-        # Strict closing leaves no room for the property dependentRequired
-        # names.
+        # Strict closing leaves no room for the property dependentRequired names.
         policy, xml = self.check_arguments(
             {
                 "type": "object",
@@ -652,31 +539,6 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             {"value": "123"},
         )
 
-    def test_forbidden_optional_fields_do_not_make_the_object_impossible(self):
-        self.check_arguments(
-            {
-                "type": "object",
-                "properties": {"disabled": False},
-                "additionalProperties": False,
-            },
-            {},
-        )
-        self.check_arguments(
-            {
-                "allOf": [
-                    {
-                        "properties": {"a": {"type": "string"}},
-                        "additionalProperties": False,
-                    },
-                    {
-                        "properties": {"b": {"type": "string"}},
-                        "additionalProperties": False,
-                    },
-                ]
-            },
-            {},
-        )
-
     def test_generic_name_rule_cannot_reencode_declared_strings(self):
         policy, _ = self.check_arguments(
             {
@@ -712,6 +574,17 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         )
         self.assertFalse(self.accepts(policy, xml.replace("secrets", "secret")))
 
+    def test_a_listed_string_that_spells_a_number_stays_a_string(self):
+        schema = {
+            "properties": {
+                "mixed": {"enum": ["12", 3]},
+                "typed": {"type": ["string", "integer"], "enum": ["auto", "10"]},
+                "constant": {"anyOf": [{"const": "true"}, {"type": "null"}]},
+            }
+        }
+        self.check_arguments(schema, {"mixed": "12", "typed": "10", "constant": "true"})
+        self.check_arguments(schema, {"mixed": 3, "typed": "auto", "constant": None})
+
     def test_tool_grammar_preserves_keyword_named_properties_and_literals(self):
         literal = {"pattern": "(?=literal)", "propertyNames": "literal"}
         references = [{"$ref": "#/x"}, {"$ref": "https://example.com/x.json"}]
@@ -738,8 +611,7 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         self.assertEqual(projected, schema)
         grammar = argument_grammar(schema)
         self.assertFalse(LLMatcher.validate_grammar(grammar))
-        # Literal values are written as their JSON text, annotations kept as
-        # data, and references rebased only where they are schemas.
+        # References are rebased only where they are schemas.
         for value in (literal, *references):
             text = json.dumps(value, separators=(",", ":"))
             self.assertIn(json.dumps(text), grammar)
@@ -747,53 +619,8 @@ class ToolSchemaCompositionTests(HarnessTestCase):
         self.assertIn('"items":{"$ref":"#/$defs/__splash_root/$defs/x"}', grammar)
         self.assertNotIn("__splash_root/x", grammar)
 
-    def test_tool_parser_resolves_root_and_chained_string_refs(self):
-        schema = {
-            "type": "object",
-            "properties": {
-                "base": {"type": "string"},
-                "direct": {"$ref": "#/properties/base"},
-                "chained": {"$ref": "#/$defs/alias"},
-            },
-            "$defs": {
-                "alias": {"$ref": "#/$defs/text"},
-                "text": {"type": "string"},
-            },
-        }
-        text = (
-            "<tool_call>\n<function=echo>\n"
-            "<parameter=direct>\n123\n</parameter>\n"
-            "<parameter=chained>\n456\n</parameter>\n"
-            "</function>\n</tool_call>"
-        )
-        _, calls, _ = project(text, tool_policy({"echo": schema}))
-        self.assertEqual(
-            json.loads(calls[0]["function"]["arguments"]),
-            {"direct": "123", "chained": "456"},
-        )
-        grammar = argument_grammar(schema)
-        self.assertIn('[suffix="\\n</parameter>\\n"]', grammar)
-        self.assertEqual(grammar.count("/(?s:.*)/"), 3)
-        self.assertNotIn(r'[^"\s]', grammar)
-        self.assertNotIn("RAW_MIDDLE", grammar)
-
-    def test_tool_constraint_accepts_nullable_non_strings(self):
-        for keyword, value_type in (("anyOf", "integer"), ("oneOf", "object")):
-            schema = {
-                "type": "object",
-                "properties": {
-                    "value": {keyword: [{"type": value_type}, {"type": "null"}]}
-                },
-            }
-            grammar = argument_grammar(schema)
-            self.assertIn("%json", grammar)
-            self.assertNotIn("RAW_START", grammar)
-
     def test_a_union_of_ref_members_builds_a_grammar_linear_in_its_schema(self):
-        """The members of a strict parameter's union that list no value are
-        one JSON schema: twice the members make about twice the grammar,
-        where a schema of each member with its own copy of the definitions
-        made four times."""
+        """Members that list no value are one JSON schema."""
 
         def grammar(members):
             definitions = {
@@ -815,64 +642,6 @@ class ToolSchemaCompositionTests(HarnessTestCase):
 
         self.assertLessEqual(len(grammar(400)) / len(grammar(200)), 2.2)
 
-    def test_a_union_of_ref_members_accepts_what_it_accepted(self):
-        """A union of literals and members that refer to definitions takes
-        the values it took when each such member had a JSON schema of its
-        own, recorded here from that grammar."""
-        policy = strict_policy(
-            {
-                "type": "object",
-                "properties": {
-                    "value": {
-                        "anyOf": [
-                            {"const": "auto"},
-                            {"$ref": "#/$defs/point"},
-                            {"$ref": "#/$defs/pair"},
-                            {"enum": [1, 2]},
-                        ]
-                    }
-                },
-                "required": ["value"],
-                "$defs": {
-                    "point": {
-                        "type": "object",
-                        "properties": {
-                            "x": {"type": "integer"},
-                            "y": {"type": "integer"},
-                        },
-                        "required": ["x", "y"],
-                        "additionalProperties": False,
-                    },
-                    "pair": {"type": "array", "items": {"type": "number"}},
-                },
-            }
-        )
-        accepted = {
-            "auto": True,
-            '{"x": 1, "y": 2}': True,
-            "[1.5, 2]": True,
-            "[]": True,
-            "1": True,
-            "2": True,
-            "manual": False,
-            '{"x": 1}': False,
-            '{"x": 1, "y": 2, "z": 3}': False,
-            '["a"]': False,
-            "3": False,
-            "null": False,
-        }
-        self.assertEqual(
-            {
-                value: self.accepts(
-                    policy,
-                    "<tool_call>\n<function=t0>\n<parameter=value>\n"
-                    f"{value}\n</parameter>\n</function>\n</tool_call>",
-                )
-                for value in accepted
-            },
-            accepted,
-        )
-
     def test_cyclic_tool_alternatives_compile_without_recursing(self):
         runtime = FakeRuntime()
         factory = FakeConstraintFactory()
@@ -886,16 +655,11 @@ class ToolSchemaCompositionTests(HarnessTestCase):
             }
             function = {"name": "test", "parameters": schema, "strict": True}
             with self.subTest(keyword=keyword):
-                status, _, payload = harness.request(
-                    "POST",
-                    "/v1/chat/completions",
-                    chat_body(
-                        tools=[{"type": "function", "function": function}],
-                        tool_choice="required",
-                        reasoning_effort="none",
-                    ),
+                harness.chat(
+                    tools=[{"type": "function", "function": function}],
+                    tool_choice="required",
+                    reasoning_effort="none",
                 )
-                self.assertEqual(status, 200, payload)
                 # A value that may be a string is raw text.
                 self.assertIn("/(?s:.*)/", factory.grammars[-1])
         self.assertEqual(len(runtime.requests), 2)

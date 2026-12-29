@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
+from array import array
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,8 +50,7 @@ def available_port() -> int:
 
 
 def request_headers(payload: bool) -> dict:
-    """The JSON content type of a body, and the key the server requires
-    when SPLASH_API_KEY is set: the server's --api-key defaults to it."""
+    """A body's content type, and SPLASH_API_KEY."""
     headers = {"Content-Type": "application/json"} if payload else {}
     if key := os.environ.get("SPLASH_API_KEY"):
         headers["Authorization"] = f"Bearer {key}"
@@ -94,8 +94,7 @@ class RealServer:
         *,
         cache_dir: Path | None = None,
     ):
-        """A server of arguments.model_root, with a persistent cache in
-        cache_dir when one is given."""
+        """A server of arguments.model_root, its cache kept in cache_dir."""
         model_root = arguments.model_root.resolve()
         binary = arguments.binary.resolve()
         self.port = available_port()
@@ -167,8 +166,7 @@ class RealServer:
         raise SmokeFailure(f"server did not become ready\n{self.tail()}")
 
     def stop(self, timeout: float = 60) -> None:
-        """Stops the server with SIGINT, as Ctrl+C stops splash serve, and
-        requires a clean exit within timeout."""
+        """Stops the server with SIGINT, and requires a clean exit within timeout."""
         self.process.send_signal(signal.SIGINT)
         try:
             code = self.process.wait(timeout)
@@ -236,24 +234,19 @@ def chat_body(model: str, prompt: str, **extra) -> dict:
     return body
 
 
-# The tokens a model that decides itself whether to reason (/status
-# reasoning_switch false) may think before it answers, which no reasoning
-# effort or disabled thinking spares a request.
+# What a model that decides itself whether to reason may think before it answers.
 REASONING_ROOM = 2048
 
 
 def reasoning_switch(status: dict) -> bool:
-    """Whether a request's effort turns the served model's reasoning on and
-    off, as its /status reports it."""
+    """Whether a request's effort turns the model's reasoning on and off."""
     switch = status.get("reasoning_switch")
     require(isinstance(switch, bool), f"/status lacks reasoning_switch: {switch!r}")
     return switch
 
 
 def output_limit(tokens: int, switch: bool) -> int:
-    """The output limit of a request whose answer of up to tokens is checked:
-    those alone where the request turns reasoning off (switch), and room for
-    the reasoning before them where the model reasons whatever it asks."""
+    """The output limit of an answer, with room for reasoning."""
     return tokens if switch else tokens + REASONING_ROOM
 
 
@@ -296,8 +289,7 @@ def answer_text(chat: dict) -> str:
 
 
 def run_images(port: int, model: str, nonce: str, switch: bool = True) -> None:
-    # More than a block of tokens follows the image, so the replay point a
-    # repeat restores lies past it.
+    # The replay point a repeat restores lies past the image.
     question = (
         "What color is the image above? Answer with exactly one lowercase English "
         "word naming the color, with no punctuation, explanation or other words. "
@@ -326,16 +318,7 @@ def run_images(port: int, model: str, nonce: str, switch: bool = True) -> None:
         flush=True,
     )
 
-    # The same image and prompt reuse the image-aware prefix, which covers the
-    # image: its rows are neither encoded nor looked up. Behind another system
-    # prompt the same image comes from the embedding cache without the vision
-    # tower, unless the cache let its rows go since the image was encoded
-    # (images.embedding_evictions), as it does to give memory back, under
-    # macOS's warning for one (docs/internals.md, Admission and eviction): the
-    # image is then encoded again, once. An eviction that should not have
-    # happened passes here too: the engine tests check which reclaims take the
-    # rows. A different image behind identical placeholder tokens must not
-    # reuse KV.
+    # The prefix covers the image; behind another prompt its embedding comes cached.
     code, before = request(port, "GET", "/status")
     require(code == 200, f"status failed with HTTP {code}")
     code, repeat = request(
@@ -472,8 +455,7 @@ def run_images(port: int, model: str, nonce: str, switch: bool = True) -> None:
                     ],
                 }
             ],
-            # Responses requests reason by default, and the thinking before
-            # the one-word answer can take more than 256 tokens.
+            # Responses requests reason by default, past 256 tokens before one word.
             "max_output_tokens": output_limit(1024, switch),
             "temperature": 0,
             "store": False,
@@ -499,8 +481,7 @@ def run_images(port: int, model: str, nonce: str, switch: bool = True) -> None:
     print("responses image input: PASS", flush=True)
 
 
-# What a server without vision answers an image or PDF with
-# (server/chat_messages.py, VISION_UNAVAILABLE).
+# server/chat_messages.py, VISION_UNAVAILABLE.
 VISION_UNAVAILABLE = "this model is serving without vision"
 LATER_SYSTEM_UNSUPPORTED = "does not accept system messages after the first message"
 # Where the chat template probe of /status says later system messages go.
@@ -508,8 +489,7 @@ LATER_SYSTEM_IN_PLACE = ("native", "patched")
 
 
 def input_modalities(port: int, model: str) -> list:
-    """The served model's input modalities, as /v1/models reports them and
-    /status agrees."""
+    """As /v1/models reports them and /status agrees."""
     code, models = request(port, "GET", "/v1/models")
     require(code == 200 and models.get("data"), "model discovery failed")
     entry = next((item for item in models["data"] if item.get("id") == model), None)
@@ -530,8 +510,7 @@ def input_modalities(port: int, model: str) -> list:
 
 
 def later_system_mode(port: int) -> str:
-    """What the chat template probe of /status reports for later system
-    messages of a request without tools: its default template's handling."""
+    """What the template probe of /status reports for later system messages."""
     template = runtime_status(port).get("chat_template")
     later = template.get("later_system") if isinstance(template, dict) else None
     modes = list(later.values()) if isinstance(later, dict) else [later]
@@ -547,9 +526,7 @@ def later_system_mode(port: int) -> str:
 
 
 def run_chat_template(port: int, model: str) -> str:
-    """When the probe says later system messages render in place, the
-    rendered prompt keeps a later system block after the assistant turn it
-    follows and before the next user turn."""
+    """A later system block stays between the turns it was sent between."""
     mode = later_system_mode(port)
     if mode not in LATER_SYSTEM_IN_PLACE:
         print(f"chat template: later system messages {mode}", flush=True)
@@ -597,8 +574,7 @@ def error_message(document: dict) -> str:
 
 
 def language_only_refusal(code: int, document: dict, modality: str) -> bool:
-    """Whether a response is the refusal of image or PDF input by a server
-    without vision."""
+    """Whether a response is the refusal of image or PDF input without vision."""
     message = error_message(document)
     return (
         code == 400
@@ -608,9 +584,7 @@ def language_only_refusal(code: int, document: dict, modality: str) -> bool:
 
 
 def run_text_only(port: int, model: str, nonce: str) -> None:
-    """A server without vision refuses images and PDFs, in every API shape,
-    with its message before rendering anything, and serves the next text
-    request."""
+    """Images and PDFs are refused in every API shape, and text served."""
     question = f"What color is this image? Answer with one word. Request {nonce}."
     pdf = base64.b64encode(
         (ROOT / "dev/tests/fixtures/documents/plain.pdf").read_bytes()
@@ -742,8 +716,7 @@ def run_text_only(port: int, model: str, nonce: str) -> None:
     print("text-only media refusal: PASS", flush=True)
 
 
-# A tool whose only valid call is {"value": "ok"}. Strict, so that its
-# arguments are generated to its schema.
+# Strict, so that its arguments are generated to its schema.
 PROBE_TOOL = {
     "type": "function",
     "function": {
@@ -837,9 +810,7 @@ def run(port: int, model: str) -> None:
         "required": ["result"],
         "additionalProperties": False,
     }
-    # The grammar alone writes the JSON a model that does not reason is asked
-    # for; one that reasons first is told what it is, or it reasons on about
-    # what the request may require.
+    # A model that reasons first is told the JSON, or it reasons on about it.
     prompt = (
         f"Return the required JSON for request {nonce}."
         if switch
@@ -865,8 +836,7 @@ def run(port: int, model: str) -> None:
     if switch:
         run_thinking_budget_under_grammar(port, model, schema)
     else:
-        # The check needs reasoning at every budget, which a model that
-        # opens its reasoning itself may leave out.
+        # A model that opens its reasoning itself may leave it out.
         print(
             "thinking budget under a grammar: skipped, the model opens its "
             "reasoning itself",
@@ -916,9 +886,7 @@ def run(port: int, model: str) -> None:
     if later_system in LATER_SYSTEM_IN_PLACE:
         require(code == 200 and anthropic.get("type") == "message", "Messages failed")
         require(isinstance(anthropic.get("content"), list), "Messages content missing")
-        # A model that reasons whatever a request asks shows that the
-        # instruction reached it in its reasoning too, where it may weigh it
-        # instead of following it.
+        # A model that reasons may weigh the instruction instead of following it.
         read = "".join(
             block.get("text", "") + ("" if switch else block.get("thinking", ""))
             for block in anthropic["content"]
@@ -946,17 +914,9 @@ SPLIT_WORDS = ("饕餮", "魍魉", "耄耋", "龘", "彧")
 
 
 def run_thinking_budget_under_grammar(port: int, model: str, schema: dict) -> None:
-    """Structured output with thinking on and a small thinking budget. The
-    grammar admits the end of thinking only between whole characters, so a
-    budget whose last token is part of one thinks on until it is complete.
-    Greedy requests that think in Chinese about characters the tokenizer
-    splits, at budgets of 0 to 48, must each succeed with reasoning that
-    breaks no character, those that finish with the schema's JSON. A budget
-    of 0 thinks nothing: its reasoning is the end's text before </think>,
-    which every cut adds. Where their reasoning holds such a character, a
-    budget ended inside it, and that request must have thought past its
-    budget by more; a model that thinks in English may reach none within
-    these budgets."""
+    """Budgets that end inside a character think on until it is complete.
+
+    A model that thinks in English may reach none within these budgets."""
     words = "、".join(SPLIT_WORDS)
     prompt = f"请用中文思考：{words}这些字分别怎么读？然后按要求返回 JSON。"
     budgets = range(49)
@@ -1011,16 +971,9 @@ def run_thinking_budget_under_grammar(port: int, model: str, schema: dict) -> No
 
 
 def run_sampling(port: int, model: str, switch: bool = True) -> None:
-    """The sampling penalties, top_k and min_p on the real model: a penalized
-    greedy request repeats itself exactly once its prompt is cached (the first
-    run chunks the prompt differently), a sampled request whose min_p of 1
-    leaves each row its most likely token answers what a greedy one does, and
-    penalized greedy, sampled and constrained requests finish side by side with
-    an unpenalized one and with sampled ones whose top_k keeps every token or
-    which min_p cuts. Greedy output repeats only where decode cycles verify
-    every row of a draft's block a lane (/status verify_rows all): where the
-    measured costs choose their rows, unless the server serves with
-    --verify-rows all, the two greedy comparisons are left out."""
+    """Penalties, top_k and min_p: greedy requests repeat, and all finish side by side.
+
+    Greedy output repeats only where cycles verify every row (verify_rows all)."""
     repeats = runtime_status(port)["verify_rows"] == "all"
     prompt = "Name the days of the week, three times over, separated by commas."
     penalized = chat_body(
@@ -1406,8 +1359,7 @@ def judgment_body(model: str, state: str, **extra) -> dict:
 
 
 def filler(nonce: str, label: str, items: int) -> str:
-    """Distinct bulk evidence: the label recurs in every item, so two fillers
-    share no reusable prefix."""
+    """The label recurs in every item, so two fillers share no reusable prefix."""
     return " ".join(
         f"Appendix {label} item {index} of request {nonce} records routine "
         "correspondence that has no bearing on the decision."
@@ -1447,8 +1399,7 @@ def wait_for_timeout_cleanup(port: int, before: dict) -> None:
             key: after["requests"][key] - before["requests"][key]
             for key in ("submitted", "completed", "cancelled", "timed_out", "failed")
         }
-        # Whether the frontend's cancel or the native deadline finishes it, the
-        # engine counts a request its deadline ended timed out, and only so.
+        # A request its deadline ended counts as timed out, and only so.
         require(
             delta["submitted"] == 1
             and delta["completed"] == delta["cancelled"] == delta["failed"] == 0
@@ -1662,18 +1613,21 @@ def run_judgments(port: int, model: str, nonce: str) -> None:
     print(f"judgments timeout recovery: PASS (504 after {elapsed:.2f}s)", flush=True)
 
 
-# A persistent cache has one directory per namespace (runtime/engine/CacheDirectory.cpp).
-# Each holds the tier's files, a separate pair for windowed layers where present,
-# a lock, and a mark while serving or on probation.
+# One directory per namespace (runtime/engine/CacheDirectory.cpp).
 CACHE_NAMESPACE = re.compile(r"[0-9a-f]{1,64}")
-CACHE_FILES = {"kv.slots", "kv.records", "state.slots", "state.records"}
+CACHE_FILES = {
+    "kv.slots",
+    "kv.records",
+    "state.slots",
+    "state.records",
+    "splash-replies",
+}
 WINDOW_FILES = {"kv-window.slots", "kv-window.records"}
 
 
 @contextlib.contextmanager
 def serving(arguments, **options):
-    """A ready RealServer of arguments with these options, whose log's tail
-    is printed when anything fails while it serves; closed afterwards."""
+    """A ready RealServer, whose log's tail is printed when anything fails meanwhile."""
     server = RealServer(arguments, **options)
     try:
         validate_status(
@@ -1688,10 +1642,7 @@ def serving(arguments, **options):
 
 
 def require_closed_cache(root: Path) -> None:
-    """The one cache under root is as a clean close leaves it: a 0700
-    namespace directory of the tier's files, a windowed model's window pair
-    whole or not at all, and a lock nobody holds, without a mark of serving
-    or probation."""
+    """The one cache under root is as a clean close leaves it."""
     entries = sorted(root.iterdir())
     require(
         len(entries) == 1
@@ -1704,7 +1655,7 @@ def require_closed_cache(root: Path) -> None:
     require(mode == 0o700, f"the cache namespace has mode {mode:o}")
     names = {path.name for path in directory.iterdir()}
     require(
-        names - WINDOW_FILES == CACHE_FILES | {"lock"}
+        names - WINDOW_FILES == CACHE_FILES | {"encrypted", "lock"}
         and names & WINDOW_FILES in (set(), WINDOW_FILES),
         f"the closed cache holds {sorted(names)}",
     )
@@ -1715,17 +1666,23 @@ def require_closed_cache(root: Path) -> None:
             raise SmokeFailure("a stopped server still holds the cache lock") from None
 
 
+def require_enciphered_cache(root: Path, text: str, tokens: list[int]) -> None:
+    """No file under root holds the text, or eight of the tokens in a row, as it is."""
+    ids = array("I", tokens).tobytes()
+    plain = [text.encode(), *(ids[at : at + 32] for at in range(0, len(ids), 32))]
+    for path in root.rglob("*"):
+        content = path.read_bytes() if path.is_file() else b""
+        require(
+            not any(part in content for part in plain),
+            f"{path.name} holds a part of the conversation as it is",
+        )
+
+
 def run_persistent_cache(arguments) -> None:
-    """A conversation's prefix across a clean restart, in a fresh cache
-    directory: the first server answers a prompt deep enough for its restore
-    point to be written, and stops; the second takes the point back, and the
-    conversation's next turn restores the prompt from disk. Each stop must
-    close the cache cleanly."""
+    """A conversation's prefix, restored from disk after a clean restart."""
     nonce = uuid.uuid4().hex
-    conversation = chat_body(
-        arguments.model,
-        f"{filler(nonce, 'persistent', 100)} Reply with one short word.",
-    )
+    text = filler(nonce, "persistent", 100)
+    conversation = chat_body(arguments.model, f"{text} Reply with one short word.")
     with tempfile.TemporaryDirectory(prefix="splash-persistent-cache-") as directory:
         root = Path(directory)
         with serving(arguments, cache_dir=root) as server:
@@ -1748,8 +1705,14 @@ def run_persistent_cache(arguments) -> None:
                 points["waiting"] + points["durable"] >= 1,
                 f"the first turn left no restore point to write: {points!r}",
             )
+            code, split = request(
+                server.port, "POST", "/tokenize", {"content": text}, timeout=60
+            )
+            require(code == 200, f"/tokenize failed with HTTP {code}: {split!r}")
             server.stop()
         require_closed_cache(root)
+        middle = len(split["tokens"]) // 2
+        require_enciphered_cache(root, nonce, split["tokens"][middle : middle + 64])
         conversation["messages"] += [
             {
                 "role": "assistant",
@@ -1823,7 +1786,7 @@ def add_server_arguments(parser):
     parser.add_argument(
         "--verify-rows",
         choices=("auto", "all"),
-        help="the rows of each draft block decode verifies (splash serve "
+        help="the rows each decode cycle verifies (splash serve "
         "--verify-rows); a MoE model's greedy output repeats only with all",
     )
     parser.add_argument(
@@ -1853,10 +1816,7 @@ def resolve_server_arguments(arguments):
 
 
 def hold_model_root(arguments):
-    """Serve every server this process starts, and its tokenizer, from one
-    assembly, which installations keep while it is held, between servers
-    too: point arguments.model_root at the assembly it links now, held until
-    the process exits by arguments.held_record."""
+    """Hold the assembly model_root links now, for every server this process starts."""
     arguments.model_root, arguments.held_record = assembly.hold(arguments.model_root)
 
 

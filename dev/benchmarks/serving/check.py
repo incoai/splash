@@ -11,7 +11,7 @@ measured nothing (repeat it) and a NOTE line per readout, and exits 1 on any
 FAIL or INVALID. `compare` takes each run as RUN_DIR/LABEL, baseline build A
 first and last, checks each on its own and that its machine was quiet
 (not_quiet), then compares their per-request metrics by
-abba.compare_samples, and exits 1 unless every metric passes. `scorecard`
+abba.compare, and exits 1 unless every metric passes. `scorecard`
 takes each load run as RUN_DIR/LABEL and prints a table for each level the
 baseline shares with a run, each run's measures beside the baseline's with
 their change, none judged. A run that is not a load run, no level shared, or
@@ -38,138 +38,53 @@ from dev.benchmarks.serving.run import (
     TIMED_SCENARIOS,
 )
 
-# G4: a decode that stops this long is a freeze, not a slow step: the
-# freezes 1.5.0 showed under memory pressure lasted 110 s and more.
+# G4: a decode that stops this long is a freeze, not a slow step.
 GAP_MAX_S = 10.0
-# G4: a churn run's p99 client gap, so that repeated multi-second stalls fail
-# even when none reaches GAP_MAX_S. A load run's gaps are a latency its
-# server trades against throughput and first tokens, and its check notes each
-# level's p99 against the level's target (gap_bound, unit_bound) without
-# judging it.
+# G4: a churn run's p99 client gap, for stalls that repeat below GAP_MAX_S.
 GAP_P99_S = 5.0
-# Gaps past this are listed one by one: five times the default decode gap
-# target.
+# Gaps past this are listed one by one.
 GAP_REPORT_S = 2.5
-# The decode gap target G of a server that does not report its own
-# (scheduler.decode_gap_target_ms), wherever the check reads G (gap_target).
+# The decode gap target G of a server that does not report its own.
 GAP_TARGET_S = 0.5
-# The target G4 notes a load run's contended prefill units' p99 against, in
-# G: a unit takes the rows the server's cost line puts within G, and a rest
-# within a tenth past it runs whole, and the line's p99 error was 5 % (on the
-# 48 GB M5 Pro the units it sized within G took 519 to 527 ms at p99, its
-# rests 562 to 564). A lane's gap holds at most such a unit and the decode
-# command after it.
+# The target of contended prefill units' p99, in G: a unit may run a tenth past
+# G, and the server's cost line errs by some 5 % at p99.
 UNIT_G = 1.15
-# A contended unit never holds fewer rows than the scheduler's floor (the
-# engine's Scheduler::kFloorRows, or where more the Neural Engine split's
-# least rows: ane_ffn.minimum_rows, 0 without the split), a rest within a
-# tenth past what the floor's rows take runs whole, and with the split a rest
-# a unit would leave below its least rows runs with it. G bounds none of
-# these: on the 48 GB M5 Pro, whose split takes 517 rows where G holds about
-# 300, such units took 0.77 to 1.9 s on 1.8.2. Their own p99, of the units the
-# server sized by the floor and of its rests (scheduler.prefill_unit_causes),
-# is the target where it is past UNIT_G times G.
+# The causes of the units G does not bound (unit_bound).
 FLOOR_UNIT_CAUSES = ("floor", "rest")
-# The causes a server counts the decode gaps past its G by
-# (metrics.decode_gap_causes), which a load run's check reads.
-SERVER_GAP_CAUSES = (
-    "prefill_unit",
-    "claim_wait",
-    "ssd_read",
-    "pool_release",
-    "replan",
-    "other",
-)
 # G8: supervision's GPU wait limit; a loop tick that long is a hang.
 MAX_TICK_MS = 5000
-# G8: a server stops on SIGINT, as on Ctrl+C, exits 0 and leaves none of the
-# processes it started, its engine, running past SIGINT's grace
-# (run.Server.stop).
+# G8: what run.Server.stop returns of a server that stopped as on Ctrl+C.
 CLEAN_STOP = {"signals": ["SIGINT"], "exit": 0, "left_running": []}
-# G9: the engine's resource wait limit; a request that waits that long for
-# memory while nothing ahead of it makes progress starves. A longer wait
-# behind work in progress is by design: a request that has waited for memory
-# is served in arrival order behind the work sent before it (the engine's
-# ClaimRank), and the limit restarts while a lane ahead of it works.
+# G9: the engine's resource wait limit, which restarts while a lane ahead works.
 CLAIM_WAIT_MS = 30_000
-# A regrown store unit taken back within this many seconds of its regrow
-# counts as taken back, and a second take back within it of the first is an
-# oscillation: a store that changes this fast pays reads for nothing.
+# A regrown store unit taken back within this many seconds of its regrow counts as
+# taken back, and a second take back within it of the first is an oscillation.
 STORE_HORIZON_S = 60
-# A churn request's first token waits at most for the prefill of the work
-# the scheduler may put ahead of it: the requests in flight when it was sent
-# and its own prompt, each by its tokens the cache did not hold, and the
-# turns later arrivals may take from it. The scheduler lets later arrivals'
-# turns, each a prefill command and the decode before it, take from a waiting
-# request before it leads, for each of a full batch's other lanes, what its
-# own prompt takes to prefill, here at the run's own rate, up to two minutes
-# in all, or where longer a unit of G and the decode that owes: its lanes
-# (memory_plan.budget.maximum_batch_width) less one, seven at most (the
-# engine's Scheduler::overdueAfter, with OVERTAKE_LANES its kOvertakeLanes and
-# MOST_OVERTAKEN_S its kMostOvertakenMilliseconds), at the default
-# --decode-share, which /status does not report.
-# A long prompt, of more uncached tokens than a chunk, leads shorter ones
-# only within the run's long-prompt share of prefill time, which all long
-# prompts share, the oldest first: while a long request's own prompt and the
-# long ones in flight prefill, the shorter prompts sent as it waits may take
-# the rest, at most 1 / share - 1 times that work, as far as they have work.
-# Where none are sent, as between a churn run's cold rounds, the long work
-# has the whole rate. A server from 1.9.0 on holds long prompts to
-# LONG_PROMPT_SHARE (the engine's SchedulerConfig::longPromptShare), which
-# /status does not report. CHUNK_TOKENS is the engine's prefill chunk
-# (SPLASH_PREFILL_TOKEN_BUDGET) and DEFAULT_LANES the lanes it runs unless
-# told otherwise (SPLASH_DEFAULT_LANES), which a run without a /status
-# sample, or one whose server reports no lanes, is judged at; the serving
-# benchmark's tests hold each of these to the engine's source.
+# The scheduler first_token_waits models, which the tests hold to the engine's
+# source: its prefill chunk, the lanes it runs unless told otherwise, the most
+# lanes whose turns a request waits out and the most time those take from it
+# (Scheduler::overdueAfter), and its decode and long-prompt shares, which /status
+# does not report.
 CHUNK_TOKENS = 2048
 DEFAULT_LANES = 4
 OVERTAKE_LANES = 8
 MOST_OVERTAKEN_S = 120
 DECODE_SHARE = 0.5
 LONG_PROMPT_SHARE = 0.35
-# A first token later than this many times that work's prefill time at the
-# run's own rate starved. Judged so, as on a 1.9.0 server of four lanes, of
-# 37 churn runs of 11-09 to 12-08 on the Studio and the M6 (1.6.1 to 1.7.9;
-# Qwen3.6-35B and Flash-Next at 18G, Inkling) the Studio's 11-18 freeze,
-# whose last of three cold 105K resends sent together waited 1,056 s, is
-# 1.83 times it (dev/tests/fixtures/serving), and the others waited at most
-# 1.25 times it, a resend on the M6 that waited 49 s for 39 s, all but that
-# one at most 0.99. A 226 s wait, which 1.6's count of commands made 2.35
-# times the most work ahead of a request of the 11-04 pressure run, is 1.22
-# to 1.40 times the most ahead of one in the Studio's pressure runs, from
-# which 1.9.0 lets later arrivals take a long prompt's own length: it fails
-# where the work ahead takes under 151 s.
+# A first token later than this many times first_token_waits' estimate starved.
 FIRST_TOKEN_MARGIN = 1.5
 THERMAL_HOT = ("serious", "critical")
-# Conversation: a growing turn's request (clients.GROWING_TURNS) finds at
-# least this share cached of the tokens its prompt shares with its
-# conversation's previous one (shared_tokens), of the whole KV pages
-# they fill, which are what the cache holds: a drift run's first prompt of 143
-# tokens leaves the next turn 128. Of 583 such requests in five runs on two
-# Macs the least found 0.994 of the prompt; a request that lost it finds 0. A
-# template that renders an earlier turn otherwise once a later one follows it
-# (one that drops the reasoning of replies before a user message) changes the
-# prompt from that turn on, and the cache holds no more of it.
+# Conversation: the least share a growing turn's request finds cached of the whole
+# KV pages its prompt shares with its conversation's previous one.
 CACHED_SHARE = 0.9
-# Conversation: a growing turn's first tokens come within this many times
-# its new tokens' prefill at the run's median time per new token of such a
-# turn. The five runs' slowest turns took 1.73 times; the turns whose
-# conversations had lost their cache, cached 0 and 161 to 199 s, 6.3 to 7.4.
+# Conversation: a growing turn's first tokens come within this many times its new
+# tokens' prefill at the run's median pace, or within GROWING_TTFT_FLOOR_S.
 GROWING_TTFT_MARGIN = 3
-# A turn whose first tokens all came within this many seconds is not judged
-# by its time: its new tokens' prefill is too short to measure against.
 GROWING_TTFT_FLOOR_S = 10
-# A process the run did not start, among the top five by CPU at this share or
-# more, competes with the server and voids a timed comparison (not_quiet):
-# twice the busiest steady system process on the Studio (WindowServer,
-# 11.9 %). A Mac whose display is in use exceeds it (the M5 Pro's
-# WindowServer at 36.6 % and more): compare fails its runs, and their own
-# check notes it.
+# The CPU share at which a process the run did not start competes with the server.
 FOREIGN_CPU_PERCENT = 24
-# Soak: a soak's load window in thirds, the first the ramp's and the caches'
-# filling; each of SOAK_MEASURES of its last worse than of its second by at
-# most this share of the second's size: its absolute value, as a measure that
-# is a difference, the footprint outside Metal memory, may be below zero.
+# Soak: how much worse a measure of the load window's last third may be than of
+# its second, as a share of the second's size.
 SOAK_DRIFT = 0.1
 # A load scorecard's rows (scorecard): a level's output tokens a second, then
 # of all its requests and of each role's, its whole answers and each of
@@ -213,32 +128,10 @@ def value(document, path: str, default=None):
     return default if found is None else found
 
 
-def run_files(directory: Path, label: str, kind: str) -> list[Path]:
-    """A run's LABEL.KIND.jsonl, or a ttft run's, one per concurrency."""
-    single = directory / f"{label}.{kind}.jsonl"
-    return (
-        [single]
-        if single.exists()
-        else sorted(directory.glob(f"{label}-n*.{kind}.jsonl"))
-    )
-
-
 def store_size(status: dict):
-    """The streamed experts' size: their account, or on trees whose status
-    lists no accounts, their store's chunks."""
-    experts = next(
-        (
-            a
-            for a in value(status, "memory_governor.accounts", [])
-            if a.get("name") == "experts"
-        ),
-        None,
-    )
-    return (
-        experts["current_bytes"]
-        if experts
-        else value(status, "streamed_experts.chunks")
-    )
+    """The streamed experts' size, None without them."""
+    accounts = value(status, "memory_governor.accounts", [])
+    return next((a["current_bytes"] for a in accounts if a["name"] == "experts"), None)
 
 
 class Run:
@@ -252,29 +145,16 @@ class Run:
         out = self.directory / f"{label}.out"
         text = out.read_text() if out.exists() else ""
         self.complete = text.rstrip().rpartition("\n")[2] == "DONE"
-        # A run killed before it wrote its meta named its build in its .out.
-        self.build = self.meta.get("build_id") or next(
-            (
-                line.rsplit(" build ", 1)[1]
-                for line in text.splitlines()
-                if line.startswith("root ") and " build " in line
-            ),
-            None,
-        )
-        # Each server's client events and /status samples, by its label: a
-        # ttft or load run's LABEL-nN each.
-        self.servers: dict[str, dict[str, list]] = {}
-        for kind in ("events", "status"):
-            for path in run_files(self.directory, label, kind):
-                server = self.servers.setdefault(
-                    path.name.removesuffix(f".{kind}.jsonl"),
-                    {"events": [], "status": []},
-                )
-                server[kind] = [
-                    record
-                    for record in read_jsonl(path)
-                    if kind == "events" or "status" in record
-                ]
+        self.build = self.meta.get("build_id")
+        # Each server's client events and /status samples, by its label: a ttft or
+        # load run's LABEL-nN each.
+        self.servers = {
+            part["label"]: {
+                kind: read_jsonl(self.directory / f"{part['label']}.{kind}.jsonl")
+                for kind in ("events", "status")
+            }
+            for part in self.meta.get("parts") or [{"label": label}]
+        }
         self.events = [e for server in self.servers.values() for e in server["events"]]
         self.done = [e for e in self.events if e.get("kind") == "done"]
         # Requests the client got no whole answer to (clients.run_churn).
@@ -403,6 +283,11 @@ def not_quiet(run: Run) -> list[str]:
     return reasons
 
 
+def highest(run: Run, path: str) -> float:
+    """A /status figure at its largest over the run's samples, 0 of none."""
+    return max((value(s["status"], path, 0) for s in run.samples), default=0)
+
+
 def g8_failures(run: Run) -> list[str]:
     """G8, the server's own failures: an engine restart, a request it
     failed or left unanswered, a Metal failure, a loop tick past the GPU
@@ -410,14 +295,10 @@ def g8_failures(run: Run) -> list[str]:
     ended the run, or a stop other than CLEAN_STOP."""
     failures = []
     # Each benchmark server starts fresh, including each ttft concurrency.
-    restarts = max(
-        (value(s["status"], "transport.restarts", 0) for s in run.samples), default=0
-    )
+    restarts = highest(run, "transport.restarts")
     if restarts:
         failures.append(f"G8: the engine restarted (transport.restarts {restarts})")
-    failed = max(
-        (value(s["status"], "requests.failed", 0) for s in run.samples), default=0
-    )
+    failed = highest(run, "requests.failed")
     if failed or run.errors:
         failures.append(
             f"G8: {failed} failed requests in /status, {len(run.errors)} at the client"
@@ -433,9 +314,9 @@ def g8_failures(run: Run) -> list[str]:
         for s in run.samples
     ):
         failures.append("G8: a Metal failure")
-    ticks = [value(s["status"], "loop.max_tick_ms", 0) for s in run.samples]
-    if ticks and max(ticks) >= MAX_TICK_MS:
-        failures.append(f"G8: loop.max_tick_ms {max(ticks):.0f}")
+    tick = highest(run, "loop.max_tick_ms")
+    if tick >= MAX_TICK_MS:
+        failures.append(f"G8: loop.max_tick_ms {tick:.0f}")
     if run.meta.get("failure") in SERVER_FAILURES:
         failures.append(f"G8: {run.meta.get('error')}")
     for part in run.meta.get("parts", []):
@@ -460,8 +341,7 @@ def g9(run: Run) -> tuple[list[str], list[str]]:
     rise from the idle before a load level's load to the idle after it (its
     summary's retained, clients.memory_left). The longest wait for memory of
     any cause (memory_governor.claims.oldest_ms), behind progress or not, is
-    noted. A server that reports no stalled_wait_ms is held to that wait
-    instead. Returns the failures and the notes."""
+    noted. Returns the failures and the notes."""
     failures, notes = [], []
     for sample in run.samples:
         governor = sample["status"].get("memory_governor") or {}
@@ -473,32 +353,14 @@ def g9(run: Run) -> tuple[list[str], list[str]]:
                 f"G9: the accounts do not sum to charged_bytes at t={sample['t']}"
             )
             break
-    oldest = max(
-        (
-            value(s["status"], "memory_governor.claims.oldest_ms", 0)
-            for s in run.samples
-        ),
-        default=0,
-    )
-    stalls = [
-        stalled
-        for s in run.samples
-        if (stalled := value(s["status"], "admission.stalled_wait_ms")) is not None
-    ]
-    if stalls:
-        notes.append(f"G9: the longest wait for memory {oldest:.0f} ms")
-        if max(stalls) >= CLAIM_WAIT_MS:
-            failures.append(
-                f"G9: a request waited {max(stalls):.0f} ms for memory while "
-                "nothing ahead of it made progress"
-            )
-    else:
-        notes.append(
-            "G9: the server reports no admission.stalled_wait_ms; every wait "
-            "for memory is held to the limit"
+    oldest = highest(run, "memory_governor.claims.oldest_ms")
+    notes.append(f"G9: the longest wait for memory {oldest:.0f} ms")
+    stalled = highest(run, "admission.stalled_wait_ms")
+    if stalled >= CLAIM_WAIT_MS:
+        failures.append(
+            f"G9: a request waited {stalled:.0f} ms for memory while "
+            "nothing ahead of it made progress"
         )
-        if oldest >= CLAIM_WAIT_MS:
-            failures.append(f"G9: a request waited {oldest:.0f} ms for memory")
     for server, last in run.ends.items():
         owed = value(last["status"], "memory_governor.owed.bytes", 0)
         if owed:
@@ -521,11 +383,6 @@ def gap_target(status: dict) -> float:
     (scheduler.decode_gap_target_ms), in seconds: GAP_TARGET_S where it
     reports none."""
     return value(status, "scheduler.decode_gap_target_ms", GAP_TARGET_S * 1000) / 1000
-
-
-def run_gap_target(run: Run) -> float:
-    """A run's G (gap_target) as its first /status sample reports it."""
-    return gap_target(run.samples[0]["status"] if run.samples else {})
 
 
 def gap_bound(samples: list[dict]) -> tuple[float, float]:
@@ -554,14 +411,13 @@ def gap_bound(samples: list[dict]) -> tuple[float, float]:
 
 def server_gap_causes(first: dict, last: dict) -> dict[str, list]:
     """The decode gaps past its G a server counted between two of its /status
-    documents by their cause (SERVER_GAP_CAUSES): each cause's gaps and their
-    seconds, those of no gap left out."""
-    causes = {}
-    for cause in SERVER_GAP_CAUSES:
-        path = f"metrics.decode_gap_causes.{cause}"
-        gaps = value(last, f"{path}.gaps", 0) - value(first, f"{path}.gaps", 0)
+    documents by their cause (metrics.decode_gap_causes): each cause's gaps and
+    their seconds, those of no gap left out."""
+    path, causes = "metrics.decode_gap_causes", {}
+    for cause, counted in value(last, path, {}).items():
+        gaps = value(counted, "gaps", 0) - value(first, f"{path}.{cause}.gaps", 0)
         if gaps:
-            ms = value(last, f"{path}.ms", 0) - value(first, f"{path}.ms", 0)
+            ms = counted["ms"] - value(first, f"{path}.{cause}.ms", 0)
             causes[cause] = [gaps, round(ms / 1000, 1)]
     return causes
 
@@ -586,13 +442,13 @@ def unit_bound(status: dict, target: float) -> tuple[float, str]:
 def g4(run: Run) -> tuple[list[str], list[str]]:
     """G4, the stall guard on the client gaps: the largest at most GAP_MAX_S
     and, in a churn run, the p99 at most GAP_P99_S; each gap past
-    GAP_REPORT_S is noted. A load run's latency is not judged: each server's
+    GAP_REPORT_S is noted. A load run's latency is not judged. Each server's
     p99 is noted against its target, its contended units' (unit_bound) and a
-    decode cycle (gap_bound), from its idle before the load to its last
-    sample, with the gaps past G by cause as the server counted them
-    (server_gap_causes) and its contended prefill units' p99
-    (scheduler.contended_prefill_ms) where the server reports them."""
-    gaps, load = run.gaps(), run.meta.get("scenario") == "load"
+    decode cycle (gap_bound), from its first sample to its last, with the gaps
+    past G by cause as the server counted them (server_gap_causes) and its
+    contended prefill units' p99 (scheduler.contended_prefill_ms) where the
+    server reports them."""
+    gaps = run.gaps()
     lengths = sorted(length for length, _ in gaps)
     largest, p99 = (
         (lengths[-1], clients.percentile(lengths, 99)) if lengths else (0.0, 0.0)
@@ -600,74 +456,31 @@ def g4(run: Run) -> tuple[list[str], list[str]]:
     failures, notes = [], []
     if largest > GAP_MAX_S:
         failures.append(f"G4: a client gap of {largest:.2f} s, past {GAP_MAX_S:g} s")
-    if not load and p99 > GAP_P99_S:
+    if run.meta.get("scenario") != "load" and p99 > GAP_P99_S:
         failures.append(f"G4: client gap p99 {p99:.2f} s, past {GAP_P99_S:g} s")
     notes.append(f"client gaps: {len(lengths)}, max {largest:.2f} s, p99 {p99:.3f} s")
-    if load:
-        for name, server in run.servers.items():
-            ordered = sorted(length * 1000 for length, _ in run.gaps(name))
-            if not ordered or not server["status"]:
-                continue
-            statuses = [sample["status"] for sample in server["status"]]
-            target, cycle = gap_bound(statuses)
-            unit, bound = unit_bound(statuses[-1], target)
-            units = value(statuses[-1], "scheduler.contended_prefill_ms.p99")
-            notes.append(
-                f"{name}: client gaps {len(ordered)}, p99 "
-                f"{clients.percentile(ordered, 99):.1f} ms, max "
-                f"{ordered[-1]:.1f} ms, against {unit:g} ms, {bound}, and a "
-                f"decode cycle of {cycle:.1f} ms; contended prefill units' p99 "
-                f"{milliseconds(units)}; past G by cause "
-                f"{server_gap_causes(statuses[0], statuses[-1]) or 'none'}"
-            )
+    for name, server in run.servers.items():
+        ordered = sorted(length * 1000 for length, _ in run.gaps(name))
+        if not ordered or not server["status"]:
+            continue
+        statuses = [sample["status"] for sample in server["status"]]
+        target, cycle = gap_bound(statuses)
+        unit, bound = unit_bound(statuses[-1], target)
+        units = value(statuses[-1], "scheduler.contended_prefill_ms.p99")
+        notes.append(
+            f"{name}: client gaps {len(ordered)}, p99 "
+            f"{clients.percentile(ordered, 99):.1f} ms, max "
+            f"{ordered[-1]:.1f} ms, against {unit:g} ms, {bound}, and a "
+            f"decode cycle of {cycle:.1f} ms; contended prefill units' p99 "
+            f"{milliseconds(units)}; past G by cause "
+            f"{server_gap_causes(statuses[0], statuses[-1]) or 'none'}"
+        )
     notes += [
         f"gap of {length:.2f} s ending at {end:.1f} s"
         for length, end in sorted(gaps, key=lambda gap: gap[1])
         if length > GAP_REPORT_S
     ]
     return failures, notes
-
-
-def rose(path: str):
-    """A gap cause shown by a counter that rose across the samples."""
-    return lambda around: value(around[-1], path, 0) > value(around[0], path, 0)
-
-
-# The causes of a decode gap, in the order gap_causes tries them on the
-# /status samples around it. Nearly every window commits a prefill command,
-# so a prefill unit comes last.
-GAP_CAUSES = (
-    (
-        "claim wait",
-        lambda around: any(
-            value(s, "memory_governor.claims.waiting", 0) > 0 for s in around
-        ),
-    ),
-    ("store resize", lambda around: len({store_size(s) for s in around}) > 1),
-    ("compaction", rose("kv.extent_compactions")),
-    ("replan", rose("scheduler.replans")),
-    ("history wait", rose("kv_spill.history_stream.wait_ms.total")),
-    ("prefill unit", rose("scheduler.prefill_batches")),
-)
-
-
-def gap_causes(run: Run) -> dict[str, int]:
-    """Every client gap past its server's G (gap_target), counted by the
-    first cause in GAP_CAUSES that the samples from 2 s before it to 2 s
-    after it show, else as unattributed."""
-    causes: dict[str, int] = {}
-    target = run_gap_target(run)
-    for length, end in run.gaps():
-        if length <= target:
-            continue
-        around = [
-            s["status"] for s in run.samples if end - length - 2 <= s["t"] <= end + 2
-        ]
-        cause = "unattributed"
-        if len(around) >= 2:
-            cause = next((name for name, shows in GAP_CAUSES if shows(around)), cause)
-        causes[cause] = causes.get(cause, 0) + 1
-    return causes
 
 
 def store_churn(run: Run) -> dict:
@@ -696,20 +509,6 @@ def store_churn(run: Run) -> dict:
         "taken_back": taken_back,
         "oscillations": oscillations,
     }
-
-
-def long_prompt_share(status: dict) -> float:
-    """The share of prefill time overdue long prompts lead on the server of a
-    /status document: LONG_PROMPT_SHARE on a server from 1.9.0 on, which
-    reports its prefill units by what sized them
-    (scheduler.prefill_unit_causes). A run on an older server is judged at a
-    share of 1, as if long prompts were not held to one, and as if later
-    arrivals took from a waiting request what they may now
-    (first_token_waits): one whose server let them take more can read as
-    starved."""
-    if value(status, "scheduler.prefill_unit_causes") is None:
-        return 1
-    return LONG_PROMPT_SHARE
 
 
 def first_token_waits(run: Run) -> list[tuple[dict, float]]:
@@ -744,7 +543,6 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     rate = sum(prefilled(r) for r in served) / span
     turns = min(lanes, OVERTAKE_LANES) - 1
     units = turns * gap_target(status) * (1 + DECODE_SHARE)
-    share = long_prompt_share(status)
     waits = []
     for record in served:
         # A churn client sends its next request once its last is answered,
@@ -763,7 +561,7 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
                 if not long(other)
                 and record["start"] < other["start"] < record["start"] + record["ttft"]
             )
-            work += min(shorter, (1 / share - 1) * led)
+            work += min(shorter, (1 / LONG_PROMPT_SHARE - 1) * led)
         own = min(turns * prefilled(record) / rate, MOST_OVERTAKEN_S)
         waits.append((record, work / rate + max(units, own)))
     return waits
@@ -785,18 +583,11 @@ def growing_requests(run: Run):
 def shared_tokens(record: dict, before: dict) -> int | None:
     """The tokens a growing request's prompt shares with that of `before`,
     its conversation's previous one, as the server counts them. The client
-    counts the tokens /tokenize reads in both prompts (clients.Turns'
-    `shared`): the server's, as long as the server counted each prompt as
-    the client did. The counts part once a reply's text spells a tag of the
-    tokenizer, as that of a model that opens a second think block does: sent
-    back, the tag is text a client sent, which the server encodes as its
-    characters and /tokenize reads as the one token (docs/api.md), in that
-    prompt and every later one of its conversation. Of two prompts whose
-    counts so part, the later shares the whole earlier one, as the server
-    counted it, where it holds every token the client read of it and is no
-    shorter to the server: the most the two can share, so that a turn judged
-    by it never passes on less. Where it does not, how many of the tags the
-    two share is unknown: None."""
+    counts what /tokenize reads, and the counts part once a reply reads
+    otherwise to the server (docs/api.md): its text spells a tag, or the model
+    generated it as other tokens than its text encodes to. The later prompt
+    then shares the whole earlier one where it holds every token the client
+    read of it and is no shorter to the server; else the count is unknown."""
     if all(each["tokenized"] == each["prompt"] for each in (record, before)):
         return record["shared"]
     if record["shared"] == before["tokenized"] and before["prompt"] <= record["prompt"]:
@@ -834,14 +625,10 @@ def unjudged(run: Run) -> list[str]:
     most that length; a growing turn's request lacks its prompt's tokens or,
     after its conversation's first, how many of them it shares with the
     previous one's (clients.Turns), as a run recorded before those does; or
-    the client tokenized a prompt to another count than the server's
-    (clients.prompt_tokens) where no tag that a reply spelled accounts for
-    it, or where it leaves the tokens two prompts share unknown
-    (shared_tokens): to more tokens than the server's, which counts such a
-    tag as more; in a conversation's first prompt, which holds no reply; or
-    in one of two consecutive prompts of which the later does not hold all
-    of the earlier. Of each conversation the first such prompt is named:
-    what its later ones share follows from it."""
+    the client tokenized a prompt to another count than the server's where no
+    reply accounts for it, in a conversation's first prompt, or where the
+    tokens it shares are unknown (shared_tokens). Of each conversation the
+    first such prompt is named."""
     requests = [e for e in run.events if e.get("kind") == "request"]
     if not requests or any(
         type(e.get("prompt")) is not int
@@ -867,9 +654,7 @@ def unjudged(run: Run) -> list[str]:
             continue
         prompt = f"conversation: turn {e['turn']}, conversation {e['conv']}'s prompt"
         apart = before is not None and shared_tokens(e, before) is None
-        if e["tokenized"] > e["prompt"] or (
-            e["tokenized"] < e["prompt"] and (before is None or apart)
-        ):
+        if e["tokenized"] != e["prompt"] and (before is None or apart):
             reasons.append(
                 f"{prompt} tokenized to {e['tokenized']} tokens, not the server's "
                 f"{e['prompt']}"
@@ -954,12 +739,12 @@ def drift(run: Run) -> tuple[list[str], list[str]]:
     ]
 
 
-def mebibytes(count: float) -> str:
-    return f"{count / (1 << 20):,.1f} MiB"
+def mebibytes(count: float | None) -> str:
+    return "unknown" if count is None else f"{count / (1 << 20):,.1f} MiB"
 
 
 def milliseconds(count: float | None) -> str:
-    return "unknown" if count is None else f"{count:g} ms"
+    return "unknown" if count is None else f"{count:.1f} ms"
 
 
 def write_notes(run: Run) -> list[str]:
@@ -975,7 +760,7 @@ def write_notes(run: Run) -> list[str]:
 
     def by_cause(causes, state_writes):
         return (
-            f"states {mebibytes(causes['states'])} in {state_writes:g} writes, "
+            f"states {mebibytes(causes['states'])} in {state_writes} writes, "
             f"KV copied ahead {mebibytes(causes['kv_copies'])}, "
             f"KV demoted {mebibytes(causes['kv_demotions'])}, "
             f"KV spilled {mebibytes(causes['kv_spill'])}"
@@ -984,27 +769,27 @@ def write_notes(run: Run) -> list[str]:
     notes = [
         f"written: {mebibytes(summary['written_bytes'])} over "
         f"{summary['requests']} requests, "
-        f"{mebibytes(summary['written_bytes_per_request'] or 0)} a request, "
-        f"{mebibytes(summary['written_bytes_per_1k_prompt_tokens'] or 0)} "
+        f"{mebibytes(summary['written_bytes_per_request'])} a request, "
+        f"{mebibytes(summary['written_bytes_per_1k_prompt_tokens'])} "
         "per 1,000 prompt tokens: "
         + by_cause(summary["written_by_cause"], counters["state.offloads"]),
         f"written after the last turn: {mebibytes(summary['tail_written_bytes'])}: "
         + by_cause(summary["tail_written_by_cause"], tail["state.offloads"]),
-        f"restore points: {counters['disk.write_behind.durable']:g} copied, "
-        f"{counters['disk.write_behind.unneeded']:g} gone on from first, "
-        f"{counters['disk.write_behind.refused']:g} refused; after the last turn "
-        f"{tail['disk.write_behind.durable']:g} copied",
-        f"reuse: {(summary['reuse_rate'] or 0):.1%} of "
+        f"restore points: {counters['disk.write_behind.durable']} copied, "
+        f"{counters['disk.write_behind.unneeded']} gone on from first, "
+        f"{counters['disk.write_behind.refused']} refused; after the last turn "
+        f"{tail['disk.write_behind.durable']} copied",
+        f"reuse: {summary['reuse_rate']:.1%} of "
         f"{summary['prompt_tokens']} prompt tokens cached, "
         f"{summary['deduplicated_tokens']} more read from cached KV; "
-        f"{counters['state.disk_hits']:g} states and "
-        f"{counters['disk.kv_restores']:g} KV pages from the SSD "
+        f"{counters['state.disk_hits']} states and "
+        f"{counters['disk.kv_restores']} KV pages from the SSD "
         f"({mebibytes(counters['disk.read_bytes'])} read), "
-        f"{counters['cache.lost_state_misses']:g} lookups past a lost state",
+        f"{counters['cache.lost_state_misses']} lookups past a lost state",
     ]
     notes += [
-        f"first token, {kind}: median {times['median']:g} ms, max "
-        f"{times['max']:g} ms over {times['n']} requests"
+        f"first token, {kind}: median {milliseconds(times['median'])}, max "
+        f"{milliseconds(times['max'])} over {times['n']} requests"
         for kind, times in summary["ttft_ms"].items()
     ]
     return notes
@@ -1026,9 +811,6 @@ def load_notes(run: Run) -> list[str]:
     share of the prefilled tokens; and the cached states on average, their
     share of the cache's bytes and the KV tokens each (cached_states)."""
 
-    def size(count):
-        return "unknown" if count is None else mebibytes(count)
-
     def waits(burst):
         queue, first = burst["queue_ms"], burst["ttft_ms"]
         return (
@@ -1036,7 +818,7 @@ def load_notes(run: Run) -> list[str]:
             f"{milliseconds(queue.get('p50'))}, max {milliseconds(queue.get('max'))}, "
             f"first tokens p50 {milliseconds(first.get('p50'))}, max "
             f"{milliseconds(first.get('max'))}, the pool rising "
-            f"{size(burst['pool'])}, the cache writing {size(burst['written'])}"
+            f"{mebibytes(burst['pool'])}, the cache writing {mebibytes(burst['written'])}"
         )
 
     notes = []
@@ -1044,9 +826,11 @@ def load_notes(run: Run) -> list[str]:
         level, recovery = f"load n={summary['n']}", summary["recovery"]
         ttft, tpot, gaps = (summary[k] for k in ("ttft_ms", "tpot_ms", "gap_ms"))
         notes.append(
-            f"{level}: first token p50 {ttft.get('p50')} ms, p99 {ttft.get('p99')} "
-            f"ms; TPOT p50 {tpot.get('p50')} ms, p99 {tpot.get('p99')} ms; decode "
-            f"gaps p50 {gaps.get('p50')} ms, p99 {gaps.get('p99')} ms; "
+            f"{level}: first token p50 {milliseconds(ttft.get('p50'))}, p99 "
+            f"{milliseconds(ttft.get('p99'))}; TPOT p50 "
+            f"{milliseconds(tpot.get('p50'))}, p99 {milliseconds(tpot.get('p99'))}; "
+            f"decode gaps p50 {milliseconds(gaps.get('p50'))}, p99 "
+            f"{milliseconds(gaps.get('p99'))}; "
             f"{summary['tokens_per_second']:g} tokens/s; requests "
             f"{summary['outcomes']}, not answered {summary['errors'] or 'none'}; "
             f"idle {recovery['idle_s']:g} s after its load"
@@ -1056,24 +840,24 @@ def load_notes(run: Run) -> list[str]:
         )
         line = (
             f"{level} memory beyond the idle before the load: held by nothing, "
-            f"Metal {size(retained['memory_actual.current_bytes'])}, footprint "
-            f"{size(retained['memory_governor.host_telemetry.phys_footprint_bytes'])}; "
-            f"idle in the state pool {size(pool['bytes'])} ("
+            f"Metal {mebibytes(retained['memory_actual.current_bytes'])}, footprint "
+            f"{mebibytes(retained['memory_governor.host_telemetry.phys_footprint_bytes'])}; "
+            f"idle in the state pool {mebibytes(pool['bytes'])} ("
             + ", ".join(
                 f"{path.removeprefix('state.idle_')} {pool[path]}"
                 for path in clients.IDLE_POOL
             )
-            + f"); Metal outside the accounts {size(leaks['metal_unaccounted'])}; "
-            f"footprint outside Metal {size(leaks['host'])}"
+            + f"); Metal outside the accounts {mebibytes(leaks['metal_unaccounted'])}; "
+            f"footprint outside Metal {mebibytes(leaks['host'])}"
         )
         if "released" in recovery:
             released = recovery["released"]
             line += (
                 f"; {recovery['release_s']:g} s after a release: Metal "
-                f"{size(released['memory_actual.current_bytes'])}, state buffers "
-                f"{size(released['state.allocated_bytes'])} (cached "
-                f"{size(released['state.bytes'])}), KV "
-                f"{size(released['kv.allocated_bytes'])}"
+                f"{mebibytes(released['memory_actual.current_bytes'])}, state buffers "
+                f"{mebibytes(released['state.allocated_bytes'])} (cached "
+                f"{mebibytes(released['state.bytes'])}), KV "
+                f"{mebibytes(released['kv.allocated_bytes'])}"
             )
         notes.append(line)
         if "bursts" in recovery:
@@ -1280,9 +1064,6 @@ def check_run(
     missing = [f"w{w}" for w in range(clients.CHURN_WORKERS) if f"w{w}" not in workers]
     if missing:
         failures.append(f"workers that completed no request: {missing}")
-    causes = gap_causes(run)
-    if causes:
-        notes.append(f"gaps past {run_gap_target(run):g} s by cause: {causes}")
     store = store_churn(run)
     if store["oscillations"]:
         failures.append(
@@ -1429,7 +1210,7 @@ def compare(runs: list[Run]) -> tuple[list[str], list[str]]:
         if not all(abba.positive(value) for sample in samples for value in sample):
             problems.append(f"{name}: invalid timing sample")
             continue
-        result = abba.compare_samples(samples)
+        result = abba.compare(samples)
         lines.append(f"{name}: {abba.describe(result)}")
         if not result["pass"]:
             problems.append(f"{name}: {result['verdict']}")

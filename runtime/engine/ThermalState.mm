@@ -5,9 +5,7 @@
 namespace splash::engine {
 
 ThermalState queryThermalState() noexcept {
-  // The control pass asks twice a second for as long as the engine runs, on
-  // a thread whose outer pool never drains; this one keeps whatever the
-  // query autoreleases from piling up there.
+  // The calling thread's outer pool never drains.
   @autoreleasepool {
     switch (NSProcessInfo.processInfo.thermalState) {
     case NSProcessInfoThermalStateNominal:

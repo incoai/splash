@@ -2,21 +2,10 @@
 
 #include "metal/abi/KernelABI.h"
 
-// The cached form's arithmetic (ops::StateCodec), which the codec's kernels
-// and the decode fold that stores a state's codes share, so that both make
-// the same codes of a state. A block's scale is its largest magnitude over
-// 127, rounded to bf16 as stored; a value's code is the value over the scale
-// rounded to nearest even, the division exact, so the codes are what IEEE
-// arithmetic makes of them on any device and on the CPU. A block of zeros has
-// a zero scale and zero codes. A block that holds NaN or an infinity has a
-// NaN scale, so every value of it restores as NaN (its code times the scale)
-// rather than as a finite value the state never held, which the largest
-// finite magnitude made of it: max() dropped the NaN.
+// The cached form's arithmetic (ops::StateCodec), the same bits as on the CPU: a block's bf16 scale is its largest
+// magnitude over 127. A block with a NaN or an infinity gets a NaN scale, so it restores as NaN.
 
-// A value's magnitude as its bits, which order magnitudes as their values
-// do and put infinity, then NaN, above every finite one, so that the largest
-// of a block's says whether it is finite; the kernels build with fast math,
-// under which a float comparison need not.
+// Magnitudes compared as bits order NaN above infinity; float comparisons need not under fast math.
 inline uint state_codec_magnitude(float value) {
   return as_type<uint>(value) & 0x7fffffffu;
 }
@@ -29,18 +18,12 @@ inline char state_code(float value, float scale) {
   return scale > 0.0f ? char(clamp(precise::rint(precise::divide(value, scale)), -127.0f, 127.0f)) : char(0);
 }
 
-// Two values' codes at once: coded one by one and stored as one char2, the
-// first of each lane's values came out zero in a decode fold on an M6 (macOS
-// 27), and right on an M4, an M5 Pro and an M5 Max.
+// Two codes at once: stored one by one, an Apple11 GPU wrote the first of each pair as zero.
 inline char2 state_code(float2 value, float scale) {
   return scale > 0.0f ? char2(clamp(precise::rint(precise::divide(value, float2(scale))), -127.0f, 127.0f)) : char2(0);
 }
 
-// The codes of a block that sixteen lanes hold, two values each, as the decode
-// fold's lanes hold a state row: `value` is the block's values from the lane's
-// own on, coded as a `State` cell stores them, the block's scale from the
-// lanes' largest magnitude, which the lane of its `first` value stores. `codes`
-// is the lane's first value's. Every lane of the simdgroup takes part.
+// A block over sixteen lanes, two values each; every lane of the simdgroup must take part.
 template <class State>
 inline void state_code_pair(float2 value, device char *codes, device bfloat *scale, bool first) {
   static_assert(SPLASH_STATE_CODEC_BLOCK == 16 * 2, "sixteen lanes of two values make a block");

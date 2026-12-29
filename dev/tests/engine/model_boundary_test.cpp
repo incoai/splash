@@ -1,9 +1,5 @@
-// The rules every command keeps (model::commandViolation), the attention
-// pairs a command's rows compute (model::attentionPairs), the work a model
-// reports by default (Model::prefillWork) and the tokens a mask's grammar
-// forces after a row (model::forcedAfter).
-
 #include "TestChecks.hpp"
+#include "TestRegistry.hpp"
 #include "model/Model.hpp"
 #include "model/WorkFormulas.hpp"
 
@@ -13,7 +9,6 @@
 #include <cstdlib>
 #include <exception>
 #include <functional>
-#include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -25,14 +20,13 @@ using namespace splash;
 
 namespace {
 
+constexpr std::string_view testArea = "model-boundary";
+
 using splash::test::require;
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
-// A streamed target whose K/V spills: four chunks' rows in up to 48
-// passes over its 48 layers, the rows of one lane past a chunk, the history
-// of one lane streamed.
-constexpr model::CommandLimits kLimits{
-    .commandRows = 4 * kChunk, .layers = 48, .maximumPasses = 48, .lanesPastChunk = 1, .indexPageLanes = 1};
+// A streamed target whose K/V spills.
+constexpr model::CommandLimits kLimits{.commandRows = 4 * kChunk, .layers = 48, .indexPageLanes = 1};
 
 struct Command final {
   BatchPlan plan;
@@ -85,7 +79,7 @@ void requireKeeps(const Command &command, std::string_view message,
   require(!model::commandViolation(limits, command.plan, command.items), message);
 }
 
-void testCommandsWithinTheLimitsBreakNoRule() {
+TEST(CommandsWithinTheLimitsBreakNoRule) {
   requireKeeps(command(WorkKind::Decode, {0, 0, 0, 0}), "a decode of four lanes broke a rule");
   requireKeeps(prefill({500, 500, 500, 548}), "four lanes within a chunk broke a rule");
   requireKeeps(prefill({1000, 4 * kChunk - 1000}, 1),
@@ -93,50 +87,58 @@ void testCommandsWithinTheLimitsBreakNoRule() {
   requireKeeps(inPasses(47, 48, 47), "the last of the most passes broke a rule");
 }
 
-void testAWideCommandBreaksTheWidth() {
+TEST(AWideCommandBreaksTheWidth) {
   requireBreaks(command(WorkKind::Decode, {0, 0, 0, 0, 0}), "batch width", "a decode of five lanes broke no rule");
   requireBreaks(prefill({1, 1, 1, 1, 1}), "batch width", "a prefill of five lanes broke no rule");
 }
 
-void testPassesTheModelDoesNotRunBreakThePassRule() {
+TEST(PassesTheModelDoesNotRunBreakThePassRule) {
   requireBreaks(inPasses(0, 0, 0), "passes", "a prefill of no passes broke no rule");
   requireBreaks(inPasses(1, 1, 1), "passes", "a pass past a prefill's passes broke no rule");
   requireBreaks(inPasses(0, 49, 0), "passes", "more passes than the model runs broke no rule");
   requireBreaks(inPasses(0, 2, 0), "passes", "passes where the model runs a command whole broke no rule",
-                {.commandRows = kChunk, .layers = 48, .maximumPasses = 1});
+                {.commandRows = kChunk, .layers = 1});
   requireBreaks(inPasses(1, 2, 0), "passes", "a later pass from the first layer broke no rule");
   requireBreaks(inPasses(0, 2, 24), "passes", "a first pass past the first layer broke no rule");
   requireBreaks(inPasses(1, 3, 47), "passes", "more passes left than layers left broke no rule");
 }
 
-// The most passes bound a command's passes, not its layers: passes run from
-// a layer of the target whatever the most passes (4 of 48 layers here).
-void testTheMostPassesBoundPassesNotLayers() {
-  const model::CommandLimits fewPasses{.commandRows = kChunk, .layers = 48, .maximumPasses = 4};
-  requireKeeps(inPasses(1, 2, 24), "a second pass from layer 24 of 48 broke a rule where 4 passes run", fewPasses);
-  requireKeeps(inPasses(3, 4, 36), "the last of 4 passes from layer 36 broke a rule", fewPasses);
-  requireBreaks(inPasses(0, 5, 0), "passes", "5 passes broke no rule where 4 run", fewPasses);
+// A lead: whole pages of one lane's first chunk, each part past the few rows of a small command, within the first pass.
+TEST(ALeadOutsideTheFirstPassOrChunkBreaksTheLeadRule) {
+  model::CommandLimits limits = kLimits;
+  limits.tableLayer = 1;
+  const auto led = [](std::vector<uint32_t> rows, uint32_t passes, model::PrefillLead lead) {
+    Command result = prefill(rows);
+    result.plan.passes = passes;
+    result.plan.lead = lead;
+    return result;
+  };
+  requireKeeps(led({kChunk}, 1, {96, 47}), "the least lead over the most layers broke a rule", limits);
+  requireKeeps(led({2 * kChunk}, 2, {kChunk - 96, 24}), "a lead over a whole first pass broke a rule", limits);
+  requireBreaks(led({kChunk}, 1, {96, 47}), "lead", "a lead without a streamed table broke no rule");
+  for (const model::PrefillLead lead : {model::PrefillLead{64, 9}, {100, 9}, {kChunk - 64, 9}, {512, 1}, {512, 48}})
+    requireBreaks(led({kChunk}, 1, lead), "lead", "a lead out of bounds broke no rule", limits);
+  requireBreaks(led({2 * kChunk}, 2, {512, 25}), "lead", "a lead past the first pass broke no rule", limits);
+  requireBreaks(led({512, 512}, 1, {128, 9}), "lead", "a lead of one of two lanes broke no rule", limits);
+  require(!followingPass(led({kChunk}, 2, {512, 9}).plan, 48).lead, "a second pass kept its command's lead");
 }
 
-void testRowsPastTheCommandsBreakTheRowRule() {
+TEST(RowsPastTheCommandsBreakTheRowRule) {
   requireBreaks(prefill({kChunk, kChunk, 2 * kChunk + 1}), "rows exceed", "a row past a command's broke no rule");
   requireKeeps(prefill({kChunk, kChunk, 2 * kChunk}), "a command's rows broke a rule");
   requireBreaks(prefill({kChunk + 1}), "rows exceed", "a row past a chunk broke no rule where a command holds one",
-                {.commandRows = kChunk, .maximumPasses = 1});
+                {.commandRows = kChunk});
 }
 
-void testTwoLanesPastAChunkBreakTheChunkRule() {
+TEST(TwoLanesPastAChunkBreakTheChunkRule) {
   requireBreaks(prefill({3000, 2000}), "run past", "two lanes past a chunk broke no rule");
   requireBreaks(prefill({kChunk - 8, 16, kChunk}), "run past",
                 "a lane of two tiles across a chunk's end and one past the next broke no rule");
 }
 
-// A chunk ends after the whole attention tiles of a lane's rows that run past
-// it (model::chunkPartRows), and the rows it leaves empty count against the
-// command's: behind 25 rows the rest of four chunks' rows hold 7 rows too
-// many, behind 24 they fit; a lane of a tile behind 2044 rows starts the next
-// chunk and runs past none.
-void testAChunkEndsAfterALanesWholeTiles() {
+// A chunk ends after the whole attention tiles of a lane's rows that run past it (model::chunkPartRows), and the rows
+// it leaves empty count against the command's.
+TEST(AChunkEndsAfterALanesWholeTiles) {
   require(model::chunkPartRows(kChunk - 25, 7000) == kChunk - 32 && model::chunkPartRows(4, 8) == 0 &&
               model::chunkPartRows(100, 100) == 100,
           "a chunk did not hold a lane's whole tiles, or all its rows where they fit");
@@ -146,33 +148,21 @@ void testAChunkEndsAfterALanesWholeTiles() {
   requireKeeps(prefill({kChunk - 4, 8, kChunk}), "a lane of a tile behind 2044 rows ran past the first chunk");
 }
 
-// A model without GDN state lets every lane's rows run past a chunk.
-void testLanesPastAChunkAreTheModels() {
-  const model::CommandLimits stateless{.commandRows = 4 * kChunk,
-                                       .layers = 48,
-                                       .maximumPasses = 48,
-                                       .lanesPastChunk = model::ExecutionLimits::defaultLanes,
-                                       .indexPageLanes = 1};
-  requireKeeps(prefill({3000, 2000}), "two lanes past a chunk broke a rule where the model runs them", stateless);
-  requireKeeps(prefill({kChunk + 1, kChunk, kChunk}),
-               "three lanes past a chunk broke a rule where the model runs them", stateless);
-}
-
-void testALaneEndingAtAChunkDoesNotRunPastIt() {
+TEST(ALaneEndingAtAChunkDoesNotRunPastIt) {
   requireKeeps(prefill({kChunk, 3000}), "a lane ending at a chunk's end ran past it");
   requireKeeps(prefill({1000, kChunk - 1000, kChunk + 1}), "lanes ending at a chunk's end ran past it");
   requireKeeps(prefill({kChunk, kChunk, kChunk, kChunk}), "lanes of a chunk each ran past one");
 }
 
-void testStreamingLanesPastTheModelsBreakTheIndexRule() {
+TEST(StreamingLanesPastTheModelsBreakTheIndexRule) {
   requireBreaks(prefill({100, 100}, 2), "streams", "a prefill of two lanes over Index pages broke no rule");
   requireBreaks(prefill({100}, 1), "streams", "a streaming lane broke no rule where the model streams none",
-                {.commandRows = 4 * kChunk, .layers = 48, .maximumPasses = 48, .indexPageLanes = 0});
+                {.commandRows = 4 * kChunk, .layers = 48, .indexPageLanes = 0});
   // Each decode lane reads its spilled K/V through the hot block cache.
   requireKeeps(command(WorkKind::Decode, {0, 0, 0, 0}, 4), "a decode of four lanes over Index pages broke a rule");
 }
 
-void testTheFirstRuleBrokenIsNamed() {
+TEST(TheFirstRuleBrokenIsNamed) {
   requireBreaks(prefill({kChunk, kChunk, kChunk, kChunk, kChunk}), "batch width",
                 "a wide command of too many rows did not break the width first");
   Command rows = prefill({3000, 6000});
@@ -184,11 +174,7 @@ void testTheFirstRuleBrokenIsNamed() {
                 "two streaming lanes past a chunk did not break the chunk rule first");
 }
 
-// The pairs of `rows` rows from `position`, row by row: the row with k keys,
-// its own included, attends to all of them, to the last windowTokens, or,
-// block-sparse, to all while its complete blocks hold at most
-// denseHistoryTokens, and past that to selectedTokens and its keys after
-// its last complete block.
+// The reference of model::attentionPairs, counted row by row.
 uint64_t pairsByRow(const model::AttentionReach &reach, uint64_t position, uint32_t rows) {
   uint64_t pairs = 0;
   for (uint64_t keys = position + 1; keys <= position + rows; ++keys) {
@@ -205,7 +191,7 @@ uint64_t pairsByRow(const model::AttentionReach &reach, uint64_t position, uint3
 constexpr std::array<uint64_t, 9> kPositions{0, 1, 127, 128, 2047, 2048, 2111, 2112, 64000};
 constexpr std::array<uint32_t, 6> kRows{1, 63, 64, 129, 500, kChunk};
 
-void testDenseAttentionPairsAreEveryRowsKeys() {
+TEST(DenseAttentionPairsAreEveryRowsKeys) {
   for (const uint64_t position : kPositions)
     for (const uint32_t rows : kRows)
       require(model::denseAttentionPairs(position, rows) == rows * position + uint64_t{rows} * (rows + 1) / 2 &&
@@ -213,7 +199,7 @@ void testDenseAttentionPairsAreEveryRowsKeys() {
               "dense attention pairs are not every row's keys");
 }
 
-void testAWindowedLayerSaturatesAtItsWindow() {
+TEST(AWindowedLayerSaturatesAtItsWindow) {
   const model::AttentionReach window{.windowTokens = 128};
   require(model::attentionPairs(window, 0, 128) == 128 * 129 / 2,
           "rows within the window did not attend every key");
@@ -226,7 +212,7 @@ void testAWindowedLayerSaturatesAtItsWindow() {
               "windowed attention pairs are not each row's window");
 }
 
-void testABlockSparseLayerSaturatesAtTheSelectionAndTail() {
+TEST(ABlockSparseLayerSaturatesAtTheSelectionAndTail) {
   const model::AttentionReach sparse{.denseHistoryTokens = 2048, .selectedTokens = 512, .blockTokens = 64};
   require(model::attentionPairs(sparse, 0, kChunk) == model::denseAttentionPairs(0, kChunk),
           "rows within the dense history did not attend every key");
@@ -246,7 +232,7 @@ void testABlockSparseLayerSaturatesAtTheSelectionAndTail() {
 class DefaultModel final : public model::Model {
 public:
   model::CommandLimits commandLimits() const noexcept override {
-    return {.commandRows = kChunk, .layers = 48, .maximumPasses = 48, .lanesPastChunk = 1, .indexPageLanes = 1};
+    return {.commandRows = kChunk, .layers = 48, .indexPageLanes = 1};
   }
   StateAdmission begin(const ModelRequest &) override { return {}; }
   void suspend(uint64_t) override {}
@@ -271,30 +257,23 @@ public:
   void end(uint64_t) override {}
 };
 
-// The default work has no layers: its one layer's pairs are every lane's
-// dense pairs, summed, whatever the pass. (A runtime's per-layer rule, the
-// heaviest attention layer of the target in every pass, is
-// command_limits_test's testLayerPairsIgnorePasses.)
-void testTheDefaultLayerPairsIgnoreThePass() {
+// The default work has no layers: its one layer's pairs are every lane's dense pairs.
+TEST(TheDefaultLayerPairsAreDense) {
   DefaultModel target;
   const std::array<model::PrefillLane, 2> lanes{{{.position = 70'000, .rows = 1000}, {.position = 300, .rows = 1048}}};
-  const uint64_t whole = target.prefillWork(lanes, 0, 1).layerAttentionPairs;
+  const uint64_t whole = target.prefillWork(lanes).layerAttentionPairs;
   require(whole == model::denseAttentionPairs(70'000, 1000) + model::denseAttentionPairs(300, 1048),
           "the default's pairs of a layer are not its lanes' dense pairs, summed");
   for (uint32_t pass = 0, first = 0; pass < 19; ++pass) {
     requireKeeps(inPasses(pass, 19, first), "a pass of 19 broke a rule of a model of 48 passes",
                  target.commandLimits());
-    require(target.prefillWork(lanes, first, 19 - pass).layerAttentionPairs == whole,
-            "pass " + std::to_string(pass) + " of 19 changed the default's pairs of a layer");
     first = model::passLayers(first, 19 - pass, target.commandLimits().layers).end;
   }
 }
 
-// The tokens a mask's grammar forces after a row's path are its pairs'
-// tokens in order, past the selection that begins them: none where another
-// token was selected, where the row forces nothing, or where it forces the
-// selection alone.
-void testForcedTokensFollowTheSelectionThatBeginsThem() {
+// The tokens forced after a row are its pairs' in order, past the selection that begins them: none where another token
+// was selected or nothing more is forced.
+TEST(ForcedTokensFollowTheSelectionThatBeginsThem) {
   const std::vector<uint32_t> forced{0, 7, 2, 40, 2, 41, 2, 42, 3, 50};
   require(model::forcedAfter(forced, 2, 40) == std::vector<uint32_t>{41, 42},
           "a row's forced tokens past its selection are not its pairs' in order");
@@ -304,30 +283,26 @@ void testForcedTokensFollowTheSelectionThatBeginsThem() {
   require(model::forcedAfter({}, 0, 7).empty(), "a mask without forced tokens kept a token");
 }
 
-} // namespace
-
-int main() {
-  try {
-    testCommandsWithinTheLimitsBreakNoRule();
-    testAWideCommandBreaksTheWidth();
-    testPassesTheModelDoesNotRunBreakThePassRule();
-    testTheMostPassesBoundPassesNotLayers();
-    testRowsPastTheCommandsBreakTheRowRule();
-    testTwoLanesPastAChunkBreakTheChunkRule();
-    testAChunkEndsAfterALanesWholeTiles();
-    testLanesPastAChunkAreTheModels();
-    testALaneEndingAtAChunkDoesNotRunPastIt();
-    testStreamingLanesPastTheModelsBreakTheIndexRule();
-    testTheFirstRuleBrokenIsNamed();
-    testDenseAttentionPairsAreEveryRowsKeys();
-    testAWindowedLayerSaturatesAtItsWindow();
-    testABlockSparseLayerSaturatesAtTheSelectionAndTail();
-    testTheDefaultLayerPairsIgnoreThePass();
-    testForcedTokensFollowTheSelectionThatBeginsThem();
-    std::cout << "model boundary tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "model boundary tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
+// An image of 2 x 3 merged tokens at token 5, whose rows a text token parts or not, in chunks that cut it anywhere: the
+// runs cover each row of its embeddings once, in order, and never the token between two rows.
+TEST(ImageRunsLeaveOutTheRowBreaks) {
+  const ImageSpan whole{.offset = 5, .tokens = 6, .gridHeight = 4, .gridWidth = 6},
+      broken{.offset = 5, .tokens = 7, .gridHeight = 4, .gridWidth = 6};
+  using Runs = std::vector<ImageRun>;
+  require(imageRuns(whole, false, 0, 20) == Runs{{5, 0, 6}} && imageRuns(whole, false, 7, 9) == Runs{{7, 2, 2}},
+          "an image without row breaks is not one run");
+  require(imageRuns(broken, true, 0, 20) == Runs{{5, 0, 3}, {9, 3, 3}} &&
+              imageRuns(broken, true, 7, 10) == Runs{{7, 2, 1}, {9, 3, 1}} && imageRuns(broken, true, 8, 9).empty() &&
+              imageRuns(broken, true, 12, 20).empty(),
+          "an image's runs do not stop at its row breaks and the chunk's ends");
+  for (const bool rowBreaks : {false, true}) {
+    const ImageSpan &span = rowBreaks ? broken : whole;
+    require(!imageSpansValidationError({&span, 1}, 20, 14, 0, rowBreaks) &&
+                imageSpansValidationError({&span, 1}, 20, 14, 0, !rowBreaks),
+            "a span's tokens are not its grid's with the tower's row breaks");
   }
 }
+
+} // namespace
+
+int main(int argc, char **argv) { return splash::test::runTests("model-boundary", argc, argv); }

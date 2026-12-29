@@ -14,11 +14,7 @@
 
 namespace splash::test {
 
-// A pool of `units` units of unitBytes, held in FakeMemory under its name,
-// between floorUnits and capUnits; wholeUnits would hold every key it
-// serves, which its residentShare() is the share of. It gives back whole
-// units above its floor, and takes back one unit under the admission it is
-// given.
+// Units held in FakeMemory under the pool's name. `wholeUnits` would hold every key it serves.
 class FakeElasticPool final : public model::ElasticPool {
 public:
   FakeElasticPool(std::string name, FakeMemory &memory, uint64_t unitBytes, uint32_t floorUnits,
@@ -40,7 +36,8 @@ public:
             .capBytes = uint64_t{cap} * unitBytes_,
             .releaseUnitBytes = units_ > floorUnits_ ? unitBytes_ : 0,
             .growUnitBytes = units_ < cap ? unitBytes_ : 0,
-            .rebuildOnly = rebuildOnly};
+            .rebuildOnly = rebuildOnly,
+            .lent = lent};
   }
   [[nodiscard]] uint64_t release(uint64_t bytes) override {
     const uint64_t above = units_ - floorUnits_;
@@ -69,10 +66,8 @@ public:
   [[nodiscard]] double residentShare() const noexcept { return double(units_) / wholeUnits_; }
   [[nodiscard]] uint32_t units() const noexcept { return units_; }
 
-  // Whether its units cost only their rebuild (model::PoolState::rebuildOnly,
-  // a cache the model builds on use such as the vision arena), which the
-  // test sets.
-  bool rebuildOnly = false;
+  // As in model::PoolState.
+  bool rebuildOnly = false, lent = false;
   // Its units live requests hold from now on, its floor, as a refused image
   // start keeps the vision arena its image fits (StateAdmission::held).
   void hold(uint32_t units) {

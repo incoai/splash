@@ -1,6 +1,5 @@
 """Fixed-size latency histograms shared by HTTP preparation and token delivery."""
 
-import math
 import threading
 import time
 from bisect import bisect_left
@@ -48,8 +47,6 @@ class LatencyMetrics:
         self._sums = dict.fromkeys(STAGES, 0.0)
 
     def observe(self, stage, seconds):
-        if not math.isfinite(seconds) or seconds < 0:
-            return
         with self._lock:
             self._counts[stage][bisect_left(BUCKETS, seconds)] += 1
             self._sums[stage] += seconds
@@ -97,10 +94,7 @@ class RequestLatency:
 
 def prometheus_latency(snapshot):
     lines = []
-    for stage in STAGES:
-        values = snapshot.get(stage)
-        if values is None:
-            continue
+    for stage, values in snapshot.items():
         name = f"splash_{stage}_seconds"
         lines.append(f"# TYPE {name} histogram")
         for bound, count in values["buckets"].items():

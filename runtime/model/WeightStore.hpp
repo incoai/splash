@@ -33,16 +33,12 @@ struct WeightFileRecord final {
   uint64_t declaredBytes = 0;
   // What the image was written from (ModelDescriptor::sourceIdentity).
   std::string contentIdentity{};
-  // Each tensor it holds and the format it loads in (gguf::imageFormats,
-  // vision::imageFormats): two builds that load a source in other formats
-  // compute other caches from it.
+  // Each tensor's load format: caches computed from other formats differ.
   std::string formats{};
 };
 
-// The lowercase hex SHA-256 of bytes or text.
 [[nodiscard]] std::string weightDigest(std::span<const uint8_t> bytes);
 [[nodiscard]] std::string weightDigest(std::string_view text);
-// A SHA-256 digest in lowercase hex.
 [[nodiscard]] inline std::string digestHex(std::span<const uint8_t, 32> digest) {
   constexpr char digits[] = "0123456789abcdef";
   std::string result;
@@ -54,12 +50,8 @@ struct WeightFileRecord final {
   return result;
 }
 
-// The file of a loaded image (WeightImages): its header checked, its
-// sections read in order as aligned views of the image's buffer. An image
-// reserved without memory (one WeightImages loads while released) gives views
-// that are handles of no memory, and the bytes its readers parse on the
-// host, its header and descriptors, are those its plan writes there
-// (`planned`, gguf::Image::fills): its weights' layout is read at no memory.
+// Reads a loaded image's sections in order as aligned views of its buffer. An image without memory
+// (loaded while released) gives empty handles and reads host bytes from its plan (`planned`).
 class WeightFile final {
 public:
   WeightFile(metal::MetalBackend &backend, metal::MetalBuffer image,
@@ -76,46 +68,40 @@ public:
 
   [[nodiscard]] metal::MetalBuffer section(uint64_t bytes,
                                             std::string_view label);
-  // The next section, of `bytes` bytes, as a reader parses it on the host:
-  // the image's bytes, or, while it holds no memory, those its plan writes
-  // there.
+  [[nodiscard]] metal::MetalBuffer view(const metal::MetalBuffer &section, uint64_t offset, uint64_t bytes) const;
+  // Host bytes, from the plan while the image holds no memory.
   [[nodiscard]] std::span<const uint8_t> read(uint64_t bytes, std::string_view label);
-  // Requires the sections read to cover the whole file.
-  void finish();
-  [[nodiscard]] const WeightFileRecord &record() const noexcept;
+  // Throws unless every section was read.
+  const WeightFileRecord &finish();
 
-  // The Q4_K metadata planes hold one F32 pair per block in their first
-  // half. Descriptors still cover the original extent and format.
-  bool uniformQ4K = false;
+  // The head's planes are split (GGUF_FMT_SPLIT) within plane0's section, and their norms follow its metadata.
+  bool splitHead = false;
 
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
 
-// A norm of `width` multipliers: F32 when `float32` (a GGUF image keeps its
-// norms as the GGUF stores them), bf16 otherwise; of `epsilon`, which every
-// loader states (ops::NormWeights::epsilon).
+// F32 multipliers when `float32`, else bf16.
 [[nodiscard]] ops::NormWeights readNorm(WeightFile &file, uint32_t width,
                                         bool float32, std::string_view label,
                                         double epsilon);
 
-// GGUF image sections: a descriptor, then plane0, optional plane1
-// and metadata, each 16 KiB aligned (GgufTensorDescriptor and the layout in
-// model/GgufImageLayout.hpp); or, for F32 and BF16 values, the rows as stored.
-// Trellis matrices use a separate descriptor and packed planes. For those
-// stacks the image's expert count must agree with the model's.
+// GGUF image sections: a descriptor, then plane0, optional plane1 and metadata, each 16 KiB
+// aligned (model/GgufImageLayout.hpp), or F32 and BF16 rows as stored.
 [[nodiscard]] ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label,
                                                           uint32_t experts = 1);
-// A float segment, a descriptor and its rows as stored: F32 or BF16 values or
-// a quantized format's native rows (the MoE router, which the float
-// projection runs in fp32), or a packed oQh indexer projection.
+// F32 or BF16 rows, a quantized format's native rows, or a packed oQh indexer projection.
 [[nodiscard]] ops::QuantizedSegment readFloatSegment(WeightFile &file, std::string_view label);
-// A single-tensor projection; its descriptor must hold the layout's sizes.
 [[nodiscard]] ops::Projection readBlockProjection(WeightFile &file, uint32_t outputSize,
                                                   uint32_t inputSize, std::string_view label);
-// The token table's rows as stored in a GGUF format (ops::StoredRows),
-// gathered, never multiplied.
+// readFloatSegment's rows with fp32 outputs, which the indexer and the message gates compute in; the steps of a loop
+// adapter name their own.
+[[nodiscard]] ops::Projection readFloatProjection(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
+                                                  std::string_view label);
+// The vocabulary head, which its image ends with.
+[[nodiscard]] ops::Projection readHead(WeightFile &file, uint32_t vocabulary, uint32_t inputSize);
+// Rows as stored (ops::StoredRows), gathered, never multiplied.
 [[nodiscard]] ops::EmbeddingWeights readBlockEmbedding(WeightFile &file, uint32_t outputSize,
                                                        uint32_t inputSize, std::string_view label);
 

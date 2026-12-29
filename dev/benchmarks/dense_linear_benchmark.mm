@@ -35,7 +35,7 @@ struct Tile final {
 };
 constexpr Tile kTiles[] = {{"dense_linear_m64n64s8", 64, 64, 8},
                            {"dense_linear_m64n64s4", 64, 64, 4},
-                           {"dense_linear_m64n128s4", 64, 128, 4}};
+                           {"dense_linear_m64n64s2", 64, 64, 2}};
 
 struct Projection final {
   const char *name;
@@ -48,6 +48,10 @@ constexpr Projection kProjections[] = {{"patch", 1152, 1536, DenseEpilogue::Resi
                                        {"output", 1152, 1152, DenseEpilogue::Residual, false},
                                        {"up", 4352, 1152, DenseEpilogue::GeluTanh, false},
                                        {"down", 1152, 4352, DenseEpilogue::Residual, false},
+                                       {"pixtral qkv", 6144, 2048, DenseEpilogue::None, false},
+                                       {"pixtral output", 2048, 2048, DenseEpilogue::Residual, false},
+                                       {"pixtral up", 6144, 2048, DenseEpilogue::SiluGated, false},
+                                       {"pixtral down", 2048, 6144, DenseEpilogue::Residual, false},
                                        {"merger up", 4608, 4608, DenseEpilogue::GeluErf, true},
                                        {"merger 2048", 2048, 4608, DenseEpilogue::None, true},
                                        {"merger 5120", 5120, 4608, DenseEpilogue::None, true}};
@@ -59,6 +63,7 @@ const char *suffix(DenseEpilogue epilogue) {
   case DenseEpilogue::None: return "";
   case DenseEpilogue::GeluTanh: return "_gelu_tanh";
   case DenseEpilogue::GeluErf: return "_gelu_erf";
+  case DenseEpilogue::SiluGated: return "_silu_gated";
   case DenseEpilogue::Residual: return "_residual";
   case DenseEpilogue::ScaledResidual: return "_scaled_residual";
   }
@@ -92,10 +97,8 @@ int main(int argc, char **argv) {
             allocate(uint64_t{most} * p.outputs * (p.epilogue == DenseEpilogue::Residual ? 4 : 2));
         for (const uint32_t patches : kPatches) {
           const uint32_t rows = p.merger ? patches / 4 : patches;
-          // The rule's pick, by the pipeline its dispatch names.
-          CommandGraph probe;
-          dense.add(probe, {weight, bias}, p.outputs, p.inputs, input, output, rows, p.epilogue);
-          const std::string picked = probe.dispatches().front().pipelineName;
+          // The rule's pick.
+          const std::string picked = dense.kernel(rows, p.outputs, p.epilogue);
           const auto time = [&](const Tile &tile) {
             CommandGraph graph;
             for (uint32_t copy = 0; copy < kRepeats; ++copy)
