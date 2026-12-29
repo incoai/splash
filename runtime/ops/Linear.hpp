@@ -250,8 +250,10 @@ struct LinearScratchSize final {
 enum class LinearInput : uint8_t {
   Plain,    // bf16 [rows][K]
   Table16,  // the register tile's table, sums per 16 and 32 inputs
-  Int8,     // int8 codes, scales per row and 64 inputs
+  Int8,           // int8 codes, scales per row and 64 inputs
   Int8ByRow,      // the same with a row's scales side by side, then what mins multiply
+  Int8TilePairs,    // int8 codes by tiles of 32 rows in gguf_repack_k_words nibble-pair order, 32-input scales (Q4_K)
+  Int8TilePairs64,  // the same with 64-input scales and sums (Q4_K_UNIFORM, AF4G64)
   // int8 codes by tiles of 32 rows, scales per row and as many inputs as the value says: with terms for 32, for 64 with
   // the codes' sums.
   Int8Tiles = 32,

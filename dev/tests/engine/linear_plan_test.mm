@@ -417,7 +417,7 @@ void prefillInt8Rule() {
   const Projection af4 = blockProjection(5120, 17408, 1, GGUF_FMT_AF4G64);
   const Projection af5 = blockProjection(12288, 5120, 3, GGUF_FMT_AF5G64);
   const Projection q80 = blockProjection(8192, 2048, 2, GGUF_FMT_Q80);
-  const std::array<uint32_t, 3> mixedFormats{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q6K};
+  const std::array<uint32_t, 3> mixedFormats{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q2K};
   const Projection mixed = blockProjection(12288, 5120, mixedFormats);
   Projection apart = mixed;
   apart.int8BySegment = true;
@@ -470,8 +470,8 @@ void prefillInt8Rule() {
               !sameScratch(plan.scratchSize(), {gguf_prefill_int8_table_bytes(k, plan.storageRows()),
                                                 gguf_int8_tiles_sums_bytes(k, plan.storageRows()), 0, 0}))))
           broke("int8 prefill tile rule", family, cores, plan.workload());
-        // The affine ones of these alone do not read their rows by row tiles.
-        const bool rowTiles = tile == LinearTile::GgufPrefillInt8 && (p == &q80 || p == &lookup || p == &half);
+        // The affine ones and Q4_K (paired-nibble codes) do not read their rows in plain Int8Tiles order.
+        const bool rowTiles = tile == LinearTile::GgufPrefillInt8 && (p == &q80 || p == &half);
         if (plan.int8Input() != (rowTiles ? LinearInput::Int8Tiles : LinearInput::Plain))
           broke("the int8 rows a producer may write", family, cores, plan.workload());
         if (off.configuration().tile != bf16Tile || (tile == bf16Tile && off.configuration() != plan.configuration()))
@@ -508,10 +508,12 @@ void prefillInt8Rule() {
                 bf16Bound.partials == bound.partials && bf16Bound.counters == bound.counters &&
                 bf16Bound.rotated == bound.rotated,
             "the chunk scratch bound with int8 activations off holds no int8 codes or scales");
-    const LinearScratchSize q6k = linear.scratchSize(blockProjection(5120, 17408, 1, GGUF_FMT_Q6K).shape(), kChunk),
+    const LinearScratchSize q2k = linear.scratchSize(blockProjection(5120, 17408, 1, GGUF_FMT_Q2K).shape(), kChunk),
+                            q6k = linear.scratchSize(blockProjection(5120, 17408, 1, GGUF_FMT_Q6K).shape(), kChunk),
                             mixedBound = linear.scratchSize(mixed.shape(), kChunk),
                             mixedDecode = linear.scratchSize(mixed.shape(), kMaximumDecodeTileRows);
-    require(sameScratch(linear.scratchSize(af4.shape(), kChunk), bound) && sameScratch(q6k, bf16Bound) &&
+    require(sameScratch(linear.scratchSize(af4.shape(), kChunk), bound) && sameScratch(q6k, bound) &&
+                sameScratch(q2k, bf16Bound) &&
                 mixedBound.input == mixedDecode.input && mixedBound.sums == mixedDecode.sums,
             "the chunk scratch bound holds int8 codes and scales for a shape of formats the tile does not take");
   }
@@ -1361,24 +1363,26 @@ void int8PrefillStacks(metal::MetalBackend &backend) {
     const auto &params = *static_cast<const GgufPrefillInt8Params *>(gemm.bytes.front().data);
     const uint32_t walk = params.walk, stack = params.stack,
                    rowTiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
+    const bool pair4 = splits == 1 && quant_prefill_int8_pair4_format(format);
     const auto threadgroup = int8PrefillThreadgroup(linear.calibration(), rows, columns, k, format, splits);
     require(stack == threadgroup.stack &&
-                walk == std::max(int8PrefillWalk(linear.calibration(), rows, k, format), stack),
+                walk == std::max(int8PrefillWalk(linear.calibration(), rows, k, format, splits), stack),
             "an int8 prefill dispatch does not take the walk and the stack its rules pick");
     // The tile of looked-up codes alone takes the constant, which Apple11 leaves off.
     const uint32_t ahead = device.family == 10;
     const uint32_t teams = device.family == 10 && quant_prefill_int8_team_format(format);
     require(gemm.constants == (quant_prefill_int8_stage_format(format)
                                    ? std::vector<uint32_t>{0, 0, 0, 0, 0, ahead}
-                                   : std::vector<uint32_t>{0, 0, 0, 0, 0, 0, splits, 0, teams}),
+                                   : pair4 ? std::vector<uint32_t>{}
+                                           : std::vector<uint32_t>{0, 0, 0, 0, 0, 0, splits, 0, teams}),
             "an int8 prefill dispatch does not read ahead where its tile gains, or split K as its plan does");
     if (quant_prefill_int8_stage_format(format)) return std::tuple{stack, walk, splits};
-    const bool bytes = quant_prefill_int8_byte_format(format);
+    const bool bytes = quant_prefill_int8_byte_format(format) || pair4;
     require(bytes || walk % stack == 0 || rowTiles == stack, "an int8 prefill walk splits a stack");
     require(rowTiles % walk <= 8 || rowTiles % walk >= 16, "an int8 prefill walk ends on a block of 9 to 15 row tiles");
     const uint64_t simdgroups = gemm.threadsPerThreadgroup.x / 32,
                    tiles = uint64_t{(rowTiles + stack - 1) / stack * stack} * (columns / 32),
-                   groups = tiles * splits / simdgroups, width = teams ? groups : GGUF_PREFILL_INT8_GRID;
+                   groups = tiles * splits / simdgroups, width = teams && !pair4 ? groups : GGUF_PREFILL_INT8_GRID;
     require(simdgroups == stack * threadgroup.across * splits && tiles % (stack * threadgroup.across) == 0 &&
                 (bytes || rowTiles % stack == 0) && gemm.threadgroups.x == width &&
                 gemm.threadgroups.y == (groups + width - 1) / width,
@@ -1391,30 +1395,31 @@ void int8PrefillStacks(metal::MetalBackend &backend) {
     uint32_t rows, columns, k, format, stack, walk, splits = 1;
   };
   for (const Case &c : std::initializer_list<Case>{
-           // The 27B's af4g64 gate/up on the M5 Max, 17 threadgroups a core: 3, 5 and 7 row tiles whole, others not.
-           {kM5Max, 65, 17408, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max, 96, 17408, 5120, GGUF_FMT_AF4G64, 3, 8},
-           {kM5Max, 160, 17408, 5120, GGUF_FMT_AF4G64, 5, 8}, {kM5Max, 224, 17408, 5120, GGUF_FMT_AF4G64, 7, 8},
-           {kM5Max, 97, 17408, 5120, GGUF_FMT_AF4G64, 1, 8}, {kM5Max, 192, 17408, 5120, GGUF_FMT_AF4G64, 1, 8},
-           {kM5Max, 288, 17408, 5120, GGUF_FMT_AF4G64, 1, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF4G64, 1, 8},
-           {kM5Max, 96, 17408, 5120, GGUF_FMT_AF5G64, 3, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF5G64, 1, 8},
+           // Plane formats (af5g64): 3, 5 and 7 row tiles whole where cores fill, others 1; Apple11 walks 32.
+           {kM5Max, 65, 17408, 5120, GGUF_FMT_AF5G64, 3, 8}, {kM5Max, 96, 17408, 5120, GGUF_FMT_AF5G64, 3, 8},
+           {kM5Max, 160, 17408, 5120, GGUF_FMT_AF5G64, 5, 8}, {kM5Max, 224, 17408, 5120, GGUF_FMT_AF5G64, 7, 8},
+           {kM5Max, 97, 17408, 5120, GGUF_FMT_AF5G64, 1, 8}, {kM5Max, 192, 17408, 5120, GGUF_FMT_AF5G64, 1, 8},
+           {kM5Max, 288, 17408, 5120, GGUF_FMT_AF5G64, 1, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF5G64, 1, 8},
            // 12 threadgroups a core, and a column tile short of it.
-           {kM5Max, 96, 12288, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max, 96, 12224, 5120, GGUF_FMT_AF4G64, 1, 8},
-           {kM5Max40, 96, 17408, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max40, 96, 12288, 5120, GGUF_FMT_AF4G64, 1, 8},
+           {kM5Max, 96, 12288, 5120, GGUF_FMT_AF5G64, 3, 8}, {kM5Max, 96, 12224, 5120, GGUF_FMT_AF5G64, 1, 8},
+           {kM5Max40, 96, 17408, 5120, GGUF_FMT_AF5G64, 3, 8}, {kM5Max40, 96, 12288, 5120, GGUF_FMT_AF5G64, 1, 8},
            // Its down projection, by the weights a core. Apple11 walks 32, but not with 9 to 15 in the last block.
-           {kM5Max, 96, 5120, 17408, GGUF_FMT_AF4G64, 1, 8}, {kM5Pro, 96, 5120, 17408, GGUF_FMT_AF4G64, 3, 8},
-           {kM6, 96, 5120, 17408, GGUF_FMT_AF4G64, 3, 32}, {{11, 20}, 160, 5120, 17408, GGUF_FMT_AF4G64, 5, 32},
-           {{11, 24}, 160, 5120, 17408, GGUF_FMT_AF4G64, 1, 32}, {kM6, 288, 5120, 17408, GGUF_FMT_AF4G64, 1, 8},
-           {kM6, 512, 5120, 17408, GGUF_FMT_AF4G64, 2, 32}, {kM6, 2048, 17408, 5120, GGUF_FMT_AF5G64, 2, 32},
-           {kM6, 800, 5120, 17408, GGUF_FMT_AF4G64, 1, 32}, {kM5Max, 512, 5120, 17408, GGUF_FMT_AF4G64, 1, 8},
-           {kM6, 2048, 6656, 19968, GGUF_FMT_IQ3XXS, 8, 8}, {kM6, 2048, 2048, 2048, GGUF_FMT_AF4G64, 1, 4},
+           {kM5Max, 96, 5120, 17408, GGUF_FMT_AF5G64, 1, 8}, {kM5Pro, 96, 5120, 17408, GGUF_FMT_AF5G64, 3, 8},
+           {kM6, 96, 5120, 17408, GGUF_FMT_AF5G64, 3, 32}, {{11, 20}, 160, 5120, 17408, GGUF_FMT_AF5G64, 5, 32},
+           {{11, 24}, 160, 5120, 17408, GGUF_FMT_AF5G64, 1, 32}, {kM6, 288, 5120, 17408, GGUF_FMT_AF5G64, 1, 8},
+           {kM6, 512, 5120, 17408, GGUF_FMT_AF5G64, 2, 32}, {kM6, 2048, 17408, 5120, GGUF_FMT_AF5G64, 2, 32},
+           {kM6, 800, 5120, 17408, GGUF_FMT_AF5G64, 1, 32}, {kM5Max, 512, 5120, 17408, GGUF_FMT_AF5G64, 1, 8},
+           {kM6, 2048, 6656, 19968, GGUF_FMT_IQ3XXS, 8, 8}, {kM6, 2048, 2048, 2048, GGUF_FMT_AF5G64, 1, 4},
            // K split four ways below 13 simdgroups a core, two below 26, a deep one below 44, of uniform Q4_K.
-           {kM5Max, 224, 5120, 17408, GGUF_FMT_Q4K_UNIFORM, 1, 8, 2}, {kM6, 96, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 1, 32},
+           {kM5Max, 224, 5120, 17408, GGUF_FMT_Q4K_UNIFORM, 1, 8, 2}, {kM6, 96, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 3, 8},
            {kM5Max, 256, 5120, 17408, GGUF_FMT_Q4K_UNIFORM, 2, 8, 2},
            {kM5Max, 96, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 1, 8, 4},
            {kM5Max, 192, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 2, 8, 2},
-           {kM5Max, 224, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 1, 8},
-           {kM5Pro, 160, 5120, 17408, GGUF_FMT_Q4K_UNIFORM, 5, 8},
-           // Codes of whole bytes: up to 4 row tiles, a chunk's spread evenly, on walks of 8 on any shape and GPU.
+           {kM5Max, 224, 4096, 6656, GGUF_FMT_Q4K_UNIFORM, 4, 8},
+           {kM5Pro, 160, 5120, 17408, GGUF_FMT_Q4K_UNIFORM, 3, 8},
+           {kM5Pro, 2048, 17408, 5120, GGUF_FMT_AF4G64, 4, 8},
+           // Codes of whole bytes: up to 4 row tiles (8 for Q6_K), a chunk's spread evenly, on walks of 8.
+           {kM5Pro, 2048, 19968, 6656, GGUF_FMT_Q4K, 4, 8}, {kM5Pro, 2048, 19968, 6656, GGUF_FMT_Q6K, 8, 8},
            {kM5Max, 65, 12288, 2048, GGUF_FMT_Q80, 3, 8}, {kM5Max, 128, 12288, 2048, GGUF_FMT_Q80, 4, 8},
            {kM5Max, 160, 12288, 2048, GGUF_FMT_Q80, 3, 8}, {kM5Max, 288, 12288, 2048, GGUF_FMT_Q80, 3, 8},
            {kM5Max, 2048, 12288, 2048, GGUF_FMT_Q80, 4, 8}, {kM5Max, 2048, 2048, 4096, GGUF_FMT_AF8G64, 4, 8},

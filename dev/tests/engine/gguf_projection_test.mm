@@ -879,6 +879,8 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile) {
           " within fp64 and equal to each segment's projection");
 }
 
+std::vector<float> int8Rounded(std::vector<float> x, uint32_t inputs);
+
 // More segments than a fused dispatch runs: within fp64, and the bits of its first three and its last run apart.
 void fourSegments(MetalBackend &backend) {
   constexpr uint32_t K = 2048;
@@ -909,7 +911,10 @@ void fourSegments(MetalBackend &backend) {
         const std::string label = formats + " rows " + std::to_string(rows) + " " + tile + " S=" +
                                   std::to_string(plan.configuration().splits);
         const std::vector<float> x = activations(Inputs::Dense, plan.storageRows(), K);
-        const std::vector<Dot> dots = products(parts, columns, x, rows);
+        const std::vector<Dot> dots = products(
+            parts, columns,
+            plan.configuration().tile == LinearTile::GgufPrefillInt8 ? int8Rounded(x, GGUF_PREFILL_INT8_TILES_GROUP) : x,
+            rows);
         const Outcome out = run(backend, linear, plan, four, nullptr, storageRows(x, K, rows, plan.storageRows()),
                                 {}, kPoisonNaN, covered, label);
         checkValues(out, within(dots, plan.configuration().tile != LinearTile::GgufRegister), {}, {}, wl, rows,
@@ -1545,7 +1550,10 @@ void int8Activations(MetalBackend &backend) {
 }
 
 // ---------------------------------------------------------------- int8 prefill
-uint32_t scaleInputs(uint32_t format) { return int8PrefillInput(format) == LinearInput::Int8Tiles ? 32 : 64; }
+uint32_t scaleInputs(uint32_t format) {
+  const LinearInput layout = int8PrefillInput(format);
+  return layout == LinearInput::Int8Tiles || layout == LinearInput::Int8TilePairs ? 32 : 64;
+}
 // The inputs as the codes of the int8-activation rule (test::int8Block) stand for them, `inputs` under a scale.
 std::vector<float> int8Rounded(std::vector<float> x, uint32_t inputs) {
   for (uint64_t at = 0; at < x.size(); at += inputs) {
@@ -1596,12 +1604,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   const auto checkShapes = [&](const Outcome &o, const Linear &shaped, uint32_t rows, uint32_t K,
                                const std::string &name) {
     for (const Int8Gemm &gemm : o.int8Gemms) {
-      const uint32_t stack = int8PrefillStack(shaped.calibration(), rows, gemm.columns, K, gemm.formatId),
+      const Int8PrefillThreadgroup tg =
+          int8PrefillThreadgroup(shaped.calibration(), rows, gemm.columns, K, gemm.formatId, 1);
+      const uint32_t stack = tg.stack,
                      walk = std::max(int8PrefillWalk(shaped.calibration(), rows, K, gemm.formatId), stack);
-      const bool both = quant_prefill_int8_byte_format(gemm.formatId) ||
-                        (stack == 1 && !quant_prefill_int8_stage_format(gemm.formatId));
-      if (gemm.walk != walk || gemm.stack != stack ||
-          gemm.threads != 32 * stack * (both ? GGUF_PREFILL_INT8_SIMDGROUPS : 1))
+      if (gemm.walk != walk || gemm.stack != stack || gemm.threads != 32 * stack * tg.across)
         fail(name + ": " + gemm.pipeline + " stacks " + std::to_string(gemm.stack) + " row tiles on " +
              std::to_string(gemm.threads) + " threads and walks " + std::to_string(gemm.walk) + ", not " +
              std::to_string(stack) + " and " + std::to_string(walk));
@@ -1629,7 +1636,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     std::map<uint32_t, std::vector<Dot>> roundedDots;
     for (const Tensor *t : parts) {
       const uint32_t format = t->segment.kernelFormat(), inputs = scaleInputs(format);
-      formats.insert(format), layouts.insert(int8PrefillInput(format)), scales.insert(scales.end(), t->N, inputs);
+      const LinearInput layout =
+          int8.tile == LinearTile::GgufPrefillInt8 && quant_prefill_int8_pair4_format(format)
+              ? LinearInput::Int8TilePairs64
+              : int8PrefillInput(format);
+      formats.insert(format), layouts.insert(layout), scales.insert(scales.end(), t->N, inputs);
       if (!roundedDots.contains(inputs)) roundedDots[inputs] = products(parts, columns, int8Rounded(x, inputs), rows);
     }
     const std::string name = what + " " + epilogueName(epilogue) + " " + std::to_string(rows) + " rows K " +
@@ -1829,7 +1840,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   struct Handoff {
     std::vector<uint32_t> gate;
     uint32_t up;
-    LinearInput left = LinearInput::Int8;
+    LinearInput left = LinearInput::Int8TilePairs64;
   };
   for (const auto &[gateFormats, upFormat, left] :
        {Handoff{{GGUF_FMT_AF4G64}, GGUF_FMT_AF5G64}, {{GGUF_FMT_Q80}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles},
@@ -1874,7 +1885,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
                                    [](const ComputeDispatch &d) {
                                      return d.pipelineName.starts_with("gguf_prefill_int8_quantize");
                                    });
-    const bool reads = left == int8PrefillInput(upFormat);
+    const LinearInput upLayout =
+        quant_prefill_int8_pair4_format(upFormat) ? LinearInput::Int8TilePairs64 : int8PrefillInput(upFormat);
+    const bool reads = left == upLayout;
     if (codes.layout != left || again == reads)
       fail(pair + ": the up projection took another layout than its gate left, or quantized the rows again", true);
     if (!takesFormat(upFormat)) continue;
@@ -2111,10 +2124,10 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
     check(t, x, kRows, "q80 weight edges K " + std::to_string(K),
           [](uint32_t r, uint32_t c) { return int(c % 4) * 2 + int(r % 2); }, 8, -1);
   }
-  // Q8_0 beside Q6_K stays on the bf16 tile; alone, and beside F32 rows, it takes the int8 tile past 64 rows.
+  // Q8_0 beside Q3_K stays on the bf16 tile; alone, beside Q6_K, and beside F32 rows, it takes the int8 tile past 64 rows.
   {
     constexpr uint32_t K = 1024;
-    const Tensor a = tensor(backend, Q80, 512, K), b = tensor(backend, Q6K, 512, K);
+    const Tensor a = tensor(backend, Q80, 512, K), b = tensor(backend, Q6K, 512, K), c = tensor(backend, Q3K, 512, K);
     std::vector<float> values(uint64_t{64} * K, 0.25f);
     std::vector<uint8_t> bytes(values.size() * 4);
     std::memcpy(bytes.data(), values.data(), bytes.size());
@@ -2122,13 +2135,15 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
     floats.columnOffset = 512;
     BlockWeights withFloats;
     withFloats.segments = {a.segment, floats};
-    const Projection alone = projection({&a}, 512), mixed = projection({&a, &b}, 1024),
-                     besideFloats(576, K, std::move(withFloats));
+    const Projection alone = projection({&a}, 512), withQ6k = projection({&a, &b}, 1024),
+                     withQ3k = projection({&a, &c}, 1024), besideFloats(576, K, std::move(withFloats));
     const auto tileOf = [&](const Projection &p, uint32_t rows) { return linear.plan(p, rows).configuration().tile; };
     if (tileOf(alone, 168) != LinearTile::GgufPrefillInt8 || tileOf(alone, 65) != LinearTile::GgufPrefillInt8)
       fail("planner: Q8_0 alone past 64 rows is not on the int8 tile");
     if (tileOf(alone, 64) == LinearTile::GgufPrefillInt8) fail("planner: Q8_0 at 64 rows is on the int8 tile");
-    if (tileOf(mixed, 168) == LinearTile::GgufPrefillInt8) fail("planner: Q8_0 beside Q6_K is on the int8 tile");
+    if (tileOf(withQ6k, 168) != LinearTile::GgufPrefillInt8)
+      fail("planner: Q8_0 beside Q6_K is not on the int8 tile");
+    if (tileOf(withQ3k, 168) == LinearTile::GgufPrefillInt8) fail("planner: Q8_0 beside Q3_K is on the int8 tile");
     if (tileOf(besideFloats, 168) != LinearTile::GgufPrefillInt8)
       fail("planner: Q8_0 beside F32 rows is not on the int8 tile");
   }

@@ -261,16 +261,22 @@ inline constexpr bool quant_decode_int8_format(uint32_t format) { return format 
 // planes, those of them that are whole bytes, and codes that a threadgroup shares among its row tiles.
 #define QUANT_PREFILL_INT8_PLANE_FORMATS(X)                                                                         \
   X(GGUF_FMT_AF4G64, af4g64, 64) X(GGUF_FMT_AF5G64, af5g64, 64) X(GGUF_FMT_Q4K_UNIFORM, q4ku, 256)
-#define QUANT_PREFILL_INT8_BYTE_FORMATS(X) X(GGUF_FMT_AF8G64, af8g64, 64) X(GGUF_FMT_Q80, q80, 32)
+#define QUANT_PREFILL_INT8_BYTE_FORMATS(X)                                                                          \
+  X(GGUF_FMT_AF8G64, af8g64, 64) X(GGUF_FMT_Q80, q80, 32) X(GGUF_FMT_Q4K, q4k, 32) X(GGUF_FMT_Q6K, q6k, 16)
 #define QUANT_PREFILL_INT8_STAGE_FORMATS(X)                                                                         \
+  X(GGUF_FMT_Q5K, q5k, 32)                                                                                          \
   X(GGUF_FMT_IQ3XXS, iq3xxs, 32) X(GGUF_FMT_IQ3S, iq3s, 32) X(GGUF_FMT_IQ2XXS, iq2xxs, 32)                          \
-  X(GGUF_FMT_IQ4XS, iq4xs, 32) X(GGUF_FMT_IQ4NL, iq4nl, 32) X(GGUF_FMT_Q4K, q4k, 32) X(GGUF_FMT_Q5K, q5k, 32)        \
-  X(GGUF_FMT_Q6K, q6k, 16) X(GGUF_FMT_Q3K, q3k, 16)                                                                  \
+  X(GGUF_FMT_IQ4XS, iq4xs, 32) X(GGUF_FMT_IQ4NL, iq4nl, 32)                                                         \
+  X(GGUF_FMT_Q3K, q3k, 16)                                                                                          \
   X(GGUF_FMT_IQ2XS, iq2xs, 16) X(GGUF_FMT_IQ2S, iq2s, 16) X(GGUF_FMT_NVFP4, nvfp4, 16)
 #define QUANT_PREFILL_INT8_IS(F, f, inputs) || format == (F)
 #define QUANT_PREFILL_INT8_INPUTS(F, f, inputs) format == (F) ? inputs##u :
 // Those whose tiles simdgroups of a threadgroup share (GGUF_CONSTANT_PREFILL_INT8_PARTS).
 inline constexpr bool quant_prefill_int8_team_format(uint32_t format) { return format == GGUF_FMT_Q4K_UNIFORM; }
+// 4-bit plane formats whose team == 1 prefill runs over coalesced Int8TilePairs64 with zero threadgroup memory.
+inline constexpr bool quant_prefill_int8_pair4_format(uint32_t format) {
+  return format == GGUF_FMT_Q4K_UNIFORM || format == GGUF_FMT_AF4G64;
+}
 // Whether halves hold a format's scales of 16 inputs, less a factor of the whole tensor.
 inline constexpr bool quant_prefill_int8_half_scales(uint32_t format) { return format == GGUF_FMT_NVFP4; }
 inline constexpr bool quant_prefill_int8_plane_format(uint32_t format) {

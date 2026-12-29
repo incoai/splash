@@ -591,8 +591,15 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
     return addGgufInt8(graph, pass, p, passOf(plan, LinearEpilogue::UpWithGate), nullptr);
   }
   const uint32_t k = w.matrix.inputSize, storage = plan.storageRows(),
-                 rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
-  const auto layoutOf = [](const PrefillSegments &d) { return int8PrefillInput(d.kernelFormat); };
+                 rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS,
+                 splits = plan.configuration().splits, team = pair ? 2 : splits;
+  const auto usesPair4 = [&](uint32_t format) {
+    return plan.configuration().tile == LinearTile::GgufPrefillInt8 && team == 1 &&
+           quant_prefill_int8_pair4_format(format);
+  };
+  const auto layoutOf = [&](const PrefillSegments &d) {
+    return usesPair4(d.kernelFormat) ? LinearInput::Int8TilePairs64 : int8PrefillInput(d.kernelFormat);
+  };
   const auto addBf16 = [&](const Projection &segments) {
     addGgufPrefill(graph, b, segments, Linear::plan(w, {.tile = LinearTile::GgufPrefill}, plan.destination()), nullptr);
   };
@@ -633,18 +640,21 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
     }
     // A simdgroup, or a team of them, for each row tile and 32 columns.
     const bool staged = quant_prefill_int8_stage_format(d.kernelFormat),
+               pair4 = usesPair4(d.kernelFormat),
                teams = calibration_.projection.int8Teams && quant_prefill_int8_team_format(d.kernelFormat);
-    const uint32_t splits = plan.configuration().splits, team = pair ? 2 : splits;
     const auto [stack, across] = int8PrefillThreadgroup(calibration_, w.rows, d.columns, k, d.kernelFormat, team);
     const uint32_t simdgroups = stack * across * team,
                    groups = d.columns / (GGUF_TILE_COLUMNS / GGUF_PREFILL_INT8_SIMDGROUPS * across) *
                             ((rowTiles + stack - 1) / stack),
-                   width = staged || teams ? groups : GGUF_PREFILL_INT8_GRID;
+                   width = staged || (teams && !pair4) ? groups : GGUF_PREFILL_INT8_GRID;
+    const std::string baseKernel = kernelInstance("gguf_prefill_int8_" + d.format + "_" + epilogue, plan.destination());
     const std::string kernel = kernelInstance(
-        std::string("gguf_prefill_int8_") + (staged ? "shared_" : "") + d.format + "_" + epilogue, plan.destination());
+        std::string("gguf_prefill_int8_") + (staged ? "shared_" : pair4 ? "pairs_" : "") + d.format + "_" + epilogue,
+        plan.destination());
     graph.add(kernel, std::move(bindings),
               GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k,
-                                    std::max(int8PrefillWalk(calibration_, w.rows, k, d.kernelFormat), stack), stack},
+                                    std::max(int8PrefillWalk(calibration_, w.rows, k, d.kernelFormat, team), stack),
+                                    stack},
               {width, (groups + width - 1) / width, 1}, {simdgroups * 32, 1, 1});
     if (staged) {
       graph.specialize({{GGUF_CONSTANT_PREFILL_INT8_AHEAD, calibration_.projection.int8ReadsAhead}});
@@ -655,14 +665,16 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
                         {GGUF_CONSTANT_PREFILL_INT8_PAIR, gated},
                         {GGUF_CONSTANT_PREFILL_INT8_HALVES, teams}});
     };
-    share(pair ? 1 : splits, pair);
+    if (!pair4) share(pair ? 1 : splits, pair);
     if (!teams || !graph.preparesAlternates()) continue;
     // Shorter chunks share their tiles.
     for (const auto &[parts, gated] : {std::pair{2u, false}, {GGUF_PREFILL_INT8_PARTS, false}, {1u, true}}) {
       if ((parts == splits && gated == pair) || (gated && w.epilogue != LinearEpilogue::None)) continue;
-      graph.alternate(kernel);
+      graph.alternate(baseKernel);
       share(parts, gated);
     }
+    if (!pair4 && quant_prefill_int8_pair4_format(d.kernelFormat))
+      graph.alternate(kernelInstance("gguf_prefill_int8_pairs_" + d.format + "_" + epilogue, plan.destination()));
   }
   return held;
 }
@@ -953,6 +965,7 @@ FloatPlan Linear::floatPlan(uint32_t rows, const QuantizedSegment &segment) cons
 
 LinearInput int8PrefillInput(uint32_t kernelFormat) {
   if (quant_prefill_int8_plane_format(kernelFormat)) return LinearInput::Int8;
+  if (kernelFormat == GGUF_FMT_Q4K) return LinearInput::Int8TilePairs;
   return quant_prefill_int8_inputs(kernelFormat) == GGUF_PREFILL_INT8_GROUP ? LinearInput::Int8Tiles64
                                                                             : LinearInput::Int8Tiles;
 }
@@ -961,14 +974,19 @@ void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBu
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
                                 uint32_t rows, uint32_t storageRows, LinearInput layout) {
   // By row tiles a threadgroup holds one tile's rows of a simdgroup's 32 groups.
+  const bool pairs = layout == LinearInput::Int8TilePairs || layout == LinearInput::Int8TilePairs64;
   const bool tiles = layout != LinearInput::Int8 && layout != LinearInput::Int8ByRow;
   const uint32_t inputs = tiles ? 32 * GGUF_PREFILL_INT8_TILES_GROUP
                                 : 2 * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * GGUF_PREFILL_INT8_GROUP,
-                 height = tiles ? GGUF_PREFILL_INT8_ROWS : GGUF_PREFILL_INT8_QUANTIZE_ROWS;
-  graph.add(tiles                              ? "gguf_prefill_int8_quantize_tiles"
+                 height = tiles ? GGUF_PREFILL_INT8_ROWS : GGUF_PREFILL_INT8_QUANTIZE_ROWS,
+                 scaleInputs = layout == LinearInput::Int8TilePairs     ? GGUF_PREFILL_INT8_TILES_GROUP
+                               : layout == LinearInput::Int8TilePairs64 ? GGUF_PREFILL_INT8_GROUP
+                                                                        : uint32_t(layout);
+  graph.add(pairs                              ? "gguf_prefill_int8_quantize_tiles_pairs"
+            : tiles                            ? "gguf_prefill_int8_quantize_tiles"
             : layout == LinearInput::Int8ByRow ? "gguf_prefill_int8_quantize_by_row"
                                                : "gguf_prefill_int8_quantize",
-            {input, codes, scales}, GgufPrefillInt8QuantizeParams{inputSize, rows, storageRows, uint32_t(layout)},
+            {input, codes, scales}, GgufPrefillInt8QuantizeParams{inputSize, rows, storageRows, scaleInputs},
             {(inputSize + inputs - 1) / inputs, (rows + height - 1) / height, 1},
             {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
 }

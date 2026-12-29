@@ -132,8 +132,14 @@ bool int8PrefillTakes(const KernelCalibration &calibration, LinearWorkload w, co
 
 // The inputs one scale covers, 0 where the tile does not take the segment.
 uint32_t int8PrefillInputs(const QuantizedSegment &s) noexcept {
+  const uint32_t format = s.kernelFormat();
   const bool partStage = s.inputSize % GGUF_PREFILL_INT8_STAGE_INPUTS != 0;
-  return partStage && quant_prefill_int8_stage_format(s.kernelFormat()) ? 0 : quant_prefill_int8_inputs(s.kernelFormat());
+  const bool wholeSuperblock =
+      quant_prefill_int8_stage_format(format) || format == GGUF_FMT_Q4K || format == GGUF_FMT_Q6K;
+  if (partStage && wholeSuperblock) return 0;
+  // Q6_K's double-buffered byte-staged int8 kernel beats bf16 on Apple10 despite 16-input scales.
+  if (format == GGUF_FMT_Q6K) return 32;
+  return quant_prefill_int8_inputs(format);
 }
 
 // Past the column tile's rows: a decode step's plans, whatever lanes share it, and a chunk's of up to one tile's rows.
@@ -355,8 +361,10 @@ bool prefillSharesStage(const KernelCalibration &calibration, uint32_t format, u
 
 // Row tiles per column walk. A last block of 9 to 15 row tiles runs badly, so such a chunk keeps 8.
 uint32_t int8PrefillWalk(const KernelCalibration &calibration, uint32_t rows, uint32_t k,
-                         uint32_t kernelFormat) noexcept {
-  if (quant_prefill_int8_byte_format(kernelFormat)) return 2 * GGUF_PREFILL_INT8_BYTE_TILES;
+                         uint32_t kernelFormat, uint32_t team) noexcept {
+  if (quant_prefill_int8_byte_format(kernelFormat) ||
+      (team == 1 && quant_prefill_int8_pair4_format(kernelFormat)))
+    return 2 * GGUF_PREFILL_INT8_BYTE_TILES;
   if (k <= kShortWalkInputs) return 4;
   const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   if (calibration.projection.int8PairsRowTiles && quant_prefill_int8_plane_format(kernelFormat) &&
@@ -371,9 +379,11 @@ uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, u
   const uint64_t cores = calibration.cores, weights = uint64_t{columns} * k,
                  across = columns / GGUF_TILE_COLUMNS * GGUF_PREFILL_INT8_SIMDGROUPS;
   const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
-  if (!quant_prefill_int8_plane_format(kernelFormat)) {
-    const uint32_t most = quant_prefill_int8_byte_format(kernelFormat) ? GGUF_PREFILL_INT8_BYTE_TILES
-                                                                       : GGUF_PREFILL_INT8_STAGE_TILES,
+  if (!quant_prefill_int8_plane_format(kernelFormat) || quant_prefill_int8_pair4_format(kernelFormat)) {
+    const uint32_t most = (quant_prefill_int8_byte_format(kernelFormat) && kernelFormat != GGUF_FMT_Q6K) ||
+                                  quant_prefill_int8_pair4_format(kernelFormat)
+                              ? GGUF_PREFILL_INT8_BYTE_TILES
+                              : GGUF_PREFILL_INT8_STAGE_TILES,
                    groups = (tiles + most - 1) / most;
     return (tiles + groups - 1) / groups;
   }
@@ -386,8 +396,10 @@ Int8PrefillThreadgroup int8PrefillThreadgroup(const KernelCalibration &calibrati
                                               uint32_t k, uint32_t kernelFormat, uint32_t team) noexcept {
   if (team == 1) {
     const uint32_t stack = int8PrefillStack(calibration, rows, columns, k, kernelFormat);
-    const bool strips = quant_prefill_int8_byte_format(kernelFormat) ||
-                        (stack == 1 && quant_prefill_int8_plane_format(kernelFormat));
+    const bool strips =
+        (quant_prefill_int8_byte_format(kernelFormat) && kernelFormat != GGUF_FMT_Q6K) ||
+        quant_prefill_int8_pair4_format(kernelFormat) ||
+        (stack == 1 && quant_prefill_int8_plane_format(kernelFormat));
     return {stack, strips ? GGUF_PREFILL_INT8_SIMDGROUPS : 1};
   }
   // Two teams of two share weights, one above the other, but none beside a half tile's, which waits at another barrier.

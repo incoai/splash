@@ -354,10 +354,10 @@ void checkPrefillInt8Scratch() {
           bound.include(plans.draftLinear().scratchSize(shape, ops::kMaximumDecodeTileRows));
         return std::pair{bound.input, bound.sums};
       };
-      for (const model::LoadedModel &sixBit :
-           {loadedModel<model::Qwen3_8Weights>({}, test::qwen3_8Draft(), GGUF_FMT_Q6K),
-            loadedModel<model::Qwen3_6MoeWeights>({}, draftOf<model::Qwen3_6MoeWeights>(), GGUF_FMT_Q6K)})
-        require(int8Scratch(sixBit) == tables(sixBit), "the prefill arena of a Q6_K target holds int8 prefill scratch");
+      for (const model::LoadedModel &twoBit :
+           {loadedModel<model::Qwen3_8Weights>({}, test::qwen3_8Draft(), GGUF_FMT_Q2K),
+            loadedModel<model::Qwen3_6MoeWeights>({}, draftOf<model::Qwen3_6MoeWeights>(), GGUF_FMT_Q2K)})
+        require(int8Scratch(twoBit) == tables(twoBit), "the prefill arena of a Q2_K target holds int8 prefill scratch");
       const uint32_t down = model::Qwen3_8Layout{}.intermediateSize;
       const model::LoadedModel q4k = loadedModel<model::Qwen3_8Weights>();
       const auto [table, sums] = int8Scratch(q4k);

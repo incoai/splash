@@ -86,7 +86,7 @@ inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushor
 template <class F, bool Wide = false>
 inline void dequant32(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
                       threadgroup half *dst) {
-  constexpr bool Direct = Wide && (F::Id == GGUF_FMT_Q4K || QuantWideCodes<F>::value);
+  constexpr bool Direct = Wide && (F::Id == GGUF_FMT_Q4K || F::Id == GGUF_FMT_Q6K || QuantWideCodes<F>::value);
   dequant32_chunks<F, Direct>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
     *((threadgroup half4 *)(dst + 4 * c)) = lo; *((threadgroup half4 *)(dst + 16 + 4 * c)) = hi;
   });

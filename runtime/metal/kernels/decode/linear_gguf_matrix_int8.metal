@@ -16,20 +16,32 @@ inline void project(Int8DeviceRows rows, device const uchar *w0, device const uc
                     device Out *output, device const bfloat *aux, constant GgufPrefillInt8Params &params,
                     uint out_offset, uint column0, uint row0, uint part, ushort lane, threadgroup Shared &shared) {
   float sums[Fragments][kInt8Elements];
-  int8_group_sums<F, true, Fragments>(w0, w1, meta, params.plane_input_size, column0, rows, row0, part,
-                                      rows.input_size / GGUF_PREFILL_INT8_GROUP, GGUF_COLUMN_SPLITS, lane, sums);
+  const bool short_tile = Fragments == 1 && rows.last - row0 < 8;
+  if constexpr (Fragments == 1) {
+    if (short_tile)
+      int8_group_sums<F, true, 1, 8>(w0, w1, meta, params.plane_input_size, column0, rows, row0, part,
+                                     rows.input_size / GGUF_PREFILL_INT8_GROUP, GGUF_COLUMN_SPLITS, lane, sums);
+    else
+      int8_group_sums<F, true, 1, GGUF_FRAGMENT_ROWS>(w0, w1, meta, params.plane_input_size, column0, rows, row0, part,
+                                                      rows.input_size / GGUF_PREFILL_INT8_GROUP, GGUF_COLUMN_SPLITS,
+                                                      lane, sums);
+  } else {
+    int8_group_sums<F, true, Fragments>(w0, w1, meta, params.plane_input_size, column0, rows, row0, part,
+                                        rows.input_size / GGUF_PREFILL_INT8_GROUP, GGUF_COLUMN_SPLITS, lane, sums);
+  }
   const ushort2 coord = MatmulLaneQuads::at(lane);
 #pragma unroll
   for (ushort f = 0; f < Fragments; ++f) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (ushort e = 0; e < kInt8Elements; ++e) {
+      if (short_tile && (e & 4) != 0) continue;
       const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
       shared.parts[part][coord.y + offset.y][coord.x + offset.x] = sums[f][e];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (uint row = part; row < GGUF_FRAGMENT_ROWS; row += GGUF_COLUMN_SPLITS) {
+    const uint limit = short_tile ? 8u : uint(GGUF_FRAGMENT_ROWS);
+    for (uint row = part; row < limit; row += GGUF_COLUMN_SPLITS) {
       const uint m = row0 + f * GGUF_FRAGMENT_ROWS + row;
       if (m > rows.last) continue;
       float total = 0.0f;
@@ -58,11 +70,13 @@ inline void project(Int8DeviceRows rows, device const uchar *w0, device const uc
         Int8DeviceRows{codes, scales, p.input_size, params.storage_rows, p.rows - 1}, w0, w1, meta, output, aux, \
         params, p.offset[s], local * GGUF_COLUMN_COLUMNS, at % groups * kGroupRows, part, lane, shared);         \
   }
-#define GGUF_MATRIX_INT8_ROWS(F, f, Fragments, tile)                      \
-  GGUF_MATRIX_INT8_KERNEL(F, f, a, EpNone, bfloat, Fragments, tile)       \
-  GGUF_MATRIX_INT8_KERNEL(F, f, a_f32, EpNone, float, Fragments, tile)    \
-  GGUF_MATRIX_INT8_KERNEL(F, f, r, EpResidual, bfloat, Fragments, tile)   \
-  GGUF_MATRIX_INT8_KERNEL(F, f, c, EpClampedSquare, bfloat, Fragments, tile) \
+#define GGUF_MATRIX_INT8_ROWS(F, f, Fragments, tile)                            \
+  GGUF_MATRIX_INT8_KERNEL(F, f, a, EpNone, bfloat, Fragments, tile)             \
+  GGUF_MATRIX_INT8_KERNEL(F, f, a_f32, EpNone, float, Fragments, tile)          \
+  GGUF_MATRIX_INT8_KERNEL(F, f, r, EpResidual, bfloat, Fragments, tile)         \
+  GGUF_MATRIX_INT8_KERNEL(F, f, c, EpClampedSquare, bfloat, Fragments, tile)    \
   GGUF_MATRIX_INT8_KERNEL(F, f, g, EpUpWithGate, bfloat, Fragments, tile)
-#define GGUF_MATRIX_INT8_FORMAT(F, f, inputs) GGUF_MATRIX_INT8_ROWS(F, f, 1, m16) GGUF_MATRIX_INT8_ROWS(F, f, 2, m32)
+#define GGUF_MATRIX_INT8_FORMAT(F, f, inputs)          \
+  GGUF_MATRIX_INT8_ROWS(F, f, 1, m16)                  \
+  GGUF_MATRIX_INT8_ROWS(F, f, 2, m32)
 QUANT_PREFILL_INT8_PLANE_FORMATS(GGUF_MATRIX_INT8_FORMAT)
