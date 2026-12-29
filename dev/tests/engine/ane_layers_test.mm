@@ -544,18 +544,71 @@ void run(const char *metallib) {
     const std::filesystem::path orphanedScale = orphaned.path() / (orphanedBase + ".scales");
     const std::string orphanedContents = "unrelated exact-name scales";
     writeText(orphanedScale, orphanedContents);
+    const std::string savedMil = readText(orphaned.path() / (orphanedBase + "-0") / "model.mil");
     std::filesystem::remove_all(orphaned.path() / (orphanedBase + "-0"));
     std::filesystem::remove_all(orphaned.path() / (orphanedBase + "-1"));
-    std::string orphanedBuildError;
-    try {
-      orphanedLayers.build(0);
-    } catch (const std::exception &error) {
-      orphanedBuildError = error.what();
-    }
+    const auto buildFailure = [&] {
+      try {
+        orphanedLayers.build(0);
+        return std::string();
+      } catch (const std::exception &error) {
+        return std::string(error.what());
+      }
+    };
+    const std::string orphanedBuildError = buildFailure();
     check(orphanedBuildError.find("orphan layer scales") != std::string::npos &&
               readText(orphanedScale) == orphanedContents && AneLayers::clear(orphaned.path(), limits) == 0 &&
               readText(orphanedScale) == orphanedContents,
           "replacement and clear preserve a regular orphan scale file");
+    const std::filesystem::path forgedFirst = orphaned.path() / (orphanedBase + "-0");
+    const std::filesystem::path forgedSecond = orphaned.path() / (orphanedBase + "-1");
+    std::filesystem::create_directory(forgedFirst);
+    const std::string emptyDirBuildError = buildFailure();
+    orphanedLayers.forget(0);
+    check(emptyDirBuildError.find("orphan layer scales") != std::string::npos &&
+              presentNoFollow(forgedFirst) && readText(orphanedScale) == orphanedContents &&
+              AneLayers::clear(orphaned.path(), limits) == 0 && presentNoFollow(forgedFirst) &&
+              readText(orphanedScale) == orphanedContents,
+          "a single empty matching program directory does not authorize deleting or replacing scales");
+    std::filesystem::create_directory(forgedSecond);
+    const std::string emptyPairBuildError = buildFailure();
+    orphanedLayers.forget(0);
+    check(emptyPairBuildError.find("orphan layer scales") != std::string::npos &&
+              presentNoFollow(forgedFirst) && presentNoFollow(forgedSecond) &&
+              readText(orphanedScale) == orphanedContents && AneLayers::clear(orphaned.path(), limits) == 0 &&
+              presentNoFollow(forgedFirst) && presentNoFollow(forgedSecond) &&
+              readText(orphanedScale) == orphanedContents,
+          "two empty matching program directories do not authorize deleting or replacing scales");
+    std::filesystem::remove(forgedSecond);
+    const std::filesystem::path forgedPartial = forgedFirst / ("model.mil." + std::to_string(getpid()) + ".partial");
+    writeText(forgedPartial, "partial");
+    const std::string partialOnlyBuildError = buildFailure();
+    orphanedLayers.forget(0);
+    check(partialOnlyBuildError.find("orphan layer scales") != std::string::npos &&
+              presentNoFollow(forgedPartial) && readText(orphanedScale) == orphanedContents &&
+              AneLayers::clear(orphaned.path(), limits) == 0 && presentNoFollow(forgedPartial) &&
+              readText(orphanedScale) == orphanedContents,
+          "a partial-only matching program directory does not authorize deleting or replacing scales");
+    std::filesystem::remove(forgedPartial);
+    writeText(forgedFirst / "model.mil", "fake mil");
+    writeText(forgedFirst / "weights.bin", "fake weights");
+    check(buildFailure().find("orphan layer scales") != std::string::npos &&
+              readText(orphanedScale) == orphanedContents,
+          "fake program artifacts do not authorize replacing exact-name scales");
+    std::filesystem::remove(forgedFirst / "weights.bin");
+    writeText(forgedFirst / "model.mil", savedMil);
+    check(buildFailure().find("orphan layer scales") != std::string::npos &&
+              readText(orphanedScale) == orphanedContents,
+          "matching model.mil without weights.bin does not authorize replacing exact-name scales");
+    std::filesystem::remove_all(forgedFirst);
+    std::filesystem::remove(orphanedScale);
+    const std::filesystem::path symlinkScaleTarget = orphaned.path() / "keep-symlink-scale";
+    writeText(symlinkScaleTarget, orphanedContents);
+    std::filesystem::create_directory(forgedFirst);
+    std::filesystem::create_symlink(symlinkScaleTarget, orphanedScale);
+    check(AneLayers::clear(orphaned.path(), limits) == 0 && presentNoFollow(forgedFirst) &&
+              presentNoFollow(orphanedScale) && readText(symlinkScaleTarget) == orphanedContents,
+          "an empty matching program directory beside a symlinked scale file is preserved");
     const test::TemporaryDirectory rootTarget("splash-ane-layers-root-target");
     AneLayers rootTargetLayer(backend, model.layers, {kChannels}, "root target model", rootTarget.path(), limits);
     rootTargetLayer.build(0);
@@ -591,6 +644,17 @@ void run(const char *metallib) {
               presentNoFollow(partials.path() / (partialLayerPrefix + "007.scales.bak")) &&
               !AneLayers::clear(partials.path(), limits) && presentNoFollow(orphanScales),
           "clear removes partial sets and generated temporary names while keeping backups");
+    const test::TemporaryDirectory siblingEmpty("splash-ane-layers-sibling-empty");
+    const std::string siblingBase = "layers-2222222222222222-000";
+    writeText(siblingEmpty.path() / (siblingBase + "-0") / "model.mil", "mil");
+    writeText(siblingEmpty.path() / (siblingBase + "-0") / "weights.bin", "weights");
+    std::filesystem::create_directory(siblingEmpty.path() / (siblingBase + "-1"));
+    writeText(siblingEmpty.path() / (siblingBase + ".scales"), "scales");
+    check(AneLayers::clear(siblingEmpty.path(), limits) == 1 &&
+              !presentNoFollow(siblingEmpty.path() / (siblingBase + "-0")) &&
+              !presentNoFollow(siblingEmpty.path() / (siblingBase + "-1")) &&
+              !presentNoFollow(siblingEmpty.path() / (siblingBase + ".scales")),
+          "clear removes a sibling empty directory and scales alongside a program directory with files");
     const test::TemporaryDirectory interrupted("splash-ane-layers-interrupted");
     AneLayers interruptedLayers(backend, model.layers, {kChannels}, "interrupted model", interrupted.path(), limits);
     interruptedLayers.build(0), interruptedLayers.build(1);

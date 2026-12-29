@@ -55,7 +55,9 @@ struct FileIdentity final {
 
 struct LayerEntries final {
   std::vector<std::string> programs;
+  std::vector<std::string> partialOrEmptyPrograms;
   std::vector<FileIdentity> scales;
+  bool hasScaleEntry = false;
 };
 
 std::filesystem::path normalizedRootPath(const std::filesystem::path &path) {
@@ -187,18 +189,22 @@ bool isGeneratedProgramArtifact(std::string_view name) noexcept {
          isPartialWriteName(name, "model.mil") || isPartialWriteName(name, "weights.bin");
 }
 
-bool isGeneratedProgramDirectory(int rootFd, const std::string &name) {
+enum class ProgramDirectoryKind : uint8_t { Invalid, Empty, PartialOnly, HasProgramFile };
+
+ProgramDirectoryKind classifyProgramDirectory(int rootFd, const std::string &name) {
   const int raw = ::openat(rootFd, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-  if (raw < 0) return false;
+  if (raw < 0) return ProgramDirectoryKind::Invalid;
   Descriptor dirFd(raw);
   const int streamFd = ::dup(dirFd.get());
-  if (streamFd < 0) return false;
+  if (streamFd < 0) return ProgramDirectoryKind::Invalid;
   DIR *stream = ::fdopendir(streamFd);
   if (!stream) {
     ::close(streamFd);
-    return false;
+    return ProgramDirectoryKind::Invalid;
   }
   bool valid = true;
+  bool hasAnyArtifact = false;
+  bool hasProgramFile = false;
   for (;;) {
     errno = 0;
     dirent *entry = ::readdir(stream);
@@ -215,9 +221,13 @@ bool isGeneratedProgramDirectory(int rootFd, const std::string &name) {
       valid = false;
       break;
     }
+    hasAnyArtifact = true;
+    if (entryName == "model.mil" || entryName == "weights.bin") hasProgramFile = true;
   }
   ::closedir(stream);
-  return valid;
+  if (!valid) return ProgramDirectoryKind::Invalid;
+  if (hasProgramFile) return ProgramDirectoryKind::HasProgramFile;
+  return hasAnyArtifact ? ProgramDirectoryKind::PartialOnly : ProgramDirectoryKind::Empty;
 }
 
 std::map<std::string, LayerEntries> collectOwnedLayerEntries(int rootFd, std::string_view onlyLayer = {}) {
@@ -248,17 +258,48 @@ std::map<std::string, LayerEntries> collectOwnedLayerEntries(int rootFd, std::st
       break;
     }
     if (isProgramDirectorySuffix(suffix)) {
-      if (S_ISDIR(status.st_mode) && isGeneratedProgramDirectory(rootFd, std::string(name)))
+      if (!S_ISDIR(status.st_mode)) continue;
+      const ProgramDirectoryKind kind = classifyProgramDirectory(rootFd, std::string(name));
+      if (kind == ProgramDirectoryKind::HasProgramFile)
         found[std::string(base)].programs.emplace_back(name);
+      else if (kind == ProgramDirectoryKind::Empty || kind == ProgramDirectoryKind::PartialOnly)
+        found[std::string(base)].partialOrEmptyPrograms.emplace_back(name);
     } else if (isScaleFileSuffix(suffix)) {
+      LayerEntries &entry = found[std::string(base)];
+      entry.hasScaleEntry = true;
       if (S_ISREG(status.st_mode))
-        found[std::string(base)].scales.push_back({std::string(name), status.st_dev, status.st_ino});
+        entry.scales.push_back({std::string(name), status.st_dev, status.st_ino});
     }
   }
   ::closedir(stream);
   if (!complete) return {};
-  std::erase_if(found, [](const auto &entry) { return entry.second.programs.empty(); });
+  std::erase_if(found, [](const auto &item) {
+    const LayerEntries &entry = item.second;
+    return entry.programs.empty() && (entry.partialOrEmptyPrograms.empty() || entry.hasScaleEntry);
+  });
   return found;
+}
+
+std::vector<std::string> sortedProgramKeys(const LayerEntries &entries) {
+  std::vector<std::string> keys = entries.programs;
+  keys.insert(keys.end(), entries.partialOrEmptyPrograms.begin(), entries.partialOrEmptyPrograms.end());
+  std::ranges::sort(keys);
+  return keys;
+}
+
+bool hasMatchingProgram(int rootFd, const std::vector<std::string> &programs,
+                        const std::array<std::string, 2> &texts) {
+  for (const std::string &programKey : programs) {
+    const size_t file = programKey.ends_with("-0") ? 0 : 1;
+    const int raw = ::openat(rootFd, programKey.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (raw < 0) continue;
+    const Descriptor program(raw);
+    struct stat weights {};
+    if (::fstatat(program.get(), "weights.bin", &weights, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(weights.st_mode) && contentsMatch(program.get(), "model.mil", texts[file]))
+      return true;
+  }
+  return false;
 }
 
 uint64_t fnv1a(std::string_view text, uint64_t hash = 14695981039346656037ULL) {
@@ -421,8 +462,7 @@ void AneLayers::forget(uint32_t layer) {
   std::map<std::string, LayerEntries> layers = collectOwnedLayerEntries(root->get(), keys_[layer]);
   const auto found = layers.find(keys_[layer]);
   if (found == layers.end()) return;
-  std::ranges::sort(found->second.programs);
-  for (const std::string &programKey : found->second.programs)
+  for (const std::string &programKey : sortedProgramKeys(found->second))
     ane::Program::discard({programKey}, limits_, rootPath);
   for (const FileIdentity &file : found->second.scales)
     if (sameFile(root->get(), file)) ::unlinkat(root->get(), file.name.c_str(), 0);
@@ -435,9 +475,8 @@ uint32_t AneLayers::clear(const std::filesystem::path &directory, const ane::Pro
   std::map<std::string, LayerEntries> layers = collectOwnedLayerEntries(root->get());
   uint32_t removed = 0;
   for (auto &[base, entries] : layers) {
-    std::ranges::sort(entries.programs);
     bool layerRemoved = false;
-    for (const std::string &programKey : entries.programs) {
+    for (const std::string &programKey : sortedProgramKeys(entries)) {
       ane::Program::discard({programKey}, limits, rootPath);
       struct stat status {};
       if (::fstatat(root->get(), programKey.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT)
@@ -466,7 +505,8 @@ void AneLayers::build(uint32_t layer) {
     if (!S_ISREG(existing.st_mode)) throw std::runtime_error("refusing non-file layer scales");
     const std::map<std::string, LayerEntries> existingLayers = collectOwnedLayerEntries(root->get(), keys_[layer]);
     const auto existingLayer = existingLayers.find(keys_[layer]);
-    if (existingLayer == existingLayers.end() || existingLayer->second.programs.empty())
+    if (existingLayer == existingLayers.end() ||
+        !hasMatchingProgram(root->get(), existingLayer->second.programs, texts_))
       throw std::runtime_error("refusing to replace orphan layer scales");
   } else if (errno != ENOENT) {
     throw std::runtime_error("unable to inspect layer scales");
