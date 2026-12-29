@@ -2549,4 +2549,96 @@ TEST(CopiesAheadForRegrowthStayWithinAUnit) {
   }
 }
 
+// Placement spills when host pressure is not Normal or host headroom above the margin cannot hold the net wired growth,
+// even while the engine's limit and expert store have room; with ample Normal headroom it stays Resident.
+TEST(PlacementSpillsWhenHostHeadroomOrPressureIsTight) {
+  constexpr uint64_t kMiB = 1ULL << 20;
+  constexpr Spilling::Pages kPages{.count = 256, .fullBytes = kMiB, .indexBytes = 64ULL << 10, .groupPages = 4};
+  constexpr test::GovernorLimits kLimits{.limitBytes = 4ULL << 30};
+  const auto setHostRoom = [&](Spilling &spill, uint64_t roomBytes, MemoryPressure pressure) {
+    const uint64_t wantedSpare = kLimits.hostSpareReserveBytes + kHostMarginBytes + roomBytes;
+    const uint64_t other = spill.host.memory.hostBytes() - spill.host.memory.total() - wantedSpare;
+    spill.host.memory.setHost(other, pressure);
+    spill.host.governor.setPressure(pressure);
+  };
+  enum class Case { AmpleNormal, WarningPressure, PausedBelowMargin, TightNormalHeadroom };
+  for (const Case each : {Case::AmpleNormal, Case::WarningPressure, Case::PausedBelowMargin, Case::TightNormalHeadroom}) {
+    Spilling spill(1024, false, 0, 200'000, Spilling::Extent{4}, {}, kLimits, true, kPages);
+    test::FakeElasticPool experts("experts", spill.host.memory, 32 * kMiB, 0, 1, 1, 1);
+    static_cast<void>(spill.host.governor.ledger().addPool(experts));
+    if (each == Case::WarningPressure) {
+      spill.host.setPressure(MemoryPressure::Warning);
+    } else if (each == Case::PausedBelowMargin) {
+      spill.host.pause(true);
+    } else if (each == Case::TightNormalHeadroom) {
+      // 16 prompt pages + output + scratch project 18 pages (5 extents = 20 MiB); leave only 12 MiB above the margin.
+      setHostRoom(spill, 12 * kMiB, MemoryPressure::Normal);
+    } else {
+      setHostRoom(spill, 24 * kMiB, MemoryPressure::Normal);
+    }
+    spill.serve(Spilling::prompt(1, 1, 16, 1));
+    const SpillRequestsSnapshot placed = spill.counts();
+    const bool expectResident = each == Case::AmpleNormal;
+    require(spill.events.failedCount == 0 && spill.events.completedCount == 1 && experts.shrinks == 0 &&
+                placed.resident == (expectResident ? 1U : 0U) && placed.spill == (expectResident ? 0U : 1U),
+            "host headroom placement chose " + std::to_string(placed.resident) + " Resident, " +
+                std::to_string(placed.spill) + " Spill (expected " + (expectResident ? "Resident" : "Spill") +
+                ", store shrinks " + std::to_string(experts.shrinks) + ")");
+  }
+}
+
+// Under tight Normal host headroom, placement subtracts pages already resident on the restored chain and counts
+// immediately evictable copied cache, while skipping uncopied cache that would need SSD writes.
+TEST(PlacementCountsResidentChainAndImmediateCacheAgainstHostHeadroom) {
+  constexpr uint64_t kMiB = 1ULL << 20;
+  constexpr Spilling::Pages kPages{.count = 256, .fullBytes = kMiB, .indexBytes = 64ULL << 10, .groupPages = 4};
+  constexpr test::GovernorLimits kLimits{.limitBytes = 4ULL << 30};
+  const auto setHostRoom = [&](Spilling &spill, uint64_t roomBytes) {
+    const uint64_t wantedSpare = kLimits.hostSpareReserveBytes + kHostMarginBytes + roomBytes;
+    const uint64_t other = spill.host.memory.hostBytes() - spill.host.memory.total() - wantedSpare;
+    spill.host.memory.setHost(other, MemoryPressure::Normal);
+    spill.host.governor.setPressure(MemoryPressure::Normal);
+  };
+  {
+    // Turn 1 leaves 16 Full pages resident; Turn 2 extends to 19 pages (+ scratch = 21), needing only 5 net pages (8 MiB).
+    Spilling spill(1024, false, 0, 200'000, Spilling::Extent{4}, {}, kLimits, true, kPages);
+    spill.serve(Spilling::prompt(1, 1, 16, 1));
+    setHostRoom(spill, 8 * kMiB);
+    spill.serve(Spilling::prompt(2, 1, 19, 1));
+    const SpillRequestsSnapshot placed = spill.counts();
+    require(spill.events.failedCount == 0 && spill.events.completedCount == 2 && placed.resident == 2 &&
+                placed.spill == 0,
+            "a follow-up turn whose net growth fit host headroom spilled: " + std::to_string(placed.resident) +
+                " Resident, " + std::to_string(placed.spill) + " Spill");
+  }
+  for (const bool copied : {false, true}) {
+    // An unrelated conversation holds 16 MiB of KV in RAM; a new 16-page prompt needs 20 MiB beside 8 MiB of host room.
+    Spilling spill(1024, false, 0, 200'000, Spilling::Extent{4}, {}, kLimits, true, kPages);
+    auto states = std::make_shared<OffloadControl>();
+    states->ready = true;
+    spill.model.offloadTier = states;
+    const EngineRequest prior = Spilling::prompt(1, 1, 16, 1);
+    spill.serve(prior);
+    if (copied) {
+      const CacheProbe probe = spill.cache.probe(prior.prompt, {});
+      require(probe.restoredChain().size() == 16, "the prior conversation did not cache 16 pages");
+      const uint64_t point = probe.restoredChain().back();
+      PersistStatus status = spill.cache.persist(point);
+      for (int step = 0; step < 32 && status != PersistStatus::Durable; ++step) {
+        spill.tier.complete();
+        static_cast<void>(spill.cache.pollTransfers());
+        status = spill.cache.persist(point);
+      }
+      require(status == PersistStatus::Durable, "the prior conversation's copies did not land");
+    }
+    setHostRoom(spill, 8 * kMiB);
+    spill.serve(Spilling::prompt(2, 2, 16, 1));
+    const SpillRequestsSnapshot placed = spill.counts();
+    require(spill.events.failedCount == 0 && spill.events.completedCount == 2 &&
+                placed.resident == (copied ? 2U : 1U) && placed.spill == (copied ? 0U : 1U),
+            std::string("with ") + (copied ? "copied" : "uncopied") + " cache beside 8 MiB host room, placement chose " +
+                std::to_string(placed.resident) + " Resident, " + std::to_string(placed.spill) + " Spill");
+  }
+}
+
 } // namespace

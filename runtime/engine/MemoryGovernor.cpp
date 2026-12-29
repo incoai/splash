@@ -447,6 +447,18 @@ uint64_t MemoryGovernor::available(const ClaimSpec &spec, const Need &need, cons
   return ledger_.available(spec, need, roomBytes(), systemPressure_, kept);
 }
 
+bool MemoryGovernor::hostHolds(const ClaimSpec &spec, const Need &need, const RestoredChains *kept) const {
+  const HostRule rule = hostRule(sampleHost());
+  if (rule.level != MemoryPressure::Normal || !rule.keepsMargin())
+    return false;
+  ClaimSpec immediate = spec;
+  immediate.cls = ClaimClass::InService;
+  immediate.timing = NeedTiming::Immediate;
+  immediate.laneNeeds = false;
+  return ledger_.available(immediate, need, rule.headroom - kHostMarginBytes, MemoryPressure::Normal, kept) >=
+         need.bytes;
+}
+
 bool MemoryGovernor::admits(ClaimClass cls) const noexcept { return hostRule(sampleHost()).admits(cls, 0, false); }
 
 bool MemoryGovernor::copyDemand() const noexcept { return ledger_.copyDemand(); }
