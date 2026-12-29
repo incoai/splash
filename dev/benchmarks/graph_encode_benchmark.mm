@@ -17,6 +17,7 @@
 // usage: graph-encode-benchmark METALLIB [--dispatches N] [--repeat N]
 // METALLIB is build/engine-tests/metal-backend.metallib, which holds the
 // no-op kernel.
+#include "Sweep.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/DFlashDraft.hpp"
@@ -26,7 +27,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <iomanip>
@@ -51,42 +51,21 @@ constexpr uint32_t kWarmupGraphs = 3;
 // attention split's 18, and 20, the most a dispatch keeps inline: one more
 // than the widest production dispatch binds, the 19 of the message gates'
 // tiles in slices (message_gate_apply_*_m8_split).
-constexpr std::array<uint32_t, 6> kBindingCounts{3, 6, 9, 12, 18, 20};
-constexpr uint32_t kMostBindings = metal::kInlineBufferBindings;
-static_assert(*std::max_element(kBindingCounts.begin(), kBindingCounts.end()) == kMostBindings);
+using BindingCounts = std::index_sequence<3, 6, 9, 12, 18, metal::kInlineBufferBindings>;
 
 // A production-sized parameter struct.
 struct Params {
   std::array<uint32_t, 16> values{};
 };
 
-using Buffers = std::array<MetalBuffer, kMostBindings>;
+using Buffers = std::array<MetalBuffer, metal::kInlineBufferBindings>;
 
 template <size_t... Index>
-void addDispatch(CommandGraph &graph, const Buffers &buffers, const Params &params,
-                 std::index_sequence<Index...>) {
-  graph.add(kPipeline, {buffers[Index]...}, params, kGroups);
-}
-
-template <size_t Bindings>
-void addDispatches(CommandGraph &graph, const Buffers &buffers, uint32_t dispatches) {
+void addDispatches(CommandGraph &graph, const Buffers &buffers, uint32_t dispatches, std::index_sequence<Index...>) {
   Params params;
   for (uint32_t dispatch = 0; dispatch < dispatches; ++dispatch) {
     params.values[0] = dispatch;
-    addDispatch(graph, buffers, params, std::make_index_sequence<Bindings>{});
-  }
-}
-
-void addDispatches(uint32_t bindings, CommandGraph &graph, const Buffers &buffers,
-                   uint32_t dispatches) {
-  switch (bindings) {
-  case 3: return addDispatches<3>(graph, buffers, dispatches);
-  case 6: return addDispatches<6>(graph, buffers, dispatches);
-  case 9: return addDispatches<9>(graph, buffers, dispatches);
-  case 12: return addDispatches<12>(graph, buffers, dispatches);
-  case 18: return addDispatches<18>(graph, buffers, dispatches);
-  case 20: return addDispatches<20>(graph, buffers, dispatches);
-  default: throw std::logic_error("untimed binding count");
+    graph.add(kPipeline, {buffers[Index]...}, params, kGroups);
   }
 }
 
@@ -103,14 +82,14 @@ struct GraphFigures {
   double build = 0, submit = 0, destroy = 0;
 };
 
-GraphFigures timeGraphs(metal::MetalBackend &backend, const Buffers &buffers, uint32_t bindings,
-                        uint32_t dispatches, uint32_t repeat) {
+template <size_t Bindings>
+GraphFigures timeGraphs(metal::MetalBackend &backend, const Buffers &buffers, uint32_t dispatches, uint32_t repeat) {
   std::vector<double> build, submit, destroy;
   for (uint32_t graphIndex = 0; graphIndex < kWarmupGraphs + repeat; ++graphIndex) {
     const Clock::time_point start = Clock::now();
     // Sized as the runtime sizes a graph at a site it built before.
     auto graph = std::make_unique<CommandGraph>(dispatches);
-    addDispatches(bindings, *graph, buffers, dispatches);
+    addDispatches(*graph, buffers, dispatches, std::make_index_sequence<Bindings>{});
     const Clock::time_point built = Clock::now();
     metal::CommandTicket ticket = backend.submitCommandAsync(graph->dispatches());
     const Clock::time_point submitted = Clock::now();
@@ -125,6 +104,17 @@ GraphFigures timeGraphs(metal::MetalBackend &backend, const Buffers &buffers, ui
     destroy.push_back(nanoseconds(destroyed - released) / dispatches);
   }
   return {median(build), median(submit), median(destroy)};
+}
+
+template <size_t... Bindings>
+void printGraphs(metal::MetalBackend &backend, const Buffers &buffers, uint32_t dispatches, uint32_t repeat,
+                 std::index_sequence<Bindings...>) {
+  const auto print = [](size_t bindings, const GraphFigures &figures) {
+    std::cout << std::setw(8) << bindings << std::setw(10) << figures.build << std::setw(10) << figures.submit
+              << std::setw(10) << figures.destroy << std::setw(10)
+              << figures.build + figures.submit + figures.destroy << '\n';
+  };
+  (print(Bindings, timeGraphs<Bindings>(backend, buffers, dispatches, repeat)), ...);
 }
 
 model::RuntimeGeometry qwen27bGeometry() {
@@ -166,14 +156,6 @@ double timeBatchSlices(metal::MetalBackend &backend, uint32_t repeat) {
   return median(perCall);
 }
 
-uint32_t number(std::string_view text, std::string_view option) {
-  uint32_t value = 0;
-  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-  if (error != std::errc{} || end != text.data() + text.size() || !value)
-    throw std::invalid_argument(std::string(option) + " takes a positive integer");
-  return value;
-}
-
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -188,9 +170,9 @@ int main(int argc, const char *argv[]) {
       if (index + 1 >= argc)
         throw std::invalid_argument(std::string(option) + " needs a value");
       if (option == "--dispatches")
-        dispatches = number(argv[++index], option);
+        dispatches = benchmark::parseCount(argv[++index], 1, UINT32_MAX, option);
       else if (option == "--repeat")
-        repeat = number(argv[++index], option);
+        repeat = benchmark::parseCount(argv[++index], 1, UINT32_MAX, option);
       else
         throw std::invalid_argument("unknown option " + std::string(option));
     }
@@ -202,12 +184,7 @@ int main(int argc, const char *argv[]) {
     std::cout << std::fixed << std::setprecision(1) << dispatches << " dispatches a graph, median of "
               << repeat << " graphs, ns per dispatch\n"
               << "bindings     build    submit   destroy     total\n";
-    for (const uint32_t bindings : kBindingCounts) {
-      const GraphFigures figures = timeGraphs(backend, buffers, bindings, dispatches, repeat);
-      std::cout << std::setw(8) << bindings << std::setw(10) << figures.build << std::setw(10)
-                << figures.submit << std::setw(10) << figures.destroy << std::setw(10)
-                << figures.build + figures.submit + figures.destroy << '\n';
-    }
+    printGraphs(backend, buffers, dispatches, repeat, BindingCounts{});
     std::cout << "batchSlice " << timeBatchSlices(backend, repeat) << " ns per call\n";
     return 0;
   } catch (const std::exception &error) {

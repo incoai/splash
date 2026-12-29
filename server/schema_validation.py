@@ -1,4 +1,5 @@
-"""JSON Schema validation with bounded regular expressions and work."""
+"""What the output grammar enforces of a JSON Schema, and validation against that with
+bounded regular expressions and work."""
 
 import copy
 import json
@@ -12,11 +13,8 @@ from functools import lru_cache
 import attrs
 import regex
 from jsonschema import ValidationError, validators
-from jsonschema.exceptions import (
-    SchemaError,
-    UndefinedTypeCheck,
-    _WrappedReferencingError,
-)
+from jsonschema.exceptions import SchemaError, _WrappedReferencingError
+from llguidance import LLMatcher, LLTokenizer
 from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
 from referencing.jsonschema import specification_with
@@ -31,25 +29,17 @@ class SchemaEvaluationError(Exception):
     """A validator could not evaluate an already accepted schema."""
 
 
-# patternProperties matches every key of an object to every pattern, and
-# additionalProperties each key not in properties, each match for up to
-# 50 ms: ten patterns that take about 26 ms to miss each of twenty keys take
-# 5 s, and the time grows as patterns times keys. An answer's matches may
-# take this much of its thread's processor time in all. A match takes
-# microseconds: on an M5 Pro, an answer of 100,000 keys under one pattern,
-# 1.98 MB, spends 0.5 s matching, and 0.9 s on the efficiency cores.
+# The processor seconds an answer's pattern matches may take in all: each match is
+# bounded, but their number grows as patterns times keys.
 MATCHING_SECONDS = 10.0
 
 
 class _Validation(threading.local):
-    """What the validation this thread runs knows."""
-
-    # Whether the schema a $ref reaches accepts a value: by the schema's id
-    # and the dialect, then by the value's id. None outside a validation.
+    # Whether a $ref's target accepts a value, by the ids of both and the dialect.
     verdicts = None
     # How many of the evaluations under way want only a verdict.
     verdicts_only = 0
-    # The processor time left for matching patterns.
+    # The processor seconds left for matching patterns.
     matching = math.inf
 
 
@@ -74,21 +64,13 @@ def _matches(pattern, value):
     return found is not None
 
 
-# The regex module compiles a counted repeat by writing out what it repeats
-# once more than the repeat's minimum count, or once if that is zero, and
-# no time limit covers compiling: 'a{1000000}' takes about 265 MiB. Nested
-# repeats multiply: twenty groups nested under '+' take 660 MiB, each level
-# doubling it. A schema's patterns may write out at most this many items of
-# the regex module's parse (characters, classes and their members, groups
-# and their branches) more than they spell: 'x|a{10000}' compiles in under a
-# millisecond, within 3 MB.
+# Compiling writes out counted repeats, nested ones multiplied, under no time limit:
+# the most items a schema's patterns may write out beyond what they spell.
 MAX_PATTERN_REPETITIONS = 10_000
 
 
 def _regex_parse(pattern):
-    """`pattern` as the regex module parses it to compile it, and the groups
-    it compiles again: a call reaching a group in a direction or fuzziness
-    other than its own compiles a copy of it for each."""
+    """The parse of `pattern`, and the groups the regex module compiles again."""
     flags = 0
     while True:
         source = _regex_core.Source(pattern)
@@ -109,31 +91,18 @@ def _regex_parse(pattern):
 
 
 def _repetitions(pattern):
-    """How many items of the regex module's parse of `pattern` it writes out
-    compiling it more than the pattern spells, counted until they pass
-    MAX_PATTERN_REPETITIONS: each as many times as the repeats around it
-    multiply to, those of each group it compiles again once more, and for
-    each \\X, which it compiles to six, five more. 0 if the regex module
-    cannot parse the pattern, as it then compiles nothing of it. One nested
-    deeper than its parser recurses here is refused, as the regex module may
-    compile it on a shallower stack. So is one that turns on full case
-    folding, under which a class compiles to a branch of every character it
-    holds that folds to several: (?fi)[ß-ﬀ] takes 35 KB."""
+    """The items compiling `pattern` writes out beyond its own, up to the bound."""
     try:
         parsed, copies = _regex_parse(pattern)
     except (regex.error, KeyError):
-        # The regex module raises KeyError for a pattern that turns on both
-        # V0 and V1.
+        # KeyError: a pattern that turns on both V0 and V1.
         return 0
     except RecursionError:
         raise APIError(400, f"schema pattern {pattern!r} nests too deep") from None
     repetitions = 0
     # A copy spells nothing.
     pending = [(parsed, 1, 1)] + [(copy, 1, 0) for copy in copies]
-    # Each node of a copy, and each a repeat writes out again, adds at least
-    # one, so the walk ends within the pattern's size and the bound: 300
-    # nested groups, each called from a look-behind and under a fuzzy match,
-    # are 600 copies of what the innermost holds.
+    # Each node of a copy or a repeat adds at least one, so the walk ends in bounds.
     while pending and repetitions <= MAX_PATTERN_REPETITIONS:
         node, times, spelled = pending.pop()
         folding = getattr(node, "case_flags", 0) & _regex_core.FULLIGNORECASE
@@ -183,25 +152,8 @@ def _additional_properties(validator, additional, instance, schema):
                     yield from validator.descend(value, additional, path=key)
 
 
-# A subschema is evaluated on a value each time an applicator or a $ref
-# reaches it, and a $ref, the only reference the grammar enforces, can reach
-# one from two places at every link of a chain: an allOf whose two branches
-# each refer to the next link evaluates the last link 2^links times, hours at
-# 30 links, and an anyOf whose first branch fails only after evaluating a
-# property evaluates the property's value twice, and that value's own
-# property four times: twice as often at each level of the answer. A
-# validation remembers whether the schema a $ref reaches accepts each value,
-# by ids the schema and the answer hold through the validation and by the
-# dialect the $ref is read in, which reads the schema too unless it names
-# another. Not by the dynamic scope: links that each pass through an $id of
-# their own under a keyword no schema has would each be reached in a scope
-# for every path to it. referencing resolves in that scope a name a
-# $dynamicAnchor declares, for a $ref as for a $dynamicRef, and such a $ref
-# is let be as $dynamicRef is (LET_BE), so that no verdict depends on the
-# scope. It evaluates the schema on the value again only for its error: where
-# only a verdict is wanted a placeholder serves, and elsewhere the error ends
-# the validation, save under a draft 3 type list of schemas, which keeps its
-# members' errors and which the grammar refuses.
+# Chained $refs can evaluate one schema on one value exponentially often: keep each
+# verdict, by ids that hold through the validation, and evaluate again only for errors.
 def _ref(validator, ref, instance, schema):
     try:
         resolved = validator._resolver.lookup(ref)
@@ -232,8 +184,7 @@ def _ref(validator, ref, instance, schema):
     verdicts.setdefault(id(instance), True)
 
 
-# jsonschema's anyOf runs each failing branch to its end and keeps its
-# errors, for a context nothing here reads: this wants only each verdict.
+# Wants only verdicts, where jsonschema's anyOf keeps each failing branch's errors.
 def _any_of(validator, any_of, instance, schema):
     _validation.verdicts_only += 1
     try:
@@ -245,45 +196,72 @@ def _any_of(validator, any_of, instance, schema):
     yield ValidationError(f"{instance!r} is not valid under any of the given schemas")
 
 
-# Keywords the grammar does not enforce, let be as the grammar lets them be.
-# At every schema position strict mode refuses each that asks anything, and a
-# best-effort validator leaves it out (unenforced_keywords), yet a reference
-# can reach one under a keyword no schema has, as {"$ref": "#/x", "x":
-# {"uniqueItems": true}} does. There jsonschema's checks of the first five
-# can take far longer than the rest of a validation: unevaluatedProperties
-# and unevaluatedItems find the members the rest of the schema evaluates,
-# following each reference again wherever the schema reaches it, even when
-# true; $dynamicRef and $recursiveRef follow references without the
-# verdicts; uniqueItems compares each item with each other. Letting one of
-# them be makes its schema accept more, and so makes the rest, and oneOf's at
-# most one branch, accept less, as they fail a value for a subschema's
-# accepting it: under them it would fail answers jsonschema validates. With
-# them let be too, and oneOf read as anyOf, as the grammar reads it, every
-# keyword left accepts more where its subschemas do, and letting a keyword be
-# fails no answer jsonschema validates.
-LET_BE = (
-    "unevaluatedProperties",
-    "unevaluatedItems",
-    "$dynamicRef",
-    "$recursiveRef",
-    "uniqueItems",
-    "not",
+# Keywords that jsonschema asserts and the output grammar drops or ignores, each with the
+# values that ask nothing. Draft 3's are not among them: no grammar takes a draft 3 schema.
+UNENFORCED_KEYWORDS = {
+    "not": (),
     # With its then and else.
-    "if",
+    "if": (),
+    "dependentSchemas": ({},),
+    "dependentRequired": ({},),
+    "dependencies": ({},),
+    "propertyNames": (True, {}),
+    "unevaluatedProperties": (True, {}),
+    "unevaluatedItems": (True, {}),
     # With its minContains and maxContains.
-    "contains",
-    "disallow",
-)
+    "contains": (),
+    "uniqueItems": (False,),
+    "$dynamicRef": (),
+    "$recursiveRef": (),
+}
+# The grammar compiler expands these keywords into work proportional to their values, so
+# a huge bound would exhaust memory. Larger bounds are left out of the grammar.
+GRAMMAR_BOUND_KEYWORDS = ("minItems", "maxItems", "multipleOf")
+MAX_GRAMMAR_BOUND = 256
+
+# Checking a pattern compiles a grammar, and a client sends the same schemas every turn.
+_BYTE_TOKENIZER = LLTokenizer("byte")
+_pattern_checks_lock = threading.Lock()
+_pattern_checks = LRUCache(8 * 1024 * 1024)
 
 
-def _let_be(validator, value, instance, schema):
-    return ()
+def _grammar_takes_pattern(pattern):
+    """Whether the grammar compiler takes a JSON Schema `pattern`: it rejects
+    look-around, word boundaries and backreferences."""
+
+    def check():
+        string = json.dumps({"type": "string", "pattern": pattern})
+        grammar = f"%llguidance {{}}\nstart: %json {string}\n"
+        # The matcher returns the compiler's panics as errors; validate_grammar raises them.
+        matcher = LLMatcher(_BYTE_TOKENIZER, grammar, log_level=0)
+        # The escapes are ASCII, so the length bounds the pattern's bytes.
+        return not matcher.is_error(), len(string)
+
+    return memoized(_pattern_checks, _pattern_checks_lock, pattern, check)
+
+
+def grammar_enforces(keyword, value):
+    """Whether the output grammar holds an answer to `keyword` where a schema gives it
+    `value`. An answer is checked only against what it is held to."""
+    if keyword in GRAMMAR_BOUND_KEYWORDS:
+        return not isinstance(value, (int, float)) or value <= MAX_GRAMMAR_BOUND
+    if keyword == "pattern":
+        return not isinstance(value, str) or _grammar_takes_pattern(value)
+    return keyword not in UNENFORCED_KEYWORDS
+
+
+def _where_enforced(keyword, check):
+    """`check`, but lets be what the grammar does not enforce of `keyword`."""
+
+    def enforced(validator, value, instance, schema):
+        if grammar_enforces(keyword, value):
+            return check(validator, value, instance, schema)
+
+    return enforced
 
 
 def _multiple_of(validator, step, instance, schema):
-    # The grammar holds a number to a decimal step exactly, and 19.99 / 0.01
-    # is 1998.9999999999998 in binary floating point: with a float step,
-    # compare the decimals the shortest text of each number spells.
+    # In decimals, as the grammar holds it: 19.99 / 0.01 is not whole in binary.
     if not validator.is_type(instance, "number"):
         return
     if isinstance(step, float):
@@ -292,6 +270,18 @@ def _multiple_of(validator, step, instance, schema):
         failed = instance % step
     if failed:
         yield ValidationError(f"{instance!r} is not a multiple of {step}")
+
+
+_CHECKS = {
+    "$ref": _ref,
+    "pattern": _pattern,
+    "patternProperties": _pattern_properties,
+    "additionalProperties": _additional_properties,
+    "anyOf": _any_of,
+    # As the grammar reads it, which only accepts more.
+    "oneOf": _any_of,
+    "multipleOf": _multiple_of,
+}
 
 
 def json_objects(value):
@@ -306,18 +296,17 @@ def json_objects(value):
             pending.extend(value)
 
 
-# JSON Schema keywords whose values are schemas: maps from names to schemas,
-# then single schemas or lists of schemas. ``dependencies`` holds a schema or
-# a list of property names per entry and is told apart by shape. Draft 3's
-# ``type`` and ``disallow`` lists may hold schemas beside type names.
-SCHEMA_MAP_KEYWORDS = {
+# Keywords that hold schemas by name, and those that hold one or a list. `dependencies`,
+# and draft 3's `type` and `disallow`, may hold names beside them.
+_SCHEMA_MAP_KEYWORDS = {
     "properties",
     "patternProperties",
     "$defs",
     "definitions",
     "dependentSchemas",
+    "dependencies",
 }
-SUBSCHEMA_KEYWORDS = {
+_SCHEMA_KEYWORDS = {
     "items",
     "prefixItems",
     "additionalItems",
@@ -335,67 +324,50 @@ SUBSCHEMA_KEYWORDS = {
     "else",
     "contentSchema",
     "extends",
+    "type",
+    "disallow",
 }
 
 
 def _schemas_in(keyword, value):
-    """The schemas `value` holds as the value of `keyword`."""
-    if keyword in SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
-        return value.values()
-    if keyword == "dependencies" and isinstance(value, dict):
-        return [child for child in value.values() if not isinstance(child, list)]
-    if keyword in SUBSCHEMA_KEYWORDS:
-        return value if isinstance(value, list) else (value,)
-    if keyword in ("type", "disallow") and isinstance(value, list):
-        return [child for child in value if isinstance(child, dict)]
-    return ()
+    """The objects that are schemas in what a schema gives `keyword`, each after the steps
+    to it."""
+    if keyword in _SCHEMA_KEYWORDS and isinstance(value, dict):
+        return [((keyword,), value)]
+    if keyword in _SCHEMA_KEYWORDS and isinstance(value, list):
+        children = enumerate(value)
+    elif keyword in _SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+        children = value.items()
+    else:
+        return []
+    return [
+        ((keyword, step), child) for step, child in children if isinstance(child, dict)
+    ]
+
+
+def schema_nodes(schema, path=()):
+    """Yield `schema` and every schema nested under it that is an object, in order, each
+    after its path; never names or literal data."""
+    if isinstance(schema, dict):
+        yield path, schema
+        for keyword, value in schema.items():
+            for steps, child in _schemas_in(keyword, value):
+                yield from schema_nodes(child, path + steps)
 
 
 def subschemas(schema):
-    """Yield ``schema`` and, depth first, every schema nested under it.
-
-    Only schema positions are visited, so property names and literal const,
-    enum, default and examples data are never mistaken for schemas.
-    """
-    yield schema
-    if not isinstance(schema, dict):
-        return
-    for key, item in schema.items():
-        for child in _schemas_in(key, item):
-            yield from subschemas(child)
+    """The schemas of schema_nodes() without their paths."""
+    return (node for _, node in schema_nodes(schema))
 
 
-# What referencing raises where an object a $ref reaches under another key
-# is malformed: for a reference to nothing, a pointer into a list by a name
-# or into a number, or an $id that is not a string or no URI it can join;
-# and for a $ref to a name a $dynamicAnchor declares, in a dynamic scope that
-# holds such an object's $id, which no crawl registers. Validation raises it
-# there too, and goes no further.
+# What referencing raises where a $ref reaches nothing or a malformed object.
 _UNREACHABLE = (Unresolvable, NoSuchResource, AttributeError, TypeError, ValueError)
 
 
 def _reached_patterns(schema, resolver, dialect):
-    """Yield the patterns a validator of `schema` in `dialect` can match an
-    answer's strings to: those of each schema it can evaluate, and some it
-    cannot. It enters a subschema as descend does and follows a $ref as _ref
-    does, reading each schema in the dialect bounded_evolve reads it in; what
-    enters one otherwise, or resolves in the dynamic scope, it lets be
-    (LET_BE). It also walks the siblings of a $ref, which drafts 3 to 7
-    ignore, the target of a $ref to a name a $dynamicAnchor declares, which
-    _ref lets be, and, where two resources share a URI, what a $ref finds
-    under it both before referencing crawls the document and after. A $ref
-    resolves against the base URI the $ids around it set, so a schema is
-    walked once for each base it is reached with."""
-    # referencing crawls the whole document on each lookup of an anchor or an
-    # $id from a resolver whose registry it has not crawled, as validation's
-    # are until one crawls it: the walk, which looks up every $ref, crawls
-    # once. Each of validation's lookups finds what the registry not crawled
-    # holds or what the one crawled holds, so the walk looks each $ref up in
-    # both, with nothing left to crawl in the first. They hold different
-    # resources under one URI only where a resource takes the URI of the root
-    # or of a meta-schema. Where crawling raises, as where an $id is no URI it
-    # can join, each of validation's lookups that would crawl raises too, and
-    # the walk's find nothing.
+    """Yield the patterns a validator of `schema` can match, and some it cannot."""
+    # A lookup from an uncrawled registry crawls the whole document. Crawl once, and
+    # look each $ref up in both registries, as validation may use either.
     uncrawled = attrs.evolve(resolver._registry, uncrawled=HashTrieSet())
     try:
         crawled = resolver._registry.crawl()
@@ -412,11 +384,11 @@ def _reached_patterns(schema, resolver, dialect):
         if key in walked:
             continue
         walked.add(key)
-        keywords = _bounded_class(dialect).VALIDATORS
+        keywords = dialect.VALIDATORS
         specification = specification_with(dialect.ID_OF(dialect.META_SCHEMA))
         for keyword, value in schema.items():
-            # Validation evaluates no keyword the dialect lacks or lets be.
-            if keywords.get(keyword, _let_be) is _let_be:
+            # Validation evaluates no keyword the dialect lacks or the grammar drops.
+            if keyword not in keywords or not grammar_enforces(keyword, value):
                 continue
             if keyword == "pattern" and isinstance(value, str):
                 yield value
@@ -432,9 +404,7 @@ def _reached_patterns(schema, resolver, dialect):
                         continue
                     if isinstance(resolved.contents, dict):
                         pending.append((resolved.contents, resolved.resolver, dialect))
-            for child in _schemas_in(keyword, value):
-                if not isinstance(child, dict):
-                    continue
+            for _, child in _schemas_in(keyword, value):
                 try:
                     entered = resolver.in_subresource(
                         specification.create_resource(child)
@@ -444,29 +414,16 @@ def _reached_patterns(schema, resolver, dialect):
                 pending.append((child, entered, dialect))
 
 
-def _known_type(base, name):
-    try:
-        base.TYPE_CHECKER.is_type(None, name)
-    except UndefinedTypeCheck:
-        return False
-    return True
-
-
 @lru_cache(maxsize=8)
 def _bounded_class(base):
-    keywords = {
-        "$ref": _ref,
-        "pattern": _pattern,
-        "patternProperties": _pattern_properties,
-        "additionalProperties": _additional_properties,
-    } | dict.fromkeys(LET_BE, _let_be)
-    # Draft 3 has neither. oneOf is read as anyOf (LET_BE).
-    if "anyOf" in base.VALIDATORS:
-        keywords |= {"anyOf": _any_of, "oneOf": _any_of}
-    # Draft 3 has divisibleBy instead, which the grammar does not enforce.
-    if "multipleOf" in base.VALIDATORS:
-        keywords["multipleOf"] = _multiple_of
-    bounded = validators.extend(base, keywords)
+    checks = base.VALIDATORS | _CHECKS
+    bounded = validators.extend(
+        base,
+        {
+            keyword: _where_enforced(keyword, checks[keyword])
+            for keyword in base.VALIDATORS
+        },
+    )
     validate, evolve = bounded.validate, bounded.evolve
 
     def bounded_validate(self, instance):
@@ -478,9 +435,7 @@ def _bounded_class(base):
             _validation.verdicts = None
             _validation.matching = math.inf
 
-    # evolve validates a schema with the standard class its $schema names. A
-    # reference can reach a declaration under any keyword, not only at the
-    # positions build_validator removes them from: keep its dialect, bounded.
+    # evolve takes the unbounded class a $schema names, which a reference can reach.
     def bounded_evolve(self, **changes):
         schema = changes.get("schema")
         if isinstance(schema, dict) and "$schema" in schema:
@@ -489,7 +444,6 @@ def _bounded_class(base):
                 dialect = validators.validator_for(schema, default=base)
             changes["schema"] = {k: v for k, v in schema.items() if k != "$schema"}
             if dialect is not base:
-                # As evolve builds its class, with the dialect's bounded one.
                 for field in attrs.fields(bounded):
                     if field.init and field.alias not in changes:
                         changes[field.alias] = getattr(self, field.name)
@@ -501,23 +455,17 @@ def _bounded_class(base):
     return bounded
 
 
-# The validators build_validator has built, by their schemas' sources.
 _validator_cache_lock = threading.Lock()
 _validator_cache = LRUCache(8 * 1024 * 1024, capacity=256)
 # Empty: callers refuse remote references, so a schema refers only to itself.
 _REGISTRY = Registry()
-# The outcome of each schema check_schema has checked, by its source, apart
-# from the validators response formats keep: True, or why it is invalid.
+# True, or why the schema of a source is invalid.
 _checked_schemas_lock = threading.Lock()
 _checked_schemas = LRUCache(8 * 1024 * 1024, capacity=1024)
 
 
 def check_schema(schema):
-    """Raise SchemaError unless `schema` is valid in the dialect it declares.
-
-    A strict tool's schema needs no other check, as its calls are not
-    validated, and a client sends its tools on every turn, so each outcome is
-    kept."""
+    """Raise SchemaError unless `schema` is valid in the dialect it declares."""
     # json.dumps uses ASCII escapes, so character count equals source bytes.
     key = json.dumps(schema, sort_keys=True)
 
@@ -534,9 +482,6 @@ def check_schema(schema):
 
 
 def build_validator(schema):
-    # check_schema walks the whole JSON Schema meta-schema; a response_format
-    # schema is the same on every turn of a conversation, so cache the built
-    # validator instead of re-validating and rebuilding it.
     # json.dumps uses ASCII escapes, so character count equals source bytes.
     key = json.dumps(schema, sort_keys=True)
     return memoized(
@@ -548,41 +493,25 @@ def build_validator(schema):
 
 
 def _validator(schema):
-    """A validator of `schema` whose regular expressions are bounded, refusing
-    a schema that breaks its dialect (SchemaError) or that it could not
-    evaluate (APIError)."""
+    """A validator with bounded patterns; SchemaError or APIError for a bad schema."""
     base = validators.validator_for(schema)
     base.check_schema(schema)
-    # Draft 3 accepts any type name, and validation fails on one the dialect
-    # does not define with an error that is not a validation error.
-    for node in subschemas(schema):
-        if not isinstance(node, dict):
-            continue
-        for keyword in ("type", "disallow"):
-            names = node.get(keyword)
-            for name in names if isinstance(names, list) else (names,):
-                if isinstance(name, str) and not _known_type(base, name):
-                    raise APIError(400, f"unknown schema type: {name}")
-    # jsonschema matches patternProperties with the unbounded standard-library
-    # engine to find the properties unevaluatedProperties applies to. A
-    # reference can reach any object, so one document cannot use both.
-    keywords = {key for node in json_objects(schema) for key in node}
-    if {"patternProperties", "unevaluatedProperties"} <= keywords:
-        raise APIError(
-            400, "unevaluatedProperties with patternProperties is not supported"
-        )
     validated = copy.deepcopy(schema)
-    # A document uses one dialect. Removing identical declarations prevents
-    # jsonschema.evolve from replacing the bounded class at a local reference.
     for node in subschemas(validated):
-        if isinstance(node, dict) and "$schema" in node:
+        # Without $schema, evolve keeps the bounded class at a local reference.
+        if "$schema" in node:
             if validators.validator_for(node) is not base:
                 raise APIError(400, "mixed schema dialects are not supported")
             node.pop("$schema")
+        # A reference lookup can fail on the lists of names beside the schemas in it.
+        if isinstance(dependencies := node.get("dependencies"), dict):
+            node["dependencies"] = {
+                name: child
+                for name, child in dependencies.items()
+                if not isinstance(child, list)
+            }
     validator = _bounded_class(base)(validated, registry=_REGISTRY)
-    # Validation compiles each pattern it reaches with the regex module, which
-    # writes out its counted repeats, and each distinct one once. The count
-    # stops past the bound, as each pattern's does.
+    # Validation compiles each distinct pattern once.
     patterns = dict.fromkeys(_reached_patterns(validated, validator._resolver, base))
     repetitions = 0
     for pattern in patterns:

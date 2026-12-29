@@ -13,8 +13,7 @@
 namespace splash::ops {
 namespace {
 
-// Why the kernels do not take gates of these weights and `hidden` values a
-// row, or nullptr where they take them.
+// Why the kernels do not take these weights, or nullptr if they do.
 const char *refusal(std::span<const MessageGateWeights> gates, uint32_t hidden) {
   if (gates.empty() || gates.size() > MessageGate::kMaximumGates) return "a call takes 1 to 3 gates";
   const uint32_t format = gates.front().down.formatId;
@@ -42,15 +41,11 @@ const char *refusal(std::span<const MessageGateWeights> gates, uint32_t hidden) 
 
 constexpr uint32_t tiles(uint32_t rows, uint32_t tileRows) noexcept { return (rows + tileRows - 1) / tileRows; }
 
-// The threadgroups that share the columns of a sliced tile's rest
-// (MessageGatePlan::slices): six, or four where four a tile find a core each
-// and six would not.
+// Threadgroups that share a sliced tile's columns; the fewer where that gives each a core of its own.
 constexpr uint32_t kSlices = 6, kFewerSlices = 4;
 
-// The workers a threadgroup of the accelerators' down projection takes, of a
-// call's `workers`: a worker is a simdgroup that meets no other, and more of
-// them a threadgroup launch faster where there are many: two from
-// kPairedWorkers, four from kQuadWorkers.
+// From this many workers of the matrix down projection a threadgroup takes two, or four: many launch faster in groups.
+// They never synchronise.
 constexpr uint32_t kPairedWorkers = 64, kQuadWorkers = 256;
 constexpr uint32_t matrixGroupWorkers(uint32_t workers) noexcept {
   return workers < kPairedWorkers ? 1 : workers < kQuadWorkers ? 2 : 4;
@@ -79,7 +74,7 @@ MessageGatePlan MessageGate::plan(const KernelCalibration &calibration, uint32_t
 }
 
 MessageGateScratchBytes MessageGate::scratchBytes(uint32_t gates, uint32_t hidden, uint32_t rows) noexcept {
-  // Rows to whole tiles of either height.
+  // Whole tiles of either height.
   const uint64_t sliced = uint64_t{tiles(std::min(rows, kSlicedRows), kTileRows)} * kTileRows;
   const uint64_t splits =
       std::max(uint64_t{MESSAGE_GATE_MAXIMUM_PARTS} * std::min(rows, kSlicedRows), uint64_t{kWideSplits} * rows);
@@ -89,9 +84,9 @@ MessageGateScratchBytes MessageGate::scratchBytes(uint32_t gates, uint32_t hidde
           .counters = gates * sliced / kSlicedTileRows * sizeof(uint32_t)};
 }
 
-PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuffers &buffers,
-                               std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows,
-                               const MessageGatePlan &plan) {
+void MessageGate::add(metal::CommandGraph &graph, const MessageGateBuffers &buffers,
+                      std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows,
+                      const MessageGatePlan &plan) {
   if (gates.empty() || gates.size() > kMaximumGates || !rows || buffers.planeRows < rows || !buffers.inputs)
     throw std::invalid_argument("invalid message gates");
   const auto count = static_cast<uint32_t>(gates.size());
@@ -102,7 +97,7 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
   const bool sliced = plan.slices > 1;
   if ((plan.matrix && (sliced || format != GGUF_FMT_BF16)) || !plan.splits || !plan.slices)
     throw std::invalid_argument("invalid message gate plan");
-  // A row's simdgroups, shared evenly among at most the plan's slices.
+  // Each slice must take the same number of a row's simdgroups.
   const uint32_t simdgroups = hidden / (sliced ? MESSAGE_GATE_PIECE_COLUMNS : MESSAGE_GATE_WORKER_COLUMNS);
   uint32_t slices = std::min(plan.slices, simdgroups);
   while (simdgroups % slices) --slices;
@@ -119,7 +114,7 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
   const uint64_t weightBytes = format == GGUF_FMT_BF16 ? sizeof(uint16_t) : sizeof(float);
   for (uint32_t index = 0; index < count; ++index) {
     const MessageGateInput &gate = gates[index];
-    // Its input is one of x's mixed inputs, and a slot of the rows' input_inverse.
+    // The input selects one of x's mixed inputs, and a slot of input_inverse.
     if (gate.input >= buffers.inputs || gate.input >= std::size(MessageGateRow{}.input_inverse) ||
         gate.message >= MESSAGE_GATE_MESSAGES)
       throw std::invalid_argument("invalid message gate");
@@ -145,8 +140,7 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
     requireBytes(buffers.squares, tiled * MESSAGE_GATE_MAXIMUM_PIECES * sizeof(float), "message gate squares");
     requireBytes(buffers.counters, uint64_t{count} * applyTiles * sizeof(uint32_t), "message gate counters");
   }
-  // A slot past the call's gates binds its first gate's buffers, which the
-  // kernels never read.
+  // Unused slots must still be bound; the kernels never read them.
   const auto slot = [&](uint32_t index) -> const MessageGateInput & { return gates[index < count ? index : 0]; };
   const auto form = [&](uint32_t tileRows) {
     return (plan.matrix ? "_matrix" : format == GGUF_FMT_BF16 ? "_bf16" : "_f32") + std::string("_m") + std::to_string(tileRows);
@@ -176,7 +170,6 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
     for (const metal::MetalBuffer &scratch : {buffers.gated, buffers.squares, buffers.counters}) rest.push_back(scratch);
   graph.add("message_gate_apply" + form(applyRows) + (sliced ? "_split" : ""), std::move(rest), p,
             {count, applyTiles, slices}, {32 * (simdgroups / slices), 1, 1});
-  return {};
 }
 
 } // namespace splash::ops

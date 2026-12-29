@@ -9,9 +9,7 @@
 
 namespace splash::engine {
 
-// Members in last-used order. A member allocates its tree node before its
-// first link and keeps it while unlinked, so linking and unlinking under
-// memory pressure never allocate. Unlinking an unlinked member does nothing.
+// A node is allocated once, so that linking and unlinking under memory pressure never allocate.
 class RecencyOrder final {
 public:
   class Node final {
@@ -33,7 +31,7 @@ public:
     RecencyOrder *owner_ = nullptr;
   };
 
-  // The only operation that allocates; link() sets the key.
+  // The only operation that allocates.
   [[nodiscard]] static Node allocate() {
     std::set<std::pair<uint64_t, uint64_t>> scratch;
     Node node;
@@ -66,7 +64,6 @@ public:
     return CacheEvictionCandidate{order_.begin()->second, order_.begin()->first};
   }
 
-  // The member after `after` in the order, for a scan that skips members.
   [[nodiscard]] std::optional<CacheEvictionCandidate>
   next(const CacheEvictionCandidate &after) const noexcept {
     auto position = order_.upper_bound({after.lastUsed, after.id});
@@ -81,7 +78,6 @@ public:
     return CacheEvictionCandidate{order_.rbegin()->second, order_.rbegin()->first};
   }
 
-  // The member before `before` in the order, for a scan from the newest.
   [[nodiscard]] std::optional<CacheEvictionCandidate>
   previous(const CacheEvictionCandidate &before) const noexcept {
     auto position = order_.lower_bound({before.lastUsed, before.id});

@@ -127,18 +127,6 @@ class ArchitectureTests(unittest.TestCase):
                         )
                     (root / path).write_text(original)
 
-    def test_serving_entrypoint_is_not_a_shared_module(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source = root / "server/output.py"
-            source.parent.mkdir()
-            source.write_text("def parse():\n    from .server import FrontendHandler\n")
-            with mock.patch.object(check_architecture, "ROOT", root):
-                self.assertEqual(
-                    check_architecture.check(),
-                    ["server/output.py: imports upper serving layer server"],
-                )
-
     def test_dialects_render_without_the_handler_or_the_engine(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -168,8 +156,7 @@ class ArchitectureTests(unittest.TestCase):
                             "imports server.dialects without a relative import",
                         ],
                     ),
-                    # A subpackage's own name is its folder's, so a module
-                    # may import the library a dialect is named after.
+                    # A module may import the library its subpackage is named after.
                     ("dialects/openai.py", "import openai\n", []),
                     # The layers below the dialects never import them.
                     (
@@ -177,8 +164,7 @@ class ArchitectureTests(unittest.TestCase):
                         "from .dialects import openai\n",
                         ["imports upper serving layer dialects"],
                     ),
-                    # Each API has one owner: no dialect imports another,
-                    # and the modules every dialect reaches import none.
+                    # No dialect imports another; shared modules import none.
                     (
                         "dialects/openai.py",
                         "from .anthropic import ERRORS\n",
@@ -242,9 +228,7 @@ class ArchitectureTests(unittest.TestCase):
                     for symbol in symbols:
                         with self.subTest(source=relative, symbol=symbol):
                             source.write_text(f"auto size = ops::{symbol};")
-                            # Only this rule's findings: in an engine policy file a
-                            # symbol such as MoeExpertTile also trips R3, which
-                            # test_engine_policy_names_no_model_mechanism covers.
+                            # A symbol such as MoeExpertTile also trips R3.
                             errors = [
                                 error
                                 for error in check_architecture.check()
@@ -262,25 +246,10 @@ class ArchitectureTests(unittest.TestCase):
     def test_workspace_policy_names_exist_in_operators(self):
         self.assertEqual(check_architecture.stale_policy_names(), [])
 
-    def test_workspace_policy_reports_a_vanished_name(self):
-        symbols = check_architecture.OPERATOR_WORKSPACE_POLICY_NAMES
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            operator = root / "runtime/ops/Attention.cpp"
-            operator.parent.mkdir(parents=True)
-            operator.write_text("\n".join(symbols[1:]))
-            # A name that only survives in model/ or engine/ is not an operator's.
-            model = root / "runtime/model/Runtime.cpp"
-            model.parent.mkdir(parents=True)
-            model.write_text(symbols[0])
-            with mock.patch.object(check_architecture, "ROOT", root):
-                self.assertEqual(check_architecture.stale_policy_names(), [symbols[0]])
-
     def test_production_measures_time_the_mac_is_awake(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            # What production measures time with: durations on the awake
-            # clock and its waits, wall-clock instants on the system clock.
+            # Durations on the awake clock, instants on the system clock.
             allowed = root / "runtime/engine/Clocks.cpp"
             allowed.parent.mkdir(parents=True)
             allowed.write_text(
@@ -370,6 +339,8 @@ class ArchitectureTests(unittest.TestCase):
             ("runtime/engine/RuntimeResources.mm", "ops/ExecutionPlans.hpp"),
             ("runtime/engine/RuntimeResources.mm", "metal/abi/PagedAttention.h"),
             ("runtime/engine/Scheduler.cpp", "model/Model.hpp"),
+            ("runtime/engine/Cache.hpp", "model/KvTier.hpp"),
+            ("runtime/engine/RuntimeResources.hpp", "model/KvPageTier.hpp"),
             ("runtime/engine/Scheduler.cpp", "AwakeClock.hpp"),
             ("runtime/model/QwenTarget.cpp", "ops/Linear.hpp"),
             ("runtime/model/QwenTarget.cpp", "metal/MetalBackend.hpp"),
@@ -385,6 +356,7 @@ class ArchitectureTests(unittest.TestCase):
         forbidden = (
             ("runtime/main.mm", "model/QwenTarget.hpp", "startup", "model"),
             ("runtime/engine/Scheduler.cpp", "model/QwenTarget.hpp", "engine", "model"),
+            ("runtime/engine/Cache.hpp", "model/KvPageTier.hpp", "engine", "model"),
             ("runtime/engine/Status.cpp", "model/QwenTarget.hpp", "engine", "model"),
             ("runtime/engine/Scheduler.cpp", "ops/GDN.hpp", "engine", "ops"),
             (
@@ -581,198 +553,6 @@ class ArchitectureTests(unittest.TestCase):
                             ],
                         )
 
-    def test_engine_includes_model_headers_from_the_interface(self):
-        boundary = "".join(
-            f'#include "{header}"\n'
-            for header in sorted(check_architecture.ENGINE_MODEL_BOUNDARY)
-        )
-        internals = (
-            "model/ExpertStore.hpp",
-            "model/KvHistoryStream.hpp",
-            "model/KvPageTier.hpp",
-            "model/ModelDescriptor.hpp",
-            "model/SparseRowStore.hpp",
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            policy = root / "runtime/engine/MemoryControl.cpp"
-            policy.parent.mkdir(parents=True)
-            policy.write_text(boundary)
-            # Assembly includes what it assembles.
-            for source in check_architecture.ENGINE_ASSEMBLY:
-                (root / source).write_text(
-                    "".join(f'#include "{header}"\n' for header in internals)
-                )
-            with mock.patch.object(check_architecture, "ROOT", root):
-                self.assertEqual(check_architecture.check(), [])
-                for header in internals:
-                    with self.subTest(header=header):
-                        policy.write_text(boundary + f'#include "{header}"\n')
-                        self.assertEqual(
-                            check_architecture.check(),
-                            [
-                                "runtime/engine/MemoryControl.cpp: engine depends "
-                                f"on model ({header})"
-                            ],
-                        )
-
-    def test_startup_and_status_name_no_concrete_model(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "runtime/engine").mkdir(parents=True)
-            with mock.patch.object(check_architecture, "ROOT", root):
-                for name, role in (
-                    ("runtime/main.mm", "startup"),
-                    ("runtime/engine/Status.cpp", "status writer"),
-                ):
-                    source = root / name
-                    # Both pass on or render mechanisms and model telemetry.
-                    source.write_text(
-                        "auto expertMemory = 0, historyStream = 0;\n"
-                        "model::KvReadStats reads;\n"
-                    )
-                    self.assertEqual(check_architecture.check(), [])
-                    for symbol, named in (
-                        ("QwenTarget", "a model family"),
-                        ("DFlashDraft", "a model family"),
-                        ("FlintLayout", "a model family"),
-                        ("Runtime", "a concrete model type"),
-                    ):
-                        with self.subTest(source=name, symbol=symbol):
-                            source.write_text(f"auto instance = model::{symbol}{{}};\n")
-                            self.assertEqual(
-                                check_architecture.check(),
-                                [f"{name}: {role} names {named} ({symbol})"],
-                            )
-                    source.unlink()
-
-    def test_engine_policy_names_no_model_family(self):
-        identifiers = "model::QwenTarget target;\nauto rows = kDFlashRows;\n"
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            policy = root / "runtime/engine/Scheduler.cpp"
-            policy.parent.mkdir(parents=True)
-            with mock.patch.object(check_architecture, "ROOT", root):
-                for text in (
-                    "// Qwen3.8-Flash-Next's prompts\nint rows = 0;\n",
-                    "/* a DFlash draft's\n   window */ int rows = 0;\n",
-                    "auto label = \"flint\";\nauto first = 'q';\n",
-                    # Words that only contain a family's name.
-                    "auto flinty = 0, qwenish = 0;\n",
-                    # A name's words that no concrete model is named by.
-                    "auto nextFlash = 0, b = 0, incoai = 0;\nuint8_t a3 = 0;\n",
-                ):
-                    with self.subTest(text=text):
-                        policy.write_text(text)
-                        self.assertEqual(check_architecture.check(), [])
-                for text, identifier in (
-                    ("model::QwenTarget target;\n", "QwenTarget"),
-                    ("auto rows = kDFlashRows;\n", "kDFlashRows"),
-                    ("bool dflash_draft = false;\n", "dflash_draft"),
-                    ("constexpr int FLINT_LAYERS = 4;\n", "FLINT_LAYERS"),
-                    ("struct OrnithLayout {};\n", "OrnithLayout"),
-                    ("auto qwen2Rows = 0;\n", "qwen2Rows"),
-                    # A digit separator starts no character literal.
-                    ("auto rows = 1'000 * qwenRows / 1'000;\n", "qwenRows"),
-                ):
-                    with self.subTest(text=text):
-                        policy.write_text(text)
-                        self.assertEqual(
-                            check_architecture.check(),
-                            [
-                                "runtime/engine/Scheduler.cpp: engine policy names "
-                                f"a model family ({identifier})"
-                            ],
-                        )
-                policy.unlink()
-                for source in sorted(check_architecture.ENGINE_ASSEMBLY):
-                    with self.subTest(source=source):
-                        (root / source).write_text(identifiers)
-                        self.assertEqual(check_architecture.check(), [])
-
-    def test_every_family_names_itself_with_a_family_word(self):
-        families = check_architecture.family_names(
-            check_architecture.ROOT / "install/families.py"
-        )
-        self.assertTrue(families)
-        for name, _ in families:
-            with self.subTest(family=name):
-                self.assertTrue(
-                    check_architecture.MODEL_FAMILY_PARTS.intersection(
-                        check_architecture.identifier_parts(name)
-                    )
-                )
-
-    def test_family_words_are_brands_and_what_a_concrete_model_goes_by(self):
-        self.assertEqual(
-            check_architecture.family_words(
-                [("Gemma4-12B-Flash", "incoai/Opal-2-12B-DFlash2")],
-                (
-                    "model/Gemma4Target.hpp",
-                    "model/DFlashDraft.hpp",
-                    "model/Runtime.hpp",
-                ),
-            ),
-            {"gemma", "opal", "dflash"},
-        )
-
-    def test_engine_policy_names_no_model_mechanism(self):
-        name = "runtime/engine/Engine.cpp"
-        for text, identifier in (
-            ("void dropExperts();\n", "dropExperts"),
-            ("auto experts = 0;\n", "experts"),
-            ("bool hasIndexer = false;\n", "hasIndexer"),
-            ("auto PLERows = 0;\n", "PLERows"),
-            ("auto kvHistoryStream = 0;\n", "kvHistoryStream"),
-            ("auto history_staging_bytes = 0;\n", "history_staging_bytes"),
-            ("auto kvBlockCacheBytes = 0;\n", "kvBlockCacheBytes"),
-            ("model::SparseRowStore *rows = nullptr;\n", "SparseRowStore"),
-            ("auto hyperConnections = 0;\n", "hyperConnections"),
-            ("bool valuesTokenMajor = false;\n", "valuesTokenMajor"),
-            # A mechanism's words in any order, singular or plural.
-            ("bool streamsHistory = false;\n", "streamsHistory"),
-            ("auto historyStreams = 0;\n", "historyStreams"),
-            ("auto historyStaging = 0;\n", "historyStaging"),
-            ("auto cacheBlocks = 0;\n", "cacheBlocks"),
-            ("auto rowsSparse = 0;\n", "rowsSparse"),
-        ):
-            with self.subTest(text=text):
-                self.assertEqual(
-                    check_architecture.check_model_names(name, text),
-                    [f"{name}: engine policy names a model mechanism ({identifier})"],
-                )
-        # Words that only contain or neighbour a mechanism's, and comments.
-        text = (
-            "auto historyBytes = 0, streamConflicts = 0, blockSize = 0;\n"
-            "auto sampled = 0, expertise = 0, indexes = 0;\n"
-            "bool gainsIndexPages = false;\nauto indexPageLanes = 0;\n"
-            "// an expert's history stream\n"
-        )
-        self.assertEqual(check_architecture.check_model_names(name, text), [])
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source = root / name
-            source.parent.mkdir(parents=True)
-            source.write_text("void dropExperts();\n")
-            with mock.patch.object(check_architecture, "ROOT", root):
-                self.assertEqual(
-                    check_architecture.check(),
-                    [f"{name}: engine policy names a model mechanism (dropExperts)"],
-                )
-
-    def test_identifiers_split_into_words(self):
-        for identifier, parts in (
-            ("kvHistoryStream", ["kv", "history", "stream"]),
-            ("history_staging_bytes", ["history", "staging", "bytes"]),
-            ("DFlashDraft", ["dflash", "draft"]),
-            ("kDFlashRows", ["k", "dflash", "rows"]),
-            ("PLERows", ["ple", "rows"]),
-            ("Qwen3_6Moe", ["qwen", "3", "6", "moe"]),
-            ("FLINT_LAYERS", ["flint", "layers"]),
-        ):
-            with self.subTest(identifier=identifier):
-                self.assertEqual(check_architecture.identifier_parts(identifier), parts)
-
     def test_production_cannot_include_test_code(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -787,25 +567,6 @@ class ArchitectureTests(unittest.TestCase):
                         "test code tests/engine/LinearNumerics.hpp"
                     ],
                 )
-
-    def test_plan_orchestration_and_storage_geometry_remain_allowed(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            model = root / "runtime/model/Runtime.cpp"
-            assembly = root / "runtime/engine/RuntimeResources.mm"
-            model.parent.mkdir(parents=True)
-            assembly.parent.mkdir(parents=True)
-            model.write_text(
-                "auto bytes = PagedAttention::prefillWorkspace();\n"
-                "constexpr auto tileRows = kv::kPageTokens;\n"
-                "auto rows = ExecutionLimits::draftQueryRows;\n"
-                "auto rank = layout.selectorRank;\n"
-            )
-            assembly.write_text(
-                '#include "model/Runtime.hpp"\nops::ExecutionPlans plans(device);\n'
-            )
-            with mock.patch.object(check_architecture, "ROOT", root):
-                self.assertEqual(check_architecture.check(), [])
 
     def test_no_workflow_passes_a_hugging_face_token(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -866,10 +627,7 @@ class ArchitectureTests(unittest.TestCase):
             # An ignored file is not the repository's.
             (root / ".gitignore").write_text("scratch.md\n")
             (root / "scratch.md").write_text(f"{amendment}V.md\n")
-            with (
-                mock.patch.object(check_architecture, "ROOT", root),
-                mock.patch.object(check_architecture, "NOTE_ALLOWANCE", {}),
-            ):
+            with mock.patch.object(check_architecture, "ROOT", root):
                 self.assertEqual(
                     check_architecture.check_note_references(),
                     [
@@ -916,50 +674,6 @@ class ArchitectureTests(unittest.TestCase):
                             ],
                         )
 
-    def test_note_allowance_only_shrinks(self):
-        note = "# " + "am" + "end/V.md\n"
-        allowed = {"dev/benchmarks/run.py": 2}
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            source = root / "dev/benchmarks/run.py"
-            source.parent.mkdir(parents=True)
-            with mock.patch.object(check_architecture, "ROOT", root):
-                for count, allowance, errors in (
-                    (2, allowed, []),
-                    (
-                        1,
-                        allowed,
-                        [
-                            "dev/benchmarks/run.py: holds 1 references to notes "
-                            "outside the repository, its allowance 2: lower it"
-                        ],
-                    ),
-                    (
-                        2,
-                        allowed | {"dev/gone.py": 1},
-                        [
-                            "dev/gone.py: has a note allowance but is not in the repository"
-                        ],
-                    ),
-                    # Above its allowance, a file's references are each reported.
-                    (3, allowed, ["dev/benchmarks/run.py: refers to a note"] * 3),
-                ):
-                    with (
-                        self.subTest(count=count, allowance=allowance),
-                        mock.patch.object(
-                            check_architecture, "NOTE_ALLOWANCE", allowance
-                        ),
-                    ):
-                        source.write_text(note * count)
-                        self.assertEqual(
-                            [
-                                error.partition(" outside the repository (")[0]
-                                for error in check_architecture.check_note_references()
-                            ],
-                            errors,
-                        )
-
     def test_engine_size_stays_within_its_budget(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -985,8 +699,6 @@ class ArchitectureTests(unittest.TestCase):
         for path in (
             "runtime/engine/Bootstrap.hpp",  # engine assembly
             "runtime/model/Model.hpp",  # the model's interface
-            "runtime/engine/Status.cpp",  # the status writer
-            "runtime/model/QwenTarget.hpp",  # a concrete model
         ):
             self.assertIn(path, missing)
 

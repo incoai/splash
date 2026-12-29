@@ -5,12 +5,9 @@ import Testing
 
 @testable import Splash
 
-/// The window's toolbar and the Chat's sidebar.
 @MainActor
 @Suite(.serialized)
 struct MainViewTests {
-    /// The sidebar shows or hides at launch as it did when the app last quit, as its own defaults
-    /// keep it: another app's are not changed.
     @Test func theSidebarIsKeptFromOneLaunchToTheNext() {
         let (state, folder) = AppState.forTests()
         let (other, otherFolder) = AppState.forTests()
@@ -22,8 +19,6 @@ struct MainViewTests {
         #expect(AppState.forTests(in: folder).showsSidebar)
     }
 
-    /// The sidebar hidden takes the keyboard from its search field, where what is typed would
-    /// filter a list no one sees.
     @Test func hidingTheSidebarTakesTheKeyboardFromIt() async throws {
         let (state, folder) = AppState.forTests()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -44,19 +39,10 @@ struct MainViewTests {
         try await waitFor(window.contentView.flatMap(field) != nil)
         window.makeFirstResponder(try #require(window.contentView.flatMap(field)))
         try await waitFor((window.firstResponder as? NSTextView)?.isFieldEditor == true)
-        // SwiftUI sees where the keyboard went, as it does before the user's next key.
-        window.contentView?.layoutSubtreeIfNeeded()
-        window.displayIfNeeded()
         state.toggleSidebar()
         try await waitFor(window.firstResponder === window)
     }
 
-    /// The Server button names the model while it starts, runs and answers, and says Server
-    /// while none runs: its title holds no step or speed, so its width, and the place of the
-    /// toolbar's buttons beside it, stay while the server starts and answers. The status says
-    /// how far a warm-up is, as the record counts its steps, and why it can take long. A server
-    /// that stops restarting its engine exits, failed in the words of its record, and the app's
-    /// status says it ran into a problem.
     @Test func theServerButtonSaysWhatTheServerDoes() async throws {
         let server = try FakeServer()
         defer { server.remove() }
@@ -96,9 +82,6 @@ struct MainViewTests {
 }
 
 extension MainViewTests {
-    /// A request is one row from its start to its end: its Started line adds it, the status
-    /// moves it on, its Done line ends it in its place, and a status that still has it, as one
-    /// answered from an earlier snapshot, leaves it ended.
     @Test func aRequestIsOneRowFromItsStartToItsEnd() async throws {
         let server = try FakeServer()
         defer { server.remove() }
@@ -118,9 +101,7 @@ extension MainViewTests {
     }
 }
 
-/// A runtime whose launcher starts as `splash serve` does, one step at a time as the test signals
-/// it, then answers as a ready server; its status reports a request running, and once signalled
-/// so it stops restarting its engine as a server does: its record says why, and it exits.
+/// A runtime whose launcher starts as `splash serve` does, a step each time the test signals.
 @MainActor
 private final class FakeServer {
     let root: URL
@@ -134,12 +115,10 @@ private final class FakeServer {
         state = runtime.state()
     }
 
-    /// Lets the launcher go on past the step that waits for `name`.
     func signal(_ name: String) {
         FileManager.default.createFile(atPath: root.appending(path: name).path, contents: nil)
     }
 
-    /// Stops what still runs and removes the runtime.
     func remove() {
         state.server.stop()
         try? FileManager.default.removeItem(at: root)
@@ -147,9 +126,6 @@ private final class FakeServer {
 }
 
 extension MainViewTests {
-    /// The menu bar panel's Model rows come and go at once, as a menu's do: each frame drawn as they
-    /// open, close and open again shows the panel as it was or as it is to be, its window's height
-    /// with it; never rows fading where the rows under them slide, the check under a chevron.
     @Test func thePanelsModelRowsComeAndGoAtOnce() async throws {
         let fake = try FakeRuntime("splash-panel-rows", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -162,7 +138,6 @@ extension MainViewTests {
         let window = await Snapshot.window(MenuBarPanel().environment(state), size: CGSize(width: 300, height: 400), appearance: .aqua)
         defer { window.orderOut(nil) }
         pump(0.5)
-        /// The window drawn now, at once, so that the frames come some 20 ms apart.
         func picture() throws -> Data {
             let frame = try #require(window.contentView?.superview)
             let bitmap = try #require(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
@@ -170,8 +145,7 @@ extension MainViewTests {
             return Data(bytes: try #require(bitmap.bitmapData), count: bitmap.bytesPerRow * bitmap.pixelsHigh)
         }
         let closed = window.frame.height
-        /// Clicks the Model row, above its rows while they show, then Stop, Coding Agents and Quit,
-        /// and gives the frames drawn after, and the one once the panel has stopped changing.
+        /// Clicks the Model row: the frame before, those after, and the one it settles on.
         func toggle() throws -> (before: Data, drawn: [Data], after: Data) {
             let before = try picture()
             let row = NSPoint(x: 150, y: 106 + window.frame.height - closed)

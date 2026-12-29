@@ -1,6 +1,7 @@
 // model::SsdReaders: every task of a batch runs once (a failure is retried once), run-now batches
 // never wait behind background ones, and stop/halt/finish end batches as documented. TSan too.
 #include "TestChecks.hpp"
+#include "TestRegistry.hpp"
 #include "model/SsdReaders.hpp"
 
 #include <algorithm>
@@ -21,6 +22,8 @@ using splash::test::require;
 using splash::test::timeBound;
 
 namespace {
+
+constexpr std::string_view testArea = "ssd-readers";
 
 
 // Runs of each task of a batch.
@@ -62,7 +65,7 @@ private:
   bool open_ = false;
 };
 
-void runsEveryTaskOnce() {
+TEST(RunsEveryTaskOnce) {
   for (const unsigned readers : {0u, 1u, 8u}) {
     SsdReaders pool(readers);
     Runs runs(1000);
@@ -80,7 +83,7 @@ void runsEveryTaskOnce() {
   }
 }
 
-void retriesAFailedTaskOnce() {
+TEST(RetriesAFailedTaskOnce) {
   SsdReaders pool(4);
   // Task 7 fails once, tasks 3 and 11 every time.
   Runs runs(16);
@@ -111,7 +114,7 @@ void retriesAFailedTaskOnce() {
           "a batch run now that keeps its failures counted other retries or failures");
 }
 
-void backgroundRunsOnItsReaders() {
+TEST(BackgroundRunsOnItsReaders) {
   SsdReaders pool(8);
   Runs runs(64);
   std::atomic<int> working = 0, most = 0;
@@ -141,7 +144,7 @@ void backgroundRunsOnItsReaders() {
 
 // finish() or stop() of a batch whose tasks all ran returns once its end
 // returned, so the caller reads what the end wrote.
-void finishWaitsForTheEnd() {
+TEST(FinishWaitsForTheEnd) {
   for (const bool finish : {true, false}) {
     SsdReaders pool(2);
     std::atomic<bool> ran = false, endReturned = false;
@@ -158,7 +161,7 @@ void finishWaitsForTheEnd() {
   }
 }
 
-void stopLeavesTheRestUnread() {
+TEST(StopLeavesTheRestUnread) {
   SsdReaders pool(4);
   Runs runs(100);
   Gate gate;
@@ -191,7 +194,7 @@ void stopLeavesTheRestUnread() {
   require(batch->taken() == taken, "stopping a stopped batch changed it");
 }
 
-void haltLeavesTheTakenRunning() {
+TEST(HaltLeavesTheTakenRunning) {
   SsdReaders pool(4);
   Runs runs(100);
   Gate gate;
@@ -211,19 +214,14 @@ void haltLeavesTheTakenRunning() {
   for (size_t index = 0; index < taken; ++index)
     require(!batch->ended(index) && !runs.counts[index].load(), "a halted batch waited for a task a reader took");
   gate.open();
-  for (size_t index = 0; index < taken; ++index)
-    while (!batch->ended(index)) std::this_thread::yield();
+  for (size_t index = 0; index < taken; ++index) batch->wait(index);
   require(runs.eachOnce(0, taken), "a task a reader took did not end after halt()");
   pool.stop(*batch);
   require(batch->taken() == taken && runs.noneFrom(taken), "a halted batch ran more tasks, or stop() changed it");
 }
 
-// The finish() that runs a batch now, and one that waits while it runs,
-// return once stop() ended the batch, though the last task taken may end
-// before stop() lowers the count they wait for. Without readers, the thread
-// that runs the batch runs every task, each ending at once, so its last
-// usually ended first, and a halt that woke no one left the waiter waiting.
-void finishReturnsOnceStopped() {
+// The last task may end before stop() lowers the count that finish() waits for.
+TEST(FinishReturnsOnceStopped) {
   SsdReaders pool(0);
   for (int round = 0; round < 100; ++round) {
     std::atomic<bool> began = false;
@@ -253,7 +251,7 @@ void finishReturnsOnceStopped() {
   }
 }
 
-void runNowPassesTheBackground() {
+TEST(RunNowPassesTheBackground) {
   SsdReaders pool(4);
   Runs background(400), now(32);
   std::atomic<int> backgroundStarted = 0;
@@ -273,9 +271,7 @@ void runNowPassesTheBackground() {
   });
   const int during = backgroundStarted.load() - before;
   require(now.eachOnce(0, now.counts.size()), "a batch run beside a background batch did not run every task once");
-  // A reader starts at most the background task it was about to take as the
-  // batch began and one as it ended; waiting behind the background, the batch
-  // would see hundreds start.
+  // A reader finishes the task it was about to take; waiting behind the background, it would start hundreds.
   require(during <= 8, "a batch run now waited behind a background batch (" + std::to_string(during) +
                            " background tasks started while it ran)");
   pool.stop(*batch);
@@ -283,8 +279,8 @@ void runNowPassesTheBackground() {
           "a background batch ran a task other than once");
 }
 
-// One reader runs background batches in the order they came, batch by batch.
-void backgroundRunsTheOldestFirst() {
+// One reader runs background batches in the order they came, batch by batch, and an idle one last.
+TEST(BackgroundRunsTheOldestFirst) {
   SsdReaders pool(1);
   Gate gate;
   std::atomic<bool> began = false;
@@ -300,7 +296,7 @@ void backgroundRunsTheOldestFirst() {
   std::vector<size_t> order;
   std::atomic<size_t> ran = 0;
   std::vector<std::shared_ptr<SsdReaders::Batch>> batches;
-  for (size_t batch = 0; batch < 3; ++batch)
+  for (const size_t batch : {2, 0, 1})
     batches.push_back(pool.start(
         4,
         [&, batch](size_t index) {
@@ -308,7 +304,7 @@ void backgroundRunsTheOldestFirst() {
           order.push_back(batch * 4 + index);
           ++ran;
         },
-        1));
+        1, {}, batch == 2));
   gate.open();
   while (ran.load() < 12) std::this_thread::yield();
   for (const auto &batch : batches) pool.stop(*batch);
@@ -317,7 +313,7 @@ void backgroundRunsTheOldestFirst() {
 }
 
 // The busy probe says busy exactly while a run-now batch runs, and nothing once the pool is gone.
-void criticalBusyWhileABatchRunsNow() {
+TEST(CriticalBusyWhileABatchRunsNow) {
   std::function<bool()> probe;
   {
     SsdReaders pool(2);
@@ -345,7 +341,7 @@ void criticalBusyWhileABatchRunsNow() {
   require(!probe(), "a pool that is gone held writes back");
 }
 
-void threadsShareTheReaders() {
+TEST(ThreadsShareTheReaders) {
   SsdReaders pool(6);
   std::vector<std::thread> threads;
   std::atomic<int> wrong = 0;
@@ -369,23 +365,4 @@ void threadsShareTheReaders() {
 
 } // namespace
 
-int main() {
-  try {
-    runsEveryTaskOnce();
-    retriesAFailedTaskOnce();
-    backgroundRunsOnItsReaders();
-    finishWaitsForTheEnd();
-    stopLeavesTheRestUnread();
-    haltLeavesTheTakenRunning();
-    finishReturnsOnceStopped();
-    runNowPassesTheBackground();
-    backgroundRunsTheOldestFirst();
-    criticalBusyWhileABatchRunsNow();
-    threadsShareTheReaders();
-  } catch (const std::exception &error) {
-    std::cerr << "ssd_readers_test: FAIL: " << error.what() << '\n';
-    return 1;
-  }
-  std::cout << "ssd_readers_test: PASS\n";
-  return 0;
-}
+int main(int argc, char **argv) { return splash::test::runTests("ssd-readers", argc, argv); }

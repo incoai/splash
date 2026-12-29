@@ -63,12 +63,8 @@ private:
   mutable std::atomic<uint64_t> reads_{0};
 };
 
-// A KV disk tier without a disk: copies count against a quota of copies (or, in bytes, a DiskBudget:
-// 100 for a block's base part, standing in for what SlotFile counts of a part, which kv-page-tier-host
-// holds a real tier to, and windowBytes for its window part where the tier has one), transfers finish
-// when the test says so, and each copy is its own TestKvCopy that readers may outlive. Each part has its
-// bytes, presence and label as the real tier's do. Tests on it check the cache's count of its slots, not
-// the slot file's.
+// A KV disk tier without a disk: copies count against a quota of copies or bytes, transfers finish when the test says
+// so, and each copy's parts have bytes, presence and label as the real tier's.
 class TestKvTier final : public model::KvTier {
 public:
   struct Transfer final {
@@ -84,6 +80,10 @@ public:
 
   TestKvTier() = default;
   explicit TestKvTier(bool persistent, uint64_t window = 0) : persistentTier(persistent), windowBytes(window) {}
+  void hold(uint32_t slots, uint32_t transfers) {
+    capacity = slots;
+    transferLimit = transfers;
+  }
 
   kv::Components components() const noexcept override {
     return kv::componentBit(kv::Component::Base) | (windowBytes ? kv::componentBit(kv::Component::Window) : 0);
@@ -121,6 +121,7 @@ public:
          model::WriteClass write, std::function<void()>) override {
     if (!canDemote(write)) return {};
     requireParts(*copy, parts, model::KvDiskSlot::Presence::Writing);
+    requirePages(pages, parts);
     ++demotions;
     writes.push_back({pages.front(), write, parts});
     blocks.emplace_back(pages.begin(), pages.end());
@@ -134,6 +135,7 @@ public:
     // The real tier refuses a missing copy as one not its own (model::BasicKvPageTier::diskSlot).
     if (!copy) throw std::invalid_argument("a test tier restores no copy");
     requireParts(*copy, parts, model::KvDiskSlot::Presence::Landed);
+    requirePages(pages, parts);
     ++restores;
     restoredPages.push_back(pages.front());
     restoredParts.push_back(parts);
@@ -169,9 +171,7 @@ public:
       transfer->success = success;
     }
   }
-  // With a rate, a transfer lands a slot's bytes at bytesPerMillisecond
-  // after it starts, by the test's clock: the next of those to land, and
-  // those due by `nowMilliseconds` landed (a restore once submitted).
+  // With a rate, a transfer lands by the test's clock: the next of those to land, and those due by `nowMilliseconds`.
   [[nodiscard]] std::optional<double> nextLanding() const {
     std::optional<double> next;
     for (const auto &transfer : open())
@@ -194,9 +194,8 @@ public:
     }
   }
   [[nodiscard]] uint32_t inFlight() const noexcept { return inFlight_; }
-  // The labels of the slots a persistent tier holds, as the next process
-  // finds them, and a slot that process takes back, within the tier's
-  // budget if it has one.
+  // The labels of the slots a persistent tier holds, as the next process finds them, and a slot that process takes
+  // back.
   [[nodiscard]] std::vector<std::vector<std::byte>> labels(kv::Component part = kv::Component::Base) const {
     std::vector<std::vector<std::byte>> result;
     for (const Slot *slot : live_)
@@ -229,9 +228,7 @@ public:
   // Reserves the slots instead of capacity, as SlotFile does.
   std::shared_ptr<model::DiskBudget> budget;
   uint32_t transferLimit = 2;
-  // Writes in flight of each class at most (model::WriteClass): by
-  // default a production tier's shares (model::KvPageTier), 16 persistent copies
-  // and 32 pages written through.
+  // The most writes in flight of each class (model::WriteClass), by default a production tier's shares.
   std::array<uint32_t, 3> writeLimits{~0u, 16, 32};
   uint32_t demotions = 0;
   // Every write started, its page and class, and every draw a slot was
@@ -293,6 +290,10 @@ private:
       if (parts & kv::componentBit(part) && copy.presence(part) != presence)
         throw std::logic_error("a test tier's copy has not the parts a call needs");
   }
+  static void requirePages(std::span<const uint32_t> pages, kv::Components parts) {
+    if (parts & kv::componentBit(kv::Component::Window) && pages.size() < 2)
+      throw std::logic_error("a test tier moves the window part of a block that holds no window unit");
+  }
   class Ticket final : public model::KvTransfer {
   public:
     Ticket(TestKvTier &owner, std::shared_ptr<Transfer> transfer, std::optional<model::WriteClass> write,
@@ -350,9 +351,7 @@ private:
   mutable size_t open_ = 0;
 };
 
-// A fixture's tier: its quota of slots, its transfers in flight, and with a
-// rate, a transfer lands bytes / rate after it starts. A persistent tier
-// copies points ahead whatever memory holds.
+// A fixture's tier: its quota, its transfers in flight, their rate, and whether it is persistent.
 struct TierOptions final {
   uint32_t capacity = 4, transferLimit = 2;
   std::optional<double> bytesPerMillisecond;

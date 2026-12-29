@@ -1,9 +1,6 @@
 #include "metal/abi/KernelABI.h"
 
-// One thread per copied value (ops::RowCopy), from rows of S into rows of D:
-// bf16 rows, the fp32 rows of a residual stream held in fp32, and the
-// conversions where bf16 rows enter that stream (an image's embedding rows)
-// or leave it (the draft's captured rows), each value rounded once.
+// One thread per copied value, rounded once.
 template <class S, class D>
 inline void copy_rows(device const S *source, device D *destination, constant RowCopyParams &p, uint index) {
   if (index >= p.rows * p.width)

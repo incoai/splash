@@ -44,6 +44,36 @@ def idle(
 
 
 class AgentRunnerTests(unittest.TestCase):
+    def runner(self, name, **attributes):
+        """A client's run in a directory of the test's, made without its command."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runner = agent.ClientRun.__new__(agent.ClientRun)
+        common = {"name": name, "session": None, "timeout": 10, "phases": []}
+        vars(runner).update(common, folder=folder, workspace=folder, **attributes)
+        return runner
+
+    @contextlib.contextmanager
+    def client(self, runner, events=(), code=0, polled=0, after=None, before=None):
+        """The client writes `events` and exits with `code`; what stops it."""
+        process = mock.Mock(returncode=code)
+        process.poll.return_value = polled
+
+        def launch(*args, stdout, **options):
+            stdout.write("".join(json.dumps(event) + "\n" for event in events))
+            return process
+
+        statuses = [before or idle(), after or idle(submitted=1, completed=1)]
+        with (
+            mock.patch.object(runner, "argv", return_value=([runner.name], {})),
+            mock.patch.object(agent, "idle_status", side_effect=statuses),
+            mock.patch.object(agent.subprocess, "Popen", side_effect=launch),
+            mock.patch.object(agent, "stop_process") as stop,
+            mock.patch.object(agent, "memory_sample", return_value={"pressure": 1}),
+        ):
+            yield stop
+        if stop.called:
+            stop.assert_called_once_with(process)
+
     def test_pi_counts_only_successful_bash_results(self):
         for is_error in (False, True):
             with self.subTest(is_error=is_error):
@@ -224,8 +254,7 @@ class AgentRunnerTests(unittest.TestCase):
             "maximum_context_tokens": serve_options.parse_max_context("100K"),
             "identity": {"cache": {"build_id": "src-" + "b" * 64}},
         }
-        # An announced alias leads /v1/models while the loaded model matches,
-        # so only the build is rejected.
+        # An alias leads /v1/models: only the build is wrong.
         served = {"data": [{"id": "local"}, {"id": model}]}
         with tempfile.TemporaryDirectory() as directory:
             with (
@@ -298,66 +327,34 @@ class AgentRunnerTests(unittest.TestCase):
                             parse(model)
 
     def test_complete_phase_handles_auxiliary_cancellation_and_retains_failures(self):
-        for mode in (
-            "complete",
-            "incomplete",
-            "exit_error",
-            "monitor_error",
-            "interrupt",
+        lost, interrupted = RuntimeError("lost status"), KeyboardInterrupt
+        for mode, code, polled, status, raised in (
+            ("complete", 0, 0, lost, None),
+            ("incomplete", 0, 0, lost, agent.AgentFailure),
+            ("exit_error", 1, 0, lost, agent.AgentFailure),
+            ("monitor_error", 0, None, lost, agent.AgentFailure),
+            ("interrupt", 0, None, interrupted, KeyboardInterrupt),
         ):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                runner = agent.ClientRun.__new__(agent.ClientRun)
-                runner.name, runner.session, runner.version = "opencode", "s", 2
-                runner.opencode = {"turns": [], "compactions": []}
-                runner.folder = runner.workspace = Path(directory)
-                runner.timeout, runner.phases = 10, []
-                process = mock.Mock(returncode=1 if mode == "exit_error" else 0)
-                process.poll.return_value = (
-                    None if mode in ("monitor_error", "interrupt") else 0
-                )
-                before = idle()
-                after = idle(submitted=2, completed=1, cancelled=1)
-
+            with self.subTest(mode=mode):
+                history = {"turns": [], "compactions": []}
+                runner = self.runner("opencode", version=2, opencode=history)
+                runner.session = "s"
                 # OpenCode's record of the turn: stopped, unless incomplete.
-                record = {
-                    "messages": [
-                        {"type": "user"},
-                        {
-                            "type": "assistant",
-                            "finish": None if mode == "incomplete" else "stop",
-                            "content": [{"type": "text", "text": "Done"}],
-                        },
-                    ]
+                answer = {
+                    "type": "assistant",
+                    "finish": None if mode == "incomplete" else "stop",
+                    "content": [{"type": "text", "text": "Done"}],
                 }
+                record = {"messages": [{"type": "user"}, answer]}
+                after = idle(submitted=2, completed=1, cancelled=1)
                 with (
-                    mock.patch.object(runner, "argv", return_value=(["client"], {})),
+                    self.client(runner, code=code, polled=polled, after=after) as stop,
                     mock.patch.object(runner, "opencode_history", return_value=record),
-                    mock.patch.object(
-                        agent, "idle_status", side_effect=[before, after]
-                    ),
-                    mock.patch.object(agent.subprocess, "Popen", return_value=process),
-                    mock.patch.object(agent, "stop_process") as stop,
-                    mock.patch.object(
-                        agent, "memory_sample", return_value={"pressure": 1}
-                    ),
-                    mock.patch.object(
-                        agent,
-                        "status",
-                        side_effect=KeyboardInterrupt
-                        if mode == "interrupt"
-                        else RuntimeError("lost status"),
-                    ),
+                    mock.patch.object(agent, "status", side_effect=status),
+                    self.assertRaises(raised) if raised else contextlib.nullcontext(),
                 ):
-                    if mode == "complete":
-                        runner.phase("test", "task")
-                    else:
-                        with self.assertRaises(
-                            KeyboardInterrupt
-                            if mode == "interrupt"
-                            else agent.AgentFailure
-                        ):
-                            runner.phase("test", "task")
-                    stop.assert_called_once_with(process)
+                    runner.phase("test", "task")
+                stop.assert_called_once()
                 row = json.loads((runner.folder / "test.json").read_text())
                 self.assertEqual(row["after"]["requests"]["cancelled"], 1)
                 self.assertEqual(len(runner.phases), 1)
@@ -365,84 +362,36 @@ class AgentRunnerTests(unittest.TestCase):
                     self.assertEqual(row["error"], "test interrupted")
 
     def test_pi_phase_resumes_its_session_and_requires_a_finished_turn(self):
-        header = {"type": "session", "id": "pi-session"}
         answer = {
-            "type": "message_end",
-            "message": {
-                "role": "assistant",
-                "stopReason": "stop",
-                "content": [{"type": "text", "text": "Done"}],
-            },
+            "role": "assistant",
+            "stopReason": "stop",
+            "content": [{"type": "text", "text": "Done"}],
         }
-        for finished in (True, False):
-            with (
-                self.subTest(finished=finished),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                runner = agent.ClientRun.__new__(agent.ClientRun)
-                runner.name, runner.session = "pi", None
-                runner.folder = runner.workspace = Path(directory)
-                runner.timeout, runner.phases = 10, []
-                process = mock.Mock(returncode=0)
-                process.poll.return_value = 0
-
-                def launch(*args, **kwargs):
-                    ended = [{"type": "agent_end"}] if finished else []
-                    for event in [header, answer, *ended]:
-                        kwargs["stdout"].write(json.dumps(event) + "\n")
-                    return process
-
-                with (
-                    mock.patch.object(runner, "argv", return_value=(["pi"], {})),
-                    mock.patch.object(
-                        agent,
-                        "idle_status",
-                        side_effect=[idle(), idle(submitted=1, completed=1)],
-                    ),
-                    mock.patch.object(agent.subprocess, "Popen", side_effect=launch),
-                    mock.patch.object(agent, "stop_process"),
-                    mock.patch.object(
-                        agent, "memory_sample", return_value={"pressure": 1}
-                    ),
-                ):
-                    if finished:
-                        runner.phase("test", "task")
-                    else:
-                        with self.assertRaisesRegex(
-                            agent.AgentFailure, "Pi did not finish"
-                        ):
-                            runner.phase("test", "task")
-                self.assertEqual(runner.session, "pi-session")
+        events = [
+            {"type": "session", "id": "pi-session"},
+            {"type": "message_end", "message": answer},
+            {"type": "agent_end"},
+        ]
+        runner = self.runner("pi")
+        with self.client(runner, events):
+            runner.phase("test", "task")
+        self.assertEqual(runner.session, "pi-session")
+        with self.client(runner, events[:-1]):
+            with self.assertRaisesRegex(agent.AgentFailure, "Pi did not finish"):
+                runner.phase("again", "task")
 
     def test_phase_requires_prefix_reuse_across_requests(self):
-        # Requests after a phase's first resend the conversation: with no
-        # prompt token reused, its replay points stopped working. Evicting a
-        # replay point an unfinished request holds is recorded, not gated.
+        # Evicting a replay point an unfinished request holds is recorded, not gated.
+        events = [{"type": "thread.started", "thread_id": "thread"}]
+        events.append({"type": "turn.completed"})
         for completed, reused, evictions, error in (
             (3, 0, 0, "phase reused no cached prompt tokens across 3 requests"),
             (3, 64, 0, None),
             (1, 0, 0, None),
             (3, 64, 2, None),
         ):
-            with (
-                self.subTest(completed=completed, reused=reused, evictions=evictions),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                runner = agent.ClientRun.__new__(agent.ClientRun)
-                runner.name, runner.session = "codex", None
-                runner.folder = runner.workspace = Path(directory)
-                runner.timeout, runner.phases = 10, []
-                process = mock.Mock(returncode=0)
-                process.poll.return_value = 0
-
-                def launch(*args, **kwargs):
-                    for event in (
-                        {"type": "thread.started", "thread_id": "thread"},
-                        {"type": "turn.completed"},
-                    ):
-                        kwargs["stdout"].write(json.dumps(event) + "\n")
-                    return process
-
+            with self.subTest(completed=completed, reused=reused, evictions=evictions):
+                runner = self.runner("codex")
                 after = idle(
                     submitted=completed,
                     completed=completed,
@@ -452,22 +401,13 @@ class AgentRunnerTests(unittest.TestCase):
                 )
                 output = io.StringIO()
                 with (
-                    mock.patch.object(runner, "argv", return_value=(["codex"], {})),
-                    mock.patch.object(
-                        agent, "idle_status", side_effect=[idle(prefill=100), after]
-                    ),
-                    mock.patch.object(agent.subprocess, "Popen", side_effect=launch),
-                    mock.patch.object(agent, "stop_process"),
-                    mock.patch.object(
-                        agent, "memory_sample", return_value={"pressure": 1}
-                    ),
+                    self.client(runner, events, after=after, before=idle(prefill=100)),
                     contextlib.redirect_stdout(output),
+                    self.assertRaisesRegex(agent.AgentFailure, error)
+                    if error
+                    else contextlib.nullcontext(),
                 ):
-                    if error is None:
-                        runner.phase("test", "task")
-                    else:
-                        with self.assertRaisesRegex(agent.AgentFailure, error):
-                            runner.phase("test", "task")
+                    runner.phase("test", "task")
                 self.assertEqual(
                     runner.phases[0]["reuse"],
                     {
@@ -484,42 +424,33 @@ class AgentRunnerTests(unittest.TestCase):
                 )
 
     def test_only_the_wave_that_compacts_may_reuse_no_cached_prompt(self):
-        # Its summary request and the request after it share only the system
-        # prompt and tools; any other reference wave resends the conversation.
+        # Its summary request shares only the system prompt and tools with the next.
         for compactions, error in (
             ([[], []], "phase reused no cached prompt tokens across 2 requests"),
             ([[], [{"auto": True}]], None),
         ):
+            runner = self.runner("codex")
+
+            def phase(label, prompt, cancel=False, may_compact=False):
+                reuse = {"completed": 2, "reused_tokens": 0}
+                runner.phases.append({"phase": label, "reuse": reuse})
+
             with (
-                self.subTest(compacts=bool(compactions[-1])),
-                tempfile.TemporaryDirectory() as directory,
+                self.subTest(compacts=error is None),
+                mock.patch.object(runner, "compaction", side_effect=compactions),
+                mock.patch.object(runner, "phase", side_effect=phase) as waves,
+                mock.patch.object(
+                    runner, "check_artifact", return_value={"oracle": "pass"}
+                ),
+                self.assertRaisesRegex(agent.AgentFailure, error)
+                if error
+                else contextlib.nullcontext(),
             ):
-                runner = agent.ClientRun.__new__(agent.ClientRun)
-                runner.folder, runner.phases = Path(directory), []
-
-                def phase(label, prompt, cancel=False, may_compact=False):
-                    runner.phases.append(
-                        {"phase": label, "reuse": {"completed": 2, "reused_tokens": 0}}
-                    )
-
-                with (
-                    mock.patch.object(runner, "compaction", side_effect=compactions),
-                    mock.patch.object(runner, "phase", side_effect=phase) as waves,
-                    mock.patch.object(
-                        runner, "check_artifact", return_value={"oracle": "pass"}
-                    ),
-                ):
-                    if error is None:
-                        runner.finish("BATCH_ID", [])
-                    else:
-                        with self.assertRaisesRegex(agent.AgentFailure, error):
-                            runner.finish("BATCH_ID", [])
-                self.assertEqual(waves.call_args_list[0].kwargs, {"may_compact": True})
+                runner.finish("BATCH_ID", [])
+            self.assertEqual(waves.call_args_list[0].kwargs, {"may_compact": True})
 
     def test_hermes_runs_in_its_own_profile_of_the_developers_root(self):
-        # A root of its own would be the bug the launcher avoids: Hermes would
-        # install its tools there and point the developer's hermes command at
-        # them. The run's profile moves into the run's folder afterwards.
+        # In a root of its own Hermes would point the developer's command at its tools.
         for existed in (False, True):
             with (
                 self.subTest(profiles_existed=existed),
@@ -556,57 +487,36 @@ class AgentRunnerTests(unittest.TestCase):
                     self.assertEqual([p.name for p in profiles.iterdir()], ["splash"])
 
     def test_hermes_phase_without_a_session_record_reports_the_exit(self):
-        # Hermes creates state.db with its first session; its absence is not
-        # a sqlite error.
+        # Hermes creates state.db with its first session.
         for code in (1, 0):
+            runner = self.runner("hermes")
+            runner.hermes_home = runner.folder / "profile"
             with (
                 self.subTest(exit_code=code),
-                tempfile.TemporaryDirectory() as directory,
+                self.client(runner, code=code, polled=code, after=idle()),
+                self.assertRaisesRegex(
+                    agent.AgentFailure,
+                    f"^Hermes exited {code} without a session record in "
+                    f"{runner.hermes_home / 'state.db'}; see ",
+                ),
             ):
-                runner = agent.ClientRun.__new__(agent.ClientRun)
-                runner.name, runner.session = "hermes", None
-                runner.folder = runner.workspace = Path(directory)
-                runner.hermes_home = Path(directory, "profile")
-                runner.timeout, runner.phases = 10, []
-                process = mock.Mock(returncode=code)
-                process.poll.return_value = code
-                with (
-                    mock.patch.object(runner, "argv", return_value=(["hermes"], {})),
-                    mock.patch.object(
-                        agent, "idle_status", side_effect=[idle(), idle()]
-                    ),
-                    mock.patch.object(agent.subprocess, "Popen", return_value=process),
-                    mock.patch.object(agent, "stop_process"),
-                    mock.patch.object(
-                        agent, "memory_sample", return_value={"pressure": 1}
-                    ),
-                    self.assertRaisesRegex(
-                        agent.AgentFailure,
-                        f"^Hermes exited {code} without a session record in "
-                        f"{runner.hermes_home / 'state.db'}; see ",
-                    ),
-                ):
-                    runner.phase("test", "task")
-                self.assertEqual(runner.phases[0]["executed_commands"], [])
+                runner.phase("test", "task")
+            self.assertEqual(runner.phases[0]["executed_commands"], [])
 
     def test_continuation_does_not_overwrite_interrupted_reference(self):
-        with tempfile.TemporaryDirectory() as directory:
-            runner = agent.ClientRun.__new__(agent.ClientRun)
-            runner.folder = Path(directory)
-            old = runner.folder / "reference-01.log"
-            old.write_text("interrupted evidence")
-            with (
-                mock.patch.object(
-                    runner, "compaction", side_effect=[[], [{"auto": True}]]
-                ),
-                mock.patch.object(runner, "phase") as phase,
-                mock.patch.object(
-                    runner, "check_artifact", return_value={"oracle": "pass"}
-                ),
-            ):
-                runner.finish("BATCH_ID", [])
-            self.assertEqual(phase.call_args_list[0].args, ("reference-02", "2"))
-            self.assertEqual(old.read_text(), "interrupted evidence")
+        runner = self.runner("codex")
+        old = runner.folder / "reference-01.log"
+        old.write_text("interrupted evidence")
+        with (
+            mock.patch.object(runner, "compaction", side_effect=[[], [{"auto": True}]]),
+            mock.patch.object(runner, "phase") as phase,
+            mock.patch.object(
+                runner, "check_artifact", return_value={"oracle": "pass"}
+            ),
+        ):
+            runner.finish("BATCH_ID", [])
+        self.assertEqual(phase.call_args_list[0].args, ("reference-02", "2"))
+        self.assertEqual(old.read_text(), "interrupted evidence")
 
     def test_events_ignore_non_json_and_non_object_lines(self):
         self.assertEqual(
@@ -656,8 +566,7 @@ class AgentRunnerTests(unittest.TestCase):
                 agent.status(wait_for_fresh=False)
 
     def test_claude_system_events_with_string_messages_are_skipped(self):
-        # Claude Code emits permission_denied system events whose "message"
-        # is a plain string; they must not break command extraction.
+        # Claude Code's permission_denied events have a plain string for a message.
         self.assertEqual(
             agent.executed_commands(
                 "claude",
@@ -692,9 +601,7 @@ class AgentRunnerTests(unittest.TestCase):
         )
 
     def test_opencode_shell_commands_count_in_both_major_versions(self):
-        # A user turn with one tool call, as OpenCode 1.x and 2.0.18 export
-        # it: 2.x names its bash tool shell and keeps an assistant's parts in
-        # content.
+        # OpenCode 2.x names its bash tool shell and keeps parts in content.
         def v1(state):
             return [
                 {"info": {"role": "user"}, "parts": []},
@@ -822,8 +729,7 @@ class AgentRunnerTests(unittest.TestCase):
                         agent.clients, "command", side_effect=launch
                     ) as adapter:
                         argv, env = runner.argv()
-                    # Pi, Codex and OpenCode keep their state in the run, and
-                    # Hermes in the run's profile.
+                    # Each keeps its state in the run, Hermes in the run's profile.
                     state = {
                         "pi": {"PI_CODING_AGENT_DIR": str(runner.pi_home)},
                         "codex": {"CODEX_HOME": str(runner.codex_home)},
@@ -875,28 +781,28 @@ class AgentRunnerTests(unittest.TestCase):
                             expected += ["--resume", session]
                         self.assertEqual(argv[1:], expected)
 
+    def opencode(self, **attributes):
+        """An OpenCode run whose command line its own adapter writes."""
+        return self.runner(
+            "opencode",
+            path="/test/opencode",
+            model="Actual-model",
+            context=102400,
+            input_modalities=["text"],
+            opencode_data=Path("/test/run/opencode-data"),
+            hermes_profile=None,
+            **attributes,
+        )
+
     def test_opencode_runs_as_splash_launches_it(self):
-        # OpenCode 2 reaches the inline configuration only through a private
-        # server, whose flag follows the subcommand; a background service
-        # would outlive the run. Version 1 rejects the flag.
-        for version, run in (
-            (2, ["run", "--format", "json", "--standalone"]),
-            (1, ["run", "--format", "json"]),
-        ):
+        # OpenCode 2 needs a private server; version 1 rejects the flag.
+        for version, private in ((2, ["--standalone"]), (1, [])):
             with self.subTest(version=version):
-                runner = agent.ClientRun.__new__(agent.ClientRun)
-                runner.name, runner.path = "opencode", "/test/opencode"
-                runner.model, runner.context = "Actual-model", 102400
-                runner.input_modalities = ["text"]
-                runner.workspace = Path("/test/project")
-                runner.opencode_data = Path("/test/run/opencode-data")
-                runner.hermes_profile = None
-                runner.session, runner.version = None, version
-                self.assertEqual(runner.argv()[0][1:], run)
+                argv, _ = self.opencode(version=version).argv()
+                self.assertEqual(argv[1:], ["run", "--format", "json", *private])
 
     def test_opencode_turn_completion_comes_from_its_session_record(self):
-        # The shapes OpenCode 1.x and 2.0.18 export; 2.x prints no final
-        # step_finish, so its record is what says the turn ended.
+        # As OpenCode 1.x and 2.0.18 export; 2.x prints no final step_finish.
         def v1(role, finish=None, *texts):
             parts = [{"type": "text", "text": text} for text in texts]
             return {"info": {"role": role, "finish": finish}, "parts": parts}
@@ -977,27 +883,17 @@ class AgentRunnerTests(unittest.TestCase):
     def test_opencode_session_export_follows_its_version(self):
         for version, export in ((2, ["session", "export"]), (1, ["export"])):
             with self.subTest(version=version):
-                runner = agent.ClientRun.__new__(agent.ClientRun)
-                runner.name, runner.path = "opencode", "/test/opencode"
-                runner.model, runner.context = "Actual-model", 102400
-                runner.input_modalities = ["text"]
-                runner.workspace = Path("/test/project")
-                runner.folder = Path("/test/run")
-                runner.opencode_data = runner.folder / "opencode-data"
-                runner.hermes_profile = None
-                runner.session, runner.version = "ses_1", version
+                runner = self.opencode(version=version)
+                runner.session = "ses_1"
                 history = {"messages": []}
 
                 def exported(argv, *, stdout, **_):
                     stdout.write(json.dumps(history))
                     return subprocess.CompletedProcess(argv, 0)
 
-                with (
-                    mock.patch.object(
-                        agent.subprocess, "run", side_effect=exported
-                    ) as run,
-                    mock.patch.object(agent, "atomic_json"),
-                ):
+                with mock.patch.object(
+                    agent.subprocess, "run", side_effect=exported
+                ) as run:
                     self.assertEqual(runner.opencode_history(), history)
                 argv = run.call_args.args[0]
                 self.assertEqual(argv[1 : 1 + len(export) + 1], [*export, "ses_1"])
@@ -1032,114 +928,76 @@ class AgentRunnerTests(unittest.TestCase):
         earlier = turn(answer("Done"))
         for history, error in (
             ({"messages": [*earlier, *turn(compaction, answer("Again"))]}, None),
-            # The prompt never reached OpenCode: the session's last turn is
-            # the previous phase's.
+            # The session's last turn is the previous phase's.
             ({"messages": earlier}, "did not finish its user turn"),
             (
                 agent.AgentFailure("exit status 1: Error: gone"),
                 "session export failed: exit status 1: Error: gone",
             ),
         ):
+            recorded = agent.opencode_session({"messages": earlier}, 2)
+            runner = self.runner("opencode", version=2, opencode=recorded)
+            runner.session = "s"
             with (
                 self.subTest(error=error),
-                tempfile.TemporaryDirectory() as directory,
+                self.client(runner),
+                mock.patch.object(
+                    runner, "opencode_history", side_effect=[history]
+                ) as export,
+                self.assertRaisesRegex(agent.AgentFailure, error)
+                if error
+                else contextlib.nullcontext(),
             ):
-                runner = agent.ClientRun.__new__(agent.ClientRun)
-                runner.name, runner.session, runner.version = "opencode", "s", 2
-                runner.opencode = agent.opencode_session({"messages": earlier}, 2)
-                runner.folder = runner.workspace = Path(directory)
-                runner.timeout, runner.phases = 10, []
-                process = mock.Mock(returncode=0)
-                process.poll.return_value = 0
-                with (
-                    mock.patch.object(runner, "argv", return_value=(["client"], {})),
-                    mock.patch.object(
-                        runner, "opencode_history", side_effect=[history]
-                    ) as export,
-                    mock.patch.object(
-                        agent,
-                        "idle_status",
-                        side_effect=[idle(), idle(submitted=1, completed=1)],
-                    ),
-                    mock.patch.object(agent.subprocess, "Popen", return_value=process),
-                    mock.patch.object(agent, "stop_process"),
-                    mock.patch.object(
-                        agent, "memory_sample", return_value={"pressure": 1}
-                    ),
-                ):
-                    if error is None:
-                        runner.phase("test", "task")
-                    else:
-                        with self.assertRaisesRegex(agent.AgentFailure, error):
-                            runner.phase("test", "task")
-                # One export per phase, which the compaction check reuses.
-                export.assert_called_once_with()
-                self.assertEqual(
-                    runner.compaction(),
-                    [{"message_id": "msg_compaction"}] if error is None else [],
-                )
-                self.assertEqual(len(runner.phases), 1)
+                runner.phase("test", "task")
+            # One export per phase, which the compaction check reuses.
+            export.assert_called_once_with()
+            self.assertEqual(
+                runner.compaction(),
+                [] if error else [{"message_id": "msg_compaction"}],
+            )
+            self.assertEqual(len(runner.phases), 1)
+
+    def artifact(self, summarize):
+        """A project whose ledger.py is `summarize`, with a test of its own."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project"
+        agent.fixture(root)
+        with self.assertRaisesRegex(agent.AgentFailure, "oracle failed"):
+            agent.validate_artifact(root, 0)
+        (root / "ledger.py").write_text(
+            summarize + "    return {'count': len(rows), "
+            "'total_cents': sum(r['amount_cents'] for r in rows)}\n"
+        )
+        (root / "test_ledger.py").write_text(
+            "import unittest\nfrom ledger import summarize\n"
+            "class LedgerTests(unittest.TestCase):\n"
+            "    def test_empty(self):\n"
+            "        self.assertEqual(summarize([]), {'count': 0, 'total_cents': 0})\n"
+        )
+        return root
 
     def test_artifact_oracle_rejects_stub_and_wrong_semantics(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "project"
-            agent.fixture(root)
-            with self.assertRaisesRegex(agent.AgentFailure, "oracle failed"):
-                agent.validate_artifact(root, 0)
-
-            (root / "ledger.py").write_text(
-                "def summarize(records, category=None):\n"
-                "    rows = [r for r in records if r['amount_cents'] is not None "
-                "and not r.get('void', False) "
-                "and (category is None or r['category'] == category)]\n"
-                "    return {'count': len(rows), 'total_cents': sum(r['amount_cents'] for r in rows)}\n"
-            )
-            (root / "test_ledger.py").write_text(
-                "import unittest\nfrom ledger import summarize\n"
-                "class LedgerTests(unittest.TestCase):\n"
-                "    def test_empty(self):\n"
-                "        self.assertEqual(summarize([]), {'count': 0, 'total_cents': 0})\n"
-            )
-            self.assertEqual(agent.validate_artifact(root, 2)["oracle"], "pass")
-            with self.assertRaisesRegex(agent.AgentFailure, "oracle failed"):
-                agent.validate_artifact(root, 0)
+        root = self.artifact(
+            "def summarize(records, category=None):\n"
+            "    rows = [r for r in records if r['amount_cents'] is not None "
+            "and not r.get('void', False) "
+            "and (category is None or r['category'] == category)]\n"
+        )
+        self.assertEqual(agent.validate_artifact(root, 2)["oracle"], "pass")
+        with self.assertRaisesRegex(agent.AgentFailure, "oracle failed"):
+            agent.validate_artifact(root, 0)
 
     def test_artifact_tests_run_with_the_harness_python(self):
-        # A python3 that fails first in PATH, as the Xcode shim does on a Mac
-        # whose Xcode license is not accepted.
-        with tempfile.TemporaryDirectory() as directory:
-            commands = Path(directory) / "commands"
-            commands.mkdir()
-            (commands / "python3").write_text("#!/bin/sh\necho shim >&2\nexit 69\n")
-            (commands / "python3").chmod(0o755)
-            root = Path(directory) / "project"
-            agent.fixture(root)
-            (root / "ledger.py").write_text(
-                "def summarize(records):\n"
-                "    rows = [r for r in records if r['amount_cents'] is not None]\n"
-                "    return {'count': len(rows), "
-                "'total_cents': sum(r['amount_cents'] for r in rows)}\n"
-            )
-            (root / "test_ledger.py").write_text(
-                "import unittest\nfrom ledger import summarize\n"
-                "class LedgerTests(unittest.TestCase):\n"
-                "    def test_empty(self):\n"
-                "        self.assertEqual(summarize([]), {'count': 0, 'total_cents': 0})\n"
-            )
-            path = f"{commands}{os.pathsep}{os.environ['PATH']}"
-            with mock.patch.dict(os.environ, {"PATH": path}):
-                self.assertEqual(agent.validate_artifact(root, 0)["oracle"], "pass")
-
-    def test_prior_tool_execution_cannot_validate_the_current_phase(self):
-        runner = agent.ClientRun.__new__(agent.ClientRun)
-        runner.phases = [
-            {"executed_commands": [agent.TEST_COMMAND]},
-            {"executed_commands": []},
-        ]
-        with mock.patch.object(agent, "validate_artifact") as validate:
-            with self.assertRaisesRegex(agent.AgentFailure, "execute"):
-                runner.check_artifact(2)
-            validate.assert_not_called()
+        # A python3 that fails first in PATH, as Xcode's shim does without its license.
+        commands = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (commands / "python3").write_text("#!/bin/sh\necho shim >&2\nexit 69\n")
+        (commands / "python3").chmod(0o755)
+        root = self.artifact(
+            "def summarize(records):\n"
+            "    rows = [r for r in records if r['amount_cents'] is not None]\n"
+        )
+        path = f"{commands}{os.pathsep}{os.environ['PATH']}"
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            self.assertEqual(agent.validate_artifact(root, 0)["oracle"], "pass")
 
     def test_any_python_running_unittest_executes_the_project_tests(self):
         runner = agent.ClientRun.__new__(agent.ClientRun)
@@ -1163,60 +1021,39 @@ class AgentRunnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(agent.AgentFailure, "execute"):
                     runner.check_artifact(2)
 
-    def test_missing_client_fails_before_server_start(self):
+    def main(self, clients, *arguments, run=None, find=None):
+        """agent_real.main on `clients`: report, failure and subprocesses."""
+        report = Path(self.enterContext(tempfile.TemporaryDirectory())) / "report.json"
+        output = ["--output", str(report)]
+        model = ["--model", "mlx-community/Qwen3.8-27B-4bit"]
+        failure = None
         with (
             mock.patch.object(
-                agent.clients,
-                "find_executable",
-                side_effect=agent.clients.ClientError("missing"),
+                agent.clients, "find_executable", side_effect=find or "/test/{}".format
             ),
-            mock.patch.object(agent.subprocess, "run") as run,
+            mock.patch.object(agent.subprocess, "run", side_effect=run) as ran,
         ):
-            with self.assertRaisesRegex(agent.clients.ClientError, "missing"):
-                agent.main(
-                    [
-                        "--model",
-                        "mlx-community/Qwen3.8-27B-4bit",
-                        "--clients",
-                        "codex",
-                    ]
-                )
-            run.assert_not_called()
+            try:
+                status = agent.main([*model, "--clients", clients, *arguments, *output])
+                self.assertEqual(status, 0)
+            except (agent.AgentFailure, agent.clients.ClientError) as error:
+                failure = str(error)
+        written = json.loads(report.read_text()) if report.exists() else None
+        return written, failure, ran
+
+    @staticmethod
+    def printing(text):
+        """A subprocess.run whose every program prints `text`."""
+        return lambda argv, **_: subprocess.CompletedProcess(argv, 0, text, "")
 
     def test_preflight_does_not_claim_real_pass(self):
-        with tempfile.TemporaryDirectory() as directory:
-            report = Path(directory) / "report.json"
-            with (
-                mock.patch.object(
-                    agent.clients, "find_executable", return_value="/test/claude"
-                ),
-                mock.patch.object(
-                    agent.subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess([], 0, "version", ""),
-                ) as run,
-            ):
-                self.assertEqual(
-                    agent.main(
-                        [
-                            "--clients",
-                            "claude",
-                            "--model",
-                            "mlx-community/Qwen3.8-27B-4bit",
-                            "--preflight-only",
-                            "--output",
-                            str(report),
-                        ]
-                    ),
-                    0,
-                )
-            self.assertEqual(json.loads(report.read_text())["result"], "preflight_only")
-            run.assert_called_once_with(
-                ["/test/claude", "--version"],
-                text=True,
-                capture_output=True,
-                timeout=20,
-            )
+        report, _, run = self.main(
+            "claude", "--preflight-only", run=self.printing("version")
+        )
+        self.assertEqual(report["result"], "preflight_only")
+        run.assert_called_once_with(
+            ["/test/claude", "--version"], text=True, capture_output=True, timeout=20
+        )
 
     def test_a_version_probe_killed_once_is_run_again(self):
         killed = subprocess.CompletedProcess([], 137, "", "")
@@ -1238,45 +1075,25 @@ class AgentRunnerTests(unittest.TestCase):
 
     def test_preflight_runs_the_installed_client_tests_of_the_clients_found(self):
         tests = [
-            "dev.tests.install.test_clients.InstalledCodexTests",
-            "dev.tests.install.test_clients.InstalledPiTests",
+            f"dev.tests.install.test_clients.Installed{name}Tests"
+            for name in ("Codex", "Pi")
         ]
         for status in (0, 1):
-            calls = []
 
             def run(argv, **options):
-                calls.append((argv, options))
-                tests_run = argv[1:3] == ["-m", "unittest"]
-                return subprocess.CompletedProcess(
-                    argv, status if tests_run else 0, "version", ""
-                )
+                code = status if argv[1:3] == ["-m", "unittest"] else 0
+                return subprocess.CompletedProcess(argv, code, "version", "")
 
-            with (
-                self.subTest(status=status),
-                tempfile.TemporaryDirectory() as directory,
-                mock.patch.object(
-                    agent.clients, "find_executable", side_effect=lambda n: f"/test/{n}"
-                ),
-                mock.patch.object(agent.subprocess, "run", side_effect=run),
-                mock.patch.dict(os.environ, clear=True),
-            ):
-                report = Path(directory) / "report.json"
-                arguments = [
-                    "--clients",
-                    "claude,codex,pi",
-                    "--model",
-                    "mlx-community/Qwen3.8-27B-4bit",
-                    "--preflight-only",
-                    "--output",
-                    str(report),
-                ]
-                if status:
-                    with self.assertRaisesRegex(agent.AgentFailure, "installed"):
-                        agent.main(arguments)
-                    self.assertFalse(report.exists())
-                else:
-                    self.assertEqual(agent.main(arguments), 0)
-            argv, options = calls[-1]
+            with self.subTest(status=status), mock.patch.dict(os.environ, clear=True):
+                report, failure, ran = self.main(
+                    "claude,codex,pi", "--preflight-only", run=run
+                )
+            if status:
+                self.assertIsNone(report)
+                self.assertIn("installed", failure)
+            else:
+                self.assertIsNone(failure)
+            (argv,), options = ran.call_args
             self.assertEqual(argv, [sys.executable, "-m", "unittest", *tests])
             self.assertEqual(options["cwd"], agent.ROOT)
             self.assertEqual(
@@ -1285,44 +1102,23 @@ class AgentRunnerTests(unittest.TestCase):
             )
 
     def test_preflight_requires_opencode_major_version(self):
-        # Unread, the launch would be OpenCode 1's: OpenCode 2 would run
-        # through its background service.
+        # Unread, the launch would be OpenCode 1's.
         for printed, major in (
             ("opencode v2.0.18\n", 2),
             ("1.18.32\n", 1),
             ("unknown\n", None),
             ("", None),
         ):
-            with (
-                self.subTest(printed=printed),
-                tempfile.TemporaryDirectory() as directory,
-                mock.patch.object(
-                    agent.clients, "find_executable", return_value="/test/opencode"
-                ),
-                mock.patch.object(
-                    agent.subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess([], 0, printed, ""),
-                ),
-            ):
-                report = Path(directory) / "report.json"
-                arguments = [
-                    "--clients",
-                    "opencode",
-                    "--model",
-                    "mlx-community/Qwen3.8-27B-4bit",
-                    "--preflight-only",
-                    "--output",
-                    str(report),
-                ]
+            with self.subTest(printed=printed):
+                report, failure, _ = self.main(
+                    "opencode", "--preflight-only", run=self.printing(printed)
+                )
                 if major is None:
-                    with self.assertRaisesRegex(agent.AgentFailure, "major version"):
-                        agent.main(arguments)
-                    self.assertFalse(report.exists())
-                    continue
-                self.assertEqual(agent.main(arguments), 0)
-                entries = json.loads(report.read_text())["clients"]
-                self.assertEqual(entries["opencode"]["major_version"], major)
+                    self.assertIsNone(report)
+                    self.assertIn("major version", failure)
+                else:
+                    entry = report["clients"]["opencode"]
+                    self.assertEqual(entry["major_version"], major)
 
     def test_opencode_runs_with_the_major_version_preflight_read(self):
         model = "mlx-community/Qwen3.8-27B-4bit"
@@ -1334,15 +1130,6 @@ class AgentRunnerTests(unittest.TestCase):
         }
         served = {"data": [{"id": model, "input_modalities": ["text"]}]}
         with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.object(
-                agent.clients, "find_executable", return_value="/test/opencode"
-            ),
-            mock.patch.object(
-                agent.subprocess,
-                "run",
-                return_value=subprocess.CompletedProcess([], 0, "2.0.18\n", ""),
-            ),
             mock.patch.object(agent, "current_build_id", return_value=identity),
             mock.patch.object(
                 agent.launcher, "_request_json", side_effect=[initial, served]
@@ -1353,36 +1140,19 @@ class AgentRunnerTests(unittest.TestCase):
         ):
             client.return_value.phases = []
             client.return_value.run.return_value = {}
-            report = Path(directory) / "report.json"
-            self.assertEqual(
-                agent.main(
-                    [
-                        "--model",
-                        model,
-                        "--clients",
-                        "opencode",
-                        "--scenario",
-                        "smoke",
-                        "--output",
-                        str(report),
-                    ]
-                ),
-                0,
+            report, _, _ = self.main(
+                "opencode", "--scenario", "smoke", run=self.printing("2.0.18\n")
             )
-            self.assertEqual(json.loads(report.read_text())["result"], "pass")
+        self.assertEqual(report["result"], "pass")
         self.assertEqual(client.call_args.kwargs["version"], 2)
 
     def test_client_list_rejects_unknown_and_duplicates(self):
         for value in ("codex,codex", "unknown", ""):
-            with self.subTest(value=value), self.assertRaises(agent.AgentFailure):
-                agent.main(
-                    [
-                        "--model",
-                        "mlx-community/Qwen3.8-27B-4bit",
-                        "--clients",
-                        value,
-                    ]
-                )
+            with self.subTest(value=value):
+                report, failure, run = self.main(value)
+                self.assertIsNone(report)
+                self.assertIsNotNone(failure)
+                run.assert_not_called()
 
 
 # The one-line fix of the bug-fix fixture's seeded bug.

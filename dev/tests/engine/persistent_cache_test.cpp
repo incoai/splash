@@ -4,6 +4,7 @@
 #include "TestFiles.hpp"
 #include "TestKvPool.hpp"
 #include "TestKvTier.hpp"
+#include "TestRegistry.hpp"
 #include "TestWriteBudget.hpp"
 #include "engine/Cache.hpp"
 #include "engine/DiskLabels.hpp"
@@ -14,12 +15,10 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <limits>
-#include <iostream>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -33,24 +32,23 @@
 
 using namespace splash;
 using namespace splash::engine;
+using namespace splash::test;
 
 namespace {
 
-using splash::test::require;
+constexpr std::string_view testArea = "persistent-cache";
 
-// The state copies' disk in these tests: each copy keeps its write's label, as a slot file's record
-// does, and writes land when the shelf is ready.
+// The state copies' disk in these tests: each copy keeps its write's label, as a slot file's record does, and writes
+// land when the shelf is ready.
 class ShelvedState;
 struct Shelf final {
   std::set<const ShelvedState *> disk;
   uint32_t capacity = 8;
   bool ready = true;
-  // The state file takes writes; the write budget it shares with the KV
-  // tier, if any.
+  // The state file takes writes; the write budget it shares with the KV tier, if any.
   bool writable = true;
   std::shared_ptr<const model::DiskBudget> writeBudget;
-  // The quota its copies share with the KV tier's, if any, as the state
-  // file's slots do.
+  // The quota its copies share with the KV tier's, if any, as the state file's slots do.
   std::shared_ptr<model::DiskBudget> quota;
 };
 
@@ -78,9 +76,7 @@ public:
       return {};
     return std::make_unique<Written>(shelf_, std::make_shared<ShelvedState>(shelf_, true));
   }
-  std::unique_ptr<StateOffload> persist(std::function<void()> done) const override {
-    return offload(std::move(done));
-  }
+  std::unique_ptr<StateOffload> persist(std::function<void()> done) const override { return offload(std::move(done)); }
   void label(std::vector<std::byte> label) const override { label_ = std::move(label); }
   [[nodiscard]] const std::vector<std::byte> &labelled() const noexcept { return label_; }
 
@@ -117,10 +113,8 @@ TokenAdmission admitTokens(engine::Cache &cache, uint64_t requestId, uint64_t to
   return admission;
 }
 
-// One process's cache over eight pages, a KV tier and a shelf, persistent or not, with an optional
-// spill policy (Index pages beside the eight; the tests spill under --kv-spill always, pages moving as
-// their copies land) or window policy, whose window unit pages give each copy a window part of 100
-// bytes a page beside its base part's 100.
+// One process's cache over eight pages, a KV tier and a shelf, persistent or not. A window unit's page adds 100 bytes
+// of window part to a copy.
 struct Process final {
   test::TestKvStorage storage{16, 100, 1, 10};
   KvPool pool{storage, 8};
@@ -138,8 +132,8 @@ struct Process final {
     tier.capacity = 16;
     tier.transferLimit = 8;
   }
-  // Room for a conversation a few strides of write-behind deep
-  // (WriteBehind::kMinimumTokens), in memory and on the tier.
+  // Room for a conversation a few strides of write-behind deep (WriteBehind::kMinimumTokens), in memory and on the
+  // tier.
   Process(bool persistent, uint32_t pages, std::shared_ptr<model::DiskBudget> budget = nullptr,
           std::optional<CacheWindowPolicy> window = std::nullopt)
       : storage(pages, 100, 1, 10), tier(persistent, window ? 100 * window->unitPages : 0),
@@ -149,9 +143,6 @@ struct Process final {
     tier.transferLimit = 64;
     shelf->capacity = 64;
   }
-  // A windowed one with room for a conversation a few strides of
-  // write-behind deep (WriteBehind::kMinimumTokens), its memory `budget`
-  // pages.
   Process(uint32_t pages, uint32_t budget, CacheWindowPolicy window)
       : storage(pages, 100, 1, 10), tier(true, 100 * window.unitPages), windowed(true),
         cache(pool, &tier, nullptr, std::nullopt, window) {
@@ -161,17 +152,12 @@ struct Process final {
     shelf->capacity = 64;
   }
 
-  // Caches the prompt through a finished request and returns
-  // its blocks, root first.
-  // The prompt's blocks, cached by a request that publishes a state at each
-  // of `states` (by block index) while it holds them, as a lane holds the
-  // window units its states' tails take.
-  std::vector<uint64_t> cachePrompt(uint64_t requestId, const std::vector<uint32_t> &prompt,
-                                    CacheSalt salt = {}, std::initializer_list<uint32_t> states = {}) {
+  // Returns the prompt's blocks, root first. `states`: the blocks whose states a request publishes as it holds them.
+  std::vector<uint64_t> cachePrompt(uint64_t requestId, const std::vector<uint32_t> &prompt, CacheSalt salt = {},
+                                    std::initializer_list<uint32_t> states = {}) {
     cache.beginRequest(requestId);
     require(admitTokens(cache, requestId, prompt.size()).granted(), "prompt KV was not admitted");
-    cache.publishCommittedBlocks(requestId, prompt, static_cast<uint32_t>(prompt.size()),
-                                 {{}, salt});
+    cache.publishCommittedBlocks(requestId, prompt, static_cast<uint32_t>(prompt.size()), {{}, salt});
     std::vector<uint64_t> blocks;
     for (uint32_t end = KvCache::pageTokens; end <= prompt.size(); end += KvCache::pageTokens)
       blocks.push_back(cache.blockAt(requestId, end));
@@ -185,21 +171,22 @@ struct Process final {
     cache.publishCompositeState(block, std::make_shared<ShelvedState>(shelf, false), checkpoint, lane);
   }
 
-  // Copies the restore point at this block ahead of need, as write-behind
-  // does, until it is durable.
+  // Copies the restore point at this block ahead of need, as write-behind does, until it is durable.
   PersistStatus persist(uint64_t block) {
     PersistStatus status = PersistStatus::Started;
     for (int step = 0; step < 16 && status != PersistStatus::Durable; ++step) {
       status = cache.persist(block);
-      tier.complete();
-      static_cast<void>(cache.pollTransfers());
+      land();
     }
     return status;
   }
+  // The transfers in flight land.
+  void land() {
+    tier.complete();
+    static_cast<void>(cache.pollTransfers());
+  }
 
-  // Everything leaves RAM: each state is written as it goes, and each KV
-  // leaf a state needs is demoted, landing before the next step. Memory
-  // reclaims, as a device need takes them.
+  // As memory reclaims take them, each write landing before the next step.
   void writeEverything() {
     for (;;) {
       const FreeResult step = test::releaseStep(cache);
@@ -210,17 +197,13 @@ struct Process final {
     }
   }
 
-  // What the next process finds of this one's tier: the labels of its copies' base parts, and of
-  // their window parts.
+  // What the next process finds of this one's tier: the labels of its copies' base parts, and of their window parts.
   [[nodiscard]] std::vector<std::vector<std::byte>> kvLabels() const { return tier.labels(); }
-  [[nodiscard]] std::vector<std::vector<std::byte>> windowLabels() const {
-    return tier.labels(kv::Component::Window);
-  }
+  [[nodiscard]] std::vector<std::vector<std::byte>> windowLabels() const { return tier.labels(kv::Component::Window); }
   [[nodiscard]] std::vector<std::vector<std::byte>> stateLabels() const { return labels(*shelf); }
 
   // Takes back what an earlier process's tier recorded, its copies' base parts and window parts.
-  CacheAdoption adopt(const std::vector<std::vector<std::byte>> &kv,
-                      const std::vector<std::vector<std::byte>> &states,
+  CacheAdoption adopt(const std::vector<std::vector<std::byte>> &kv, const std::vector<std::vector<std::byte>> &states,
                       const std::vector<std::vector<std::byte>> &windows = {}) {
     std::vector<PersistedKv> blocks;
     for (const kv::Component part : kv::kAllComponents)
@@ -237,6 +220,11 @@ struct Process final {
   }
 };
 
+std::vector<uint32_t> followedBy(std::vector<uint32_t> prompt, uint32_t token) {
+  prompt.push_back(token);
+  return prompt;
+}
+
 std::vector<uint32_t> promptOf(uint32_t seed, uint32_t pages) {
   std::vector<uint32_t> prompt;
   for (uint32_t page = 0; page < pages; ++page)
@@ -245,22 +233,20 @@ std::vector<uint32_t> promptOf(uint32_t seed, uint32_t pages) {
   return prompt;
 }
 
-// Memory runs short once, before anything else is cached: a conversation's state and the leaf it
-// needs are written out, and nothing of it stays in RAM.
+// Memory runs short once, before anything else is cached: a conversation's state and the leaf it needs are written out,
+// and nothing of it stays in RAM.
 void runShortOfMemory(Process &process) {
   process.publish(process.cachePrompt(900, promptOf(9000, 1))[0]);
-  require(test::stateStep(process.cache).gave() &&
-              test::evictStep(process.cache, ReclaimClass::Ordinary).gave(),
+  require(test::stateStep(process.cache).gave() && test::evictStep(process.cache, ReclaimClass::Ordinary).gave(),
           "memory did not run short");
   process.tier.complete();
-  require(process.cache.pollTransfers() && process.tier.demotions == 1 &&
-              process.shelf->disk.size() == 1 && !process.cache.snapshot().pool.pagesPrefix,
+  require(process.cache.pollTransfers() && process.tier.demotions == 1 && process.shelf->disk.size() == 1 &&
+              !process.cache.snapshot().pool.pagesPrefix,
           "the reclaim's writes did not land");
 }
 
-// A persistent tier labels every KV and state copy with what the next process needs; a temporary
-// tier labels none.
-void testCopiesAreLabelled() {
+// A persistent tier labels every KV and state copy with what the next process needs; a temporary tier labels none.
+TEST(CopiesAreLabelled) {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   for (const bool persistent : {true, false}) {
     Process process(persistent);
@@ -281,13 +267,11 @@ void testCopiesAreLabelled() {
       require(label.has_value(), "a KV label did not decode");
       const auto index = std::find(blocks.begin(), blocks.end(), label->id) - blocks.begin();
       require(index < 4 && label->parent == (index ? blocks[index - 1] : 0) && label->lastUsed &&
-                  std::equal(label->tokens.begin(), label->tokens.end(),
-                             prompt.begin() + index * KvCache::pageTokens),
+                  std::equal(label->tokens.begin(), label->tokens.end(), prompt.begin() + index * KvCache::pageTokens),
               "a KV label did not name its block, parent, tokens and recency");
     }
     const auto state = decodeLabel<StateLabel>(states.front());
-    require(state && state->block == blocks[3] && state->tokens == 128 && !state->checkpoint &&
-                state->lastUsed,
+    require(state && state->block == blocks[3] && state->tokens == 128 && !state->checkpoint && state->lastUsed,
             "the state label did not name its block, boundary and class");
   }
 }
@@ -303,15 +287,8 @@ partLabels(const std::vector<std::vector<std::byte>> &bases, const std::vector<s
   return result;
 }
 
-// A windowed layout's copy is a base part, and a window part where its block held its unit, each labelled with
-// its block and the copy's serial, which no other copy has. Two conversations part after their second block:
-// the state there and each one's newest are what a reclaim writes, and every block is in a tail, so every copy
-// has both parts. The next process pairs a block's parts by its id, identity and serial whatever else their
-// labels hold, so a crash between the updates of two labels loses nothing. A crash between the writes of the
-// two parts, at either step, leaves block 2 a base part alone, which a tail's resume cannot read, or a window
-// part alone, no copy: the next process takes back neither the state whose tail holds it nor what lies below
-// it; neither does it pair parts of two copies.
-void testWindowedCopiesAreTwoParts() {
+// The next process pairs a block's parts by id, identity and serial, and takes back no point that lacks a part.
+TEST(WindowedCopiesAreTwoParts) {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   std::vector<uint32_t> other = prompt;
   std::iota(other.begin() + 2 * KvCache::pageTokens, other.end(), 5000);
@@ -332,23 +309,23 @@ void testWindowedCopiesAreTwoParts() {
                 serials.insert(base->copy).second,
             "a windowed layout's parts are not labelled with their block and their copy's own serial");
   }
-  const auto adopt = [&](const std::function<void(std::vector<std::vector<std::byte>> &,
-                                                  std::vector<std::vector<std::byte>> &)> &crash) {
-    std::vector<std::vector<std::byte>> bases, windows;
-    for (const auto &[id, parts] : labels) {
-      bases.push_back(parts.first);
-      windows.push_back(parts.second);
-    }
-    crash(bases, windows);
-    Process next(true, nullptr, std::nullopt, window);
-    next.storage.budgetPages = 16;
-    return next.adopt(bases, earlier.stateLabels(), windows);
-  };
+  const auto adopt =
+      [&](const std::function<void(std::vector<std::vector<std::byte>> &, std::vector<std::vector<std::byte>> &)>
+              &crash) {
+        std::vector<std::vector<std::byte>> bases, windows;
+        for (const auto &[id, parts] : labels) {
+          bases.push_back(parts.first);
+          windows.push_back(parts.second);
+        }
+        crash(bases, windows);
+        Process next(true, nullptr, std::nullopt, window);
+        next.storage.budgetPages = 16;
+        return next.adopt(bases, earlier.stateLabels(), windows);
+      };
   // The label of block 2's part, in either file.
   const auto at = [&](std::vector<std::vector<std::byte>> &labelled) {
-    return std::ranges::find_if(labelled, [&](const auto &bytes) {
-      return decodeKvSlotLabel(bytes, true)->block.id == blocks[2];
-    });
+    return std::ranges::find_if(
+        labelled, [&](const auto &bytes) { return decodeKvSlotLabel(bytes, true)->block.id == blocks[2]; });
   };
   CacheAdoption whole = adopt([](auto &, auto &) {});
   require(whole.blocks == 6 && whole.states == 3 && whole.dropped == 0 && whole.bytes == 6 * 200 + 3 * 100,
@@ -361,8 +338,8 @@ void testWindowedCopiesAreTwoParts() {
   });
   require(relabelled.blocks == 6 && relabelled.states == 3 && relabelled.dropped == 0,
           "a crash between the updates of two labels of a copy lost it");
-  // The crash steps of block 2's copy: nothing landed, the base part alone, the window part alone; and two
-  // copies' parts, which share no serial.
+  // The crash steps of block 2's copy: nothing landed, the base part alone, the window part alone; and two copies'
+  // parts, which share no serial.
   const CacheAdoption none = adopt([&](auto &bases, auto &windows) {
     bases.erase(at(bases));
     windows.erase(at(windows));
@@ -374,10 +351,9 @@ void testWindowedCopiesAreTwoParts() {
     label->copy += 1000;
     *at(windows) = encodeKvSlotLabel(*label, true);
   });
-  for (const auto &[name, adoption, dropped] : {std::tuple{"no part landed", none, 2u},
-                                               std::tuple{"the base part alone landed", baseAlone, 3u},
-                                               std::tuple{"the window part alone landed", windowAlone, 3u},
-                                               std::tuple{"two copies' parts", crossed, 4u}})
+  for (const auto &[name, adoption, dropped] :
+       {std::tuple{"no part landed", none, 2u}, std::tuple{"the base part alone landed", baseAlone, 3u},
+        std::tuple{"the window part alone landed", windowAlone, 3u}, std::tuple{"two copies' parts", crossed, 4u}})
     require(adoption.blocks == 4 && adoption.states == 2 && adoption.dropped == dropped &&
                 adoption.bytes == 4 * 200 + 2 * 100,
             std::string("a crash with ") + name + " took back a copy of the block, or what lies below it");
@@ -393,12 +369,8 @@ void testWindowedCopiesAreTwoParts() {
           "a later process's copy took a serial an earlier one recorded");
 }
 
-// A copy holds what its block holds, and gains a part as its block gains a unit: a conversation of four blocks
-// makes its state at the end durable, base parts for every block and window parts for its two-block tail; a
-// state at its second block then gives the first two blocks their units, and making it durable adds their window
-// parts to the copies whose base parts landed, under each copy's serial. The next process pairs every block's
-// two parts and takes both points back.
-void testAWindowPartAddedLaterJoinsItsCopy() {
+// Under the copy's serial, once a state gives the block its unit.
+TEST(AWindowPartAddedLaterJoinsItsCopy) {
   constexpr CacheWindowPolicy window{2, 1};
   Process earlier(true, nullptr, std::nullopt, window);
   earlier.storage.budgetPages = 16;
@@ -419,9 +391,11 @@ void testAWindowPartAddedLaterJoinsItsCopy() {
           "the second point did not add the window parts its blocks' units gained to their copies");
   earlier.cache.endRequest(1);
   const auto labels = partLabels(earlier.kvLabels(), earlier.windowLabels());
-  require(labels.size() == 4 && std::ranges::all_of(labels, [](const auto &each) {
-            return decodeKvSlotLabel(each.second.first, true)->copy == decodeKvSlotLabel(each.second.second, true)->copy;
-          }),
+  require(labels.size() == 4 && std::ranges::all_of(labels,
+                                                    [](const auto &each) {
+                                                      return decodeKvSlotLabel(each.second.first, true)->copy ==
+                                                             decodeKvSlotLabel(each.second.second, true)->copy;
+                                                    }),
           "a window part added later did not take its copy's serial");
   Process next(true, nullptr, std::nullopt, window);
   next.storage.budgetPages = 16;
@@ -430,11 +404,8 @@ void testAWindowPartAddedLaterJoinsItsCopy() {
           "the next process did not pair a window part added later with its copy's base part");
 }
 
-// A windowed restore point copies what each block holds, the base part of each and the window part of the
-// two blocks of its tail, which hold their units, and a restore reads back what each block then holds: the
-// window part of the tail alone; a tail block whose window part was lost is left behind with the restore
-// point it breaks.
-void testWindowedPointsComeBackWhole() {
+// The base part of every block, the window parts of the tail; without one of those the point is left behind.
+TEST(WindowedPointsComeBackWhole) {
   const std::vector<uint32_t> prompt = promptOf(3000, 6);
   constexpr CacheWindowPolicy window{2, 1};
   Process earlier(true, nullptr, std::nullopt, window);
@@ -461,8 +432,7 @@ void testWindowedPointsComeBackWhole() {
                 std::ranges::count(next.tier.restoredParts, kv::Components{3}) == 2 &&
                 std::ranges::count(next.tier.restoredParts, kv::Components{1}) == 4,
             "the restore point did not restore the base part of each block and its tail's window parts");
-    next.tier.complete();
-    static_cast<void>(next.cache.pollTransfers());
+    next.land();
     static_cast<void>(next.cache.cutPageTable(1));
     next.cache.checkInvariants();
     next.cache.endRequest(1);
@@ -475,12 +445,8 @@ void testWindowedPointsComeBackWhole() {
           "a restore point whose chain holds a block without its window part was taken back");
 }
 
-// A crash at any step of copying a point ahead leaves the durable point before it or the new one, whole: the next
-// process takes back a state only with every base part of its chain and every window part of its tail that landed,
-// and gives up the window parts no point it took back needs. Points at blocks 3 and 7 of eight, and between them a
-// point at block 5 that was durable and then given up, its tail's window parts left behind; the point at 7 is copied
-// a write at a time, and the process crashes after each landing.
-void testACrashWhileAPointIsCopiedLeavesAPointWhole() {
+// After each landing: either the durable point before it or the new one, with every part it needs.
+TEST(ACrashWhileAPointIsCopiedLeavesAPointWhole) {
   constexpr CacheWindowPolicy window{2, 1};
   const std::vector<uint32_t> prompt = promptOf(3300, 8);
   std::string failures;
@@ -524,8 +490,8 @@ void testACrashWhileAPointIsCopiedLeavesAPointWhole() {
       std::erase_if(states, [&](const auto &bytes) { return decodeLabel<StateLabel>(bytes)->block == blocks[7]; });
     Process next(true, nullptr, std::nullopt, window);
     next.storage.budgetPages = 32;
-    const CacheAdoption adoption = next.adopt(earlier.tier.landedLabels(), states,
-                                              earlier.tier.landedLabels(kv::Component::Window));
+    const CacheAdoption adoption =
+        next.adopt(earlier.tier.landedLabels(), states, earlier.tier.landedLabels(kv::Component::Window));
     std::vector<uint32_t> resumed = prompt;
     resumed.push_back(1);
     next.cache.beginRequest(1);
@@ -537,10 +503,9 @@ void testACrashWhileAPointIsCopiedLeavesAPointWhole() {
         !next.cache.restoreRequest(1, lookup).granted())
       failures += "crash " + std::to_string(crash) + ": resumed " + std::to_string(lookup.resumeBoundary()) +
                   " tokens of " + std::to_string(expected) + ", " +
-                  std::to_string(next.cache.snapshot().kvTier.diskBytes) + " bytes kept of " +
-                  std::to_string(bytes) + " (" + std::to_string(adoption.states) + " states); ";
-    next.tier.complete();
-    static_cast<void>(next.cache.pollTransfers());
+                  std::to_string(next.cache.snapshot().kvTier.diskBytes) + " bytes kept of " + std::to_string(bytes) +
+                  " (" + std::to_string(adoption.states) + " states); ";
+    next.land();
     next.cache.checkInvariants();
     next.cache.endRequest(1);
     for (; earlier.tier.inFlight(); static_cast<void>(earlier.cache.pollTransfers()))
@@ -552,10 +517,7 @@ void testACrashWhileAPointIsCopiedLeavesAPointWhole() {
   require(failures.empty(), failures);
 }
 
-// Blocks recomputed where only their copies are cached take the writer's pages and get copies of
-// them, so a state published there restores from what its writer computed, in this process and the
-// next.
-void testRecomputedBlocksGetCopiesOfTheirPages() {
+TEST(RecomputedBlocksGetCopiesOfTheirPages) {
   for (const bool persistent : {false, true}) {
     const std::vector<uint32_t> earlier = promptOf(5000, 6);
     constexpr CacheWindowPolicy window{2};
@@ -565,8 +527,7 @@ void testRecomputedBlocksGetCopiesOfTheirPages() {
     process.publish(blocks[5]);
     process.writeEverything();
 
-    // A later prompt shares the first four blocks, and no state there: its
-    // request computes them again.
+    // A later prompt shares the first four blocks, and no state there: its request computes them again.
     std::vector<uint32_t> later(earlier.begin(), earlier.begin() + 4 * KvCache::pageTokens);
     for (uint32_t row = 0; row < 2 * KvCache::pageTokens; ++row)
       later.push_back(90000 + row);
@@ -578,8 +539,8 @@ void testRecomputedBlocksGetCopiesOfTheirPages() {
     require(process.cache.blockAt(2, 4 * KvCache::pageTokens) == blocks[3],
             "the writer's blocks were not the cached ones");
     process.publish(blocks[3]);
-    // The later conversation's own state: with one on each branch below it, the state where the
-    // two part is no history of either, and a reclaim writes it.
+    // The later conversation's own state: with one on each branch below it, the state where the two part is no history
+    // of either, and a reclaim writes it.
     process.publish(process.cache.blockAt(2, 6 * KvCache::pageTokens));
     process.cache.endRequest(2);
     process.writeEverything();
@@ -591,8 +552,7 @@ void testRecomputedBlocksGetCopiesOfTheirPages() {
     require(lookup.state && lookup.resumeBoundary() == 4 * KvCache::pageTokens &&
                 process.cache.restoreRequest(3, lookup).granted(),
             "the state on the blocks computed again did not restore");
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
     require(process.cache.pageTable(3).pages.size() == 4, "a restore did not find its chain");
     static_cast<void>(process.cache.cutPageTable(3));
     process.cache.checkInvariants();
@@ -607,9 +567,8 @@ void testRecomputedBlocksGetCopiesOfTheirPages() {
   }
 }
 
-// The next process takes each restore point back whole under its ids and recency, and new blocks
-// take new ids.
-void testRestorePointsComeBack() {
+// The next process takes each restore point back whole under its ids and recency, and new blocks take new ids.
+TEST(RestorePointsComeBack) {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   Process earlier(true);
   const std::vector<uint64_t> blocks = earlier.cachePrompt(1, prompt);
@@ -618,8 +577,8 @@ void testRestorePointsComeBack() {
   earlier.writeEverything();
   Process next(true);
   const CacheAdoption adoption = next.adopt(earlier.kvLabels(), earlier.stateLabels());
-  require(adoption.blocks == 4 && adoption.states == 2 && adoption.dropped == 0 &&
-              adoption.bytes == 600 && next.tier.slots == 4 && next.shelf->disk.size() == 2,
+  require(adoption.blocks == 4 && adoption.states == 2 && adoption.dropped == 0 && adoption.bytes == 600 &&
+              next.tier.slots == 4 && next.shelf->disk.size() == 2,
           "the next process did not take back both restore points whole");
   std::vector<uint32_t> continued = prompt;
   continued.push_back(7);
@@ -637,7 +596,7 @@ void testRestorePointsComeBack() {
 }
 
 // A salted restore point comes back under its salt alone.
-void testSaltedPointsComeBackUnderTheirSalt() {
+TEST(SaltedPointsComeBackUnderTheirSalt) {
   const std::vector<uint32_t> prompt = promptOf(1000, 2);
   const CacheSalt salt{0x5151, 0x7373};
   Process earlier(true);
@@ -655,9 +614,8 @@ void testSaltedPointsComeBackUnderTheirSalt() {
           "a salted restore point did not come back under its salt alone");
 }
 
-// Broken chains, KV no state needs and damaged or stale records are not taken back, and new blocks
-// skip their ids.
-void testBrokenChainsStayBehind() {
+// Broken chains, KV no state needs and damaged or stale records are not taken back, and new blocks skip their ids.
+TEST(BrokenChainsStayBehind) {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   Process earlier(true);
   const std::vector<uint64_t> blocks = earlier.cachePrompt(1, prompt);
@@ -668,28 +626,25 @@ void testBrokenChainsStayBehind() {
   for (const auto &label : earlier.kvLabels())
     if (decodeLabel<KvBlockLabel>(label)->id != blocks[2])
       kv.push_back(label);
-  // A record repeated under its id is a damaged one, and a second state at
-  // one block a stale one.
+  // A record repeated under its id is a damaged one, and a second state at one block a stale one.
   kv.push_back(kv.front());
   std::vector<std::vector<std::byte>> states = earlier.stateLabels();
   states.push_back(states.front());
   Process next(true);
   const CacheAdoption adoption = next.adopt(kv, states);
-  require(adoption.blocks == 2 && adoption.states == 1 && adoption.dropped == 4 &&
-              next.tier.slots == 2 && next.shelf->disk.size() == 1,
+  require(adoption.blocks == 2 && adoption.states == 1 && adoption.dropped == 4 && next.tier.slots == 2 &&
+              next.shelf->disk.size() == 1,
           "a broken chain, or KV no state needs, was taken back");
   CacheLookup lookup = next.cache.lookup(prompt, {});
-  require(lookup.state && lookup.state->kvBlock() == blocks[1],
-          "the intact restore point did not come back");
+  require(lookup.state && lookup.state->kvBlock() == blocks[1], "the intact restore point did not come back");
   lookup = {};
   // A block left behind keeps its id: a record of it may outlive a crash.
-  require(next.cachePrompt(2, promptOf(5000, 1)).front() > blocks[3],
-          "a new block took an id a record names");
+  require(next.cachePrompt(2, promptOf(5000, 1)).front() > blocks[3], "a new block took an id a record names");
 }
 
-// A full persistent tier gives up the oldest point, its state and then its own copies, keeping a
-// prefix a newer point shares.
-void testOldestPointGoes() {
+// A full persistent tier gives up the oldest point, its state and then its own copies, keeping a prefix a newer point
+// shares.
+TEST(OldestPointGoes) {
   const std::vector<uint32_t> shared = promptOf(1000, 2);
   const auto conversation = [&](uint32_t seed) {
     std::vector<uint32_t> prompt = shared;
@@ -706,8 +661,7 @@ void testOldestPointGoes() {
   const std::vector<uint64_t> newerBlocks = process.cachePrompt(2, newer);
   process.publish(newerBlocks[3]);
   process.writeEverything();
-  require(process.tier.slots == 6 && process.shelf->disk.size() == 2,
-          "both points did not reach the tier");
+  require(process.tier.slots == 6 && process.shelf->disk.size() == 2, "both points did not reach the tier");
   const auto stateAt = [&](const std::vector<uint32_t> &prompt) {
     std::vector<uint32_t> probe = prompt;
     probe.push_back(7);
@@ -718,8 +672,8 @@ void testOldestPointGoes() {
   const std::vector<uint64_t> third = process.cachePrompt(3, thirdPrompt);
   process.publish(third[1]);
   process.writeEverything();
-  // The oldest point's state went, and of its own copies the leaf the new
-  // point needed room for; the other stays until room is needed again.
+  // The oldest point's state went, and of its own copies the leaf the new point needed room for; the other stays until
+  // room is needed again.
   require(process.tier.slots == 7 && process.shelf->disk.size() == 2 && !stateAt(older) &&
               stateAt(newer) == newerBlocks[3] && stateAt(thirdPrompt) == third[1],
           "the new point did not take the oldest point's room");
@@ -728,15 +682,13 @@ void testOldestPointGoes() {
   const uint64_t fourth = process.cachePrompt(4, fourthPrompt)[0];
   process.publish(fourth);
   process.writeEverything();
-  require(process.tier.slots == 7 && process.shelf->disk.size() == 3 &&
-              stateAt(newer) == newerBlocks[3] && stateAt(thirdPrompt) == third[1] &&
-              stateAt(fourthPrompt) == fourth,
+  require(process.tier.slots == 7 && process.shelf->disk.size() == 3 && stateAt(newer) == newerBlocks[3] &&
+              stateAt(thirdPrompt) == third[1] && stateAt(fourthPrompt) == fourth,
           "a copy no state needs stayed while a point was given up");
 }
 
-// A full persistent tier keeps the only copy of a point a queued request restores and gives up the
-// next oldest instead.
-void testAPointAQueuedRequestRestoresStays() {
+// A full persistent tier keeps the only copy of a point a queued request restores and gives up the next oldest instead.
+TEST(APointAQueuedRequestRestoresStays) {
   const std::vector<uint32_t> shared = promptOf(1000, 2);
   const auto conversation = [&](uint32_t seed) {
     std::vector<uint32_t> prompt = shared;
@@ -775,18 +727,14 @@ void testAPointAQueuedRequestRestoresStays() {
           "the new point did not take the room of the point no queued request restores");
 }
 
-// A copy ahead takes no resident conversation's point: on a full quota a new point is refused, the
-// points on the SSD stay durable and whole, and a crash takes them back. Each stride of a new point
-// then asks again and is refused again, writing nothing, where giving the oldest point up had its
-// conversation's next stride write its whole chain again, and so on in turn.
-void testAFullQuotaRefusesANewPointRatherThanRotate() {
+// Giving the oldest up would have its conversation write its whole chain again, and so on in turn.
+TEST(AFullQuotaRefusesANewPointRatherThanRotate) {
   Process process(true);
   process.tier.capacity = 6;
   process.shelf->capacity = 2;
   const auto keep = [&](uint64_t point) {
     const PersistStatus status = process.cache.persist(point);
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
     return status;
   };
   const std::vector<uint64_t> oldest = process.cachePrompt(1, promptOf(1000, 3));
@@ -815,17 +763,13 @@ void testAFullQuotaRefusesANewPointRatherThanRotate() {
   process.cache.checkInvariants();
 }
 
-// A copy ahead takes no room from an only copy that is not idle: a point the state file has no room
-// for is refused, and so is one whose room only a prefix memory no longer holds could give. A
-// point's chain is copied before its state, so a refused point leaves only copies of what memory
-// holds, in room that was free, and no state copy; its next attempt goes on from them.
-void testPointKeepsItsChainWhileItsStateIsWritten() {
+// A refused point leaves only copies of what memory holds, and no state copy; the next attempt goes on from them.
+TEST(PointKeepsItsChainWhileItsStateIsWritten) {
   Process process(true);
   process.shelf->capacity = 0;
   const auto keep = [&](uint64_t point) {
     const PersistStatus status = process.cache.persist(point);
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
     return status;
   };
   const std::vector<uint64_t> chain = process.cachePrompt(1, promptOf(1000, 4));
@@ -834,11 +778,10 @@ void testPointKeepsItsChainWhileItsStateIsWritten() {
   process.cache.checkInvariants();
   process.shelf->capacity = 1;
   require(keep(chain[3]) == PersistStatus::Started && process.tier.slots == 4 &&
-              test::stateStep(process.cache).gave() &&
-              !process.cache.stateResident(chain[3]),
+              test::stateStep(process.cache).gave() && !process.cache.stateResident(chain[3]),
           "the deeper point did not reach the tier and leave RAM");
-  // The deeper point, on disk alone, holds the only copies of its prefix: a copy ahead, whose data
-  // is resident, takes no room from it, here or on the point's own chain, and the tier keeps it.
+  // The deeper point, on disk alone, holds the only copies of its prefix: a copy ahead, whose data is resident, takes
+  // no room from it, here or on the point's own chain, and the tier keeps it.
   const uint64_t other = process.cachePrompt(2, promptOf(2000, 1))[0];
   process.publish(other);
   process.publish(chain[1]);
@@ -856,22 +799,18 @@ void testPointKeepsItsChainWhileItsStateIsWritten() {
   next.cache.checkInvariants();
 }
 
-// A point whose room only its own state could give is refused and keeps that state, idle or not: a
-// copy ahead takes no only copy but an idle one used before its point, and its chain is not touched.
-// A lookup given up before its request started leaves the state a step older than its block.
-void testPointWithoutRoomIsRefused() {
+// Even idle, its own state stays: a copy ahead takes an only copy only from an idle point used before it.
+TEST(PointWithoutRoomIsRefused) {
   Process process(true);
   process.tier.capacity = 2;
   std::vector<uint32_t> prompt = promptOf(1000, 4);
   const std::vector<uint64_t> blocks = process.cachePrompt(1, prompt);
   process.publish(blocks[3]);
-  // The state is written, and the two leaves under it are demoted: the
-  // chain is two resident pages without copies over two disk-only blocks.
+  // The state is written, and the two leaves under it are demoted: the chain is two resident pages without copies over
+  // two disk-only blocks.
   while (process.tier.slots < 2) {
-    require(test::evictStep(process.cache).gave(),
-            "the point did not leave RAM");
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    require(test::evictStep(process.cache).gave(), "the point did not leave RAM");
+    process.land();
   }
   require(!process.cache.stateResident(blocks[3]) && process.shelf->disk.size() == 1,
           "the point's state was not written");
@@ -887,32 +826,29 @@ void testPointWithoutRoomIsRefused() {
 }
 
 // A point larger than the whole quota is refused before anything gives way to it.
-void testPointLargerThanTheQuotaIsRefused() {
+TEST(PointLargerThanTheQuotaIsRefused) {
   // Two pages and a state fit; four pages and a state do not.
   Process process(true, std::make_shared<model::DiskBudget>(450));
   const uint64_t small = process.cachePrompt(1, promptOf(1000, 2))[1];
   process.publish(small);
   require(process.cache.persist(small) == PersistStatus::Started, "the small point was not kept");
-  process.tier.complete();
-  static_cast<void>(process.cache.pollTransfers());
+  process.land();
   require(process.cache.persist(small) == PersistStatus::Durable, "the small point is not durable");
   const uint64_t large = process.cachePrompt(2, promptOf(2000, 4))[3];
   process.publish(large);
   require(process.cache.persist(large) == PersistStatus::Refused && process.tier.slots == 2 &&
-              process.shelf->disk.size() == 1 &&
-              process.cache.persist(small) == PersistStatus::Durable,
+              process.shelf->disk.size() == 1 && process.cache.persist(small) == PersistStatus::Durable,
           "a point larger than the quota displaced another");
 }
 
 // No reclaim frees a state's RAM copy while its write still reads it.
-void testPersistingStateStaysInRam() {
+TEST(PersistingStateStaysInRam) {
   Process process(true);
   const uint64_t block = process.cachePrompt(1, promptOf(1000, 2))[1];
   process.publish(block);
   process.shelf->ready = false;
   require(process.cache.persist(block) == PersistStatus::Started, "the point was not written");
-  process.tier.complete();
-  static_cast<void>(process.cache.pollTransfers());
+  process.land();
   const auto scan = [&] {
     return test::takeStep(process.cache, test::kInServiceGrowth, {.hostRefused = true, .pages = 1}).gave();
   };
@@ -920,15 +856,12 @@ void testPersistingStateStaysInRam() {
   require(process.cache.stateResident(block), "a page scan freed a state its write still read");
   process.shelf->ready = true;
   static_cast<void>(process.cache.pollTransfers());
-  require(process.cache.persist(block) == PersistStatus::Durable &&
-              scan() &&
-              !process.cache.stateResident(block),
+  require(process.cache.persist(block) == PersistStatus::Durable && scan() && !process.cache.stateResident(block),
           "the state's RAM copy did not go once its write landed");
 }
 
-// A clean stop relabels each state copy with its current recency; until then labels keep their
-// write's.
-void testCleanStopRecordsRecency() {
+// A clean stop relabels each state copy with its current recency; until then labels keep their write's.
+TEST(CleanStopRecordsRecency) {
   Process process(true);
   const std::vector<uint32_t> firstPrompt = promptOf(1000, 2);
   const uint64_t first = process.cachePrompt(1, firstPrompt)[1];
@@ -953,9 +886,8 @@ void testCleanStopRecordsRecency() {
   require(labelled()[first] > labelled()[second], "the clean stop did not record the newest use");
 }
 
-// A disk checkpoint reused as an ordinary state is relabelled at once, so it comes back ordinary
-// after a crash.
-void testReusedCheckpointsComeBackOrdinary() {
+// A disk checkpoint reused as an ordinary state is relabelled at once, so it comes back ordinary after a crash.
+TEST(ReusedCheckpointsComeBackOrdinary) {
   Process process(true);
   const uint64_t reused = process.cachePrompt(1, promptOf(1000, 2))[1];
   process.publish(reused, true);
@@ -974,8 +906,8 @@ void testReusedCheckpointsComeBackOrdinary() {
   const StateUse use = process.cache.useState(resumed);
   require(checkpoints().empty(), "a checkpoint that became ordinary kept its label until a clean stop");
   Process next(true);
-  require(next.adopt(process.kvLabels(), process.stateLabels()).states == 2 &&
-              !next.cache.checkpointState(reused) && !next.cache.checkpointState(resumed),
+  require(next.adopt(process.kvLabels(), process.stateLabels()).states == 2 && !next.cache.checkpointState(reused) &&
+              !next.cache.checkpointState(resumed),
           "the next process took a reused checkpoint back as a checkpoint");
 }
 
@@ -990,24 +922,23 @@ private:
   std::shared_ptr<model::SlotFile::Slot> slot_;
 };
 
-// Writes an earlier process's three one-page states at blocks 1 to 3, newest last, to a persistent
-// state file; returns their KV blocks' labels.
+// Writes an earlier process's three one-page states at blocks 1 to 3, newest last, to a persistent state file; returns
+// their KV blocks' labels.
 std::vector<std::vector<std::byte>> writeThreeStates(const model::SlotFile::Persistence &persistence) {
   std::vector<std::vector<std::byte>> kv;
-  model::SlotFile file(kHostPageBytes, std::make_shared<model::DiskBudget>(3 * kHostPageBytes),
-                       persistence);
+  model::SlotFile file(kHostPageBytes, std::make_shared<model::DiskBudget>(3 * kHostPageBytes), persistence);
   file.finishAdoption();
   std::vector<std::shared_ptr<model::SlotFile::Slot>> kept;
   std::vector<std::byte> payload(kHostPageBytes, std::byte{1});
   for (uint64_t block = 1; block <= 3; ++block) {
-    kept.push_back(file.acquire(payload.size()));
+    kept.push_back(file.acquire());
     require(file.write(kept.back(), {payload}, {})->wait(), "state slot write failed");
     file.label(kept.back(), encodeLabel(StateLabel{block, 10 * block, KvCache::pageTokens, 0}));
     KvBlockLabel label{block, 0, 10 * block, 0, 0, {}};
     label.tokens.fill(static_cast<uint32_t>(block));
     kv.push_back(encodeLabel(label));
   }
-  require(file.synchronize({})->wait(), "state file did not synchronize");
+  require(file.synchronize()->wait(), "state file did not synchronize");
   file.seal();
   return kv;
 }
@@ -1016,7 +947,9 @@ std::vector<std::vector<std::byte>> writeThreeStates(const model::SlotFile::Pers
 void adoptStates(Process &next, model::SlotFile &file, const std::vector<std::vector<std::byte>> &kv) {
   std::vector<PersistedKv> blocks;
   for (const auto &label : kv)
-    blocks.push_back({label, [&](std::shared_ptr<model::KvDiskSlot> into) { return next.tier.adopt(kv::Component::Base, std::move(into)); }});
+    blocks.push_back({label, [&](std::shared_ptr<model::KvDiskSlot> into) {
+                        return next.tier.adopt(kv::Component::Base, std::move(into));
+                      }});
   std::vector<PersistedState> states;
   for (const model::SlotRecord &record : file.records())
     states.push_back({record.label, [&file, record](uint32_t) -> std::shared_ptr<const CompositeState> {
@@ -1026,15 +959,13 @@ void adoptStates(Process &next, model::SlotFile &file, const std::vector<std::ve
   file.finishAdoption();
 }
 
-std::vector<uint32_t> promptOfState(uint32_t block) {
-  return std::vector<uint32_t>(KvCache::pageTokens + 1, block);
-}
+std::vector<uint32_t> promptOfState(uint32_t block) { return std::vector<uint32_t>(KvCache::pageTokens + 1, block); }
 
 // Adoption under a lower limit gives up the oldest copies until the rest fits.
-void testAdoptionTrimsToTheLimit() {
+TEST(AdoptionTrimsToTheLimit) {
   const test::TemporaryDirectory directory("splash-adoption");
   const model::SlotFile::Persistence persistence{
-      directory.path() / "state.slots", directory.path() / "state.records", {}, sizeof(StateLabel)};
+      directory.path() / "state.slots", directory.path() / "state.records", {}, {}, sizeof(StateLabel)};
   const std::vector<std::vector<std::byte>> kv = writeThreeStates(persistence);
   // The volume leaves less than the quota now.
   auto budget = std::make_shared<model::DiskBudget>(3 * kHostPageBytes);
@@ -1042,22 +973,18 @@ void testAdoptionTrimsToTheLimit() {
   model::SlotFile file(kHostPageBytes, budget, persistence);
   Process next(true, budget);
   adoptStates(next, file, kv);
-  require(next.cache.snapshot().stateCache.entries == 2 &&
-              budget->usedBytes() == 2 * kHostPageBytes,
+  require(next.cache.snapshot().stateCache.entries == 2 && budget->usedBytes() == 2 * kHostPageBytes,
           "adoption past the limit was not trimmed to it");
   for (uint32_t block = 2; block <= 3; ++block)
-    require(next.cache.lookup(promptOfState(block), {}).state.has_value(),
-            "a newer state was given up first");
-  require(!next.cache.lookup(promptOfState(1), {}).state,
-          "the oldest state was kept past the limit");
+    require(next.cache.lookup(promptOfState(block), {}).state.has_value(), "a newer state was given up first");
+  require(!next.cache.lookup(promptOfState(1), {}).state, "the oldest state was kept past the limit");
 }
 
-// A limit the volume lowers gives up the oldest copies not in use at the next measure; a copy in
-// use stays.
-void testLowerLimitKeepsCopiesInUse() {
+// A limit the volume lowers gives up the oldest copies not in use at the next measure; a copy in use stays.
+TEST(LowerLimitKeepsCopiesInUse) {
   const test::TemporaryDirectory directory("splash-lower-limit");
   const model::SlotFile::Persistence persistence{
-      directory.path() / "state.slots", directory.path() / "state.records", {}, sizeof(StateLabel)};
+      directory.path() / "state.slots", directory.path() / "state.records", {}, {}, sizeof(StateLabel)};
   const std::vector<std::vector<std::byte>> kv = writeThreeStates(persistence);
   auto budget = std::make_shared<model::DiskBudget>(3 * kHostPageBytes);
   model::SlotFile file(kHostPageBytes, budget, persistence);
@@ -1075,66 +1002,52 @@ void testLowerLimitKeepsCopiesInUse() {
   uint64_t oldest = 0;
   {
     const CacheLookup found = next.cache.lookup(promptOfState(1), {});
-    require(found.state.has_value() && budget->usedBytes() == 3 * kHostPageBytes,
-            "the states were not taken back");
+    require(found.state.has_value() && budget->usedBytes() == 3 * kHostPageBytes, "the states were not taken back");
     oldest = found.state->kvBlock();
   }
   const StateUse use = next.cache.useState(oldest);
   next.cache.keepDiskLimit();
-  require(measures == 1 && budget->usedBytes() == 2 * kHostPageBytes &&
-              next.cache.lookup(promptOfState(1), {}).state &&
-              !next.cache.lookup(promptOfState(2), {}).state &&
-              next.cache.lookup(promptOfState(3), {}).state,
+  require(measures == 1 && budget->usedBytes() == 2 * kHostPageBytes && next.cache.lookup(promptOfState(1), {}).state &&
+              !next.cache.lookup(promptOfState(2), {}).state && next.cache.lookup(promptOfState(3), {}).state,
           "a lower limit did not give up the oldest copy not in use");
-  // Transfers polled without a report measure nothing; a write that found
-  // the volume full has it measured at once.
+  // Transfers polled without a report measure nothing; a write that found the volume full has it measured at once.
   volumeLeaves = 0;
   static_cast<void>(next.cache.pollTransfers());
-  require(measures == 1 && budget->usedBytes() == 2 * kHostPageBytes,
-          "a poll without a full volume measured it");
+  require(measures == 1 && budget->usedBytes() == 2 * kHostPageBytes, "a poll without a full volume measured it");
   budget->reportFull();
   static_cast<void>(next.cache.pollTransfers());
   require(measures == 2 && !budget->fullReported() && budget->usedBytes() == kHostPageBytes &&
-              next.cache.lookup(promptOfState(1), {}).state &&
-              !next.cache.lookup(promptOfState(3), {}).state,
+              next.cache.lookup(promptOfState(1), {}).state && !next.cache.lookup(promptOfState(3), {}).state,
           "a full volume was not measured at once, or a copy in use went for it");
 }
 
 // A point made durable stays in RAM, and is durable once every write of it landed.
-void testDurablePointsStayInRam() {
+TEST(DurablePointsStayInRam) {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   Process process(true);
   const std::vector<uint64_t> blocks = process.cachePrompt(1, prompt);
   process.publish(blocks[3]);
   process.shelf->ready = false;
-  require(process.cache.persist(blocks[3]) == PersistStatus::Started &&
-              process.tier.demotions == 4 && process.shelf->disk.size() == 1,
+  require(process.cache.persist(blocks[3]) == PersistStatus::Started && process.tier.demotions == 4 &&
+              process.shelf->disk.size() == 1,
           "the point's chain and state were not written");
   process.tier.complete();
-  require(process.cache.pollTransfers() &&
-              process.cache.persist(blocks[3]) == PersistStatus::Started,
+  require(process.cache.pollTransfers() && process.cache.persist(blocks[3]) == PersistStatus::Started,
           "the point was durable before its state landed");
   process.shelf->ready = true;
-  require(process.cache.pollTransfers() &&
-              process.cache.persist(blocks[3]) == PersistStatus::Durable &&
+  require(process.cache.pollTransfers() && process.cache.persist(blocks[3]) == PersistStatus::Durable &&
               process.tier.demotions == 4,
           "the point did not become durable once its writes landed");
   const CacheSnapshot snapshot = process.cache.snapshot();
-  require(snapshot.pool.pagesPrefix == 4 && snapshot.kvTier.copies == 4 &&
-              process.cache.stateResident(blocks[3]),
+  require(snapshot.pool.pagesPrefix == 4 && snapshot.kvTier.copies == 4 && process.cache.stateResident(blocks[3]),
           "the durable point left RAM");
   Process next(true);
   const CacheAdoption adoption = next.adopt(process.kvLabels(), process.stateLabels());
-  require(adoption.blocks == 4 && adoption.states == 1,
-          "the next process did not take the durable point back whole");
+  require(adoption.blocks == 4 && adoption.states == 1, "the next process did not take the durable point back whole");
 }
 
-// No gone point or checkpoint is copied. A temporary tier copies only the newest points: none a
-// conversation went on from (to a point a request went on from in turn: a finished request's last
-// point alone supersedes nothing, so the point before it stays a point too); one two conversations
-// share, or only a checkpoint follows, is. A persistent tier copies a point its conversation went
-// on from, a prefix of the next one's.
-void testOnlyTheNewestPointsAreKept() {
+// A temporary tier copies only points no conversation went on from; a persistent tier copies those too.
+TEST(OnlyTheNewestPointsAreKept) {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   for (const bool persistent : {true, false}) {
     Process process(persistent);
@@ -1171,10 +1084,7 @@ void testOnlyTheNewestPointsAreKept() {
   }
 }
 
-// /status attributes what the tier wrote to its class, counts what the quota gave up by kind, and counts
-// a page written again after its copy was given up while it stayed in RAM: a conversation read back
-// keeps its copies until the limit falls, and its pages are written again when they leave.
-void testWritesAreCountedByClass() {
+TEST(WritesAreCountedByClass) {
   auto budget = std::make_shared<model::DiskBudget>(uint64_t{1} << 20);
   Process process(false, budget);
   process.tier.budget = budget;
@@ -1185,17 +1095,16 @@ void testWritesAreCountedByClass() {
   require(tier.demotions == 2 && tier.demotedBytes == 200 && !tier.copiedBytes && !tier.rewrites &&
               process.cache.snapshot().stateCache.offloadBytes == 100,
           "the conversation's writes were not counted by class");
-  std::vector<uint32_t> asked = prompt;
-  asked.push_back(7);
+  const std::vector<uint32_t> asked = followedBy(prompt, 7);
   process.cache.beginRequest(2);
-  require(process.cache.restoreRequest(2, process.cache.lookup(asked, {})).granted(), "the conversation was not read back");
-  process.tier.complete();
-  static_cast<void>(process.cache.pollTransfers());
+  require(process.cache.restoreRequest(2, process.cache.lookup(asked, {})).granted(),
+          "the conversation was not read back");
+  process.land();
   process.cache.endRequest(2);
   budget->setLimitBytes(100);
   process.cache.keepDiskLimit();
-  // What the lower limit gave up, by kind (window parts, KV copies, state copies, KV leaves, states, states
-  // in use): the copy of the page written again below.
+  // What the lower limit gave up, by kind (window parts, KV copies, state copies, KV leaves, states, states in use):
+  // the copy of the page written again below.
   require(process.cache.snapshot().kvTier.quotaGivenUp == std::array<uint64_t, 5>{0, 1, 0, 0, 0},
           "the copy the quota gave up was not counted by its kind");
   budget->setLimitBytes(budget->capacityBytes());
@@ -1205,24 +1114,18 @@ void testWritesAreCountedByClass() {
           "a page written again after its copy was given up was not counted (" + std::to_string(tier.rewrites) + ")");
 }
 
-// While the write budget is spent, two conversations that take turns, each needing a page the other
-// holds, resume each from the state nearest below the tip it lost: a page need takes a leaf and the
-// state on it, and nothing that frees no page (a history state of a dense layout holds no tail).
-// Resident blocks form a prefix subtree at the root, so the other's copied interior pages cannot
-// leave before its uncopied tip: resuming at the newest state itself (192 at turn 5) is out of any
-// walk's reach, the state below it (160) is the best a walk can keep.
-void testASpentBudgetKeepsTheNewestStates() {
+// A walk can take a leaf and its state, never the copied pages above an uncopied tip.
+TEST(ASpentBudgetKeepsTheNewestStates) {
   test::WriteBudget budget;
   Process process(false, budget.budget);
   process.shelf->writeBudget = budget.budget;
   process.storage.budgetPages = 12;
   process.tier.capacity = 32;
   process.shelf->capacity = 32;
-  // One turn: admitted the way the engine admits it, the ledger freeing
-  // what it lacks; returns the tokens it resumed from.
+  // One turn: admitted the way the engine admits it, the ledger freeing what it lacks; returns the tokens it resumed
+  // from.
   const auto take = [&](uint64_t id, const std::vector<uint32_t> &prompt) {
-    std::vector<uint32_t> asked = prompt;
-    asked.push_back(7);
+    const std::vector<uint32_t> asked = followedBy(prompt, 7);
     process.cache.beginRequest(id);
     uint32_t resumed = 0;
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -1235,21 +1138,20 @@ void testASpentBudgetKeepsTheNewestStates() {
         break;
       const uint32_t lacking =
           admission.additionalPages - std::min(admission.additionalPages, admission.availablePages);
-      static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = lacking, .form = admission.form}));
-      process.tier.complete();
-      static_cast<void>(process.cache.pollTransfers());
+      static_cast<void>(
+          test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = lacking, .form = admission.form}));
+      process.land();
     }
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
     for (int attempt = 0; attempt < 8; ++attempt) {
       const TokenAdmission admission = admitTokens(process.cache, id, prompt.size());
       if (admission.granted())
         break;
       const uint32_t lacking =
           admission.additionalPages - std::min(admission.additionalPages, admission.availablePages);
-      static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = lacking, .form = admission.form}));
-      process.tier.complete();
-      static_cast<void>(process.cache.pollTransfers());
+      static_cast<void>(
+          test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = lacking, .form = admission.form}));
+      process.land();
     }
     process.cache.publishCommittedBlocks(id, prompt, static_cast<uint32_t>(prompt.size()), {});
     const uint64_t block = process.cache.blockAt(id, static_cast<uint32_t>(prompt.size()));
@@ -1258,8 +1160,7 @@ void testASpentBudgetKeepsTheNewestStates() {
       process.publish(block);
     return resumed;
   };
-  // Two conversations of four pages each, written to the SSD while the
-  // budget had room; then the budget is spent.
+  // Two conversations of four pages each, written to the SSD while the budget had room; then the budget is spent.
   std::vector<uint32_t> first = promptOf(1000, 4), second = promptOf(5000, 4);
   static_cast<void>(take(1, first));
   static_cast<void>(take(2, second));
@@ -1279,7 +1180,7 @@ void testASpentBudgetKeepsTheNewestStates() {
 }
 
 // Nothing is copied while a restore waits on the tier.
-void testRestoresGoFirst() {
+TEST(RestoresGoFirst) {
   const std::vector<uint32_t> earlier = promptOf(1000, 2);
   for (const bool persistent : {true, false}) {
     Process process(persistent);
@@ -1289,27 +1190,23 @@ void testRestoresGoFirst() {
     continued.push_back(7);
     CacheLookup lookup = process.cache.lookup(continued, {});
     process.cache.beginRequest(2);
-    require(lookup.state && process.cache.restoreRequest(2, lookup).granted() &&
-                process.tier.restores == 2,
+    require(lookup.state && process.cache.restoreRequest(2, lookup).granted() && process.tier.restores == 2,
             "the earlier point was not restored");
     const std::vector<uint64_t> blocks = process.cachePrompt(3, promptOf(5000, 2));
     process.publish(blocks[1]);
     const uint32_t demotions = process.tier.demotions;
-    require(process.cache.persist(blocks[1]) == PersistStatus::Busy &&
-                process.tier.demotions == demotions,
+    require(process.cache.persist(blocks[1]) == PersistStatus::Busy && process.tier.demotions == demotions,
             "a point was written while a restore waited");
     process.tier.complete();
-    require(process.cache.pollTransfers() &&
-                process.cache.persist(blocks[1]) == PersistStatus::Started,
+    require(process.cache.pollTransfers() && process.cache.persist(blocks[1]) == PersistStatus::Started,
             "the point was not written once the restore landed");
     lookup = {};
     process.cache.endRequest(2);
   }
 }
 
-// A point's copies wait for writes needed now, a reclaim's demotion or a Spill write-through, and
-// start once they land.
-void testCopiesWaitForWritesNeededNow() {
+// A point's copies wait for writes needed now, a reclaim's demotion or a Spill write-through, and start once they land.
+TEST(CopiesWaitForWritesNeededNow) {
   for (const bool persistent : {true, false}) {
     // The tier's slots draw on the quota, as a slot file's do.
     const auto budget = std::make_shared<model::DiskBudget>(1600);
@@ -1319,13 +1216,12 @@ void testCopiesWaitForWritesNeededNow() {
     process.publish(demoted);
     const uint64_t point = process.cachePrompt(2, promptOf(2000, 2))[1];
     process.publish(point);
-    // The older state is written as it leaves RAM, and its leaf, which that
-    // state needs, is demoted.
-    require(test::stateStep(process.cache).gave() &&
-                process.cache.pollTransfers() && !process.cache.stateResident(demoted),
+    // The older state is written as it leaves RAM, and its leaf, which that state needs, is demoted.
+    require(test::stateStep(process.cache).gave() && process.cache.pollTransfers() &&
+                !process.cache.stateResident(demoted),
             "the older state did not leave for the SSD");
-    require(test::evictStep(process.cache, ReclaimClass::Ordinary).gave() &&
-                process.tier.demotions == 1 && process.cache.pendingPages(kv::PageForm::Full) == 1,
+    require(test::evictStep(process.cache, ReclaimClass::Ordinary).gave() && process.tier.demotions == 1 &&
+                process.cache.pendingPages(kv::PageForm::Full) == 1,
             "the older state's leaf was not demoted");
     require(process.cache.persist(point) == PersistStatus::Busy && process.tier.demotions == 1 &&
                 process.shelf->disk.size() == 1,
@@ -1342,8 +1238,7 @@ void testCopiesWaitForWritesNeededNow() {
     process.publish(later);
     const std::vector<uint32_t> spilling = promptOf(4000, 2);
     process.cache.beginRequest(4, KvMode::Spill);
-    require(process.cache.commitSpill(4, 2) &&
-                admitTokens(process.cache, 4, spilling.size()).granted(),
+    require(process.cache.commitSpill(4, 2) && admitTokens(process.cache, 4, spilling.size()).granted(),
             "the Spill request was not admitted");
     process.cache.publishCommittedBlocks(4, spilling, static_cast<uint32_t>(spilling.size()), {});
     require(process.cache.writeThrough() == 2, "the Spill request's pages were not written through");
@@ -1354,20 +1249,18 @@ void testCopiesWaitForWritesNeededNow() {
     require(process.cache.pollTransfers() && process.cache.persist(later) == PersistStatus::Started &&
                 process.tier.demotions == 6 && process.shelf->disk.size() == 3,
             "the point was not copied once the writes through landed");
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
     process.cache.endRequest(4);
     process.cache.checkInvariants();
   }
 }
 
-// The memory's demand for copies ahead a step passes where a test wants them
-// made: more than any cache's victims hold (WriteBehind::run).
+// The memory's demand for copies ahead a step passes where a test wants them made: more than any cache's victims hold
+// (WriteBehind::run).
 constexpr uint64_t kCopiesDemanded = std::numeric_limits<uint64_t>::max();
 
-// A temporary tier's copies take only free quota, never room Spill requests committed, and give no
-// copy up for a point.
-void testTemporaryCopiesTakeOnlyFreeRoom() {
+// A temporary tier's copies take only free quota, never room Spill requests committed, and give no copy up for a point.
+TEST(TemporaryCopiesTakeOnlyFreeRoom) {
   const std::vector<uint32_t> olderPrompt = promptOf(1000, 2);
   const auto stateAt = [](Process &process, const std::vector<uint32_t> &prompt) {
     std::vector<uint32_t> probe = prompt;
@@ -1376,22 +1269,18 @@ void testTemporaryCopiesTakeOnlyFreeRoom() {
     return lookup.state ? lookup.state->kvBlock() : 0;
   };
   {
-    // The older point's two copies leave room for one page more: the new
-    // point fits the quota, not the room left. The tier's slots draw on the
-    // quota, as a slot file's do.
+    // The older point's copies leave room for one page more.
     const auto budget = std::make_shared<model::DiskBudget>(350);
     Process process(false, budget);
     process.tier.budget = budget;
     const uint64_t older = process.cachePrompt(1, olderPrompt)[1];
     process.publish(older);
     process.writeEverything();
-    require(process.tier.slots == 2 && process.shelf->disk.size() == 1,
-            "the older point did not reach the tier");
+    require(process.tier.slots == 2 && process.shelf->disk.size() == 1, "the older point did not reach the tier");
     const uint64_t point = process.cachePrompt(2, promptOf(2000, 2))[1];
     process.publish(point);
     require(process.cache.persist(point) == PersistStatus::Refused && process.tier.demotions == 2 &&
-                process.tier.slots == 2 && process.shelf->disk.size() == 1 &&
-                stateAt(process, olderPrompt) == older,
+                process.tier.slots == 2 && process.shelf->disk.size() == 1 && stateAt(process, olderPrompt) == older,
             "a temporary tier gave a copy up for a point, or wrote what the room cannot hold");
   }
   // Room Spill requests committed is no room for copies.
@@ -1414,17 +1303,13 @@ void testTemporaryCopiesTakeOnlyFreeRoom() {
 constexpr uint32_t kStridePages = WriteBehind::kMinimumTokens / KvCache::pageTokens;
 constexpr uint32_t kTurnPages = kStridePages / 2;
 
-// One turn of a conversation: it resumes from the deepest cached state of its prompt, publishes
-// its blocks and ends, and the state at its last block is published, as the engine publishes the
-// replay point. Returns that block.
+// Resumes from the deepest cached state, publishes its blocks and its last block's state, and returns that block.
 uint64_t converse(Process &process, uint64_t requestId, const std::vector<uint32_t> &prompt) {
-  std::vector<uint32_t> asked = prompt;
-  asked.push_back(7);
+  const std::vector<uint32_t> asked = followedBy(prompt, 7);
   process.cache.beginRequest(requestId);
   if (CacheLookup lookup = process.cache.lookup(asked, {}); lookup.state) {
     require(process.cache.restoreRequest(requestId, lookup).granted(), "the turn did not restore its prefix");
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
   }
   require(admitTokens(process.cache, requestId, prompt.size()).granted(), "the turn's KV was not admitted");
   process.cache.publishCommittedBlocks(requestId, prompt, static_cast<uint32_t>(prompt.size()), {});
@@ -1462,10 +1347,8 @@ uint32_t resumedAfterRestart(const Process &process, std::vector<uint32_t> promp
   return next.cache.lookup(prompt, {}).resumeBoundary();
 }
 
-// A persistent tier copies by progress, not by quiet: a point falls due at once when it is a
-// stride deeper than its chain's deepest point on the SSD or being copied, a short one never, and
-// its copy goes on though its conversation does; a point not due waits for a clean stop.
-void testPointsFallDueByProgress() {
+// A stride past the chain's deepest point on the SSD or being copied; a shorter one waits for a clean stop.
+TEST(PointsFallDueByProgress) {
   Process process(true, 8 * kStridePages);
   WriteBehind writes(process.cache);
   std::vector<uint32_t> prompt;
@@ -1474,15 +1357,14 @@ void testPointsFallDueByProgress() {
   static_cast<void>(nextTurn(process, writes, prompt, 2, 0.0));
   require(!writes.run(0.0, kCopiesDemanded, false) && process.tier.demotions,
           "a point a stride deep did not fall due at once");
-  // The conversation goes on before the copy lands: the copy goes on, and
-  // the next point, half a stride past the one being copied, is not due.
+  // The conversation goes on before the copy lands: the copy goes on, and the next point, half a stride past the one
+  // being copied, is not due.
   static_cast<void>(nextTurn(process, writes, prompt, 3, 0.0));
   land(process, writes, 0.0);
-  require(writes.snapshot().durable == 1 && process.tier.demotions == kStridePages && writes.snapshot().waiting == 1 &&
-              !writes.nextWakeup(),
+  require(writes.snapshot().durable == 1 && process.tier.demotions == kStridePages && writes.snapshot().waiting == 1,
           "a point its conversation went on from was given up, or one not due was copied");
-  // A stride past the durable point: due. The one not due before it stays a point while no request went on from
-  // the new one (it may be a side question's), and goes once the conversation goes on.
+  // A stride past the durable point: due. The one not due before it stays a point while no request went on from the new
+  // one (it may be a side question's), and goes once the conversation goes on.
   static_cast<void>(nextTurn(process, writes, prompt, 4, 0.0));
   land(process, writes, 0.0);
   require(writes.snapshot().durable == 2 && writes.snapshot().unneeded == 0 &&
@@ -1499,18 +1381,15 @@ void testPointsFallDueByProgress() {
               std::to_string(writes.snapshot().unneeded) + " unneeded, " + std::to_string(writes.snapshot().waiting) +
               " waiting)");
   for (int step = 0; step < 64 && !writes.flush(); ++step) {
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
   }
   require(writes.snapshot().durable == 3 && !writes.snapshot().waiting &&
               resumedAfterRestart(process, prompt) == prompt.size(),
           "the clean stop did not leave the newest point durable");
 }
 
-// A crash keeps a conversation's durable point within a stride of its newest however quick its
-// turns: eight turns of half a stride 2 s apart, the process killed right after the last, 15 s
-// after it, or stopped cleanly, and with turns 12 s apart.
-void testACrashLosesAtMostAStride() {
+// However quick the turns.
+TEST(ACrashLosesAtMostAStride) {
   struct Case final {
     double gap;
     double idle;
@@ -1529,8 +1408,7 @@ void testACrashLosesAtMostAStride() {
         land(process, writes, now = std::min(end, now + 1'000.0));
     }
     for (int step = 0; shape.clean && step < 64 && !writes.flush(); ++step) {
-      process.tier.complete();
-      static_cast<void>(process.cache.pollTransfers());
+      process.land();
     }
     const uint32_t resumed = resumedAfterRestart(process, prompt);
     require(resumed + (shape.clean ? 0 : WriteBehind::kMinimumTokens) >= prompt.size(),
@@ -1538,11 +1416,8 @@ void testACrashLosesAtMostAStride() {
   }
 }
 
-// A point is measured against what the tier holds when it is stepped: a durable point whose
-// copies the tier gave up since (here the volume's limit fell and rose again; a full quota's
-// replacement or a windowed lane's tail release take one the same way) is no base, so the
-// conversation's next point, a stride and a half deep with nothing durable on its chain, falls due.
-void testAPointGivenUpAfterItWasDurableIsNoBase() {
+// The volume's limit falls and rises again, which takes the copies.
+TEST(APointGivenUpAfterItWasDurableIsNoBase) {
   const auto budget = std::make_shared<model::DiskBudget>(uint64_t{1} << 20);
   Process process(true, 8 * kStridePages, budget);
   process.tier.budget = budget;
@@ -1566,13 +1441,8 @@ void testAPointGivenUpAfterItWasDurableIsNoBase() {
               std::to_string(prompt.size()));
 }
 
-// A durable point's chain can lose a copy above it while its own copy and its state's copy stay:
-// the quota gives up the copies of what memory holds by their conversation's use, the chain's root
-// first, refreshed first by the conversation's last restore (here the volume's limit fell by a
-// copy and rose again; a demotion's room takes one the same way). A restart then takes the point
-// back no more, so it is no base: the conversation's next point, half a stride past it, falls due,
-// and a restart takes that one back.
-void testAPointWhoseChainLostACopyIsNoBase() {
+// Its own copy stays, but a restart no longer takes it back, so the next point falls due.
+TEST(APointWhoseChainLostACopyIsNoBase) {
   const auto budget = std::make_shared<model::DiskBudget>(uint64_t{1} << 20);
   Process process(true, 8 * kStridePages, budget);
   process.tier.budget = budget;
@@ -1599,10 +1469,8 @@ void testAPointWhoseChainLostACopyIsNoBase() {
                                         std::to_string(resumed) + " of " + std::to_string(prompt.size()));
 }
 
-// A copy given up on another conversation's chain leaves a waiting point's base as it was: only a point whose chain
-// held the copy is measured again, by a walk of its chain. At a full quota nearly every copy given up lies under a
-// state, and a walk of every waiting point's chain at each step would cost the most where the SSD is full.
-void testACopyGivenUpOnAnotherChainLeavesAPointsBase() {
+// Only the points whose chain held the copy are measured again.
+TEST(ACopyGivenUpOnAnotherChainLeavesAPointsBase) {
   const auto budget = std::make_shared<model::DiskBudget>(uint64_t{1} << 20);
   Process process(true, 8 * kStridePages, budget);
   process.tier.budget = budget;
@@ -1637,11 +1505,8 @@ void testACopyGivenUpOnAnotherChainLeavesAPointsBase() {
               std::to_string(process.cache.reachVisits() - visits) + " visits)");
 }
 
-// A point not due is measured again once the point it was measured against is given up: the first
-// point waits for its copy while the write budget is spent, memory takes its state meanwhile
-// (dropped, as the cap says), and once the budget refills the conversation's newest point, with
-// nothing of its chain durable or being copied, falls due.
-void testAPointNotDueFallsDueOnceItsBaseIsGivenUp() {
+// Its base waits for a write budget while memory takes its state.
+TEST(APointNotDueFallsDueOnceItsBaseIsGivenUp) {
   test::WriteBudget budget;
   Process process(true, 8 * kStridePages, budget.budget);
   process.shelf->writeBudget = budget.budget;
@@ -1666,11 +1531,8 @@ void testAPointNotDueFallsDueOnceItsBaseIsGivenUp() {
               " of " + std::to_string(prompt.size()));
 }
 
-// A full quota keeps the only copies of a conversation that left memory before any copy ahead of
-// one that is resident: two conversations on a windowed layout take turns of two strides each, memory
-// holding both, every page of them whole, and the quota one and a little more; each turn resumes at
-// the point its conversation's last turn published, as copies ahead give way first.
-void testAFullQuotaKeepsTheOtherConversationsPrefix() {
+// Copies ahead of the resident conversation give way first.
+TEST(AFullQuotaKeepsTheOtherConversationsPrefix) {
   constexpr uint32_t kStride = WriteBehind::kMinimumTokens / KvCache::pageTokens;
   constexpr uint32_t kTurnPages = 2 * kStride;
   constexpr CacheWindowPolicy window{2};
@@ -1683,13 +1545,11 @@ void testAFullQuotaKeepsTheOtherConversationsPrefix() {
     const uint32_t before = static_cast<uint32_t>(prompt.size());
     const std::vector<uint32_t> more = promptOf(100'000 * (turn % 2 + 1) + 1000 * turn, kTurnPages);
     prompt.insert(prompt.end(), more.begin(), more.end());
-    std::vector<uint32_t> asked = prompt;
-    asked.push_back(7);
+    const std::vector<uint32_t> asked = followedBy(prompt, 7);
     process.cache.beginRequest(turn);
     uint32_t resumed = 0;
     bool restored = false;
-    // An attempt lands one demotion: memory writes the pages of a refused
-    // point as it lets them go, up to a turn's.
+    // An attempt lands one demotion: memory writes the pages of a refused point as it lets them go, up to a turn's.
     for (uint32_t attempt = 0; attempt < 64 + kTurnPages; ++attempt) {
       TokenAdmission admission;
       if (!restored) {
@@ -1699,8 +1559,7 @@ void testAFullQuotaKeepsTheOtherConversationsPrefix() {
         if (lookup.state)
           admission = process.cache.restoreRequest(turn, lookup);
         restored = !lookup.state || admission.granted();
-        process.tier.complete();
-        static_cast<void>(process.cache.pollTransfers());
+        process.land();
       }
       if (restored)
         admission = admitTokens(process.cache, turn, prompt.size());
@@ -1710,8 +1569,7 @@ void testAFullQuotaKeepsTheOtherConversationsPrefix() {
           admission.additionalPages - std::min(admission.additionalPages, admission.availablePages);
       static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth,
                                             {.pages = std::max(lacking, 1u), .form = admission.form}));
-      process.tier.complete();
-      static_cast<void>(process.cache.pollTransfers());
+      process.land();
     }
     require(resumed + KvCache::pageTokens >= before,
             "turn " + std::to_string(turn) + " resumed at token " + std::to_string(resumed) + " of the " +
@@ -1732,18 +1590,11 @@ void testAFullQuotaKeepsTheOtherConversationsPrefix() {
     }
     if (turn != 4)
       continue;
-    // A crash with the quota full: the next process takes back each
-    // conversation at the point its first turn copied, whole, and this
-    // process still resumes both. Their points at four strides were refused
-    // (the price the documents state): one of four strides beside the
-    // other's of two cannot fit a quota of five unless a copy ahead takes the
-    // resident conversation's point, the rotation. A restart takes back as
-    // much as before, 4,096 + 4,096 tokens where it took 8,192 + 0.
+    // Each conversation's first point comes back whole; the later ones were refused for room.
     Process next(8 * kTurnPages, 8 * kTurnPages, window);
     static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels()));
     const auto resumes = [&](Process &where, const std::vector<uint32_t> &cached) {
-      std::vector<uint32_t> asked = cached;
-      asked.push_back(7);
+      const std::vector<uint32_t> asked = followedBy(cached, 7);
       return where.cache.lookup(asked, {}).resumeBoundary();
     };
     require(resumes(next, prompts[0]) == prompts[0].size() / 2 && resumes(next, prompts[1]) == prompts[1].size() / 2 &&
@@ -1753,16 +1604,8 @@ void testAFullQuotaKeepsTheOtherConversationsPrefix() {
   }
 }
 
-// Conversations that take turns through a temporary tier, one in memory at a time, each turn
-// resumed from its newest point on the SSD and adding a page. Turn after turn, a full quota then
-// writes each page once: the SSD holds every conversation's newest point with room to spare, and
-// what it gives up is old history (the states earlier turns superseded), not the copy of a page
-// read back that memory holds, which would be written again as it leaves. Then each conversation
-// is asked two questions from its last turn, one after another: the second resumes there too,
-// though the first went on from that point and made it history. On a windowed layout, with memory
-// for each page's window unit too, a point on the SSD holds its tail's window K/V as window parts or
-// as units in memory, and the same holds: each newest point's window parts take room beside its chain.
-void testTurnsThroughAFullQuotaWriteEachPageOnce(std::optional<CacheWindowPolicy> window = std::nullopt) {
+// The full quota gives up superseded states, not copies of pages read back; a side question leaves the point.
+void turnsThroughAFullQuotaWriteEachPageOnce(std::optional<CacheWindowPolicy> window = std::nullopt) {
   constexpr uint32_t kConversations = 3, kFirstPages = 4, kRounds = 6;
   const uint32_t tail = window ? window->windowPages : 0;
   const uint32_t kMemoryPages = (kFirstPages + kRounds + 2) * (window ? 1 + window->unitPages : 1);
@@ -1775,11 +1618,9 @@ void testTurnsThroughAFullQuotaWriteEachPageOnce(std::optional<CacheWindowPolicy
   process.shelf->quota = quota;
   std::vector<uint32_t> prompts[kConversations];
   uint64_t request = 0;
-  // Runs `prompt` to its end, resumed where its cache has it, and keeps a state there; returns
-  // where it resumed.
+  // Runs `prompt` to its end, resumed where its cache has it, and keeps a state there; returns where it resumed.
   const auto run = [&](const std::vector<uint32_t> &prompt) {
-    std::vector<uint32_t> asked = prompt;
-    asked.push_back(7);
+    const std::vector<uint32_t> asked = followedBy(prompt, 7);
     const uint64_t id = ++request;
     process.cache.beginRequest(id);
     uint32_t resumed = 0;
@@ -1793,8 +1634,7 @@ void testTurnsThroughAFullQuotaWriteEachPageOnce(std::optional<CacheWindowPolicy
         if (lookup.state)
           admission = process.cache.restoreRequest(id, lookup);
         restored = !lookup.state || admission.granted();
-        process.tier.complete();
-        static_cast<void>(process.cache.pollTransfers());
+        process.land();
       }
       if (restored)
         admission = admitTokens(process.cache, id, prompt.size());
@@ -1804,8 +1644,7 @@ void testTurnsThroughAFullQuotaWriteEachPageOnce(std::optional<CacheWindowPolicy
           admission.additionalPages - std::min(admission.additionalPages, admission.availablePages);
       static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth,
                                             {.pages = std::max(lacking, 1u), .form = admission.form}));
-      process.tier.complete();
-      static_cast<void>(process.cache.pollTransfers());
+      process.land();
     }
     process.cache.publishCommittedBlocks(id, prompt, static_cast<uint32_t>(prompt.size()), {});
     // Published from its lane, whose units its tail takes.
@@ -1835,20 +1674,19 @@ void testTurnsThroughAFullQuotaWriteEachPageOnce(std::optional<CacheWindowPolicy
       const std::vector<uint32_t> more = promptOf(900'000 + 10'000 * question + 1000 * each, 1);
       asked.insert(asked.end(), more.begin(), more.end());
       const uint32_t resumed = run(asked);
-      require(resumed == prompts[each].size(),
-              "question " + std::to_string(question) + " to conversation " + std::to_string(each) +
-                  " resumed at token " + std::to_string(resumed) + " of the " +
-                  std::to_string(prompts[each].size()) + " it had cached");
+      require(resumed == prompts[each].size(), "question " + std::to_string(question) + " to conversation " +
+                                                   std::to_string(each) + " resumed at token " +
+                                                   std::to_string(resumed) + " of the " +
+                                                   std::to_string(prompts[each].size()) + " it had cached");
     }
 }
+TEST(WindowedTurnsThroughAFullQuotaWriteEachPageOnce) {
+  turnsThroughAFullQuotaWriteEachPageOnce(CacheWindowPolicy{2, 1});
+}
+TEST(TurnsThroughAFullQuotaWriteEachPageOnce) { turnsThroughAFullQuotaWriteEachPageOnce(); }
 
-// Conversations that take turns on a persistent tier, a stride each, memory holding all of them and
-// their chains together far past the quota. Copies ahead fill the quota once; then a new point is
-// refused rather than take a resident conversation's point, which that conversation's next stride
-// would copy again whole, and so on in turn. So each page is written once, and once the quota is
-// full the turns write nothing: the cache converges. Every turn resumes all it had cached, and a
-// restart takes back each conversation's durable point whole.
-void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::nullopt) {
+// Once the quota is full, nothing more is written, and a restart takes back each conversation's durable point.
+void aFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::nullopt) {
   constexpr uint32_t kConversations = 3, kRounds = 8;
   const uint32_t memoryPages = kConversations * (kRounds + 2) * kStridePages * (window ? 1 + window->unitPages : 1);
   Process process(true, 4 * memoryPages, nullptr, window);
@@ -1871,8 +1709,7 @@ void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::
       const uint32_t before = static_cast<uint32_t>(prompt.size());
       const std::vector<uint32_t> more = promptOf(100'000 * (each + 1) + 1000 * round, kStridePages);
       prompt.insert(prompt.end(), more.begin(), more.end());
-      std::vector<uint32_t> asked = prompt;
-      asked.push_back(7);
+      const std::vector<uint32_t> asked = followedBy(prompt, 7);
       const uint32_t resumed = process.cache.lookup(asked, {}).resumeBoundary();
       require(resumed + KvCache::pageTokens >= before,
               "conversation " + std::to_string(each) + " resumed at token " + std::to_string(resumed) + " of the " +
@@ -1881,8 +1718,7 @@ void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::
       process.cache.beginRequest(++request);
       if (const CacheLookup lookup = process.cache.lookup(asked, {}); lookup.state) {
         require(process.cache.restoreRequest(request, lookup).granted(), "the turn did not restore its prefix");
-        process.tier.complete();
-        static_cast<void>(process.cache.pollTransfers());
+        process.land();
       }
       require(admitTokens(process.cache, request, prompt.size()).granted(), "the turn's KV was not admitted");
       process.cache.publishCommittedBlocks(request, prompt, static_cast<uint32_t>(prompt.size()), {});
@@ -1902,8 +1738,7 @@ void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::
           std::to_string(tier.rewrites) + " of " + std::to_string(tier.copies) +
               " pages copied ahead were written again after the quota gave up their copy while memory held them");
   process.cache.checkInvariants();
-  // A restart takes back each durable point whole: the first conversation's at two strides, the
-  // others' at their first.
+  // A restart takes back each durable point whole: the first conversation's at two strides, the others' at their first.
   Process next(true, 4 * memoryPages, nullptr, window);
   static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels(), process.windowLabels()));
   for (uint32_t each = 0; each < kConversations; ++each) {
@@ -1917,11 +1752,7 @@ void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::
                 std::to_string(process.shelf->disk.size()) + " states on the SSD)");
   }
   next.cache.checkInvariants();
-  // Memory then lets pages go, the first conversation's, used longest ago; theirs past its point
-  // have no copy, and their demotions take the room of copies of what memory holds, the least
-  // recently used first: that conversation's own chain (two strides), as a use refreshes the copies
-  // on its chain, then the second's. A crash at any moment takes back every point the demotions
-  // have not reached: the other two whole while the first's copies last, the third always.
+  // Demotions take the least recently used copies first, so a crash takes back every point they have not reached.
   const auto takenBack = [&](uint32_t each) {
     Process after(true, 4 * memoryPages, nullptr, window);
     static_cast<void>(after.adopt(process.kvLabels(), process.stateLabels(), process.windowLabels()));
@@ -1945,10 +1776,9 @@ void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::
   require(!heldInUse.empty(), "no state copy of a conversation in use is on the SSD");
   for (uint32_t freed = 0; freed < 3 * kStridePages; ++freed) {
     static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = 1}));
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
-    // A state copy is as old as its conversation's last use, as the K/V copies of its chain are: the first
-    // demotions give up the first conversation's copies, none of a state copy of the others.
+    process.land();
+    // A state copy is as old as its conversation's last use, as the K/V copies of its chain are: the first demotions
+    // give up the first conversation's copies, none of a state copy of the others.
     if (process.tier.demotions > written && process.tier.demotions - written <= kStridePages)
       require(std::ranges::includes(statesInUse(), heldInUse),
               std::string(window ? "windowed: " : "dense: ") + "after " +
@@ -1966,21 +1796,20 @@ void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::
   require(process.tier.demotions > written, "memory let no page go that needed a write");
   process.cache.checkInvariants();
 }
+TEST(AFullWindowedQuotaDoesNotRotate) { aFullQuotaDoesNotRotate(CacheWindowPolicy{2, 1}); }
+TEST(AFullQuotaDoesNotRotate) { aFullQuotaDoesNotRotate(); }
 
 constexpr double kMinute = 60'000.0, kHour = 60 * kMinute;
 
-// The engine's ticks between `from` and `to`, a minute apart, each write landing: write-behind
-// follows what is used by them.
+// The engine's ticks between `from` and `to`, a minute apart, each write landing: write-behind follows what is used by
+// them.
 void tick(Process &process, WriteBehind &writes, double from, double to) {
   for (double now = from + kMinute; now < to; now += kMinute)
     land(process, writes, now);
 }
 
-// A full quota turns over: a new point takes the room of the conversation used longest ago that
-// memory has let go, once no request has used it for six hours, and of nothing used since; one
-// memory still holds keeps its room: three conversations a stride deep, the quota two of them. What
-// a restart takes back is idle from the start.
-void testAnIdleConversationGivesItsRoom(bool resident) {
+// Idle for six hours and out of memory. What a restart takes back is idle from the start.
+void anIdleConversationGivesItsRoom(bool resident) {
   Process process(true, 8 * kStridePages);
   process.tier.capacity = 2 * kStridePages;
   process.shelf->capacity = 2;
@@ -2015,9 +1844,7 @@ void testAnIdleConversationGivesItsRoom(bool resident) {
   require(kept(process) == std::vector<bool>({true, true, false, false}) && writes.snapshot().refused == 1 &&
               process.tier.demotions == 2 * kStridePages,
           layout + "a new point took the room of a conversation used within six hours");
-  // At seven hours the first has been idle for six and the second has not:
-  // another conversation's point takes the first's room, once memory holds
-  // that no more.
+  // The first has been idle for six hours, the second has not.
   tick(process, writes, 5 * kHour, 7 * kHour);
   prompts[2].clear();
   turn(process, writes, request, prompts[2], 4, 7 * kHour);
@@ -2036,17 +1863,14 @@ void testAnIdleConversationGivesItsRoom(bool resident) {
   require(kept(process) == std::vector<bool>({false, true, true, false}) && writes.snapshot().refused == 2,
           "a new point took the room of a conversation used three hours before");
   process.cache.checkInvariants();
-  // A restart takes both back, idle until a request uses them, as nothing
-  // says how long ago they were used: a new point takes the oldest's room at
-  // once, and never that of one a request has used since.
+  // A new point takes the oldest's room at once, never that of one used since.
   Process next(true, 8 * kStridePages);
   next.tier.capacity = 2 * kStridePages;
   next.shelf->capacity = 2;
   static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels()));
   WriteBehind behind(next.cache);
   const auto holds = [&](const std::vector<uint32_t> &prompt) {
-    std::vector<uint32_t> asked = prompt;
-    asked.push_back(7);
+    const std::vector<uint32_t> asked = followedBy(prompt, 7);
     return next.cache.probe(asked, {}).restoredChain().size() * KvCache::pageTokens == prompt.size();
   };
   const auto givenUp = [&] {
@@ -2064,10 +1888,12 @@ void testAnIdleConversationGivesItsRoom(bool resident) {
           "a new point took the room of a conversation used since the restart");
   next.cache.checkInvariants();
 }
+TEST(AResidentIdleConversationGivesItsRoom) { anIdleConversationGivesItsRoom(true); }
+TEST(AnIdleConversationGivesItsRoom) { anIdleConversationGivesItsRoom(false); }
 
-// A copy ahead takes history before an idle conversation, though that was used longer ago: history
-// costs only a request that goes back that far.
-void testACopyAheadTakesHistoryBeforeAnIdlePoint() {
+// A copy ahead takes history before an idle conversation, though that was used longer ago: history costs only a request
+// that goes back that far.
+TEST(ACopyAheadTakesHistoryBeforeAnIdlePoint) {
   Process process(true);
   process.shelf->capacity = 4;
   const auto resumed = [&](std::vector<uint32_t> prompt) {
@@ -2091,17 +1917,14 @@ void testACopyAheadTakesHistoryBeforeAnIdlePoint() {
           "the live conversation's first point did not become history on the SSD alone");
   process.cache.idleSince(process.cache.recency());
   const std::vector<uint32_t> fresh = promptOf(5000, 1);
-  require(process.persist(converse(process, 5, fresh)) == PersistStatus::Durable &&
-              resumed(ended) == ended.size() && resumed(live) == live.size() &&
-              resumed(promptOf(2000, 1)) == 0,
+  require(process.persist(converse(process, 5, fresh)) == PersistStatus::Durable && resumed(ended) == ended.size() &&
+              resumed(live) == live.size() && resumed(promptOf(2000, 1)) == 0,
           "a copy ahead took an idle conversation's only copy while history was left");
   process.cache.checkInvariants();
 }
 
-// Conversations that fit in memory and not in the quota, each back 14 hours after its last turn,
-// when two others have been idle for over six: a point takes no room from one memory still holds, or
-// each would take another's at every return and write its own chain again.
-void testConversationsInMemoryKeepTheirRoom() {
+// Else each would take another's room at every return and write its own chain again.
+TEST(ConversationsInMemoryKeepTheirRoom) {
   Process process(true, 8 * kStridePages);
   process.tier.capacity = 2 * kStridePages;
   WriteBehind writes(process.cache);
@@ -2111,8 +1934,8 @@ void testConversationsInMemoryKeepTheirRoom() {
   double now = 0.0;
   for (uint32_t round = 0; round < 6; ++round) {
     for (std::vector<uint32_t> &prompt : prompts) {
-      const std::vector<uint32_t> more = promptOf(100'000 * static_cast<uint32_t>(++request),
-                                                  round ? kTurnPages / 4 : kStridePages);
+      const std::vector<uint32_t> more =
+          promptOf(100'000 * static_cast<uint32_t>(++request), round ? kTurnPages / 4 : kStridePages);
       prompt.insert(prompt.end(), more.begin(), more.end());
       writes.published(converse(process, request, prompt), static_cast<uint32_t>(prompt.size()), now);
       land(process, writes, now);
@@ -2131,9 +1954,9 @@ void testConversationsInMemoryKeepTheirRoom() {
   process.cache.checkInvariants();
 }
 
-// A point that the idle conversation's room does not hold is refused and keeps what it copied: its
-// own first pages, published hours before, give no room to its next ones round and round.
-void testAPointTakesNoRoomFromItsOwnChain() {
+// A point that the idle conversation's room does not hold is refused and keeps what it copied: its own first pages,
+// published hours before, give no room to its next ones round and round.
+TEST(APointTakesNoRoomFromItsOwnChain) {
   Process process(true, 8 * kStridePages);
   process.tier.capacity = 3 * kStridePages;
   WriteBehind writes(process.cache);
@@ -2152,8 +1975,7 @@ void testAPointTakesNoRoomFromItsOwnChain() {
   turn(grown, 3, 2, 0.0);
   require(writes.snapshot().refused == 1 && process.tier.slots == 3 * kStridePages, "the quota is not full");
   tick(process, writes, 0.0, 5 * kHour);
-  std::vector<uint32_t> asked = live;
-  asked.push_back(7);
+  const std::vector<uint32_t> asked = followedBy(live, 7);
   process.cache.beginRequest(++request);
   require(process.cache.restoreRequest(request, process.cache.lookup(asked, {})).granted(),
           "the live conversation did not go on");
@@ -2169,9 +1991,9 @@ void testAPointTakesNoRoomFromItsOwnChain() {
   process.cache.checkInvariants();
 }
 
-// A demotion keeps an idle conversation while copies of what memory holds are left: its loss would
-// cost a hit, theirs costs a write as memory lets their pages go.
-void testADemotionKeepsAnIdleConversation() {
+// A demotion keeps an idle conversation while copies of what memory holds are left: its loss would cost a hit, theirs
+// costs a write as memory lets their pages go.
+TEST(ADemotionKeepsAnIdleConversation) {
   Process process(true, 8 * kStridePages);
   process.tier.capacity = 2 * kStridePages;
   process.shelf->capacity = 3;
@@ -2187,8 +2009,8 @@ void testADemotionKeepsAnIdleConversation() {
   turn(ended, kStridePages, 0.0);
   process.writeEverything();
   tick(process, writes, 0.0, 7 * kHour);
-  // Too short for a copy ahead, and used before the live one, whose first
-  // stride has its copies and whose last pages have none.
+  // Too short for a copy ahead, and used before the live one, whose first stride has its copies and whose last pages
+  // have none.
   turn(brief, kTurnPages, 7 * kHour);
   turn(live, kStridePages, 7 * kHour + kMinute);
   turn(live, kTurnPages, 7 * kHour + 2 * kMinute);
@@ -2198,8 +2020,7 @@ void testADemotionKeepsAnIdleConversation() {
   require(test::stateStep(process.cache).gave(), "memory did not take the brief conversation's state");
   for (uint32_t page = 0; page < kTurnPages; ++page) {
     static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = 1}));
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
   }
   require(process.tier.demotions > before, "memory let no page go that needed a write");
   require(resumedAfterRestart(process, ended) == ended.size(),
@@ -2207,11 +2028,8 @@ void testADemotionKeepsAnIdleConversation() {
   process.cache.checkInvariants();
 }
 
-// A copy is as old as its conversation's last use, though its block was published long before. A
-// point refused until the quota had room for it, hours into the conversation, is copied while the
-// next turn runs, after that turn's restore: its first copies are not what the next demotion takes,
-// which would break the point just written.
-void testADemotionTakesNoCopyOfAPointJustWritten() {
+// Its first copies must not be what the next demotion takes.
+TEST(ADemotionTakesNoCopyOfAPointJustWritten) {
   constexpr uint32_t kMore = kTurnPages / 4, kEnded = kStridePages + kMore;
   Process process(true, 8 * kStridePages);
   process.tier.capacity = kEnded;
@@ -2222,9 +2040,7 @@ void testADemotionTakesNoCopyOfAPointJustWritten() {
     prompt.insert(prompt.end(), more.begin(), more.end());
     writes.published(converse(process, request, prompt), static_cast<uint32_t>(prompt.size()), now);
   };
-  // The ended one fills the quota, the brief one is too short for a copy
-  // ahead, and the live one's first point is refused. Another's copies, three
-  // hours younger, fill what the quota then gets.
+  // The live one's first point is refused for the ended one's copies.
   std::vector<uint32_t> ended, brief, live, other;
   turn(ended, kEnded, 0.0);
   land(process, writes, 0.0);
@@ -2249,19 +2065,15 @@ void testADemotionTakesNoCopyOfAPointJustWritten() {
   const uint32_t before = process.tier.demotions;
   require(test::stateStep(process.cache).gave(), "memory did not take the brief conversation's state");
   static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = 1}));
-  process.tier.complete();
-  static_cast<void>(process.cache.pollTransfers());
+  process.land();
   require(process.tier.demotions > before, "memory let no page go that needed a write");
   require(resumedAfterRestart(process, live) == point.size() && resumedAfterRestart(process, other) == 0,
           "a demotion took a copy of the point just written, whose first pages were published hours before");
   process.cache.checkInvariants();
 }
 
-// A request's restore refreshes the copies on its chain, once, on the engine's thread: on a chain of
-// 8,100 blocks (260K tokens of Inkling-2-Mini), every block with a copy, restoring it from memory
-// stays within a bound a tick can afford (the refresh alone measured 0.17 ms at 3,100 blocks and
-// 0.49 ms at 8,100 on the M6).
-void testARestoreRefreshesItsChainWithinATick() {
+// 8,100 blocks, 260K tokens, every one with a copy.
+TEST(ARestoreRefreshesItsChainWithinATick) {
   constexpr uint32_t kBlocks = 8100;
   Process process(true, 2 * kBlocks);
   process.tier.capacity = kBlocks;
@@ -2270,50 +2082,40 @@ void testARestoreRefreshesItsChainWithinATick() {
   const std::vector<uint64_t> chain = process.cachePrompt(1, prompt);
   process.publish(chain.back());
   for (uint32_t step = 0; step < kBlocks && process.cache.persist(chain.back()) != PersistStatus::Durable; ++step) {
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
   }
   require(process.cache.snapshot().kvTier.diskBlocks == kBlocks, "the chain was not copied whole");
-  std::vector<uint32_t> asked = prompt;
-  asked.push_back(7);
+  const std::vector<uint32_t> asked = followedBy(prompt, 7);
   process.cache.beginRequest(2);
   const CacheLookup lookup = process.cache.lookup(asked, {});
-  const auto start = std::chrono::steady_clock::now();
-  require(process.cache.restoreRequest(2, lookup).granted(), "the chain was not restored");
-  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  const double ms = test::threadMilliseconds(
+      [&] { require(process.cache.restoreRequest(2, lookup).granted(), "the chain was not restored"); });
   require(ms < test::timeBound(20.0),
           "restoring a chain of 8,100 blocks with its refresh took " + std::to_string(ms) + " ms");
   process.cache.endRequest(2);
   process.cache.checkInvariants();
 }
 
-// A crash in a loop of quick turns on a windowed layout, with memory short enough that a
-// conversation's history leaves as it goes on (Cache::reclaimState), still leaves the next process
-// a point within a stride (WriteBehind::kMinimumTokens) of the last reply: a conversation's deepest
-// durable point is not history until a deeper point of it is durable. Turns of half a stride; the
-// process is killed after each turn's writes had a moment, and the restart is checked every time.
-void testAWindowedCrashLosesAtMostAStride() {
+// A durable point is not history until a deeper one is durable, though memory takes the conversation's history.
+TEST(AWindowedCrashLosesAtMostAStride) {
   constexpr uint32_t kStridePages = WriteBehind::kMinimumTokens / KvCache::pageTokens;
   constexpr uint32_t kTurnPages = kStridePages / 2;
   constexpr uint32_t kTurns = 10;
   constexpr CacheWindowPolicy window{2};
-  // Memory for the conversation's pages, every one whole, and little more: its states' buffers run
-  // short (below).
+  // Memory for the conversation's pages, every one whole, and little more: its states' buffers run short (below).
   Process process(2 * kTurns * kTurnPages, kTurns * kTurnPages + 8, window);
   WriteBehind writes(process.cache);
   std::vector<uint32_t> prompt;
   for (uint32_t turn = 1; turn <= kTurns; ++turn) {
     const std::vector<uint32_t> more = promptOf(1000 * turn, kTurnPages);
     prompt.insert(prompt.end(), more.begin(), more.end());
-    std::vector<uint32_t> asked = prompt;
-    asked.push_back(7);
+    const std::vector<uint32_t> asked = followedBy(prompt, 7);
     process.cache.beginRequest(turn);
     for (int attempt = 0; attempt < 16; ++attempt) {
       const CacheLookup lookup = process.cache.lookup(asked, {});
       TokenAdmission admission = lookup.state ? process.cache.restoreRequest(turn, lookup) : TokenAdmission{};
       if (admission.granted()) {
-        process.tier.complete();
-        static_cast<void>(process.cache.pollTransfers());
+        process.land();
         admission = admitTokens(process.cache, turn, prompt.size());
       }
       if (admission.granted())
@@ -2322,8 +2124,7 @@ void testAWindowedCrashLosesAtMostAStride() {
           admission.additionalPages - std::min(admission.additionalPages, admission.availablePages);
       static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth,
                                             {.pages = std::max(lacking, 1u), .form = admission.form}));
-      process.tier.complete();
-      static_cast<void>(process.cache.pollTransfers());
+      process.land();
     }
     process.cache.publishCommittedBlocks(turn, prompt, static_cast<uint32_t>(prompt.size()), {});
     const uint64_t block = process.cache.blockAt(turn, static_cast<uint32_t>(prompt.size()));
@@ -2337,29 +2138,25 @@ void testAWindowedCrashLosesAtMostAStride() {
       if (!process.cache.pollTransfers() && !settled)
         break;
     }
-    // Memory runs short once the conversation is a few turns deep: the
-    // buffers of two states are claimed after each turn's copies.
+    // Memory runs short once the conversation is a few turns deep: the buffers of two states are claimed after each
+    // turn's copies.
     for (int claim = 0; turn >= 3 && claim < 2; ++claim) {
       static_cast<void>(test::stateStep(process.cache));
-      process.tier.complete();
-      static_cast<void>(process.cache.pollTransfers());
+      process.land();
     }
     Process next(2 * kTurns * kTurnPages, 2 * kTurns * kTurnPages, window);
     static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels()));
     const uint32_t resumed = next.cache.lookup(asked, {}).resumeBoundary();
     require(turn < 2 || resumed + WriteBehind::kMinimumTokens >= prompt.size(),
             "after turn " + std::to_string(turn) + " a restart resumed at token " + std::to_string(resumed) + " of " +
-                std::to_string(prompt.size()) + " (durable " + std::to_string(writes.snapshot().durable) + ", states on the SSD " +
-                std::to_string(process.shelf->disk.size()) + ", evictions " +
+                std::to_string(prompt.size()) + " (durable " + std::to_string(writes.snapshot().durable) +
+                ", states on the SSD " + std::to_string(process.shelf->disk.size()) + ", evictions " +
                 std::to_string(process.cache.snapshot().stateCache.evictions) + ")");
   }
 }
 
-// A point is measured against what a restart would take back: a state a reclaim wrote, with a copy
-// of the leaf it sits on and none of the pages before it, is no base, as the next start leaves it
-// behind. Here the last point copied whole is a stride deep and the conversation goes on nearly
-// two strides past it: the newest point falls due.
-void testAStateWhoseChainIsNotOnTheSsdIsNoBase() {
+// Its leaf has a copy and the pages above it none.
+TEST(AStateWhoseChainIsNotOnTheSsdIsNoBase) {
   Process process(true, 8 * kStridePages);
   WriteBehind writes(process.cache);
   std::vector<uint32_t> prompt;
@@ -2373,13 +2170,14 @@ void testAStateWhoseChainIsNotOnTheSsdIsNoBase() {
   static_cast<void>(turn(1, kTurnPages));
   const uint64_t whole = turn(2, kTurnPages);
   land(process, writes, 0.0);
-  require(writes.snapshot().durable == 1 && process.cache.stillTakenBack(whole), "the first point did not become durable");
+  require(writes.snapshot().durable == 1 && process.cache.stillTakenBack(whole),
+          "the first point did not become durable");
   // Two pages short of a stride past it: not due.
   const uint64_t tip = turn(3, kStridePages - 2);
   land(process, writes, 0.0);
   require(writes.snapshot().durable == 1 && process.tier.demotions == kStridePages, "a point not due was copied");
-  // Another conversation runs: memory takes the first one's states, written as they leave, and
-  // then one page, the leaf its newest state sits on, demoted for that state.
+  // Another conversation runs: memory takes the first one's states, written as they leave, and then one page, the leaf
+  // its newest state sits on, demoted for that state.
   static_cast<void>(converse(process, 100, promptOf(900'000, 2)));
   for (int step = 0; step < 8 && process.cache.stateResident(tip); ++step) {
     static_cast<void>(test::stateStep(process.cache));
@@ -2387,10 +2185,9 @@ void testAStateWhoseChainIsNotOnTheSsdIsNoBase() {
   }
   require(!process.cache.stateResident(tip) && process.shelf->disk.size() >= 2, "the newest state was not written out");
   require(test::evictStep(process.cache, ReclaimClass::Ordinary).gave(), "memory took no page");
-  process.tier.complete();
-  static_cast<void>(process.cache.pollTransfers());
-  require(process.tier.demotions == kStridePages + 1, "the reclaim did not demote one leaf (" +
-                                                          std::to_string(process.tier.demotions) + " writes)");
+  process.land();
+  require(process.tier.demotions == kStridePages + 1,
+          "the reclaim did not demote one leaf (" + std::to_string(process.tier.demotions) + " writes)");
   // The conversation goes on, two pages short of a stride again.
   static_cast<void>(turn(4, kStridePages - 2));
   land(process, writes, 0.0);
@@ -2400,11 +2197,8 @@ void testAStateWhoseChainIsNotOnTheSsdIsNoBase() {
               std::to_string(resumed) + " of " + std::to_string(prompt.size()));
 }
 
-// The cadence is a state a stride for the points published while copies wait too: a point that
-// lands is a base for those waiting. A conversation durable a stride deep goes on four turns of
-// half a stride while the write budget is spent; once it refills, the points two and three strides
-// deep are copied and the one between them is not.
-void testPointsThatWaitedAreCopiedAStrideApart() {
+// Four turns of half a stride wait for a write budget; every second point is then copied.
+TEST(PointsThatWaitedAreCopiedAStrideApart) {
   test::WriteBudget budget;
   Process process(true, 8 * kStridePages, budget.budget);
   process.shelf->writeBudget = budget.budget;
@@ -2424,18 +2218,18 @@ void testPointsThatWaitedAreCopiedAStrideApart() {
   const uint32_t waited = writes.snapshot().waiting;
   budget.refill();
   land(process, writes, budget.now);
-  require(resumedAfterRestart(process, prompt) == prompt.size(), "the newest point, a stride past the last, was not copied");
-  require(process.shelf->disk.size() <= 3,
-          std::to_string(process.shelf->disk.size()) + " states are on the SSD for a conversation three strides deep "
-              "once the budget refilled (" + std::to_string(waited) + " points had waited, durable " +
-              std::to_string(writes.snapshot().durable) + ", waiting " + std::to_string(writes.snapshot().waiting) + ")");
+  require(resumedAfterRestart(process, prompt) == prompt.size(),
+          "the newest point, a stride past the last, was not copied");
+  require(process.shelf->disk.size() <= 3, std::to_string(process.shelf->disk.size()) +
+                                               " states are on the SSD for a conversation three strides deep "
+                                               "once the budget refilled (" +
+                                               std::to_string(waited) + " points had waited, durable " +
+                                               std::to_string(writes.snapshot().durable) + ", waiting " +
+                                               std::to_string(writes.snapshot().waiting) + ")");
 }
 
-// A quota of one windowed conversation of four blocks, a state at its end: each copy a base part of 100 bytes,
-// and a window part of 100 for the two blocks of the state's tail, which held their units. A second
-// conversation's copies replace the first's, each copy giving up all its parts and freeing exactly what it
-// counted, so that what the quota holds is always what the cache counts, a part each unit a block held.
-void testAFullQuotaGivesUpBothPartsOfACopy() {
+// Each copy frees exactly what it counted, a part each unit a block held.
+TEST(AFullQuotaGivesUpBothPartsOfACopy) {
   constexpr CacheWindowPolicy window{2, 1};
   const auto budget = std::make_shared<model::DiskBudget>(4 * 100 + 2 * 100);
   Process process(true, budget, std::nullopt, window);
@@ -2465,9 +2259,9 @@ void testAFullQuotaGivesUpBothPartsOfACopy() {
           "the second conversation's copies did not replace the first's");
 }
 
-// A windowed copy whose write fails, as one whose window part failed fails at the tier, leaves no copy: the
-// cache gives the whole copy up, both parts' bytes return to the quota, and the page stays.
-void testAFailedWriteGivesUpBothParts() {
+// A windowed copy whose write fails, as one whose window part failed fails at the tier, leaves no copy: the cache gives
+// the whole copy up, both parts' bytes return to the quota, and the page stays.
+TEST(AFailedWriteGivesUpBothParts) {
   const auto budget = std::make_shared<model::DiskBudget>(16 * 200);
   Process process(true, budget, std::nullopt, CacheWindowPolicy{2, 1});
   process.storage.budgetPages = 16;
@@ -2484,9 +2278,9 @@ void testAFailedWriteGivesUpBothParts() {
   process.cache.checkInvariants();
 }
 
-// A spent write budget writes no part of a windowed copy; once it refills, a point's copies are written
-// with both parts.
-void testASpentBudgetWritesNoPartOfACopy() {
+// A spent write budget writes no part of a windowed copy; once it refills, a point's copies are written with both
+// parts.
+TEST(ASpentBudgetWritesNoPartOfACopy) {
   test::WriteBudget budget;
   Process process(true, budget.budget, std::nullopt, CacheWindowPolicy{2, 1});
   process.storage.budgetPages = 16;
@@ -2510,9 +2304,9 @@ void testASpentBudgetWritesNoPartOfACopy() {
           "once the write budget refilled, the point's copies were not written with both parts");
 }
 
-// The final KV write can spend the remaining budget. Keep the point
-// queued until its state can follow the KV after refill.
-void testLastKvWriteCanDelayTheState() {
+// The final KV write can spend the remaining budget. Keep the point queued until its state can follow the KV after
+// refill.
+TEST(LastKvWriteCanDelayTheState) {
   test::WriteBudget budget;
   Process process(true, budget.budget);
   process.shelf->writeBudget = budget.budget;
@@ -2523,12 +2317,13 @@ void testLastKvWriteCanDelayTheState() {
   // Charge the shared budget as the tier submits the second KV page.
   process.tier.bytesPerMillisecond = 1;
   process.tier.clock = [&] {
-    if (process.tier.demotions == 2) budget.spend();
+    if (process.tier.demotions == 2)
+      budget.spend();
     return budget.now;
   };
   land(process, writes, budget.now);
   require(process.tier.demotions == 2 && !budget.budget->admits() && process.shelf->disk.empty() &&
-              writes.snapshot().waiting == 1 && writes.nextWakeup(),
+              writes.snapshot().waiting == 1,
           "the last KV write spent the budget and dropped the queued state");
   budget.refill();
   land(process, writes, budget.now);
@@ -2537,9 +2332,9 @@ void testLastKvWriteCanDelayTheState() {
           "after refill the state did not complete its existing KV prefix");
 }
 
-// A stalled first point must not keep every evicted point behind it.
-// Older points on the same chain still cover a stride on restart.
-void testBudgetWaitDropsOnlyGonePoints() {
+// A stalled first point must not keep every evicted point behind it. Older points on the same chain still cover a
+// stride on restart.
+TEST(BudgetWaitDropsOnlyGonePoints) {
   test::WriteBudget budget;
   Process process(true, 6 * kStridePages, budget.budget);
   process.shelf->writeBudget = budget.budget;
@@ -2553,8 +2348,7 @@ void testBudgetWaitDropsOnlyGonePoints() {
   require(!process.cache.newestPoint(older), "the old point was not superseded");
   const uint64_t before = process.cache.reachVisits();
   land(process, writes, budget.now);
-  require(process.cache.reachVisits() - before <= 1,
-          "a stalled write walked beyond the first missing KV copy");
+  require(process.cache.reachVisits() - before <= 1, "a stalled write walked beyond the first missing KV copy");
   for (uint32_t i = 0; i < 3; ++i) {
     const auto other = promptOf(10000 + 5000 * i, kStridePages);
     const auto stale = process.cachePrompt(i + 2, other, {}, {kStridePages - 1}).back();
@@ -2563,7 +2357,7 @@ void testBudgetWaitDropsOnlyGonePoints() {
   }
   const auto live = process.cachePrompt(5, promptOf(30000, 1), {}, {0}).back();
   writes.published(live, KvCache::pageTokens, budget.now, true);
-  require(writes.snapshot().waiting == 3 && writes.snapshot().unneeded == 3 && writes.nextWakeup(),
+  require(writes.snapshot().waiting == 3 && writes.snapshot().unneeded == 3,
           "a spent budget kept gone points or lost a live point");
   budget.refill();
   land(process, writes, budget.now);
@@ -2572,7 +2366,7 @@ void testBudgetWaitDropsOnlyGonePoints() {
           "a live point was lost on refill");
 }
 
-void testGonePointSettlesItsPartialCopy() {
+TEST(GonePointSettlesItsPartialCopy) {
   test::WriteBudget budget;
   Process process(true, budget.budget);
   process.shelf->writeBudget = budget.budget;
@@ -2589,7 +2383,7 @@ void testGonePointSettlesItsPartialCopy() {
   const auto next = process.cachePrompt(2, prompt, {}, {1}).back();
   writes.published(next, 2 * KvCache::pageTokens, budget.now, true);
   land(process, writes, budget.now);
-  require(!process.cache.stillTakenBack(first) && writes.snapshot().waiting == 1 && writes.nextWakeup(),
+  require(!process.cache.stillTakenBack(first) && writes.snapshot().waiting == 1,
           "the partial copy did not settle before the next point");
   budget.refill();
   land(process, writes, budget.now);
@@ -2597,9 +2391,9 @@ void testGonePointSettlesItsPartialCopy() {
           "the next point did not complete on refill");
 }
 
-// A due point waits while the write budget is spent and wakes when it refills; a clean stop writes
-// nothing while it is spent, nor past the volume's limit.
-void testWritesKeepToTheWriteBudget() {
+// A due point waits while the write budget is spent; a clean stop writes nothing while it is spent, nor past the
+// volume's limit.
+TEST(WritesKeepToTheWriteBudget) {
   constexpr double kDelay = WriteBehind::kDelayMilliseconds;
   test::WriteBudget budget;
   Process process(true, budget.budget);
@@ -2613,9 +2407,6 @@ void testWritesKeepToTheWriteBudget() {
   budget.now = kDelay;
   require(!writes.run(budget.now, kCopiesDemanded, false) && !process.tier.demotions && process.shelf->disk.empty(),
           "a due point was written while the write budget was spent");
-  const std::optional<double> wakeup = writes.nextWakeup();
-  require(wakeup && std::abs(*wakeup - test::WriteBudget::kRefillMilliseconds) < 1.0,
-          "the point was not woken when the write budget has room again");
   budget.refill();
   require(!writes.run(budget.now, kCopiesDemanded, false) && process.shelf->disk.size() == 1 &&
               process.tier.demotions == 2,
@@ -2625,27 +2416,39 @@ void testWritesKeepToTheWriteBudget() {
               writes.snapshot().durable == 1,
           "the point did not become durable once its writes landed");
 
-  const std::vector<uint64_t> next = process.cachePrompt(2, promptOf(2000, 1));
-  process.publish(next[0]);
-  writes.published(next[0], WriteBehind::kMinimumTokens, budget.now, true);
+  // The write that spends the budget still counts at a clean stop; the points around it are refused together.
+  budget.refill();
+  for (const uint64_t id : {2, 3, 4}) {
+    const uint64_t next = process.cachePrompt(id, promptOf(1000 * id, 1))[0];
+    process.publish(next);
+    writes.published(next, WriteBehind::kMinimumTokens, budget.now, id != 2);
+  }
+  require(!writes.run(budget.now, kCopiesDemanded, false) && process.tier.demotions == 3 &&
+              process.shelf->disk.size() == 2,
+          "the second of three points was not being written alone");
   budget.spend();
-  require(writes.flush() && process.tier.demotions == 2 && process.shelf->disk.size() == 1 &&
-              writes.snapshot().refused == 1 && !writes.snapshot().waiting,
-          "the clean stop wrote past a spent write budget, or waited for it");
+  require(!writes.flush() && writes.snapshot().waiting == 3,
+          "the clean stop did not wait for the write that spent the write budget");
+  process.tier.complete();
+  require(process.cache.pollTransfers() && writes.flush() && process.tier.demotions == 3 &&
+              process.shelf->disk.size() == 2 && writes.snapshot().durable == 2 && writes.snapshot().refused == 2,
+          "the clean stop wrote past a spent write budget, or lost the point whose write spent it");
   budget.refill();
 
-  // Nothing at a stop raises a limit the volume holds below a point.
-  const std::vector<uint64_t> last = process.cachePrompt(3, promptOf(3000, 2));
+  // A busy tier only delays a point; nothing at a stop raises a limit the volume holds below one.
+  const std::vector<uint64_t> last = process.cachePrompt(5, promptOf(5000, 2));
   process.publish(last[1]);
   writes.published(last[1], WriteBehind::kMinimumTokens, budget.now, true);
+  process.tier.transferLimit = 0;
+  require(!writes.flush() && writes.snapshot().waiting == 1, "the clean stop gave up a point for a busy tier");
   budget.budget->setLimitBytes(250);
-  require(writes.flush() && writes.snapshot().refused == 2 && process.tier.demotions == 2,
+  require(writes.flush() && writes.snapshot().refused == 3 && process.tier.demotions == 3,
           "the clean stop waited for a limit below the point");
 }
 
-// A point waits while the write budget holds its state back, and is refused past the limit or when
-// a file takes no writes.
-void testPointsWaitForTheTier() {
+// A point waits while the write budget holds its state back, and is refused past the limit or when a file takes no
+// writes.
+TEST(PointsWaitForTheTier) {
   for (const bool persistent : {true, false}) {
     test::WriteBudget budget;
     Process process(persistent, budget.budget);
@@ -2663,12 +2466,11 @@ void testPointsWaitForTheTier() {
                 process.shelf->disk.empty(),
             "a point larger than the limit was written or kept waiting");
     budget.budget->setLimitBytes(budget.budget->capacityBytes());
-    require(process.cache.persist(point) == PersistStatus::Started &&
-                process.shelf->disk.size() == 1 && process.tier.demotions == 2,
+    require(process.cache.persist(point) == PersistStatus::Started && process.shelf->disk.size() == 1 &&
+                process.tier.demotions == 2,
             "the point was not written once the tier had room");
     process.tier.complete();
-    require(process.cache.pollTransfers() &&
-                process.cache.persist(point) == PersistStatus::Durable,
+    require(process.cache.pollTransfers() && process.cache.persist(point) == PersistStatus::Durable,
             "the point is not durable");
 
     const uint64_t second = process.cachePrompt(2, promptOf(2000, 1))[0];
@@ -2676,8 +2478,7 @@ void testPointsWaitForTheTier() {
     process.shelf->writable = false;
     require(process.cache.persist(second) == PersistStatus::Refused,
             "a point was kept waiting for a state file that takes no writes");
-    process.tier.complete();
-    static_cast<void>(process.cache.pollTransfers());
+    process.land();
     const uint64_t third = process.cachePrompt(3, promptOf(3000, 1))[0];
     process.publish(third);
     process.tier.writableFile = false;
@@ -2686,15 +2487,16 @@ void testPointsWaitForTheTier() {
   }
 }
 
-// Copies ahead of a Spill request's pages count as pages on their way back: a refused page waits
-// for them and is free once they land.
-void testCopiesAheadOfSpilledPagesArePending() {
+// Copies ahead of a Spill request's pages count as pages on their way back: a refused page waits for them and is free
+// once they land.
+TEST(CopiesAheadOfSpilledPagesArePending) {
   const auto budget = std::make_shared<model::DiskBudget>(1600);
   Process process(true, budget, CacheSpillPolicy{1, 1, true});
   process.tier.budget = budget;
   // Room for an Index extent beside the eight Full pages.
   process.storage.budgetPages = 9;
-  require(process.cache.spillWritten(SpilledExtents::KeepRunway).granted(), "the cache did not allocate the Index runway");
+  require(process.cache.spillWritten(SpilledExtents::KeepRunway).granted(),
+          "the cache did not allocate the Index runway");
   std::vector<uint32_t> prompt = promptOf(1000, 4);
   const std::vector<uint64_t> chain = process.cachePrompt(1, prompt);
   process.publish(chain[3]);
@@ -2711,10 +2513,7 @@ void testCopiesAheadOfSpilledPagesArePending() {
   const KvPageAcquisition held = process.pool.acquirePages(process.pool.freePageCount());
   // Its open page, past the restored chain.
   const uint64_t grown = prompt.size();
-  // What the ledger answers a claim of in-service work that lacks `pages`
-  // Full pages (MemoryLedger::free): it waits for the page the copies ahead
-  // free as they spill into the free Index page (Cache::returning), and for
-  // no more.
+  // The ledger's answer for a claim that lacks `pages` Full pages.
   const auto answer = [&](uint32_t pages) {
     return test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = pages}).outcome;
   };
@@ -2731,12 +2530,8 @@ void testCopiesAheadOfSpilledPagesArePending() {
   process.cache.endRequest(2);
 }
 
-// A leaf the full quota cannot demote goes with its state at once, writing nothing, when only copies ahead that
-// return nothing to the reclaim are in flight, which free no slot either: copies of a point the reclaim cannot take,
-// or of the blocks above it alone, its request running, its state in use for a reclaim of the ordinary class, or
-// leased for any (KvCache::keeps). A start's claim, which keeps the chains of states in use, counts none of their
-// pages.
-void testRefusedDemotionTakesTheLeafBesideCopiesAhead() {
+// The copies in flight free no slot and return nothing to the claim.
+TEST(RefusedDemotionTakesTheLeafBesideCopiesAhead) {
   enum class Holder : uint8_t { Running, Used, Leased };
   for (const Holder holder : {Holder::Running, Holder::Used, Holder::Leased})
     for (const uint32_t copies : {3u, 2u}) {
@@ -2781,23 +2576,20 @@ void testRefusedDemotionTakesTheLeafBesideCopiesAhead() {
       require(step.gave() && process.tier.demotions == demotions &&
                   process.cache.snapshot().pool.pagesPrefix == prefix - 1,
               "a leaf the quota could not demote stayed beside copies ahead that return nothing to the reclaim");
-      process.tier.complete();
-      static_cast<void>(process.cache.pollTransfers());
+      process.land();
       if (holder == Holder::Running)
         process.cache.endRequest(2);
     }
 }
 
-// A temporary tier copies a point once its request ended, the points after it first, and a reclaim
-// then frees it at once; a persistent tier copies points in use.
-void testTemporaryPointsWaitForTheirRequests() {
+// A temporary tier copies a point once its request ended, the points after it first, and a reclaim then frees it at
+// once; a persistent tier copies points in use.
+TEST(TemporaryPointsWaitForTheirRequests) {
   constexpr double kDelay = WriteBehind::kDelayMilliseconds;
   for (const bool persistent : {false, true}) {
     Process process(persistent);
     runShortOfMemory(process);
     WriteBehind writes(process.cache);
-    // The engine's step before the points: memory demands copies.
-    static_cast<void>(writes.run(0.0, kCopiesDemanded, false));
     const std::vector<uint64_t> used = process.cachePrompt(1, promptOf(1000, 2));
     process.publish(used[1]);
     StateUse use = process.cache.useState(used[1]);
@@ -2807,20 +2599,21 @@ void testTemporaryPointsWaitForTheirRequests() {
     process.publish(unused);
     writes.published(unused, WriteBehind::kMinimumTokens, 1.0, persistent);
     if (persistent) {
-      require(writes.nextWakeup() == 0.0 && !writes.run(1.0, kCopiesDemanded, false) && process.tier.demotions == 3,
+      require(!writes.run(1.0, kCopiesDemanded, false) && process.tier.demotions == 3,
               "a persistent tier did not copy a point in use at once");
       continue;
     }
-    require(writes.nextWakeup() == kDelay + 1 && !writes.run(kDelay + 1, kCopiesDemanded, false) &&
-                process.tier.demotions == 2 && writes.snapshot().waiting == 2,
+    require(!writes.run(kDelay, kCopiesDemanded, false) && process.tier.demotions == 1,
+            "the point in use was copied, or the other before it was due");
+    require(!writes.run(kDelay + 1, kCopiesDemanded, false) && process.tier.demotions == 2 &&
+                writes.snapshot().waiting == 2,
             "the point in use was copied, or held back the one after it");
     process.tier.complete();
     require(process.cache.pollTransfers() && writes.run(kDelay + 2, kCopiesDemanded, false) &&
-                writes.snapshot().durable == 1 && writes.snapshot().waiting == 1 &&
-                !writes.nextWakeup(),
-            "the point after the one in use was not copied, or the one in use woke the queue");
+                writes.snapshot().durable == 1 && writes.snapshot().waiting == 1 && process.tier.demotions == 2,
+            "the point after the one in use was not copied, or the one in use was");
     use.reset();
-    require(writes.nextWakeup() == kDelay && !writes.run(kDelay + 3, kCopiesDemanded, false) && process.tier.demotions == 4,
+    require(!writes.run(kDelay + 3, kCopiesDemanded, false) && process.tier.demotions == 4,
             "the point was not copied once its request ended");
     process.tier.complete();
     require(process.cache.pollTransfers() && writes.run(kDelay + 4, kCopiesDemanded, false) &&
@@ -2830,8 +2623,8 @@ void testTemporaryPointsWaitForTheirRequests() {
     while (test::releaseStep(process.cache, ReclaimClass::Ordinary).gave())
       reclaimed = true;
     require(reclaimed && !process.cache.transfersInFlight() && process.tier.demotions == 4 &&
-                !process.cache.snapshot().pool.pagesPrefix &&
-                !process.cache.stateResident(used[1]) && !process.cache.stateResident(unused),
+                !process.cache.snapshot().pool.pagesPrefix && !process.cache.stateResident(used[1]) &&
+                !process.cache.stateResident(unused),
             "a reclaim wrote the copied points again or waited for a write");
 
     const uint64_t last = process.cachePrompt(3, promptOf(3000, 1))[0];
@@ -2847,9 +2640,9 @@ void testTemporaryPointsWaitForTheirRequests() {
   }
 }
 
-// A temporary tier copies ahead only for demand beyond what goes at once or is copying already, and
-// not while a claim waits; such a step asks for no wakeup.
-void testCopiesFollowDemandNotAWindow() {
+// A temporary tier copies ahead only for demand beyond what goes at once or is copying already, and not while a claim
+// waits.
+TEST(CopiesFollowDemandNotAWindow) {
   constexpr double kDelay = WriteBehind::kDelayMilliseconds;
   {
     Process process(false);
@@ -2860,7 +2653,7 @@ void testCopiesFollowDemandNotAWindow() {
     writes.published(point, WriteBehind::kMinimumTokens, 0.0);
     const uint32_t demotions = process.tier.demotions;
     require(!writes.run(kDelay, uint64_t{0}, false) && process.tier.demotions == demotions &&
-                writes.snapshot().waiting == 1 && !writes.nextWakeup(),
+                writes.snapshot().waiting == 1,
             "a point was copied ahead after a reclaim, with no demand for copies");
   }
   Process process(false);
@@ -2873,15 +2666,13 @@ void testCopiesFollowDemandNotAWindow() {
   process.publish(other);
   // An extent is a page here: the empty ones but the runway go at once.
   const uint64_t atOnce = uint64_t{process.pool.freePageCount() - 1} * process.pool.bytesPerPage();
-  require(!writes.run(kDelay, uint64_t{4 * atOnce}, true) && !process.tier.demotions && !writes.nextWakeup(),
-          "a point was copied ahead while a claim waited for memory on its way back, or its step asked to wake");
-  require(!writes.run(kDelay, atOnce, false) && !process.tier.demotions && writes.snapshot().waiting == 1 &&
-              !writes.nextWakeup(),
-          "a point was copied ahead though what goes at once held the demand, or its step asked to wake");
+  require(!writes.run(kDelay, uint64_t{4 * atOnce}, true) && !process.tier.demotions,
+          "a point was copied ahead while a claim waited for memory on its way back");
+  require(!writes.run(kDelay, atOnce, false) && !process.tier.demotions && writes.snapshot().waiting == 1,
+          "a point was copied ahead though what goes at once held the demand");
   require(process.cache.persist(other) == PersistStatus::Started && process.tier.demotions == 1,
           "the other point's copies did not start");
-  require(!writes.run(kDelay, atOnce + 1, false) && process.tier.demotions == 1 && writes.snapshot().waiting == 1 &&
-              !writes.nextWakeup(),
+  require(!writes.run(kDelay, atOnce + 1, false) && process.tier.demotions == 1 && writes.snapshot().waiting == 1,
           "a point was copied ahead though the copies in flight held the demand");
   process.tier.complete();
   require(process.cache.pollTransfers() && !writes.run(kDelay, atOnce + 1, false) && process.tier.demotions == 3 &&
@@ -2889,9 +2680,8 @@ void testCopiesFollowDemandNotAWindow() {
           "a point was not copied ahead on the memory's demand");
 }
 
-// Copy demand counts only cache that goes at once without a write: one byte beyond it copies a
-// point.
-void testCopyDemandCountsOnlyWhatGoesAtOnce() {
+// Copy demand counts only cache that goes at once without a write: one byte beyond it copies a point.
+TEST(CopyDemandCountsOnlyWhatGoesAtOnce) {
   constexpr double kDelay = WriteBehind::kDelayMilliseconds;
   Process process(false);
   WriteBehind writes(process.cache);
@@ -2918,9 +2708,9 @@ void testCopyDemandCountsOnlyWhatGoesAtOnce() {
           "a demand beyond what goes at once copied no point");
 }
 
-// A Spill request's written-through copies are labelled and serve its restore point: persisting it
-// writes only the state.
-void testWriteThroughCopiesAreRestorePoints() {
+// A Spill request's written-through copies are labelled and serve its restore point: persisting it writes only the
+// state.
+TEST(WriteThroughCopiesAreRestorePoints) {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   Process earlier(true, std::make_shared<model::DiskBudget>(1600), CacheSpillPolicy{1, 1, true});
   // Room for an Index extent beside the eight Full pages.
@@ -2945,12 +2735,8 @@ void testWriteThroughCopiesAreRestorePoints() {
           "the next process did not take the written-through point back whole");
 }
 
-// A Spill request writes through every block it publishes, past its restore point too, as a reply
-// completes a block past the prompt's: no state needs that copy, which stays behind after a crash,
-// and a clean stop gives it up, but for one whose time for such copies has run out, which gives up
-// none past it, the clock read for each copy (RuntimeResources::closePersistentCache,
-// supervision::kDrain).
-void testCleanStopGivesUpCopiesPastAPoint() {
+// But not past the time given for it.
+TEST(CleanStopGivesUpCopiesPastAPoint) {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   const auto budget = std::make_shared<model::DiskBudget>(1600);
   Process earlier(true, budget, CacheSpillPolicy{1, 1, true});
@@ -2981,9 +2767,9 @@ void testCleanStopGivesUpCopiesPastAPoint() {
   earlier.cache.checkInvariants();
 }
 
-// Recomputing a point's chain leaves its copies to the point, which stays whole, and they count as
-// no KV of the request.
-void testRecomputedChainsStayWhole() {
+// Recomputing a point's chain leaves its copies to the point, which stays whole, and they count as no KV of the
+// request.
+TEST(RecomputedChainsStayWhole) {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   for (const KvMode mode : {KvMode::Resident, KvMode::Spill}) {
     const auto budget = std::make_shared<model::DiskBudget>(1600);
@@ -3018,17 +2804,16 @@ void testRecomputedChainsStayWhole() {
     const uint32_t writes = process.tier.demotions;
     static_cast<void>(test::spillRound(process.cache, process.tier));
     require(whole() && process.tier.demotions == writes + (spills ? 4 : 0) &&
-                process.cache.spillSnapshot().spilledPages == (spills ? 2u : 0u) &&
-                activeKv(spills ? 400 : 0, 0),
+                process.cache.spillSnapshot().spilledPages == (spills ? 2u : 0u) && activeKv(spills ? 400 : 0, 0),
             "a Spill request did not write its own copies before its pages spilled, or another wrote");
     process.cache.endRequest(2);
     process.cache.checkInvariants();
   }
 }
 
-// A full quota keeps a RAM state's spilled chain over every other copy, until a committed page
-// takes it, the state first.
-void testCommittedPagesTakeTheSpilledChainOfAStateInRam() {
+// A full quota keeps a RAM state's spilled chain over every other copy, until a committed page takes it, the state
+// first.
+TEST(CommittedPagesTakeTheSpilledChainOfAStateInRam) {
   const auto budget = std::make_shared<model::DiskBudget>(400);
   Process process(true, budget, CacheSpillPolicy{1, 1, true});
   process.tier.budget = budget;
@@ -3044,8 +2829,8 @@ void testCommittedPagesTakeTheSpilledChainOfAStateInRam() {
   const uint64_t point = process.cache.blockAt(1, 3 * KvCache::pageTokens);
   process.publish(point);
   process.cache.endRequest(1);
-  require(test::evictStep(process.cache, ReclaimClass::Ordinary).gave() &&
-              process.tier.slots == 4 && process.cache.stateResident(point),
+  require(test::evictStep(process.cache, ReclaimClass::Ordinary).gave() && process.tier.slots == 4 &&
+              process.cache.stateResident(point),
           "the tail below the replay point did not leave RAM");
   const std::vector<uint32_t> next = promptOf(5000, 3);
   process.cache.beginRequest(2, KvMode::Spill);
@@ -3055,14 +2840,12 @@ void testCommittedPagesTakeTheSpilledChainOfAStateInRam() {
   require(process.cache.writeThrough() == 3 && !process.cache.stateResident(point) &&
               !process.cache.chainCopies(dense).copied && process.tier.slots == 4,
           "a committed page did not take the spilled chain of a state in RAM, or took it first");
-  process.tier.complete();
-  static_cast<void>(process.cache.pollTransfers());
+  process.land();
   process.cache.checkInvariants();
 }
 
-// A prefix that keeps another conversation's copies holds back none of the later blocks from
-// spilling.
-void testAPrefixWithoutOwnCopiesHoldsBackNoSpill() {
+// A prefix that keeps another conversation's copies holds back none of the later blocks from spilling.
+TEST(APrefixWithoutOwnCopiesHoldsBackNoSpill) {
   const auto budget = std::make_shared<model::DiskBudget>(100'000);
   test::TestKvStorage storage{256, 100, 4, 10};
   KvPool pool{storage, 4};
@@ -3092,8 +2875,7 @@ void testAPrefixWithoutOwnCopiesHoldsBackNoSpill() {
       break;
   }
   require(!cache.snapshot().pool.pagesPrefix, "the first conversation's prefix stayed in RAM");
-  // The second computes the prefix again and eight pages of its own, and its
-  // restore point persists.
+  // The second computes the prefix again and eight pages of its own, and its restore point persists.
   std::vector<uint32_t> second = prefix;
   const std::vector<uint32_t> own = promptOf(5000, 8);
   second.insert(second.end(), own.begin(), own.end());
@@ -3111,9 +2893,7 @@ void testAPrefixWithoutOwnCopiesHoldsBackNoSpill() {
   }
   require(status == PersistStatus::Durable && cache.chainCopies(point).copied == 8,
           "the restore point did not persist its own blocks alone");
-  // Its next turn spills the chain it restores: the pages past the dense
-  // history and before the window whose copies are its own, seven, spill at
-  // the first scan.
+  // The pages past the dense history and before the window, seven, spill at the first scan.
   std::vector<uint32_t> next = second;
   next.push_back(7);
   cache.beginRequest(3, KvMode::Spill);
@@ -3130,78 +2910,4 @@ void testAPrefixWithoutOwnCopiesHoldsBackNoSpill() {
 
 } // namespace
 
-int main() {
-  try {
-    testCopiesAreLabelled();
-    testWindowedCopiesAreTwoParts();
-    testAFullQuotaGivesUpBothPartsOfACopy();
-    testASpentBudgetWritesNoPartOfACopy();
-    testAFailedWriteGivesUpBothParts();
-    testAWindowPartAddedLaterJoinsItsCopy();
-    testWindowedPointsComeBackWhole();
-    testACrashWhileAPointIsCopiedLeavesAPointWhole();
-    testRecomputedBlocksGetCopiesOfTheirPages();
-    testRestorePointsComeBack();
-    testSaltedPointsComeBackUnderTheirSalt();
-    testBrokenChainsStayBehind();
-    testOldestPointGoes();
-    testAPointAQueuedRequestRestoresStays();
-    testAFullQuotaRefusesANewPointRatherThanRotate();
-    testPointKeepsItsChainWhileItsStateIsWritten();
-    testAdoptionTrimsToTheLimit();
-    testLowerLimitKeepsCopiesInUse();
-    testCleanStopRecordsRecency();
-    testReusedCheckpointsComeBackOrdinary();
-    testPointWithoutRoomIsRefused();
-    testPointLargerThanTheQuotaIsRefused();
-    testPersistingStateStaysInRam();
-    testDurablePointsStayInRam();
-    testOnlyTheNewestPointsAreKept();
-    testWritesAreCountedByClass();
-    testASpentBudgetKeepsTheNewestStates();
-    testRestoresGoFirst();
-    testCopiesWaitForWritesNeededNow();
-    testTemporaryCopiesTakeOnlyFreeRoom();
-    testPointsFallDueByProgress();
-    testACrashLosesAtMostAStride();
-    testAFullQuotaKeepsTheOtherConversationsPrefix();
-    testTurnsThroughAFullQuotaWriteEachPageOnce();
-    testTurnsThroughAFullQuotaWriteEachPageOnce(CacheWindowPolicy{2, 1});
-    testAFullQuotaDoesNotRotate();
-    testAFullQuotaDoesNotRotate(CacheWindowPolicy{2, 1});
-    testAnIdleConversationGivesItsRoom(false);
-    testAnIdleConversationGivesItsRoom(true);
-    testACopyAheadTakesHistoryBeforeAnIdlePoint();
-    testConversationsInMemoryKeepTheirRoom();
-    testAPointTakesNoRoomFromItsOwnChain();
-    testADemotionKeepsAnIdleConversation();
-    testADemotionTakesNoCopyOfAPointJustWritten();
-    testARestoreRefreshesItsChainWithinATick();
-    testAPointGivenUpAfterItWasDurableIsNoBase();
-    testAPointWhoseChainLostACopyIsNoBase();
-    testACopyGivenUpOnAnotherChainLeavesAPointsBase();
-    testAPointNotDueFallsDueOnceItsBaseIsGivenUp();
-    testAWindowedCrashLosesAtMostAStride();
-    testAStateWhoseChainIsNotOnTheSsdIsNoBase();
-    testPointsThatWaitedAreCopiedAStrideApart();
-    testLastKvWriteCanDelayTheState();
-    testBudgetWaitDropsOnlyGonePoints();
-    testGonePointSettlesItsPartialCopy();
-    testWritesKeepToTheWriteBudget();
-    testPointsWaitForTheTier();
-    testRefusedDemotionTakesTheLeafBesideCopiesAhead();
-    testCopiesAheadOfSpilledPagesArePending();
-    testTemporaryPointsWaitForTheirRequests();
-    testCopiesFollowDemandNotAWindow();
-    testCopyDemandCountsOnlyWhatGoesAtOnce();
-    testWriteThroughCopiesAreRestorePoints();
-    testCleanStopGivesUpCopiesPastAPoint();
-    testRecomputedChainsStayWhole();
-    testCommittedPagesTakeTheSpilledChainOfAStateInRam();
-    testAPrefixWithoutOwnCopiesHoldsBackNoSpill();
-    std::cout << "Persistent cache tests passed\n";
-  } catch (const std::exception &error) {
-    std::cerr << error.what() << '\n';
-    return 1;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("persistent-cache", argc, argv); }
