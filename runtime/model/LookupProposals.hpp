@@ -34,6 +34,15 @@ public:
   // Up to `count` tokens that followed the match's occurrence; empty without a match.
   [[nodiscard]] std::span<const uint32_t> proposals(uint32_t count) const noexcept;
 
+  struct Proposal final {
+    std::span<const uint32_t> tokens;
+    uint32_t length;
+    bool shadow;
+  };
+  // Prefer the native history on ties. A shadow holds alternative spellings
+  // of the prompt separated by UINT32_MAX, never a token the target sees.
+  [[nodiscard]] Proposal propose(uint32_t count, const LookupIndex *shadow) const noexcept;
+
 private:
   // Bit 31 of a child marks a leaf, which is a token position; append refuses 2^31 tokens.
   static constexpr uint32_t kLeaf = uint32_t{1} << 31;
@@ -51,7 +60,7 @@ private:
   [[nodiscard]] uint32_t latest(uint32_t child) const noexcept {
     return child & kLeaf ? child ^ kLeaf : nodes_[child].end;
   }
-  [[nodiscard]] size_t locate(uint32_t parent, uint32_t pos) const noexcept;
+  [[nodiscard]] size_t locate(uint32_t parent, std::span<const uint32_t> prefix) const noexcept;
   void grow();
   void extend(uint32_t pos);
 

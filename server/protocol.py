@@ -13,7 +13,7 @@ from enum import IntEnum, IntFlag
 from pathlib import Path
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 21
+PROTOCOL_VERSION = 22
 # Magic, protocol version, frame type and payload length.
 FRAME_HEADER_BYTES = 16
 STATUS_SCHEMA_VERSION = 9
@@ -29,6 +29,7 @@ MAX_FRAME_PAYLOAD_BYTES = 256 * 1024 * 1024
 MAX_STATUS_JSON_BYTES = 32 * 1024 * 1024
 MAX_ERROR_STRING_BYTES = 1024 * 1024
 MAX_PROMPT_TOKENS = 1 << 20
+MAX_LOOKUP_WORDS = 8192
 MAX_TOKEN_BATCH = 4096
 MAX_SIMULATION_TOKENS = 32
 # The parent of a mask request's first simulation token, its tree's root.
@@ -43,7 +44,7 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -81,7 +82,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 142
+assert _REQUEST.size == 146
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -332,6 +333,8 @@ class RequestFrame:
     head_tokens: int = 0
     # The engine keeps the reply's state before its first call.
     call_opening: tuple[int, ...] = call_opening()
+    # Alternative prompt spellings, separated by UINT32_MAX.
+    lookup_tokens: tuple[int, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -770,6 +773,9 @@ def _request_frame(request: RequestFrame) -> bytearray:
     thinking = request.thinking_budget or _NO_THINKING_BUDGET
     scores = array.array("I", request.score_tokens)
     end, start = array.array("I", thinking.end), array.array("I", thinking.start)
+    if len(request.lookup_tokens) > MAX_LOOKUP_WORDS:
+        raise ValueError("lookup token count exceeds its limit")
+    lookup = array.array("I", request.lookup_tokens)
     frames = (
         array.array("I", (span.frames for span in spans))
         if any(span.frames != 1 for span in spans)
@@ -780,7 +786,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
     scores_offset = spans_offset + _IMAGE_SPAN.size * len(spans)
     end_offset = scores_offset + 4 * len(scores)
     start_offset = end_offset + 4 * len(end)
-    frames_offset = start_offset + 4 * len(start)
+    lookup_offset = start_offset + 4 * len(start)
+    frames_offset = lookup_offset + 4 * len(lookup)
     payload_bytes = frames_offset + 4 * len(frames) - FRAME_HEADER_BYTES
     frame = _frame(FrameType.REQUEST, payload_bytes, request.request_id)
     _REQUEST.pack_into(
@@ -807,6 +814,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
         request.head_tokens,
         len(start),
         *request.call_opening,
+        len(lookup),
     )
     for index, span in enumerate(spans):
         _IMAGE_SPAN.pack_into(
@@ -826,7 +834,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
         view[end_offset:start_offset] = memoryview(end).cast("B")
-        view[start_offset:frames_offset] = memoryview(start).cast("B")
+        view[start_offset:lookup_offset] = memoryview(start).cast("B")
+        view[lookup_offset:frames_offset] = memoryview(lookup).cast("B")
         view[frames_offset:] = memoryview(frames).cast("B")
     return frame
 
@@ -870,7 +879,7 @@ _UNFINGERPRINTED = frozenset(
         "seed",
     }
 )
-_TOKEN_FIELDS = frozenset({"prompt_tokens", "score_tokens"})
+_TOKEN_FIELDS = frozenset({"prompt_tokens", "score_tokens", "lookup_tokens"})
 
 
 def request_fingerprint(request: RequestFrame) -> bytes:

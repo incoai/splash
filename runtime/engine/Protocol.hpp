@@ -16,7 +16,7 @@
 // server/protocol.py does the reverse; both must agree on every byte.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 21;
+inline constexpr uint16_t kProtocolVersion = 22;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -143,12 +143,17 @@ validateLimits(const ProtocolLimits &limits);
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
 //  122 callOpening: u32 tag, 4 u32 mark
+//  142 u32 lookup word count, zero without alternative prompt views
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
 // low and high halves), the score tokens, the thinking end tokens, the
-// thinking start tokens and, with kSpanFramesFlag, a u32 frame count for each
-// image span, which holds one frame without it.
-inline constexpr uint64_t kRequestFixedBytes = 142;
+// thinking start tokens, lookup words (UINT32_MAX separates views)
+// and, with kSpanFramesFlag, a u32 frame count for each
+// image span (ImageSpan::frames; without it, each span holds one frame). A
+// request carries no pixels: the engine asks for the pixels of the images its
+// start encodes (PixelsRequestEvent), which the client sends one image a
+// frame (ImagePixelsFrame), a video group's two frames in one.
+inline constexpr uint64_t kRequestFixedBytes = 146;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // An end holds at least one token. Only a model that opens its thinking itself has a start.
 inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
@@ -159,6 +164,7 @@ static_assert(kMaximumThinkingStartTokens - 2 <= SPLASH_EXCLUSION_CONTEXT_TOKENS
 // These share the request flags word with the RequestFlag bits, to which bit 4 is left.
 // Asks for PromptProgressEvents.
 inline constexpr uint32_t kReturnProgressFlag = 1U << 1;
+inline constexpr uint32_t kMaxLookupWords = 8192;
 // The request ends with its image spans' frame counts.
 inline constexpr uint32_t kSpanFramesFlag = 1U << 5;
 static_assert(!((kReturnProgressFlag | kSpanFramesFlag) & kRequestFlagBits));
@@ -180,6 +186,7 @@ struct RequestFrame {
   ConstraintMode constraint = ConstraintMode::None;
   // Score-only mode: 2..255 distinct ids, no output tokens, text-only, unconstrained and greedy.
   std::vector<uint32_t> scoreTokens{};
+  std::vector<uint32_t> lookupTokens{};
   // Trailing prompt tokens of the chat template's generation prompt, fewer than the prompt's; zero when unknown.
   uint32_t generationPromptTokens = 0;
   // Where the prompt's head (a system prompt and tools) ends, before the prompt's end; zero without one.

@@ -746,13 +746,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
                                             const ProtocolLimits &limits) {
   Reader reader(payload);
   RequestFrame request;
-  uint8_t priority = 0;
-  uint8_t constraint = 0;
-  uint32_t promptCount = 0;
-  uint32_t imageSpanCount = 0;
-  uint32_t scoreCount = 0;
-  uint32_t thinkingEndCount = 0;
-  uint32_t thinkingStartCount = 0;
+  uint8_t priority = 0, constraint = 0;
+  uint32_t promptCount = 0, imageSpanCount = 0, scoreCount = 0, lookupCount = 0;
+  uint32_t thinkingEndCount = 0, thinkingStartCount = 0;
   ThinkingBudget thinking;
   if (!reader.u64(request.requestId) || !reader.u8(priority) ||
       !reader.u8(constraint) ||
@@ -774,7 +770,8 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
       !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
       !reader.u32(request.headTokens) ||
       !reader.u32(thinkingStartCount) || !reader.u32(request.callOpening.tag) ||
-      !std::ranges::all_of(request.callOpening.mark, [&](uint32_t &token) { return reader.u32(token); })) {
+      !std::ranges::all_of(request.callOpening.mark, [&](uint32_t &token) { return reader.u32(token); }) ||
+      !reader.u32(lookupCount)) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "request fixed payload is truncated"));
@@ -811,6 +808,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
         requestIssue(IssueCode::LimitExceeded, request.requestId,
                      "image span count exceeds its limit"));
   }
+  if (lookupCount > kMaxLookupWords)
+    return failure<ClientMessage>(requestIssue(IssueCode::LimitExceeded, request.requestId,
+                                               "lookup token count exceeds its limit"));
   if (!reader.words(promptCount, request.promptTokens)) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
@@ -831,12 +831,13 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   }
   const bool spanFrames = request.flags & kSpanFramesFlag;
   const uint64_t wordBytes =
-      (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount + (spanFrames ? imageSpanCount : 0)) *
+      (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount + lookupCount + (spanFrames ? imageSpanCount : 0)) *
       sizeof(uint32_t);
   if (reader.remaining() != wordBytes ||
       !reader.words(scoreCount, request.scoreTokens) ||
       !reader.words(thinkingEndCount, thinking.end) ||
-      !reader.words(thinkingStartCount, thinking.start)) {
+      !reader.words(thinkingStartCount, thinking.start) ||
+      !reader.words(lookupCount, request.lookupTokens)) {
     return failure<ClientMessage>(requestIssue(
         IssueCode::InvalidPayloadLength, request.requestId,
         spanFrames ? "score, thinking or image span frame count payload does not match its counts"
