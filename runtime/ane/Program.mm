@@ -239,32 +239,6 @@ std::span<const uint8_t> bytesOf(std::string_view text) {
   return {reinterpret_cast<const uint8_t *>(text.data()), text.size()};
 }
 
-bool holds(const std::filesystem::path &file, std::span<const uint8_t> bytes) {
-  std::ifstream in(file, std::ios::binary | std::ios::ate);
-  if (!in || static_cast<uint64_t>(in.tellg()) != bytes.size()) return false;
-  std::vector<uint8_t> contents(bytes.size());
-  in.seekg(0);
-  return in.read(reinterpret_cast<char *>(contents.data()), static_cast<std::streamsize>(contents.size())) &&
-         std::ranges::equal(contents, bytes);
-}
-
-// Atomic for other processes; a write that fails leaves no partial file.
-void writeWhole(const std::filesystem::path &file, std::span<const uint8_t> bytes) {
-  const std::filesystem::path partial = file.string() + "." + std::to_string(getpid()) + ".partial";
-  struct Removal final {
-    const std::filesystem::path &path;
-    ~Removal() {
-      std::error_code ignored;
-      std::filesystem::remove(path, ignored);
-    }
-  } removal{partial};
-  std::ofstream out(partial, std::ios::binary);
-  out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-  out.close();
-  if (!out) throw std::runtime_error("unable to write " + file.string());
-  std::filesystem::rename(partial, file);
-}
-
 #ifdef SPLASH_ANE_INSTRUMENTATION
 struct Armed final {
   std::mutex mutex;
@@ -350,6 +324,33 @@ struct ProgramDirectory final {
   Descriptor fd;
   std::vector<FileIdentity> files;
 };
+
+void writeWhole(int directory, std::string_view name, std::span<const uint8_t> bytes) {
+  const std::string file(name), partial = file + "." + std::to_string(getpid()) + ".partial";
+  struct stat status {};
+  const int inspected = ::fstatat(directory, file.c_str(), &status, AT_SYMLINK_NOFOLLOW);
+  if (inspected == 0 && !S_ISREG(status.st_mode))
+    throw std::runtime_error("refusing to replace non-file ANE artifact " + file);
+  if (inspected != 0 && errno != ENOENT) throw std::runtime_error("unable to inspect ANE artifact " + file);
+  const int raw = ::openat(directory, partial.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (raw < 0) throw std::runtime_error("unable to create ANE artifact " + partial);
+  Descriptor output(raw);
+  size_t written = 0;
+  while (written < bytes.size()) {
+    const ssize_t count = ::write(output.get(), bytes.data() + written, bytes.size() - written);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) {
+      ::unlinkat(directory, partial.c_str(), 0);
+      throw std::runtime_error("unable to write ANE artifact " + file);
+    }
+    written += static_cast<size_t>(count);
+  }
+  if (::fsync(output.get()) != 0 || ::renameat(directory, partial.c_str(), directory, file.c_str()) != 0) {
+    ::unlinkat(directory, partial.c_str(), 0);
+    throw std::runtime_error("unable to install ANE artifact " + file);
+  }
+}
+
 
 std::filesystem::path normalizedRootPath(const std::filesystem::path &path) {
   std::string text = path.string();
@@ -445,6 +446,29 @@ std::optional<ProgramDirectory> openProgramDirectory(int rootFd, const std::stri
   ::closedir(stream);
   if (!valid) return std::nullopt;
   return ProgramDirectory{std::move(dirFd), std::move(files)};
+}
+
+bool holds(int directory, std::string_view name, std::span<const uint8_t> bytes) {
+  const std::string file(name);
+  const int raw = ::openat(directory, file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (raw < 0) {
+    if (errno == ENOENT) return false;
+    throw std::runtime_error("unable to read ANE artifact " + file);
+  }
+  Descriptor input(raw);
+  struct stat status {};
+  if (::fstat(input.get(), &status) != 0 || !S_ISREG(status.st_mode))
+    throw std::runtime_error("refusing non-file ANE artifact " + file);
+  if (static_cast<uint64_t>(status.st_size) != bytes.size()) return false;
+  std::vector<uint8_t> contents(bytes.size());
+  size_t read = 0;
+  while (read < contents.size()) {
+    const ssize_t count = ::read(input.get(), contents.data() + read, contents.size() - read);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) throw std::runtime_error("unable to read ANE artifact " + file);
+    read += static_cast<size_t>(count);
+  }
+  return std::ranges::equal(contents, bytes);
 }
 
 } // namespace
@@ -767,14 +791,24 @@ void Program::construct(std::string_view mil, std::span<const uint8_t> weights, 
   impl_->faults = takeArmed();
   if (!impl_->faults.changedMethod.empty()) check(changed(impl_->faults.changedMethod));
 #endif
-  const std::filesystem::path directory = cache / key;
-  std::filesystem::create_directories(directory);
+  const std::filesystem::path rootPath = normalizedRootPath(cache);
+  if (!isSinglePathComponent(key)) throw std::runtime_error("refusing an unsafe ANE program key");
+  std::filesystem::create_directories(rootPath);
+  const std::optional<Descriptor> root = openDirectoryNoFollow(rootPath);
+  if (!root || !sameEntry(root->get(), rootPath)) throw std::runtime_error("refusing an unsafe ANE cache directory");
+  if (::mkdirat(root->get(), key.c_str(), 0700) != 0 && errno != EEXIST)
+    throw std::runtime_error("unable to create ANE program directory");
+  std::optional<ProgramDirectory> program = openProgramDirectory(root->get(), key);
+  if (!program) throw std::runtime_error("refusing an unsafe ANE program directory");
+  const std::filesystem::path directory = rootPath / key;
   bool written = false;
   for (const auto &[name, bytes] : {std::pair{"model.mil", bytesOf(mil)}, std::pair{"weights.bin", weights}})
-    if (!holds(directory / name, bytes)) {
-      writeWhole(directory / name, bytes);
+    if (!holds(program->fd.get(), name, bytes)) {
+      writeWhole(program->fd.get(), name, bytes);
       written = true;
     }
+  if (!sameEntry(root->get(), rootPath) || !sameEntry(program->fd.get(), directory))
+    throw std::runtime_error("ANE cache directory changed while writing");
 
   runOnQueue(impl_->api, limits_, [impl = impl_, directory, key, written] {
     impl->open(directory, key);
@@ -1004,8 +1038,11 @@ std::optional<std::string> recall(std::string_view key) noexcept {
 
 bool remember(std::string_view key, std::string_view line) noexcept {
   try {
-    std::filesystem::create_directories(cacheDirectory());
-    writeWhole(rememberedFile(key), bytesOf(line));
+    const std::filesystem::path rootPath = normalizedRootPath(cacheDirectory());
+    std::filesystem::create_directories(rootPath);
+    const std::optional<Descriptor> root = openDirectoryNoFollow(rootPath);
+    if (!root || !sameEntry(root->get(), rootPath)) return false;
+    writeWhole(root->get(), rememberedFile(key).filename().string(), bytesOf(line));
     return true;
   } catch (const std::exception &) {
     return false;

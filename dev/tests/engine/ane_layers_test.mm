@@ -471,6 +471,20 @@ void run(const char *metallib) {
     const test::TemporaryDirectory externalProgram("splash-ane-layers-external");
     writeText(externalProgram.path() / "model.mil", "mil");
     writeText(externalProgram.path() / "weights.bin", "weights");
+    const std::filesystem::path unsafeProgram = cleared.path() / "unsafe-program";
+    std::filesystem::create_symlink(externalProgram.path(), unsafeProgram);
+    std::string unsafeWrite;
+    const std::array<uint8_t, 1> unsafeWeights{1};
+    try {
+      ane::Program("mil", unsafeWeights, ane::Program::Kept{"unsafe-program"}, limits, cleared.path());
+    } catch (const std::exception &error) {
+      unsafeWrite = error.what();
+    }
+    check(unsafeWrite.find("unsafe ANE program directory") != std::string::npos &&
+              std::filesystem::is_symlink(std::filesystem::symlink_status(unsafeProgram)) &&
+              presentNoFollow(externalProgram.path() / "model.mil") &&
+              presentNoFollow(externalProgram.path() / "weights.bin"),
+          "program construction refuses a linked program directory without changing its target");
     const std::string linkBase = "layers-0123456789abcdef-013";
     const std::filesystem::path dirLink = cleared.path() / (linkBase + "-0");
     const std::filesystem::path scaleLink = cleared.path() / (linkBase + ".scales");

@@ -76,10 +76,62 @@ std::optional<Descriptor> openDirectoryNoFollow(const std::filesystem::path &pat
   return Descriptor(fd);
 }
 
+void writeScaleFile(int directory, std::string_view filename, const void *contents, size_t bytes) {
+  const std::string file(filename), partial = file + "." + std::to_string(getpid());
+  struct stat status {};
+  const int inspected = ::fstatat(directory, file.c_str(), &status, AT_SYMLINK_NOFOLLOW);
+  if (inspected == 0 && !S_ISREG(status.st_mode)) throw std::runtime_error("refusing non-file layer scales");
+  if (inspected != 0 && errno != ENOENT) throw std::runtime_error("unable to inspect layer scales");
+  const int raw = ::openat(directory, partial.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (raw < 0) throw std::runtime_error("unable to create temporary layer scales");
+  Descriptor output(raw);
+  size_t written = 0;
+  while (written < bytes) {
+    const ssize_t count = ::write(output.get(), static_cast<const uint8_t *>(contents) + written, bytes - written);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) {
+      ::unlinkat(directory, partial.c_str(), 0);
+      throw std::runtime_error("unable to write layer scales");
+    }
+    written += static_cast<size_t>(count);
+  }
+  if (::fsync(output.get()) != 0 || ::renameat(directory, partial.c_str(), directory, file.c_str()) != 0) {
+    ::unlinkat(directory, partial.c_str(), 0);
+    throw std::runtime_error("unable to install layer scales");
+  }
+}
+
 bool sameFile(int dirFd, const FileIdentity &file) noexcept {
   struct stat current {};
   return ::fstatat(dirFd, file.name.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
          S_ISREG(current.st_mode) && current.st_dev == file.device && current.st_ino == file.inode;
+}
+
+bool hasSize(int directory, std::string_view filename, uint64_t size) noexcept {
+  struct stat status {};
+  const std::string file(filename);
+  return ::fstatat(directory, file.c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(status.st_mode) &&
+         static_cast<uint64_t>(status.st_size) == size;
+}
+
+bool contentsMatch(int directory, std::string_view filename, std::string_view expected) {
+  const std::string file(filename);
+  const int raw = ::openat(directory, file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (raw < 0) return false;
+  Descriptor input(raw);
+  struct stat status {};
+  if (::fstat(input.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
+      static_cast<uint64_t>(status.st_size) != expected.size())
+    return false;
+  std::string actual(expected.size(), '\0');
+  size_t read = 0;
+  while (read < actual.size()) {
+    const ssize_t count = ::read(input.get(), actual.data() + read, actual.size() - read);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) return false;
+    read += static_cast<size_t>(count);
+  }
+  return actual == expected;
 }
 
 bool isLowerHex(char byte) noexcept {
@@ -345,13 +397,15 @@ std::vector<AneLayers::Part> AneLayers::partsOf(const File &file, const Constant
 
 bool AneLayers::kept(uint32_t layer) const {
   checked(layer);
-  std::error_code error;
-  if (std::filesystem::file_size(scaleFile(layer), error) != scaleRows() * sizeof(uint16_t) || error) return false;
+  const std::optional<Descriptor> root = openDirectoryNoFollow(normalizedRootPath(directory_));
+  if (!root || !hasSize(root->get(), scaleFile(layer).filename().string(), scaleRows() * sizeof(uint16_t))) return false;
   for (uint32_t file = 0; file < kFiles; ++file) {
-    const std::filesystem::path program = directory_ / key(layer, file);
-    if (std::filesystem::file_size(program / "weights.bin", error) != files_[file].source.blobBytes() || error) return false;
-    std::ifstream text(program / "model.mil", std::ios::binary);
-    if (std::string(std::istreambuf_iterator<char>(text), {}) != texts_[file]) return false;
+    const int raw = ::openat(root->get(), key(layer, file).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (raw < 0) return false;
+    const Descriptor program(raw);
+    if (!hasSize(program.get(), "weights.bin", files_[file].source.blobBytes()) ||
+        !contentsMatch(program.get(), "model.mil", texts_[file]))
+      return false;
   }
   return true;
 }
@@ -401,8 +455,18 @@ void AneLayers::build(uint32_t layer) {
   checked(layer);
   programs_[layer] = {};
   scales_[layer] = {};
-  std::error_code ignored;
-  std::filesystem::remove(scaleFile(layer), ignored);
+  const std::filesystem::path rootPath = normalizedRootPath(directory_);
+  std::filesystem::create_directories(rootPath);
+  const std::optional<Descriptor> root = openDirectoryNoFollow(rootPath);
+  if (!root) throw std::runtime_error("refusing an unsafe layer cache directory");
+  const std::string scaleName = scaleFile(layer).filename().string();
+  struct stat existing {};
+  if (::fstatat(root->get(), scaleName.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (!S_ISREG(existing.st_mode)) throw std::runtime_error("refusing non-file layer scales");
+    if (::unlinkat(root->get(), scaleName.c_str(), 0) != 0) throw std::runtime_error("unable to replace layer scales");
+  } else if (errno != ENOENT) {
+    throw std::runtime_error("unable to inspect layer scales");
+  }
   const metal::MetalBuffer scales =
       backend_.allocateBuffer(scaleRows() * sizeof(uint16_t), metal::BufferStorage::Shared, "ane layer row scales");
   const std::vector<float> signValues = aneRotationSigns(ANE_FFN_WIDE_BLOCK);
@@ -432,16 +496,7 @@ void AneLayers::build(uint32_t layer) {
     const ane::Program program(texts_[index], {static_cast<const uint8_t *>(blob.contents()), file.source.blobBytes()},
                                ane::Program::Kept{key(layer, index)}, limits_, directory_);
   }
-  // Writes scales to a temporary file, then renames it into place so its presence marks complete layer files.
-  const std::filesystem::path file = scaleFile(layer), partial = file.string() + "." + std::to_string(getpid());
-  std::ofstream out(partial, std::ios::binary);
-  out.write(static_cast<const char *>(scales.contents()), static_cast<std::streamsize>(scaleRows() * sizeof(uint16_t)));
-  out.close();
-  if (!out) {
-    std::filesystem::remove(partial, ignored);
-    throw std::runtime_error("unable to write " + file.string());
-  }
-  std::filesystem::rename(partial, file);
+  writeScaleFile(root->get(), scaleName, scales.contents(), scaleRows() * sizeof(uint16_t));
 }
 
 AneLayers::Programs &AneLayers::opened(uint32_t layer) {
@@ -504,9 +559,22 @@ metal::MetalBuffer AneLayers::scales(uint32_t layer, Matrix matrix) {
   if (!scales_[layer]) {
     const metal::MetalBuffer scales =
         backend_.allocateBuffer(scaleRows() * sizeof(uint16_t), metal::BufferStorage::Shared, "ane layer row scales");
-    std::ifstream in(scaleFile(layer), std::ios::binary);
-    if (!kept(layer) || !in.read(static_cast<char *>(scales.contents()), static_cast<std::streamsize>(scaleRows() * sizeof(uint16_t))))
+    const std::optional<Descriptor> root = openDirectoryNoFollow(normalizedRootPath(directory_));
+    const int raw = root ? ::openat(root->get(), scaleFile(layer).filename().c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
+    if (raw < 0) throw std::runtime_error("layer " + std::to_string(layer) + " has no row scales");
+    const Descriptor file(raw);
+    struct stat status {};
+    if (::fstat(file.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
+        static_cast<uint64_t>(status.st_size) != scaleRows() * sizeof(uint16_t))
       throw std::runtime_error("layer " + std::to_string(layer) + " has no row scales");
+    size_t read = 0, bytes = scaleRows() * sizeof(uint16_t);
+    while (read < bytes) {
+      const ssize_t count = ::read(file.get(), static_cast<uint8_t *>(scales.contents()) + read, bytes - read);
+      if (count < 0 && errno == EINTR) continue;
+      if (count <= 0) throw std::runtime_error("layer " + std::to_string(layer) + " has no row scales");
+      read += static_cast<size_t>(count);
+    }
+    if (!kept(layer)) throw std::runtime_error("layer " + std::to_string(layer) + " has no kept programs");
     scales_[layer] = scales;
   }
   const uint32_t channels = options_.channels;
