@@ -1341,6 +1341,11 @@ The log has a line for each decision that waits, falls short or takes something
 from step 5 on, and `/status` shows waiting claims and accounts under
 `memory_governor`.
 
+A claim the host refuses says `refused by the host`, even if the engine limit
+also refused it. An exemption says `met past the host` instead. An immediate
+start exchange clears `hostRefused` on the need it asks the cache to cover, so
+a line without the marker alone cannot tell which limit the start hit.
+
 ## Replay points and checkpoints
 
 KV can be cut at any page, but a recurrent state exists only where it was
