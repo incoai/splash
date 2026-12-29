@@ -60,6 +60,24 @@ double parseDecodeShare(std::string_view value) {
   return result;
 }
 
+float parseExpertTopP(std::string_view value) {
+  double parsed = 0.0;
+  if (!parseFinite(value, parsed) || parsed <= 0.0 || parsed > 1.0)
+    throw UsageError("--expert-top-p requires a number in (0, 1]");
+  const auto result = static_cast<float>(parsed);
+  if (result <= 0.0F || result > 1.0F)
+    throw UsageError("--expert-top-p requires a number in (0, 1]");
+  return result;
+}
+
+uint32_t parseNonnegativeCount(std::string_view option, std::string_view value) {
+  if (value == "0") return 0;
+  uint32_t result = 0;
+  if (!parsePositive(value, result))
+    throw UsageError(std::string(option) + " requires a nonnegative integer");
+  return result;
+}
+
 // Whole milliseconds, up to the loop stall after which the server takes the engine for hung.
 double parseDecodeGap(std::string_view value) {
   uint32_t milliseconds = 0;
@@ -215,6 +233,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--expert-top-p") {
+      resources.expertPruning.topP = parseExpertTopP(value);
+    } else if (option == "--expert-min-k") {
+      resources.expertPruning.minK = parseNonnegativeCount(option, value);
+    } else if (option == "--loop-pass-top-k") {
+      resources.expertPruning.loopPassTopK = parseNonnegativeCount(option, value);
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }

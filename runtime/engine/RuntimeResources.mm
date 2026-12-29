@@ -425,6 +425,11 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
   // Left out while the Neural Engine may take its int8 share of a prompt.
   if (identity.aneOff) canonical << "ane off\n";
+  // Left out when unpruned routing runs, so existing caches stay valid.
+  if (identity.expertPruning.enabled())
+    canonical << "expert-pruning " << std::setprecision(std::numeric_limits<float>::max_digits10)
+              << identity.expertPruning.topP << ' ' << identity.expertPruning.minK << ' '
+              << identity.expertPruning.loopPassTopK << '\n';
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 
@@ -476,7 +481,8 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
                                                   if (aneFfn_) aneFfn_->restore();
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(config.kvFormat), buildId_(config.buildId),
-      cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows) {
+      cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows),
+      expertPruning_(config.expertPruning) {
   const EngineMemoryBreakdown &budget = memoryPlan_.breakdown();
   const KvSpillPlan &spill = budget.kvSpill;
   const kv::Layout &kvLayout = cacheIdentity_.kvLayout;
@@ -630,7 +636,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       !config.model.valid() || !config.hostMemory || !config.diskVolume ||
       config.buildId.empty() || !config.maximumImagePatches ||
       config.maximumImagePatches % 4 ||
-      config.maximumImagePatches > ops::kMaximumImagePatches) {
+      config.maximumImagePatches > ops::kMaximumImagePatches ||
+      !config.expertPruning.valid()) {
     throw RuntimeResourcesError(
         RuntimeResourceStage::Configuration,
         "metallib path, model root, a valid model layout, KV and state format, "
@@ -913,6 +920,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const AneFfnModel splitModel =
       aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
   reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
+  if (config.expertPruning.enabled())
+    logLine("Expert route pruning is on: --expert-top-p ", config.expertPruning.topP,
+            ", --expert-min-k ", config.expertPruning.minK,
+            ", --loop-pass-top-k ", config.expertPruning.loopPassTopK, ".");
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;
@@ -923,6 +934,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     cacheIdentity.cachedStates = !gdn.layers ? "none" : gdn.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
     cacheIdentity.aneOff = splitModel.dense && !config.aneFfn.enabled;
+    if (config.expertPruning.enabled()) cacheIdentity.expertPruning = config.expertPruning;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
@@ -1118,7 +1130,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
           memoryPlan_.model().footprint.runtime.joinsExperts,
-          memoryGovernor_->unheldAdmission()};
+          memoryGovernor_->unheldAdmission(), expertPruning_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

@@ -56,6 +56,7 @@ private:
   void addPrefillLayer(PrefillStep &step, uint32_t application) const;
   // Every pass of a loop layer loads its block again.
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t application) const;
+  [[nodiscard]] uint32_t moePass(uint32_t application) const noexcept { return schedule_.pass(application); }
   // A decode step's MoE combine runs the FFN's convolution.
   void addPrefillExperts(PrefillStep &step, uint32_t application) const;
   void addPrefillLayerEnd(PrefillStep &step, uint32_t application) const;

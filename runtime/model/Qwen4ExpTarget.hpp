@@ -84,6 +84,7 @@ private:
   void addCaptureHistory(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rowBegin,
                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const;
+  [[nodiscard]] uint32_t moePass(uint32_t index) const noexcept;
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const;
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;

@@ -219,6 +219,12 @@ void testServerCommandLines(const char *path) {
       {"expert_file_cache", [](NativeArguments &read) { read.resources.expertFileCache = true; }},
       {"expert_file_cache_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"expert_top_p", [](NativeArguments &read) { read.resources.expertPruning.topP = 0.85F; }},
+      {"expert_top_p_default", [](NativeArguments &) {}},
+      {"expert_min_k", [](NativeArguments &read) { read.resources.expertPruning.minK = 4; }},
+      {"expert_min_k_default", [](NativeArguments &) {}},
+      {"loop_pass_top_k", [](NativeArguments &read) { read.resources.expertPruning.loopPassTopK = 4; }},
+      {"loop_pass_top_k_default", [](NativeArguments &) {}},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -241,7 +247,8 @@ void testServerCommandLines(const char *path) {
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
-           a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
+           a.verifyRows == b.verifyRows && a.expertPruning == b.expertPruning &&
+           a.int8Activations == b.int8Activations &&
            a.weights == b.weights && a.lanes == b.lanes;
   };
   const auto golden = readGolden(path);
@@ -379,6 +386,20 @@ void testRefusals() {
             "--max-concurrent-requests requires an integer in [1, 64]");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
+  for (const char *topP : {"0", "-0.1", "1.01", "2", "nan", "inf", "1e-300", "half", ""})
+    refuses({"auto", "auto", "--expert-top-p", topP}, "--expert-top-p requires a number in (0, 1]");
+  require(parse(model, {"auto", "auto", "--expert-top-p", "1"}).resources.expertPruning.topP == 1.0F &&
+              parse(model, {"auto", "auto", "--expert-top-p", "0.85"}).resources.expertPruning.topP == 0.85F,
+          "--expert-top-p did not parse valid thresholds");
+  for (const char *count : {"-1", "1.5", "4294967296", "four", ""}) {
+    refuses({"auto", "auto", "--expert-min-k", count}, "--expert-min-k requires a nonnegative integer");
+    refuses({"auto", "auto", "--loop-pass-top-k", count}, "--loop-pass-top-k requires a nonnegative integer");
+  }
+  require(parse(model, {"auto", "auto", "--expert-min-k", "4", "--expert-min-k", "0"})
+                  .resources.expertPruning.minK == 0 &&
+              parse(model, {"auto", "auto", "--loop-pass-top-k", "4", "--loop-pass-top-k", "0"})
+                  .resources.expertPruning.loopPassTopK == 0,
+          "--expert-min-k / --loop-pass-top-k 0 did not reset to default");
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");

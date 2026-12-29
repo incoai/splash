@@ -66,3 +66,9 @@ expert_memory_auto | --expert-memory auto --ple-memory auto | auto auto
 expert_file_cache | --expert-file-cache on | auto auto --expert-file-cache on
 expert_file_cache_off | --expert-file-cache off | auto auto
 sparse_kv_memory | --sparse-kv-memory 1200M | auto auto --sparse-kv-memory 1258291200
+expert_top_p | --expert-top-p 0.85 | auto auto --expert-top-p 0.85
+expert_top_p_default | --expert-top-p 1.0 | auto auto
+expert_min_k | --expert-min-k 4 | auto auto --expert-min-k 4
+expert_min_k_default | --expert-min-k 0 | auto auto
+loop_pass_top_k | --loop-pass-top-k 4 | auto auto --loop-pass-top-k 4
+loop_pass_top_k_default | --loop-pass-top-k 0 | auto auto

@@ -64,6 +64,8 @@ struct RuntimeCacheIdentity {
   ops::Int8Activations activations = ops::Int8Activations::On;
   // Whether --disable-ane kept the Neural Engine out of a dense model's prompts. It computes nothing of others'.
   bool aneOff = false;
+  // Opt-in MoE expert route pruning; default keeps every routed expert.
+  ops::MoeRoutePruning expertPruning{};
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -130,6 +132,8 @@ struct RuntimeResourcesConfig {
   bool kvSpillAlways = false;
   // Benchmarks verify all rows, so that rounds repeat one another.
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
+  // Opt-in MoE expert route pruning; default keeps every routed expert.
+  ops::MoeRoutePruning expertPruning{};
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
   // Fixed for the engine's life; none takes the model's own setting.
   std::optional<ops::Int8Activations> int8Activations;
@@ -294,6 +298,7 @@ private:
   std::function<bool()> cancelled_;
   bool spillAlways_ = false;
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  ops::MoeRoutePruning expertPruning_{};
   // Ends the persistent tier's probation after its time, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

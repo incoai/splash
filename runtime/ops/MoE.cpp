@@ -469,7 +469,7 @@ void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
 }
 
 void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
-                     const MoePlan &plan) {
+                     const MoePlan &plan, MoeRoutePruning pruning, uint32_t pass) {
   const MoeShape shape = plan.shape();
   const uint32_t rows = plan.rows();
   validate(weights, shape);
@@ -489,7 +489,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
   MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().router);
+                 plan.configuration().router, pruning, pass);
   // The grouping writes the passes' grids too, of live tiles alone: threadgroups that return at once still cost time.
   // It puts a streamed block's absent experts last and copies the slot table into expertSlots.
   metal::BufferList grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes,
@@ -567,11 +567,16 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan,
+                    MoeRoutePruning pruning, uint32_t pass) {
+  if (!pruning.valid())
+    throw std::invalid_argument("MoE route pruning requires top_p in (0, 1]");
   // The select kernel of this width reads the fp32 scores in rows of as many expert slots.
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerPlan);
-  const MoeRouteParams route{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken};
+  const MoeRouteParams route{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken,
+                             pruning.topP, pruning.effectiveMinK(shape.expertsPerToken, pass),
+                             pruning.effectiveMaxK(shape.expertsPerToken, pass)};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},

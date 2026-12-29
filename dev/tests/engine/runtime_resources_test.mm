@@ -550,6 +550,15 @@ void testPersistentCacheNamespace() {
               persistentCacheNamespace(identity('a', "build", kv::Format::Int8), model.stateLayout) == name &&
               persistentCacheNamespace(identity('a', "build", kv::Format::Int8), bfloatStates) == name,
           "a dense layout's cache namespace is not the one its codes name in format 6");
+  // Opt-in expert pruning isolates its persistent cache while default unpruned routing keeps the existing namespace.
+  RuntimeCacheIdentity prunedTopP = identity('a', "build", kv::Format::Int8), prunedLoop = prunedTopP;
+  prunedTopP.expertPruning = {.topP = 0.85F, .minK = 4, .loopPassTopK = 0};
+  prunedLoop.expertPruning = {.topP = 1.0F, .minK = 0, .loopPassTopK = 4};
+  require(persistentCacheNamespace(prunedTopP, model.stateLayout) != name &&
+              persistentCacheNamespace(prunedLoop, model.stateLayout) != name &&
+              persistentCacheNamespace(prunedTopP, model.stateLayout) !=
+                  persistentCacheNamespace(prunedLoop, model.stateLayout),
+          "expert route pruning shared the unpruned cache namespace");
   // A QSA layout's pages hold token-major values and the index's pooled
   // keys, and its states the PLE history and the index's pending keys.
   RuntimeCacheIdentity tokenMajor = identity('a', "build", kv::Format::Int8), indexed = tokenMajor;

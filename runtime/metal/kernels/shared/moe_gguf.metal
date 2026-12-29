@@ -332,9 +332,11 @@ kernel void moe_combine_shared(
   for (ushort i = 0; i < Quads; ++i)
     total[i] = p.combine.residual ? float4(reinterpret_cast<device const bfloat4 *>(residual + at)[i]) : float4(0.0f);
   for (uint slot = 0; slot < routed; ++slot) {
+    const uint grouped = route_rows[route + slot];
+    if (grouped == ~0u) continue;
     const float weight = routing_weights[route + slot];
     device const uint4 *from =
-        reinterpret_cast<device const uint4 *>(expert_output + ulong(route_rows[route + slot]) * N + column);
+        reinterpret_cast<device const uint4 *>(expert_output + ulong(grouped) * N + column);
     uint4 values[Quads / 2];
 #pragma unroll
     for (ushort i = 0; i < Quads / 2; ++i) values[i] = from[i];

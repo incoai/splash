@@ -10,6 +10,7 @@
 #include "VisionLoader.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/MoE.hpp"
 
 #include <array>
 #include <filesystem>
@@ -136,6 +137,8 @@ struct RuntimeContext final {
   bool joinsExperts = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
+  // Opt-in MoE expert route pruning; default keeps every routed expert.
+  ops::MoeRoutePruning expertPruning{};
 };
 
 // The key measured step costs are kept under: all they depend on.

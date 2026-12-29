@@ -20,10 +20,13 @@ struct MoeRouteParams {
   uint32_t input_size;
   uint32_t experts;
   uint32_t top_k;
+  float top_p;
+  uint32_t min_k;
+  uint32_t max_k;
 };
 
-static_assert(sizeof(MoeRouteParams) == 16,
-              "MoE routing parameters are 16 bytes on both sides");
+static_assert(sizeof(MoeRouteParams) == 28,
+              "MoE routing parameters are 28 bytes on both sides");
 
 // scale multiplies the routing weights of a biased selection (ops::MoeShape::selectionBias).
 struct MoeBiasedRouteParams {
@@ -31,8 +34,8 @@ struct MoeBiasedRouteParams {
   float scale;
 };
 
-static_assert(sizeof(MoeBiasedRouteParams) == 20,
-              "biased MoE routing parameters are 20 bytes on both sides");
+static_assert(sizeof(MoeBiasedRouteParams) == 32,
+              "biased MoE routing parameters are 32 bytes on both sides");
 
 // At most tile_rows routes of one expert: grouped rows [first_row, first_row + rows). Ids from
 // `experts` on are slices of the shared expert.
