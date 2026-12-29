@@ -1384,6 +1384,23 @@ refused, the replay point can take the buffers of the lane's checkpoint, its tai
 if it has one, once the command has completed. A checkpoint does without, and a
 refused tail does not end its command.
 
+While the SSD takes both K/V and states, the tail and the replay point beside it
+first let the ledger make room, as an agent's next turn resumes from the tail.
+For them it frees only a checkpoint that a deeper state of its chain follows, or a
+state that the SSD already holds. It never frees an ordinary state or a chain's
+last one that only RAM holds, nor the checkpoint that a running lane recovers from.
+The checkpoint it frees is written as any reclaimed one: not one that lies within
+`--cache-history-spacing` of a copy before it, nor where the SSD has no room, as
+this write displaces no other copy. When nothing is freed, the replay point takes
+the tail's buffers. In this mode a refused tail does end its command if the SSD
+can take it from the lane at once.
+
+Without an SSD, once either file has stopped taking writes, or while the write
+budget is spent, the ledger makes no room for a tail: a checkpoint without a copy
+would be lost, and a turn of another conversation that trims past it could start
+over. That is asked before each claim, as one claim's write can spend the budget.
+After the budget reopens, it also waits until the staging buffer is back.
+
 ### Replies
 
 Only clients that send a reply back token for token can use its states. The

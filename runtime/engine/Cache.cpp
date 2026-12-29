@@ -826,7 +826,11 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
   walk.keepRunway = rights.reserves == Reserves::None;
   // A state's buffers cover a need of bytes only once they leave the model's pool.
   walk.statesAreUnits = need.lacksStateBuffers() || (need.bytes && !need.hostRefused);
-  if (need.bytes && !need.hostRefused) {
+  walk.expendableOnly = rights.expendableOnly;
+  if (walk.expendableOnly) {
+    walk.scope.statesOnly = true;
+    walk.refused = Shortfall{};
+  } else if (need.bytes && !need.hostRefused) {
     // The engine's limit refused the bytes: one released extent covers them, whatever pages they were for.
     walk.device = true;
     if (rights.inUse && !query.contended && (need.pages || need.stateBuffers))
@@ -1111,7 +1115,7 @@ bool Cache::kept(const WalkUnit &unit, const Walk &walk) const {
   switch (unit.unit) {
   case Unit::Checkpoint:
   case Unit::State:
-    return resumePoint || walk.keepsState(block);
+    return resumePoint || walk.keepsState(block) || (walk.expendableOnly && !expendable(block));
   case Unit::LeafState:
   case Unit::UsedLeafState:
     return resumePoint || walk.keepsBlock(block, kv_.keeps(block));
@@ -1129,6 +1133,11 @@ bool Cache::kept(const WalkUnit &unit, const Walk &walk) const {
 bool Cache::needsFirstWrite(const Walk &walk, uint64_t id) const {
   return !walk.writes && walk.device && !walk.inPlace && kv_.unitPages() && takesCacheWrites() &&
          states_.reclaimWrites(id) && !kv_.previousState(id, sparseHistoryTokens_ / KvCache::pageTokens);
+}
+
+bool Cache::expendable(uint64_t block) const {
+  return (!states_.ordinary(block) && kv_.stateBelow(block)) ||
+         (states_.onDisk(block) && !states_.writing(block) && tailLanded(block));
 }
 
 bool Cache::lostOnLeaving(uint64_t block) const {
@@ -2154,8 +2163,9 @@ std::optional<engine::Victim> Cache::reclaimUnit(const Walk &walk, ReclaimPhase 
 
 std::optional<engine::Victim> Cache::nextForTake(const VictimQuery &query) const {
   // A state that leaves unwritten meets a byte claim: a zero extent budget stops the take after the first reclaim.
-  if (kv_.unitPages() && query.need.bytes && !query.need.pages && !query.need.hostRefused) {
-    const StateCache::ClaimScope claim{states_, query.rights.unwritten};
+  if (kv_.unitPages() && query.need.bytes && !query.need.pages && !query.need.hostRefused &&
+      !query.rights.expendableOnly) {
+    const StateCache::ClaimScope claim{states_, query.rights.unwritten, query.rights.expendableOnly};
     const Walk walk = walkFor(query);
     const uint32_t states = walkedStates(walk, ReclaimClass::Ordinary).now;
     if (states)
@@ -2167,7 +2177,7 @@ std::optional<engine::Victim> Cache::nextForTake(const VictimQuery &query) const
 
 std::optional<engine::Victim> Cache::peek(const VictimQuery &query, const engine::Victim *after) const {
   const MemoScope scope{*this};
-  const StateCache::ClaimScope claim{states_, query.rights.unwritten};
+  const StateCache::ClaimScope claim{states_, query.rights.unwritten, query.rights.expendableOnly};
   const Walk walk = walkFor(query);
   const Unit afterUnit = after ? static_cast<Unit>(unitOfKey(after->key)) : Unit{};
   if (walk.device || walk.pages) {
@@ -2271,7 +2281,7 @@ FreeResult Cache::take(const VictimQuery &query, const engine::Victim &victim) {
     std::optional<WalkResume> &resume;
     ~ResumeEnd() { resume.reset(); }
   } const resumeEnd{resume_};
-  const StateCache::ClaimScope claim{states_, query.rights.unwritten};
+  const StateCache::ClaimScope claim{states_, query.rights.unwritten, query.rights.expendableOnly};
   const Walk walk = walkFor(query);
   const uint64_t block = blockOfKey(victim.key);
   const auto met = [](uint64_t nowBytes = 0) { return FreeResult{FreeOutcome::Met, nowBytes}; };

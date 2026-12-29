@@ -360,7 +360,7 @@ StateEviction StateCache::reclaim(uint64_t kvBlock) {
   if (writable) {
     if (auto transfer = startWrite(kvBlock, [state = entry.ram, staged](std::function<void()> done) {
           return staged ? state->offload(std::move(done)) : state->persist(std::move(done));
-        })) {
+        }, !inRoom_)) {
       beginWrite(kvBlock, entry, std::move(transfer), staged ? nullptr : entry.ram);
       labelDisk(kvBlock, entry);
     }

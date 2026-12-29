@@ -756,6 +756,8 @@ TEST(TakeRightsTable) {
   optional.cls = ClaimClass::Optional;
   ClaimSpec laneNeeds = optional;
   laneNeeds.laneNeeds = true;
+  ClaimSpec tail = optional;
+  tail.expendableOnly = true;
   ClaimSpec below = everything;
   below.priority = RequestPriority::Background;
   struct Row final {
@@ -800,6 +802,8 @@ TEST(TakeRightsTable) {
        {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::ResumePoint,
         .reserves = Reserves::None, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
         .convertLane = 0, .lanes = Lanes::Own}},
+      {"a tail checkpoint", rights(tail, {.bytes = kMiB, .stateBuffers = 1}),
+       {.units = true, .expendableOnly = true, .certainReuse = Reuse::ResumePoint, .rebuiltPools = true}},
       {"growth", rights({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate}), {.units = true}},
       {"the engine's own optional work", rights({.cls = ClaimClass::Optional, .timing = NeedTiming::Immediate}), {}},
       {"the host with a deficit for its margin alone", rights({.cls = ClaimClass::Host}),

@@ -557,6 +557,8 @@ public:
   }
   [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept { return states_.stateResident(kvBlock); }
   [[nodiscard]] bool stateWriting(uint64_t kvBlock) const noexcept { return states_.writing(kvBlock); }
+  // The one state write is in flight, so a state published to disk now is refused.
+  [[nodiscard]] bool stateWriting() const noexcept { return states_.writing(); }
   // The oldest idle point, if losing it costs less than losing `point`, a checkpoint on this request's own chain.
   [[nodiscard]] std::optional<CacheEvictionCandidate> cheaperIdlePoint(uint64_t requestId, uint64_t point) const;
   // False only while this publication is pinned.
@@ -818,6 +820,8 @@ private:
     std::array<uint32_t, kv::kPageForms> keptPages{};
     // Its claim waits for no write.
     bool drops = false;
+    // Over states alone, and of them only the expendable.
+    bool expendableOnly = false;
     [[nodiscard]] bool keepsState(uint64_t block) const {
       const auto in = [&](const RestoredChains *chains) {
         return chains && std::ranges::find(chains->states(), block) != chains->states().end();
@@ -852,6 +856,9 @@ private:
   // Gives a counting walk the held-back flags a taking walk would have set by the units before the cursor.
   void holdAfter(const Walk &walk, WalkCursor &cursor, const StateCache::Reclaims &states) const;
   [[nodiscard]] bool kept(const WalkUnit &unit, const Walk &walk) const;
+  // The SSD holds the state's copy, or it is a checkpoint and a deeper state follows it. Ordinary states and the last
+  // state of a chain are not expendable without that copy.
+  [[nodiscard]] bool expendable(uint64_t block) const;
   // The state is the resume point or a waiting request will restore it.
   [[nodiscard]] bool certainReuse(uint64_t block) const;
   // Whether the state is superseded and can leave RAM without a write.

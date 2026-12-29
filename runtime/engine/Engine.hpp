@@ -362,6 +362,8 @@ private:
     size_t stateBoundaryCursor = 0;
     uint64_t peersThrough = 0;  // submissions considered for shared boundaries
     StateCheckpoint latestCheckpoint;
+    // latestCheckpoint is this prompt's tail checkpoint.
+    bool latestCheckpointTail = false;
     // The block of the conversation's branch point on this chain, which its states record; 0 for none.
     uint64_t branchPoint = 0;
     uint32_t captureRefusedAt = 0;
@@ -533,6 +535,13 @@ private:
   // A reader pins the lane's recovery point, so no later checkpoint is published meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
   [[nodiscard]] bool retireCheckpoint(Request &request);
+  // Whether the SSD takes K/V and states now: the ledger may then make room for a tail checkpoint. What it frees would
+  // else be lost, which costs other conversations more than the tail saves.
+  [[nodiscard]] bool ledgerServesTails() const noexcept {
+    return cache_.takesCacheWrites() && model_.canSnapshotToDisk();
+  }
+  // While the leases live, no reclaim takes a resident lane's recovery point.
+  [[nodiscard]] std::vector<CompositeStateLease> pinRecoveryPoints();
   // Also counts the tokens of blocks found cached, which the next command reads.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);
   // Publishes the states the command captured, and at its end one without buffers, taken from the lane.

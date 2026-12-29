@@ -62,6 +62,9 @@ struct ClaimSpec final {
   ClaimClass cls = ClaimClass::InService;
   // Other work is there that may restore from idle state, so none of that goes for the lane's checkpoint.
   bool contended = false;
+  // Optional, for a tail checkpoint, which is worth less than what nothing else brings back: of the cache it takes only
+  // states the SSD holds a copy of, and checkpoints before a deeper state of their chain.
+  bool expendableOnly = false;
   uint64_t requestId = 0;                       // 0: the engine's own, a pool's growth, the host
   ClaimRank rank;
   // For a Host claim, macOS's pressure decides reach and timing instead of these.
@@ -172,6 +175,7 @@ struct TakeRights final {
   bool unwritten = false;         // drops a state only a write in place would keep, whose RAM stays until it lands
   bool waitsForLandings = false;  // waits for memory transfers return: the engine's limit refused it
   bool inUse = false;             // units other requests use
+  bool expendableOnly = false;    // of the cache only states that a copy or a deeper state backs, and no KV
   CertainReuse certainReuse = CertainReuse::None;
   Reserves reserves = Reserves::None;
   bool rebuiltPools = false;      // pool units that cost only their rebuild

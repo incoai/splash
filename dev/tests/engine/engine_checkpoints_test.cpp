@@ -6,6 +6,7 @@
 #include "TestExecutor.hpp"
 #include "TestKvPool.hpp"
 #include "TestRegistry.hpp"
+#include "TestWriteBudget.hpp"
 #include "benchmarks/PrefillWork.hpp"
 #include "engine/Engine.hpp"
 
@@ -1786,6 +1787,426 @@ TEST(DroppedTailKeepsTheRecoveryPoint) {
   h.serve(request(2, prompt));
   require(events.starts.back() == 8192 && events.failedCount == 0,
           "the retry did not resume from the recovery checkpoint");
+}
+
+// Memory refuses the replay point its buffers while the lane holds its tail checkpoint, published by the command
+// before. The ledger makes room from the oldest checkpoint that a deeper state follows, here the lane's kept rolling
+// one, which the SSD takes, and a next turn that rewrites the tail still restores from it.
+TEST(TailCheckpointSurvivesARefusedReplayPoint) {
+  test::EngineHarness h({.pages = 2048, .tier = TierOptions{}, .lanes = 1});
+  auto [resources, executor, events, engine] = h.parts();
+  executor.stateTier = OffloadControl::landing();
+  executor.offloadTier = OffloadControl::landing();
+  executor.restoreControl->ready = true;
+  bool memoryFull = false;
+  executor.recycleBuffersWhile(memoryFull);
+  // Checkpoints at 4096 and 8192, the tail's at 12160 in the command that ends at 12288, the replay point at 12416.
+  std::vector<uint32_t> prompt = test::tokensFrom(1, 12417);
+  engine.submit(request(1, prompt));
+  double now = 1;
+  h.tickUntil(now, "the prompt did not reach the command of its replay point", [&] {
+    return executor.requests.contains(1) && executor.requests.at(1).position == 12288 && !engine.commandInFlight();
+  });
+  const std::vector<uint32_t> kept(prompt.begin(), prompt.begin() + 8193);
+  const std::vector<uint32_t> tail(prompt.begin(), prompt.begin() + 12161);
+  require(engine.snapshot().checkpointPublications == 3 && resources.probe(tail, {}).cachedTokens() == 12160,
+          "fixture did not leave the lane its tail checkpoint");
+  memoryFull = true;
+  *executor.evictedStateBytes = 0;
+  h.tickUntil(now, "the replay point was not published",
+              [&] { return engine.snapshot().replayStatePublications == 1; });
+  const auto states = resources.snapshot().stateCache;
+  require(engine.snapshot().captureCuts == 0 && states.checkpointEntries == 2 && states.evictions == 0 &&
+              states.offloads == 1 &&
+              resources.probe(kept, {}).cachedTokens() == 8192 && resources.probe(tail, {}).cachedTokens() == 12160 &&
+              resources.probe(prompt, {}).cachedTokens() == 12416,
+          "the replay point took the tail checkpoint's buffers before the ledger made room, or ended its command");
+  memoryFull = false;
+  h.tickUntilIdle(now);
+  // The next turn trims 60 tokens of the prompt's last message.
+  prompt.resize(12416 - 60);
+  prompt.resize(13000, 7);
+  h.serve(request(2, prompt));
+  require(events.starts.back() == 12160 && executor.restored == 12160 && events.failedCount == 0,
+          "a turn that rewrote the tail did not restore from the tail checkpoint");
+}
+
+// Without an SSD, once its writes stopped and while its write budget is spent, the checkpoints that the tail's claim
+// takes would be lost. The ledger frees nothing for it there: refused, the tail is dropped, and the replay point takes
+// the buffers of the tail, or of the lane's checkpoint, so no other conversation loses a state.
+TEST(WithoutSsdWritesATailCostsNoOtherConversationAState) {
+  // The K/V and the states each have a file, and either may stop alone.
+  enum class Ssd { None, KvStopped, StatesStopped, Spent };
+  // Memory refuses the replay point after the tail's command, the replay point beside its tail in one command, both, or
+  // the tail alone, of a lane that has no checkpoint yet.
+  struct Case {
+    uint32_t tokens, refusedFrom, refusedTo;
+    uint64_t pooledBytes;
+    std::vector<uint32_t> depths;
+    uint32_t cuts;  // a replay point that takes the lane's checkpoint ends its command
+  };
+  const std::vector<Case> cases{{12417, 12288, 12417, 0, {8192, 12416}, 1},
+                                {9000, 8192, 9000, 64, {4096, 8992}, 0},
+                                {9000, 8192, 9000, 0, {8992}, 1},
+                                {4225, 2048, 4096, 0, {4224}, 0}};
+  for (const Ssd ssd : {Ssd::None, Ssd::KvStopped, Ssd::StatesStopped, Ssd::Spent}) {
+    for (const Case &at : cases) {
+      test::WriteBudget writes;
+      test::EngineHarness h({.pages = 2048,
+                             .tier = ssd == Ssd::None ? std::nullopt : std::optional(TierOptions{}),
+                             .lanes = 1,
+                             .writeBudget = ssd == Ssd::Spent ? writes.budget : nullptr});
+      auto [resources, executor, events, engine] = h.parts();
+      if (ssd == Ssd::KvStopped || ssd == Ssd::Spent)
+        executor.stateTier = OffloadControl::landing();
+      bool memoryFull = false;
+      executor.recycleBuffersWhile(memoryFull);
+      const auto depths = [&](const std::vector<uint32_t> &of) {
+        std::vector<uint32_t> found;
+        for (uint32_t depth = 32; depth < of.size(); depth += 32)
+          if (stateAt(resources, of, depth))
+            found.push_back(depth);
+        return found;
+      };
+      // Its checkpoint lies at 4096, its tail's at 8736 and its replay point at 8992.
+      const std::vector<uint32_t> other = test::tokensFrom(1'000'000, 9000);
+      h.serve(request(2, other));
+      if (ssd == Ssd::KvStopped)
+        h.tier->writableFile = false;
+      if (ssd == Ssd::Spent)
+        writes.spend();
+      const std::vector<uint32_t> prompt = test::tokensFrom(1, at.tokens);
+      engine.submit(request(1, prompt));
+      double now = h.now();
+      h.tickUntil(now, "the prompt did not reach the command of its replay point", [&] {
+        return executor.requests.contains(1) && executor.requests.at(1).position == at.refusedFrom &&
+               !engine.commandInFlight();
+      });
+      memoryFull = true;
+      *executor.evictedStateBytes = at.pooledBytes;
+      const auto published = [&] { return engine.snapshot().replayStatePublications == 2; };
+      h.tickUntil(now, "the refused command did not end", [&] {
+        return published() || (executor.requests.at(1).position == at.refusedTo && !engine.commandInFlight());
+      });
+      memoryFull = false;
+      h.tickUntil(now, "the replay point was not published", published);
+      require(depths(other) == std::vector<uint32_t>{4096, 8736, 8992} &&
+                  resources.snapshot().stateCache.evictions == 0,
+              "a tail cost another conversation a state although the SSD took no writes");
+      require(depths(prompt) == at.depths && engine.snapshot().captureCuts == at.cuts,
+              "the replay point did not take the buffers of its tail or of the lane's checkpoint");
+      h.tickUntilIdle(now);
+      require(events.failedCount == 0, "a request failed");
+    }
+  }
+}
+
+// The write that makes room for the tail may spend the write budget. The replay point beside it, in the same command,
+// then takes the tail's buffers: another conversation's checkpoint would go unwritten.
+TEST(ATailsWriteThatSpendsTheBudgetIsTheLastItCauses) {
+  test::WriteBudget writes;
+  test::EngineHarness h({.pages = 4096, .tier = TierOptions{}, .lanes = 1, .writeBudget = writes.budget});
+  auto [resources, executor, events, engine] = h.parts();
+  executor.stateTier = executor.offloadTier = OffloadControl::landing();
+  executor.restoreControl->ready = true;
+  bool memoryFull = false;
+  executor.recycleBuffersWhile(memoryFull);
+  // Each has its tail checkpoint at 3968 and its replay point at 4224.
+  const std::vector<uint32_t> older = test::tokensFrom(1'000'000, 4225), newer = test::tokensFrom(2'000'000, 4225);
+  h.serve(request(2, older));
+  h.serve(request(3, newer));
+  // A checkpoint at 4096, the tail's at 8736 and the replay point at 8992 in the command [8192, 9000).
+  const std::vector<uint32_t> prompt = test::tokensFrom(1, 9000);
+  engine.submit(request(1, prompt));
+  double now = h.now();
+  h.tickUntil(now, "the prompt did not reach the command of its tail", [&] {
+    return executor.requests.contains(1) && executor.requests.at(1).position == 8192 && !engine.commandInFlight();
+  });
+  memoryFull = true;
+  *executor.evictedStateBytes = 0;
+  uint32_t started = 0;
+  executor.offloadTier->started = [&] {
+    ++started;
+    writes.spend();
+    executor.offloadTier->writes = false;
+  };
+  h.tickUntil(now, "the replay point was not published",
+              [&] { return engine.snapshot().replayStatePublications == 3; });
+  require(started == 1 && resources.snapshot().stateCache.evictions == 0 &&
+              stateAt(resources, older, 3968) && stateAt(resources, newer, 3968) &&
+              stateAt(resources, prompt, 4096) && stateAt(resources, prompt, 8992) &&
+              !stateAt(resources, prompt, 8736),
+          "a tail cost a conversation its checkpoint once the write before had spent the budget");
+  memoryFull = false;
+  h.tickUntilIdle(now);
+  require(events.failedCount == 0, "a request failed");
+}
+
+// The room for a replay point that keeps its tail never comes from another lane's recovery point, although that is
+// older than the lane's own kept checkpoint.
+TEST(ReplayPointBesideItsTailSparesTheOtherLane) {
+  test::EngineHarness h({.pages = 4096, .tier = TierOptions{}, .lanes = 2});
+  auto [resources, executor, events, engine] = h.parts();
+  executor.stateTier = OffloadControl::landing();
+  bool memoryFull = false;
+  executor.recycleBuffersWhile(memoryFull);
+  const std::vector<uint32_t> other = test::tokensFrom(1, 40001);
+  engine.submit(request(2, other));
+  double now = 1;
+  h.tickUntil(now, "the other lane did not publish its first checkpoint",
+              [&] { return engine.snapshot().checkpointPublications == 1; });
+  // Checkpoints at 4096 and 8192, the tail's at 12160, the replay point at 12416.
+  const std::vector<uint32_t> prompt = test::tokensFrom(1'000'000, 12417);
+  const std::vector<uint32_t> kept(prompt.begin(), prompt.begin() + 8193);
+  const std::vector<uint32_t> tail(prompt.begin(), prompt.begin() + 12161);
+  engine.submit(request(1, prompt));
+  h.tickUntil(now, "the lane did not publish its tail checkpoint",
+              [&] { return resources.probe(tail, {}).cachedTokens() == 12160; });
+  require(resources.probe(other, {}).cachedTokens() == 4096 && resources.probe(kept, {}).cachedTokens() == 8192 &&
+              engine.snapshot().replayStatePublications == 0,
+          "fixture did not leave each lane its checkpoints");
+  memoryFull = true;
+  *executor.evictedStateBytes = 0;
+  h.tickUntil(now, "the replay point was not published",
+              [&] { return engine.snapshot().replayStatePublications == 1; });
+  require(resources.probe(other, {}).cachedTokens() == 4096 && resources.probe(kept, {}).cachedTokens() == 0 &&
+              resources.probe(tail, {}).cachedTokens() == 12160 &&
+              resources.probe(prompt, {}).cachedTokens() == 12416,
+          "the replay point took the other lane's recovery point or its own tail");
+  memoryFull = false;
+  engine.cancel(2, 0.0);
+  h.tickUntilIdle(now);
+}
+
+// Nor from the checkpoint that another lane restored and recovers from, although a deeper state of the conversation
+// that left it follows it.
+TEST(ReplayPointBesideItsTailSparesARestoredRecoveryPoint) {
+  test::EngineHarness h({.pages = 4096, .tier = TierOptions{}, .lanes = 2});
+  auto [resources, executor, events, engine] = h.parts();
+  executor.stateTier = OffloadControl::landing();
+  bool memoryFull = false;
+  executor.recycleBuffersWhile(memoryFull);
+  // Its checkpoint lies at 4096 and its replay point at 8992; its tail's, at 8736, is gone since.
+  const std::vector<uint32_t> first = test::tokensFrom(1'000'000, 9000);
+  h.serve(request(3, first));
+  require(resources.retireCheckpointState(resources.checkpointState(stateAt(resources, first, 8736))),
+          "fixture: the first conversation kept its tail");
+  // It parts far enough from the first for a junction of its own at 6976, and recovers from 4096 until then.
+  std::vector<uint32_t> other(first.begin(), first.begin() + 7000);
+  other.resize(40001, 8);
+  engine.submit(request(2, other));
+  double now = h.now();
+  h.tickUntil(now, "the other lane did not start", [&] { return executor.requests.contains(2); });
+  // Its tail checkpoint lies at 3968, in the command before the one of its replay point at 4224.
+  const std::vector<uint32_t> prompt = test::tokensFrom(1, 4225);
+  engine.submit(request(1, prompt));
+  h.tickUntil(now, "the prompt did not reach the command of its replay point", [&] {
+    return executor.requests.contains(1) && executor.requests.at(1).position == 4096 && !engine.commandInFlight();
+  });
+  require(events.starts == std::vector<uint32_t>{0, 4096, 0} && executor.requests.at(2).position < 6976 &&
+              stateAt(resources, first, 8992) && stateAt(resources, prompt, 3968) &&
+              resources.snapshot().stateCache.checkpointEntries == 2,
+          "fixture: the other lane does not recover from the checkpoint it restored");
+  memoryFull = true;
+  *executor.evictedStateBytes = 0;
+  h.tickUntil(now, "the replay point was not published",
+              [&] { return engine.snapshot().replayStatePublications == 2; });
+  require(resources.probe(other, {}).cachedTokens() == 4096 && resources.snapshot().stateCache.evictions == 0,
+          "the replay point took the checkpoint another lane recovers from");
+  require(!stateAt(resources, prompt, 3968) && stateAt(resources, prompt, 4224),
+          "the replay point did not take its tail's buffers");
+  memoryFull = false;
+  engine.cancel(2, 0.0);
+  h.tickUntilIdle(now);
+}
+
+// What the ledger could not free before the command it may free after it: the copy of an idle state lands meanwhile,
+// and that state's buffers then spare the tail's.
+TEST(ReplayPointTakesTheLedgerAgainAfterItsCommand) {
+  test::EngineHarness h({.pages = 2048, .tier = TierOptions{}, .lanes = 1});
+  auto [resources, executor, events, engine] = h.parts();
+  executor.stateTier = OffloadControl::landing();
+  executor.offloadTier = OffloadControl::landing();
+  executor.restoreControl->ready = true;
+  bool memoryFull = false;
+  executor.recycleBuffersWhile(memoryFull);
+  const std::vector<uint32_t> idle(65, 5);
+  h.serve(request(2, idle));
+  // Its tail checkpoint lies at 3968, in the command before the one of its replay point at 4224.
+  const std::vector<uint32_t> prompt = test::tokensFrom(1, 4225);
+  engine.submit(request(1, prompt));
+  double now = h.now();
+  h.tickUntil(now, "the prompt did not reach the command of its replay point", [&] {
+    return executor.requests.contains(1) && executor.requests.at(1).position == 4096 && !engine.commandInFlight();
+  });
+  const uint64_t block = stateAt(resources, idle, 64);
+  const auto persist = [&] {
+    PersistStatus status = PersistStatus::Started;
+    for (int step = 0; step < 16 && (status = resources.persist(block)) == PersistStatus::Started; ++step) {
+      h.tier->complete();
+      static_cast<void>(resources.pollTransfers());
+    }
+    return status == PersistStatus::Durable;
+  };
+  memoryFull = true;
+  *executor.evictedStateBytes = 0;
+  h.tickUntil(now, "the command of the replay point was not submitted", [&] { return engine.commandInFlight(); });
+  require(resources.stateResident(block) && persist() && resources.stateResident(block),
+          "fixture: the idle state did not stay in RAM until its copy landed");
+  h.tickUntil(now, "the replay point was not published",
+              [&] { return engine.snapshot().replayStatePublications == 2; });
+  require(!resources.stateResident(block) && resources.probe(idle, {}).cachedTokens() == 64 &&
+              stateAt(resources, prompt, 3968) && stateAt(resources, prompt, 4224),
+          "the replay point took its tail's buffers although the ledger had others");
+  memoryFull = false;
+  h.tickUntilIdle(now);
+  require(events.failedCount == 0, "a request failed");
+}
+
+// The room for a tail and its replay point never comes from the state that a queued prompt restores, although it is the
+// oldest checkpoint before a deeper state.
+TEST(ReplayPointBesideItsTailSparesAQueuedPrompt) {
+  test::EngineHarness h({.pages = 2048, .tier = TierOptions{}, .lanes = 1});
+  auto [resources, executor, events, engine] = h.parts();
+  executor.stateTier = OffloadControl::landing();
+  bool memoryFull = false;
+  executor.recycleBuffersWhile(memoryFull);
+  // Each prompt's checkpoint lies at 4096, its tail's at 8736 and its replay point at 8992, both in its last command.
+  const std::vector<uint32_t> other = test::tokensFrom(1'000'000, 9000);
+  h.serve(request(2, other));
+  const std::vector<uint32_t> prompt = test::tokensFrom(1, 9000);
+  engine.submit(request(1, prompt));
+  double now = 1;
+  h.tickUntil(now, "the prompt did not reach the command of its tail", [&] {
+    return executor.requests.contains(1) && executor.requests.at(1).position == 8192 && !engine.commandInFlight();
+  });
+  std::vector<uint32_t> queued(other.begin(), other.begin() + 4200);
+  queued.resize(4400, 8);
+  engine.submit(request(5, queued));
+  memoryFull = true;
+  *executor.evictedStateBytes = 64;
+  // A tick that no control pass precedes, which would look up what the queued prompt restores.
+  static_cast<void>(engine.tick(h.now()));
+  require(engine.commandInFlight(), "the command of the tail was not submitted");
+  h.tickUntil(now, "the replay point was not published",
+              [&] { return engine.snapshot().replayStatePublications == 2; });
+  const std::vector<uint32_t> othersTail(other.begin(), other.begin() + 8737);
+  const std::vector<uint32_t> tail(prompt.begin(), prompt.begin() + 8737);
+  require(resources.probe(queued, {}).cachedTokens() == 4096 &&
+              resources.probe(othersTail, {}).cachedTokens() == 4096 &&
+              resources.probe(other, {}).cachedTokens() == 8992 && resources.probe(tail, {}).cachedTokens() == 8736 &&
+              resources.probe(prompt, {}).cachedTokens() == 8992,
+          "the replay point took the state of a queued prompt or its own tail");
+  memoryFull = false;
+  h.tickUntilIdle(now);
+  require(events.startIds.back() == 5 && events.starts.back() == 4096 && events.failedCount == 0,
+          "the queued prompt did not resume from its state");
+}
+
+// In the command that captures the tail checkpoint before it, a refused replay point takes what the ledger frees,
+// another conversation's checkpoint, rather than the tail's buffers or the lane's recovery point.
+TEST(ReplayPointBesideItsTailTakesTheLedgerFirst) {
+  test::EngineHarness h({.pages = 2048, .tier = TierOptions{}, .lanes = 1});
+  auto [resources, executor, events, engine] = h.parts();
+  executor.stateTier = OffloadControl::landing();
+  bool memoryFull = false;
+  executor.recycleBuffersWhile(memoryFull);
+  // The oldest state, which no other brings back.
+  const std::vector<uint32_t> idle(65, 5);
+  h.serve(request(2, idle));
+  // Each prompt's checkpoint lies at 4096, its tail's at 8736 and its replay point at 8992, both in its last command.
+  const std::vector<uint32_t> other = test::tokensFrom(1'000'000, 9000);
+  h.serve(request(3, other));
+  const std::vector<uint32_t> prompt = test::tokensFrom(1, 9000);
+  engine.submit(request(1, prompt));
+  double now = 1;
+  h.tickUntil(now, "the prompt did not reach the command of its tail", [&] {
+    return executor.requests.contains(1) && executor.requests.at(1).position == 8192 && !engine.commandInFlight();
+  });
+  // One state's buffers are idle in the pool, and the tail takes them.
+  memoryFull = true;
+  *executor.evictedStateBytes = 64;
+  h.tickUntil(now, "the replay point was not published",
+              [&] { return engine.snapshot().replayStatePublications == 3; });
+  const auto prefix = [](const std::vector<uint32_t> &of, uint32_t tokens) {
+    return std::vector<uint32_t>(of.begin(), of.begin() + tokens + 1);
+  };
+  require(engine.snapshot().captureCuts == 0 && resources.probe(idle, {}).cachedTokens() == 64 &&
+              resources.probe(prefix(other, 4096), {}).cachedTokens() == 0 &&
+              resources.probe(prefix(other, 8736), {}).cachedTokens() == 8736 &&
+              resources.probe(other, {}).cachedTokens() == 8992 &&
+              resources.probe(prefix(prompt, 4096), {}).cachedTokens() == 4096 &&
+              resources.probe(prefix(prompt, 8736), {}).cachedTokens() == 8736 &&
+              resources.probe(prompt, {}).cachedTokens() == 8992,
+          "the replay point took its tail's buffers, or the ledger took more than the other's oldest checkpoint");
+  memoryFull = false;
+  h.tickUntilIdle(now);
+}
+
+// The room for a tail and its replay point never costs a conversation a state that the SSD has yet to write: it comes
+// from the states written before, wherever they stand in the order. Two of those pay for both. One pays for the tail,
+// whose buffers the replay point then takes; with none, the tail goes to the SSD from the lane.
+TEST(ATailCostsNoConversationItsOnlyState) {
+  for (const uint32_t copies : {0u, 1u, 2u}) {
+    test::EngineHarness h({.pages = 2048, .tier = TierOptions{}, .lanes = 1});
+    auto [resources, executor, events, engine] = h.parts();
+    executor.stateTier = OffloadControl::landing();
+    executor.offloadTier = OffloadControl::landing();
+    executor.restoreControl->ready = true;
+    bool memoryFull = false;
+    executor.recycleBuffersWhile(memoryFull);
+    const auto idle = [](uint32_t token) { return std::vector<uint32_t>(65, token); };
+    // The states 21 to 23 have no copy: the oldest, and those between and after 31 and 32, which the SSD copied before.
+    uint64_t id = 10;
+    for (const uint32_t token : {21u, 31u, 22u, 32u, 23u}) {
+      if (token > 30 + copies)
+        continue;
+      h.serve(request(id++, idle(token)));
+      if (token > 30) {
+        const uint64_t block = resources.lookup(idle(token), {}).state->kvBlock();
+        PersistStatus status = PersistStatus::Started;
+        for (int step = 0; step < 16 && (status = resources.persist(block)) == PersistStatus::Started; ++step) {
+          h.tier->complete();
+          static_cast<void>(resources.pollTransfers());
+        }
+        require(status == PersistStatus::Durable, "fixture: a state was not copied to the SSD");
+      }
+    }
+    const auto resident = [&](uint32_t token) {
+      const auto hit = resources.lookup(idle(token), {});
+      return hit.state && hit.state->state()->residentBytes() != 0;
+    };
+    require(resident(21) && resident(22) && resident(23) && resident(31) == (copies >= 1) &&
+                resident(32) == (copies == 2),
+            "fixture did not leave the idle states in RAM");
+    // A checkpoint at 4096, the tail's at 8736 and the replay point at 8992 in the command [8192, 9000).
+    const std::vector<uint32_t> prompt = test::tokensFrom(1, 9000);
+    engine.submit(request(1, prompt));
+    double now = 1000;
+    h.tickUntil(now, "the prompt did not reach the command of its tail", [&] {
+      return executor.requests.contains(1) && executor.requests.at(1).position == 8192 && !engine.commandInFlight();
+    });
+    memoryFull = true;
+    *executor.evictedStateBytes = 0;
+    const uint64_t evictions = resources.snapshot().stateCache.evictions;
+    const uint64_t replays = engine.snapshot().replayStatePublications;
+    h.tickUntil(now, "the replay point was not published",
+                [&] { return engine.snapshot().replayStatePublications == replays + 1; });
+    const std::vector<uint32_t> tail(prompt.begin(), prompt.begin() + 8737);
+    require(resident(21) && resident(22) && resident(23) && resources.snapshot().stateCache.evictions == evictions,
+            "a tail cost another conversation its only state");
+    require(!resident(31) && !resident(32) &&
+                resources.probe(idle(31), {}).cachedTokens() == (copies >= 1 ? 64U : 0U) &&
+                resources.probe(idle(32), {}).cachedTokens() == (copies == 2 ? 64U : 0U),
+            "the states the SSD holds did not give the tail and its replay point their buffers");
+    require(resources.probe(prompt, {}).cachedTokens() == 8992 &&
+                (resources.probe(tail, {}).cachedTokens() == 8736) == (copies != 1) &&
+                engine.snapshot().diskStatePublications == (copies == 0 ? 1U : 0U),
+            "the prompt lost its replay point, or its tail although RAM or the SSD had room for it");
+    memoryFull = false;
+    h.tickUntilIdle(now);
+    require(events.failedCount == 0, "a request failed");
+  }
 }
 
 // A third request waits for the second's 960-token state. The joiner reserved 30 full blocks but starts after the cut

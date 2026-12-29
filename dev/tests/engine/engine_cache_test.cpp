@@ -1342,6 +1342,54 @@ TEST(CertainReuseByClass) {
   }
 }
 
+// A claim for a tail checkpoint takes only what something else brings back: a state the SSD holds a copy of, wherever it
+// stands in the order, or a checkpoint before a deeper state. That holds without an SSD and with one that takes no more
+// writes, and a write to a full one displaces no copy.
+TEST(ATailsClaimTakesOnlyExpendableStates) {
+  enum class Ssd { None, Stopped, Full };
+  constexpr ClaimSpec tail{.cls = ClaimClass::Optional, .expendableOnly = true, .requestId = 9,
+                           .timing = NeedTiming::Immediate};
+  test::WriteBudget spent;
+  spent.spend();
+  // For a state's buffers in place, for the bytes they give under the engine's limit, and refused by the host.
+  for (const Need &need : {Need{.stateBuffers = 1}, Need{.bytes = 100}, Need{.hostRefused = true, .stateBuffers = 1}})
+    for (const Ssd ssd : {Ssd::None, Ssd::Stopped, Ssd::Full}) {
+      Rig r({.pages = 32, .ssd = ssd != Ssd::None, .states = 1});
+      MemoryLedger ledger;
+      ledger.addSource(r.cache);
+      r.tellBuffers(ledger);
+      if (ssd == Ssd::None)
+        r.control->writeBudget = spent.budget;
+      const uint64_t oldest = r.conversation(1, 1, r.tiered());
+      const uint64_t copied = r.conversation(2, 1, r.tiered());
+      require(r.copyAhead(copied) == (ssd != Ssd::None) && r.resident(copied),
+              "fixture: a state has no copy beside its RAM");
+      if (ssd == Ssd::Stopped)
+        r.control->writeBudget = spent.budget;
+      const uint64_t newer = r.conversation(3, 1, r.tiered());
+      // A conversation's checkpoint before its last state, and one of a prompt that never reached its end.
+      const auto [prompt, blocks] = r.chain(4, 3);
+      r.checkpoint(blocks[0], r.tiered());
+      r.publish(blocks[2], r.tiered());
+      const uint64_t lone = r.chain(5, 1).second[0];
+      r.checkpoint(lone, r.tiered());
+      const auto kept = [&] {
+        return r.resident(oldest) && r.resident(newer) && r.resident(blocks[2]) && r.resident(lone) &&
+               r.states().diskBytes == (ssd == Ssd::None ? 0 : 100);
+      };
+      require(claimFrom(ledger, tail, need).outcome == FreeOutcome::Met && !r.resident(blocks[0]) &&
+                  r.resident(copied) && kept(),
+              "a tail's claim did not take the checkpoint before a deeper state first, or displaced a copy");
+      if (ssd != Ssd::None)
+        require(claimFrom(ledger, tail, need).outcome == FreeOutcome::Met && !r.resident(copied) && kept(),
+                "a tail's claim did not take the state the SSD holds a copy of");
+      require(claimFrom(ledger, tail, need).outcome == FreeOutcome::Short && kept() &&
+                  r.resident(copied) == (ssd == Ssd::None),
+              "a tail's claim took a state that nothing else brings back");
+      r.cache.checkInvariants();
+    }
+}
+
 // A rolling checkpoint uses the SSD tier like any state, and its leaf is demoted, not dropped.
 TEST(RollingCheckpointsUseTheTier) {
   CacheFixture f({.ssd = true});

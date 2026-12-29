@@ -1948,6 +1948,33 @@ TEST(AHeadsKeptCheckpointIsNotWrittenBehind) {
           "the head's kept checkpoint left RAM");
 }
 
+// While the SSD takes writes, a tail checkpoint refused RAM ends its command to go there from the lane. It is dropped
+// while the one state write is in flight, which refuses another, and where the SSD takes no more.
+TEST(TailRefusedRamGoesToTheDiskThatTakesItNow) {
+  enum class Disk { Free, Writing, Stopped };
+  for (const Disk disk : {Disk::Free, Disk::Writing, Disk::Stopped}) {
+    test::TestKvTier tier(true);
+    test::BareEngine bare(1024, kDefaultLanes, {}, &tier);
+    auto &[storage, pool, cache, executor, events, engine] = bare;
+    executor.deniedReservations = 1000;
+    executor.stateTier = disk == Disk::Writing ? std::make_shared<OffloadControl>() : OffloadControl::landing();
+    tier.writableFile = disk != Disk::Stopped;
+    bare.serve(request(1, std::vector<uint32_t>(65, 1)));
+    require(engine.snapshot().diskStatePublications == 1 && cache.stateWriting() == (disk == Disk::Writing),
+            "fixture: the first state's write did not start, or did not stay in flight");
+    const uint64_t cuts = engine.snapshot().captureCuts;
+    // Its tail checkpoint at 7936 lies inside the command [6144, 8192), its other states at commands' ends.
+    const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 1, 2);
+    bare.serve(request(2, prompt));
+    const uint32_t tail = 2 * kPrefillCheckpointTokens - kTrimmedTailTokens;
+    const bool taken = disk == Disk::Free;
+    require((stateAtDepth(cache, prompt, tail) != 0) == taken && (engine.snapshot().captureCuts != cuts) == taken &&
+                executor.prefillChunks.at(2) == (taken ? 6U : 5U) && events.completedCount == 2 &&
+                events.failedCount == 0,
+            "a tail did not go to the disk that takes it, or ended its command for one that does not");
+  }
+}
+
 // The tail checkpoint and the rolling one it keeps are checkpoints like any: a persistent tier copies the replay point
 // alone, and both stay in RAM.
 TEST(TailAndItsKeptCheckpointAreNotWrittenBehind) {

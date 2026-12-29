@@ -656,13 +656,27 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
   const std::vector<Request::StateBoundary> &boundaries = active.stateBoundaries;
   // The state captured last; a refused tail checkpoint is dropped instead.
   Request::StateBoundary last;
+  // The tail and a replay point that would else take its buffers let the ledger make room for a tail's claim
+  // (ClaimSpec::expendableOnly). A cancelled command needs the recovery points, so they stay. Each claim asks
+  // ledgerServesTails() anew: the write that made room for the one before may have spent the budget.
+  const auto reserveBesideTail = [&](uint32_t tokens) {
+    Reservation taken = reserveState(active, {tokens, true, true}, supersedes, Refusal::SettledOnce);
+    if (!taken.buffers) {
+      const std::vector<CompositeStateLease> pins = pinRecoveryPoints();
+      taken = reserveState(active, {tokens, true, true}, supersedes, Refusal::Settled);
+    }
+    return taken;
+  };
   // False when refused. Only the first state follows the lane's checkpoint: one passed is no recovery point.
   const auto reserve = [&](size_t index) {
     const Request::StateBoundary boundary = boundaries[index];
     const uint32_t tokens = boundary.tokens;
     if (keepsCheckpoint(active, boundary) && !states.empty() && last.disposable) {
       // These two keep the checkpoint before them; refused, they take its buffers after the command.
-      if (Reservation taken = reserveState(active, boundary, supersedes, Refusal::SettledOnce); taken.buffers) {
+      if (Reservation taken = last.tail && ledgerServesTails()
+                                  ? reserveBesideTail(tokens)
+                                  : reserveState(active, boundary, supersedes, Refusal::SettledOnce);
+          taken.buffers) {
         states.push_back({tokens, std::move(taken.buffers)});
         captures.push_back({tokens});
       } else {
@@ -675,12 +689,21 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     // The recovery point until a completed command retires it: a refused state ends its command, then takes them.
     const bool predecessorPinned = boundary.disposable && states.empty() && checkpointPinned(active);
     const bool fromLane = predecessorPinned || checkpointReclaimable(active);
-    // A tail only tries: its loss costs no more than a turn that trims it, so no other conversation pays for it.
-    Reservation taken = reserveState(active, boundary, supersedes,
-                                     fromLane || boundary.tail ? Refusal::SettledOnce : Refusal::Settled);
+    const bool besideTail =
+        !predecessorPinned &&
+        (boundary.tail ||
+         (fromLane && states.empty() && active.latestCheckpointTail && isReplayPoint(active, boundary))) &&
+        ledgerServesTails();
+    // A tail without that pass only tries.
+    Reservation taken =
+        besideTail ? reserveBesideTail(tokens)
+                   : reserveState(active, boundary, supersedes,
+                                  fromLane || boundary.tail ? Refusal::SettledOnce : Refusal::Settled);
     if (!taken.buffers) {
-      // Lost, a tail costs only a turn that trims it; a cut costs every refused prompt a command boundary.
-      if (boundary.tail && (tokens != end || !fromLane))
+      // A tail ends its command only where the SSD can take it from the lane now. Lost, it costs only a turn that trims
+      // it; a cut costs every refused prompt a command boundary.
+      if (boundary.tail && (cache_.stateWriting() || !ledgerServesTails()) &&
+          (tokens != end || !fromLane))
         return true;
       if (fromLane)
         captures.push_back({tokens, false, true});
@@ -733,6 +756,15 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
   return end - start;
 }
 
+std::vector<CompositeStateLease> Engine::pinRecoveryPoints() {
+  std::vector<CompositeStateLease> pins;
+  for (const auto &[_, lane] : requests_)
+    if (lane.lane && !lane.finalized && lane.latestCheckpoint)
+      if (std::optional<CompositeStateLease> pin = cache_.pinState(lane.latestCheckpoint.kvBlock))
+        pins.push_back(std::move(*pin));
+  return pins;
+}
+
 void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &states,
                                  std::vector<LaneCapture> &captures, bool supersedes) {
   if (!model_.capturesInDecode())
@@ -749,11 +781,8 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
                         cache_.stateResident(active.replayPoint.block()) &&
                         cache_.checkpointBeforePrompt(active.request.id, prompt);
   const bool claims = !preserve && active.captureRefusedAt != page;
-  std::vector<CompositeStateLease> recoveryPoints;
-  for (const auto &[_, lane] : requests_)
-    if (claims && lane.lane && !lane.finalized && lane.latestCheckpoint)
-      if (std::optional<CompositeStateLease> pin = cache_.pinState(lane.latestCheckpoint.kvBlock))
-        recoveryPoints.push_back(std::move(*pin));
+  const std::vector<CompositeStateLease> recoveryPoints =
+      claims ? pinRecoveryPoints() : std::vector<CompositeStateLease>{};
   auto [buffers, recycled, failure] = reserveState(active, {.tokens = page, .disposable = true}, supersedes,
                                                    claims ? Refusal::Settled : Refusal::SettledOnce);
   active.captureRefusedAt = claims && !buffers ? page : active.captureRefusedAt;
@@ -776,6 +805,7 @@ ClaimSpec Engine::stateClaim(const Request &active, Request::StateBoundary bound
     spec.reach = ReclaimClass::InUse;
   else
     spec.timing = NeedTiming::Immediate;
+  spec.expendableOnly = boundary.tail;
   return spec;
 }
 
