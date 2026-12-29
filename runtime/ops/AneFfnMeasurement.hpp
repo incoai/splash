@@ -28,6 +28,11 @@ public:
   [[nodiscard]] Timing time(uint32_t aneUnits);
   // The GPU alone at two row counts, and each one-step function of the program that serves the shares.
   [[nodiscard]] ChunkTimings chunks(AneFfn::Shares shares);
+  // Per-layer GPU milliseconds of the ineligible (FFN-LoRA) layers in `layers` at kMaximumRows, or 0 when every layer
+  // is eligible for the ANE split.
+  [[nodiscard]] static double skippedLayer(metal::MetalBackend &backend, const Linear &linear,
+                                           std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
+                                           const std::array<metal::MetalBuffer, 2> &hidden);
 
 private:
   static constexpr uint32_t kRuns = 3;
@@ -41,7 +46,7 @@ private:
   [[nodiscard]] Readers readers(std::span<const SwiGluProjections> layers, std::unique_ptr<AneFfn> &split);
 
   metal::MetalBackend &backend_;
-  std::span<const SwiGluProjections> layers_;
+  std::vector<SwiGluProjections> layers_;
   PrefillFfnBuffers ffn_;
   std::array<metal::MetalBuffer, 2> hidden_;
   std::function<bool()> interrupted_;
