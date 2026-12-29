@@ -123,12 +123,12 @@ inline device const uchar *prefill_int8_byte_meta(device const uchar *meta, uint
   return meta + quant_tile_index(column0 + coord.x, first / Fold, inputs / (32 * Fold)) * 2 * Fold;
 }
 
-// Direct-in-register Q4_K / Q5_K int8 prefill over Int8TileRows with 4 KB/strip cooperative scale staging.
+// Direct-in-register Q4_K / Q5_K int8 prefill over Int8TileRows with 4 KB/strip FP32 cooperative scale staging.
 template <uint F, GgufEpilogue Ep, class Out>
 inline void prefill_int8_k4_tile(device const char *row_codes, device const float2 *row_scales,
                                  device const uchar *w0, device const uchar *w1, device const uchar *meta,
                                  device Out *output, device const bfloat *aux, PrefillInt8Shape p, uint2 tile,
-                                 Int8Team team, ushort lane) {
+                                 Int8Team team, ushort lane, bool read_ahead = true) {
   using namespace mpp::tensor_ops;
   constexpr bool kFive = F == GGUF_FMT_Q5K;
   const uint column0 = tile.x * kInt8FragN, row0 = tile.y * GGUF_PREFILL_INT8_ROWS;
@@ -136,7 +136,7 @@ inline void prefill_int8_k4_tile(device const char *row_codes, device const floa
   const bool idle = row0 >= p.rows;
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const ushort x = coord.x / 4;
-  constexpr int kSbStage = 8;
+  constexpr int kSbStage = 4;
 
   constexpr auto desc_set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, 32, false, true, false,
                                                 matmul2d_descriptor::mode::multiply);
@@ -172,8 +172,8 @@ inline void prefill_int8_k4_tile(device const char *row_codes, device const floa
   device const uint4 *lane_meta =
       reinterpret_cast<device const uint4 *>(meta) + quant_tile_index(column0 + lane, 0, p.plane_input_size / 256);
 
-  threadgroup half4 *tg_s4 = team.k4_mins;
-  threadgroup half *tg_s1 = reinterpret_cast<threadgroup half *>(tg_s4);
+  threadgroup float4 *tg_s4 = team.k4_scales;
+  threadgroup float *tg_s1 = reinterpret_cast<threadgroup float *>(tg_s4);
 
   struct GroupData {
     uint4 t0, t1, w;
@@ -190,7 +190,7 @@ inline void prefill_int8_k4_tile(device const char *row_codes, device const floa
   };
 
   GroupData ahead = {};
-  if (!idle) ahead = load_group(0);
+  if (read_ahead && !idle) ahead = load_group(0);
 
 #pragma clang loop unroll(disable)
   for (int sb_from = 0; sb_from < superblocks; sb_from += kSbStage) {
@@ -203,11 +203,11 @@ inline void prefill_int8_k4_tile(device const char *row_codes, device const floa
         const uint lo = h.y, hi = h.w;
 #pragma unroll
         for (int j = 0; j < 4; ++j)
-          tg_s1[(s * 8 + j) * kInt8FragN + lane] = half(d * float((lo >> (8 * j)) & 63u));
+          tg_s1[(s * 8 + j) * kInt8FragN + lane] = d * float((lo >> (8 * j)) & 63u);
 #pragma unroll
         for (int j = 0; j < 4; ++j)
           tg_s1[(s * 8 + 4 + j) * kInt8FragN + lane] =
-              half(d * float(((hi >> (8 * j)) & 15u) | (((lo >> (8 * j + 6)) & 3u) << 4)));
+              d * float(((hi >> (8 * j)) & 15u) | (((lo >> (8 * j + 6)) & 3u) << 4));
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -217,10 +217,10 @@ inline void prefill_int8_k4_tile(device const char *row_codes, device const floa
       for (int g = g_from; g < g_end; ++g) {
         const int gl = g - g_from;
         const float4 sa = scales[g * 8];
-        const half4 s0 = tg_s4[gl * 8 + x];
-        const half4 s1 = tg_s4[gl * 8 + x + 4];
-        const GroupData cur = ahead;
-        ahead = load_group(min(g + 1, groups - 1));
+        const float4 s0 = tg_s4[gl * 8 + x];
+        const float4 s1 = tg_s4[gl * 8 + x + 4];
+        const GroupData cur = read_ahead ? ahead : load_group(g);
+        if (read_ahead) ahead = load_group(min(g + 1, groups - 1));
 #pragma unroll
         for (int col = 0; col < 4; ++col) {
           uint wlo = cur.w[col] & 0x0f0f0f0fu;
@@ -237,15 +237,15 @@ inline void prefill_int8_k4_tile(device const char *row_codes, device const floa
         op_set.run(ct_a, ct_b, acc);
 #pragma unroll
         for (int e = 0; e < kInt8Elements; ++e) {
-          const half col_s = (e / 8 ? s1 : s0)[e % 4];
-          sums[0][e] = fma(sa[e / 4 % 2] * float(col_s), float(acc[e]), sums[0][e]);
+          const float col_s = (e / 8 ? s1 : s0)[e % 4];
+          sums[0][e] = fma(sa[e / 4 % 2] * col_s, float(acc[e]), sums[0][e]);
         }
         int8_put(ct_a, 0, cur.t0.z); int8_put(ct_a, 4, cur.t0.w); int8_put(ct_a, 8, cur.t1.z); int8_put(ct_a, 12, cur.t1.w);
         op_set.run(ct_a, ct_b, acc);
 #pragma unroll
         for (int e = 0; e < kInt8Elements; ++e) {
-          const half col_s = (e / 8 ? s1 : s0)[e % 4];
-          sums[1][e] = fma(sa[2 + e / 4 % 2] * float(col_s), float(acc[e]), sums[1][e]);
+          const float col_s = (e / 8 ? s1 : s0)[e % 4];
+          sums[1][e] = fma(sa[2 + e / 4 % 2] * col_s, float(acc[e]), sums[1][e]);
         }
       }
       for (uint u = 0; u < kSbStage / 2; ++u)
@@ -374,13 +374,13 @@ inline void prefill_int8_4bit_tile(device const char *row_codes, device const fl
     }
 }
 
-// Compact cooperative stage for 4 Q6_K 32-groups (half a superblock, 128 inputs): 4,608 B per buffer (9,216 B double-buffered = 3 TGs/core).
+// Compact cooperative stage for 4 Q6_K 32-groups (half a superblock, 128 inputs): 5,120 B per buffer (10,240 B double-buffered = 3 TGs/core).
 struct Int8Q6KStage {
   uint4 codes[4 * 32 * 2];
-  half4 scales[8 * 8];
+  float4 scales[8 * 8];
 };
 
-// Double-buffered cooperative Q6_K int8 prefill: stack = 8 (256 threads), 9.2 KB TG, low register footprint.
+// Double-buffered cooperative Q6_K int8 prefill: all 8 simdgroups populate half-groups; single acc, split lo/hi halves.
 template <GgufEpilogue Ep, class Out>
 inline void prefill_int8_q6k_tile(device const char *row_codes, device const float2 *row_scales,
                                   device const uchar *w0, device const uchar *w1, device const uchar *meta,
@@ -398,8 +398,7 @@ inline void prefill_int8_q6k_tile(device const char *row_codes, device const flo
   matmul2d<desc_set, execution_simdgroup> op_set;
   auto ct_a = op_set.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
   auto ct_b = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto acc0 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
-  auto acc1 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+  auto acc = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
   float sums[kInt8RowFrags][kInt8Elements];
 #pragma unroll
   for (int f = 0; f < kInt8RowFrags; ++f)
@@ -420,21 +419,24 @@ inline void prefill_int8_q6k_tile(device const char *row_codes, device const flo
   const auto fill_stage = [&](uint step) __attribute__((always_inline)) {
     threadgroup Int8Q6KStage &st = stages[step & 1];
     threadgroup uint2 *st_codes = reinterpret_cast<threadgroup uint2 *>(st.codes);
-    threadgroup half *st_sc = reinterpret_cast<threadgroup half *>(st.scales);
+    threadgroup float *st_sc = reinterpret_cast<threadgroup float *>(st.scales);
     const uint g_base = step * 4, sb = step >> 1, half_sb = step & 1;
     device const uchar *m = lane_meta + ulong(sb) * QUANT_TILE_ROWS * FmtQ6K::MetaBytes;
     const float d = float(*reinterpret_cast<device const half *>(m + 16));
-    for (uint h = team.row_slot; h < 4; h += team.stack) {
+    for (uint slot = team.row_slot; slot < 8; slot += team.stack) {
+      const uint h = slot >> 1, half_c = slot & 1;
       const uint g = g_base + h;
-      const FmtQ6K::Payload w =
-          FmtQ6K::load(lane_w0 + ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P0,
-                       lane_w1 + ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P1);
+      device uchar *p0 = lane_w0 + ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P0;
+      device uchar *p1 = lane_w1 + ulong(g) * QUANT_TILE_ROWS * FmtQ6K::P1;
 #pragma unroll
-      for (ushort c = 0; c < 4; ++c)
-        st_codes[h * 128 + (lane % 8) * 16 + c * 4 + lane / 8] = quant_int8_codes<FmtQ6K>(FmtQ6K::chunk(w, c));
+      for (ushort dc = 0; dc < 2; ++dc) {
+        const ushort c = ushort(half_c * 2 + dc);
+        st_codes[h * 128 + (lane % 8) * 16 + c * 4 + lane / 8] =
+            quant_int8_codes<FmtQ6K>(FmtQ6K::loadChunk(p0, p1, c));
+      }
       const uint j = half_sb * 4 + h;
-      st_sc[(2 * h) * kInt8FragN + lane] = half(d * float(reinterpret_cast<device const char *>(m)[2 * j]));
-      st_sc[(2 * h + 1) * kInt8FragN + lane] = half(d * float(reinterpret_cast<device const char *>(m)[2 * j + 1]));
+      st_sc[(2 * h + half_c) * kInt8FragN + lane] =
+          d * float(reinterpret_cast<device const char *>(m)[2 * j + half_c]);
     }
   };
 
@@ -451,25 +453,37 @@ inline void prefill_int8_q6k_tile(device const char *row_codes, device const flo
 #pragma clang loop unroll(disable)
     for (uint h = 0; h < 4; ++h) {
       const uint at = g_base + h;
-      const uint4 t0 = codes[at * 64], t1 = codes[at * 64 + 1];
       const float4 sa = scales[at * 8];
       const uint4 b0 = weights[h * 64], b1 = weights[h * 64 + 1];
-      const half4 s0 = stage.scales[(2 * h) * 8 + x], s1 = stage.scales[(2 * h) * 8 + x + 4];
-      const half4 u0 = stage.scales[(2 * h + 1) * 8 + x], u1 = stage.scales[(2 * h + 1) * 8 + x + 4];
-#pragma unroll
-      for (int f = 0; f < kInt8RowFrags; ++f) {
+      {
+        const uint4 t0 = codes[at * 64];
+        const float4 s0 = stage.scales[(2 * h) * 8 + x], s1 = stage.scales[(2 * h) * 8 + x + 4];
         int8_put(ct_b, 0, b0.x); int8_put(ct_b, 4, b0.z); int8_put(ct_b, 8, b1.x); int8_put(ct_b, 12, b1.z);
-        int8_put(ct_a, 0, f == 0 ? t0.x : t0.z); int8_put(ct_a, 4, f == 0 ? t0.y : t0.w);
-        op_set.run(ct_a, ct_b, acc0);
-        int8_put(ct_b, 0, b0.y); int8_put(ct_b, 4, b0.w); int8_put(ct_b, 8, b1.y); int8_put(ct_b, 12, b1.w);
-        int8_put(ct_a, 0, f == 0 ? t1.x : t1.z); int8_put(ct_a, 4, f == 0 ? t1.y : t1.w);
-        op_set.run(ct_a, ct_b, acc1);
+        int8_put(ct_a, 0, t0.x); int8_put(ct_a, 4, t0.y);
+        op_set.run(ct_a, ct_b, acc);
 #pragma unroll
-        for (int e = 0; e < kInt8Elements; ++e) {
-          const float part = fma(float((e / 8 ? u1 : u0)[e % 4]), float(acc1[e]),
-                                 float((e / 8 ? s1 : s0)[e % 4]) * float(acc0[e]));
-          sums[f][e] = fma(sa[2 * f + e / 4 % 2], part, sums[f][e]);
-        }
+        for (int e = 0; e < kInt8Elements; ++e)
+          sums[0][e] = fma(sa[e / 4 % 2] * (e / 8 ? s1 : s0)[e % 4], float(acc[e]), sums[0][e]);
+        int8_put(ct_a, 0, t0.z); int8_put(ct_a, 4, t0.w);
+        op_set.run(ct_a, ct_b, acc);
+#pragma unroll
+        for (int e = 0; e < kInt8Elements; ++e)
+          sums[1][e] = fma(sa[2 + e / 4 % 2] * (e / 8 ? s1 : s0)[e % 4], float(acc[e]), sums[1][e]);
+      }
+      {
+        const uint4 t1 = codes[at * 64 + 1];
+        const float4 u0 = stage.scales[(2 * h + 1) * 8 + x], u1 = stage.scales[(2 * h + 1) * 8 + x + 4];
+        int8_put(ct_b, 0, b0.y); int8_put(ct_b, 4, b0.w); int8_put(ct_b, 8, b1.y); int8_put(ct_b, 12, b1.w);
+        int8_put(ct_a, 0, t1.x); int8_put(ct_a, 4, t1.y);
+        op_set.run(ct_a, ct_b, acc);
+#pragma unroll
+        for (int e = 0; e < kInt8Elements; ++e)
+          sums[0][e] = fma(sa[e / 4 % 2] * (e / 8 ? u1 : u0)[e % 4], float(acc[e]), sums[0][e]);
+        int8_put(ct_a, 0, t1.z); int8_put(ct_a, 4, t1.w);
+        op_set.run(ct_a, ct_b, acc);
+#pragma unroll
+        for (int e = 0; e < kInt8Elements; ++e)
+          sums[1][e] = fma(sa[2 + e / 4 % 2] * (e / 8 ? u1 : u0)[e % 4], float(acc[e]), sums[1][e]);
       }
     }
   }
@@ -491,9 +505,9 @@ template <uint F, GgufEpilogue Ep, class Out>
 inline void prefill_int8_byte_tile(device const char *row_codes, device const float2 *row_scales,
                                    device const uchar *w0, device const uchar *w1, device const uchar *meta,
                                    device Out *output, device const bfloat *aux, PrefillInt8Shape p, uint2 tile,
-                                   Int8Team team, ushort lane) {
+                                   Int8Team team, ushort lane, bool read_ahead = true) {
   if constexpr (F == GGUF_FMT_Q4K) {
-    prefill_int8_k4_tile<F, Ep>(row_codes, row_scales, w0, w1, meta, output, aux, p, tile, team, lane);
+    prefill_int8_k4_tile<F, Ep>(row_codes, row_scales, w0, w1, meta, output, aux, p, tile, team, lane, read_ahead);
   } else if constexpr (F == GGUF_FMT_Q6K) {
     prefill_int8_q6k_tile<Ep>(row_codes, row_scales, w0, w1, meta, output, aux, p, tile, team, lane);
   } else {

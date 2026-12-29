@@ -211,7 +211,7 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
         uint2(group.x * across + place % across, group.y * stack + place / across),                                    \
         Int8Team{member,                                                                                               \
                  kInt8Team > 1 ? shared + place * (kInt8Team - 1) * GGUF_PREFILL_INT8_ROWS * kInt8FragN : nullptr,     \
-                 nullptr, nullptr, place % across, place / across, stack}, lane);                                      \
+                 nullptr, place % across, place / across, stack}, lane);                                               \
   }
 #define GGUF_PREFILL_INT8_K4_KERNEL(Tile, F, f, ep, Ep, Out)                                                           \
   kernel void gguf_prefill_int8_##f##_##ep(                                                                            \
@@ -221,7 +221,7 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
       ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]],                 \
       ushort simdgroups [[simdgroups_per_threadgroup]]) {                                                              \
     constant GgufPrefillSegmentsParams &p = params.segments;                                                           \
-    threadgroup half4 k4_scales[2][64][kInt8FragN / 4];                                                                \
+    threadgroup float4 k4_scales[2][32][kInt8FragN / 4];                                                               \
     const uint stack = params.stack, across = simdgroups / stack,                                                      \
                width = GGUF_TILE_COLUMNS / GGUF_PREFILL_INT8_SIMDGROUPS * across,                                      \
                rows = (p.rows + GGUF_PREFILL_INT8_ROWS * stack - 1) / (GGUF_PREFILL_INT8_ROWS * stack),                \
@@ -233,8 +233,8 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
     Tile<F, Ep>(codes, scales, w0, w1, meta, output, aux,                                                              \
         {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s], params.plane_input_size},               \
         uint2(group.x * across + simd_group % across, group.y * stack + simd_group / across),                          \
-        Int8Team{0, nullptr, nullptr, &k4_scales[simd_group % across][0][0], simd_group % across,                      \
-                 simd_group / across, stack}, lane);                                                                   \
+        Int8Team{0, nullptr, &k4_scales[simd_group % across][0][0], simd_group % across,                               \
+                 simd_group / across, stack}, lane, kInt8Ahead);                                                       \
   }
 #define GGUF_PREFILL_INT8_Q6K_KERNEL(Tile, F, f, ep, Ep, Out)                                                          \
   kernel void gguf_prefill_int8_##f##_##ep(                                                                            \
@@ -256,7 +256,7 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
     Tile<F, Ep>(codes, scales, w0, w1, meta, output, aux,                                                              \
         {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s], params.plane_input_size},               \
         uint2(group.x * across + simd_group % across, group.y * stack + simd_group / across),                          \
-        Int8Team{0, nullptr, reinterpret_cast<threadgroup float4 *>(q6k_stages), nullptr,                              \
+        Int8Team{0, nullptr, reinterpret_cast<threadgroup float4 *>(q6k_stages),                                       \
                  simd_group % across, simd_group / across, stack}, lane);                                              \
   }
 #define GGUF_PREFILL_INT8_PAIRS_KERNEL(Tile, F, f, ep, Ep, Out)                                                        \
@@ -278,7 +278,7 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
     Tile<F, Ep>(codes, scales, w0, w1, meta, output, aux,                                                              \
         {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s], params.plane_input_size},               \
         uint2(group.x * across + simd_group % across, group.y * stack + simd_group / across),                          \
-        Int8Team{0, nullptr, nullptr, nullptr, simd_group % across, simd_group / across, stack}, lane);                \
+        Int8Team{0, nullptr, nullptr, simd_group % across, simd_group / across, stack}, lane);                         \
   }
 #define GGUF_PREFILL_INT8_KERNELS(Macro, Tile, F, f)                                                                   \
   Macro(Tile, F, f, a, EpNone, bfloat) Macro(Tile, F, f, a_f32, EpNone, float)                                         \
@@ -294,7 +294,7 @@ GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_PAIRS_KERNEL, prefill_int8_4bit_tile
 GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_PAIRS_KERNEL, prefill_int8_4bit_tile, GGUF_FMT_AF4G64, af4g64)
 GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_KERNEL, prefill_int8_byte_tile, GGUF_FMT_AF8G64, af8g64)
 GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_KERNEL, prefill_int8_byte_tile, GGUF_FMT_Q80, q80)
-GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_K4_KERNEL, prefill_int8_byte_tile, GGUF_FMT_Q4K, q4k)
+GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_K4_KERNEL, prefill_int8_k4_tile, GGUF_FMT_Q4K, q4k)
 GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_Q6K_KERNEL, prefill_int8_byte_tile, GGUF_FMT_Q6K, q6k)
 #undef GGUF_PREFILL_INT8_BYTES
 #undef GGUF_PREFILL_INT8_PLANES

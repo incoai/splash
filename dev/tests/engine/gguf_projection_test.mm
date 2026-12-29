@@ -1639,7 +1639,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       const LinearInput layout =
           int8.tile == LinearTile::GgufMatrixInt8
               ? int8MatrixInput(format)
-              : (int8.tile == LinearTile::GgufPrefillInt8 && quant_prefill_int8_pair4_format(format)
+              : (int8.tile == LinearTile::GgufPrefillInt8 && linear.calibration().projection.int8Pair4 &&
+                         quant_prefill_int8_pair4_format(format)
                      ? LinearInput::Int8TilePairs64
                      : int8PrefillInput(format));
       formats.insert(format), layouts.insert(layout), scales.insert(scales.end(), t->N, inputs);
@@ -1837,21 +1838,63 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
           chunk(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, outliers,
                 std::string(fmtName(Fmt(format))) + "+" + fmtName(Fmt(other)) + " fused");
     }
+  // Large d * subgroup_scale (> FP16 max 65504) must stay finite in FP32 scale staging for Q4_K and Q6_K.
+  for (const Fmt f : {Q4K, Q6K}) {
+    if (!testedFormat(f) || !takesFormat(f)) continue;
+    constexpr uint32_t N = 128, K = 512, kRows = 96;
+    std::vector<uint8_t> native = makeNative(f, N, K, rng);
+    const uint16_t bigD = f2h(2048.0f);
+    for (size_t at = 0; at < native.size(); at += kQuantFormats[f].block_bytes) {
+      if (f == Q4K) {
+        const uint16_t hdr[] = {bigD, f2h(1.0f)};
+        std::memcpy(native.data() + at, hdr, sizeof(hdr));
+        std::fill_n(native.data() + at + 4, 4, uint8_t(32));
+        std::fill_n(native.data() + at + 8, 4, uint8_t(1));
+        std::fill_n(native.data() + at + 12, 4, uint8_t(0x10));
+      } else {
+        std::fill_n(native.data() + at + 192, 16, uint8_t(32));
+        std::memcpy(native.data() + at + 208, &bigD, sizeof(bigD));
+      }
+    }
+    const Tensor t = tensor(backend, f, std::move(native), N, K);
+    const Projection p = projection({&t}, N);
+    const LinearPlan plan = Linear::plan({{N, K}, kRows}, kPrefill, FloatOutput::BFloat16);
+    const uint32_t storage = plan.storageRows();
+    std::vector<float> x = activations(Inputs::Dense, storage, K);
+    for (float &v : x) v = bf16ToFloat(floatToBf16(v * 1e-4f));
+    const std::vector<Dot> ref = products({&t}, N, int8Rounded(x, scaleInputs(f)), kRows);
+    const Outcome out = run(backend, linear, plan, p, nullptr, storageRows(x, K, kRows, storage), {}, kPoisonNaN, N,
+                            std::string(fmtName(f)) + " fp32 scale overflow");
+    double err2 = 0, ref2 = 0;
+    for (uint64_t i = 0; i < uint64_t{kRows} * N; ++i) {
+      const double got = bf16ToFloat(out.output[i]), want = ref[i].value;
+      if (!std::isfinite(got)) {
+        fail(std::string(fmtName(f)) + " fp32 scale overflow: non-finite output");
+        break;
+      }
+      err2 += (got - want) * (got - want);
+      ref2 += want * want;
+    }
+    if (std::sqrt(err2 / std::max(ref2, 1e-30)) > kBound)
+      fail(std::string(fmtName(f)) + " fp32 scale overflow: relative error exceeds bound");
+  }
   // A SwiGLU's up takes the codes its gate's plan left in the scratch where it reads their layout, and writes the bits
   // of its plan run alone. A gate of four segments leaves its last dispatch's layout.
+  const LinearInput af4Layout =
+      linear.calibration().projection.int8Pair4 ? LinearInput::Int8TilePairs64 : LinearInput::Int8;
   struct Handoff {
     std::vector<uint32_t> gate;
     uint32_t up;
-    LinearInput left = LinearInput::Int8TilePairs64;
+    LinearInput left;
   };
   for (const auto &[gateFormats, upFormat, left] :
-       {Handoff{{GGUF_FMT_AF4G64}, GGUF_FMT_AF5G64}, {{GGUF_FMT_Q80}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles},
-        {{GGUF_FMT_AF4G64}, GGUF_FMT_Q80}, {{GGUF_FMT_AF8G64}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles64},
+       {Handoff{{GGUF_FMT_AF4G64}, GGUF_FMT_AF5G64, af4Layout}, {{GGUF_FMT_Q80}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles},
+        {{GGUF_FMT_AF4G64}, GGUF_FMT_Q80, af4Layout}, {{GGUF_FMT_AF8G64}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles64},
         {{GGUF_FMT_AF8G64}, GGUF_FMT_AF8G64, LinearInput::Int8Tiles64},
         {{GGUF_FMT_AF8G64}, GGUF_FMT_Q80, LinearInput::Int8Tiles64},
         {{GGUF_FMT_Q80}, GGUF_FMT_IQ3S, LinearInput::Int8Tiles},
         {{GGUF_FMT_IQ3XXS}, GGUF_FMT_Q4K, LinearInput::Int8Tiles},
-        {{GGUF_FMT_IQ3XXS, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64}, GGUF_FMT_AF4G64}}) {
+        {{GGUF_FMT_IQ3XXS, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64}, GGUF_FMT_AF4G64, af4Layout}}) {
     constexpr uint32_t N = 256, K = 1024, kRows = 168;
     std::vector<Tensor> gateTensors;
     std::vector<const Tensor *> gateParts;

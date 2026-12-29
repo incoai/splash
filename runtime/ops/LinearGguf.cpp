@@ -599,8 +599,8 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
                  rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS,
                  splits = plan.configuration().splits, team = pair ? 2 : splits;
   const auto usesPair4 = [&](uint32_t format) {
-    return plan.configuration().tile == LinearTile::GgufPrefillInt8 && team == 1 &&
-           quant_prefill_int8_pair4_format(format);
+    return calibration_.projection.int8Pair4 && plan.configuration().tile == LinearTile::GgufPrefillInt8 &&
+           team == 1 && quant_prefill_int8_pair4_format(format);
   };
   const auto layoutOf = [&](const PrefillSegments &d) {
     if (plan.configuration().tile == LinearTile::GgufMatrixInt8) return int8MatrixInput(d.kernelFormat);
@@ -612,9 +612,13 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
   // By segment, those the tile does not take run in bf16.
   const auto takes = [&](const QuantizedSegment &s) { return !p.int8BySegment || int8PrefillTakes(calibration_, s); };
   const bool apart = !std::ranges::all_of(p.blocks().segments, takes);
-  for (const QuantizedSegment &s : p.blocks().segments)
+  for (const QuantizedSegment &s : p.blocks().segments) {
     if (takes(s) && !quant_prefill_int8_inputs(s.kernelFormat()))
       throw std::invalid_argument(std::string("the int8 prefill tile does not take ") + s.name() + " weights");
+    if (takes(s) && plan.configuration().tile == LinearTile::GgufPrefillInt8 && splits > 1 &&
+        !quant_prefill_int8_plane_format(s.kernelFormat()))
+      throw std::invalid_argument(std::string("the int8 prefill tile does not split ") + s.name() + " weights");
+  }
   const std::string epilogue(1, epilogueSuffix(pair ? LinearEpilogue::None : w.epilogue));
   // Fewer rows run the bf16 tile, whose kernels a graph that never runs names too.
   if (graph.preparesAlternates() && (apart || p.shape().formats.prefillLookups)) addBf16(p);
@@ -662,10 +666,11 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
                                     std::max(int8PrefillWalk(calibration_, w.rows, k, d.kernelFormat, team), stack),
                                     stack},
               {width, (groups + width - 1) / width, 1}, {simdgroups * 32, 1, 1});
-    if (staged) {
+    if (staged || d.kernelFormat == GGUF_FMT_Q4K) {
       graph.specialize({{GGUF_CONSTANT_PREFILL_INT8_AHEAD, calibration_.projection.int8ReadsAhead}});
       continue;
     }
+    if (d.kernelFormat == GGUF_FMT_Q6K) continue;
     const auto share = [&](uint32_t parts, bool gated) {
       graph.specialize({{GGUF_CONSTANT_PREFILL_INT8_PARTS, parts},
                         {GGUF_CONSTANT_PREFILL_INT8_PAIR, gated},
@@ -679,7 +684,7 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
       graph.alternate(baseKernel);
       share(parts, gated);
     }
-    if (!pair4 && quant_prefill_int8_pair4_format(d.kernelFormat))
+    if (!pair4 && calibration_.projection.int8Pair4 && quant_prefill_int8_pair4_format(d.kernelFormat))
       graph.alternate(kernelInstance("gguf_prefill_int8_pairs_" + d.format + "_" + epilogue, plan.destination()));
   }
   return held;

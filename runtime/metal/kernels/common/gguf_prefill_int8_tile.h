@@ -207,7 +207,6 @@ struct Int8Team {
   uint member;
   threadgroup float *sums;  // the others', each [32 rows][32 columns] in the lanes' order
   threadgroup float4 *k4_scales = nullptr;
-  threadgroup half4 *k4_mins = nullptr;
   uint col_slot = 0, row_slot = 0, stack = 1;
 
   template <int Fragments> void join(thread float (&own)[Fragments][kInt8Elements], ushort lane) const {

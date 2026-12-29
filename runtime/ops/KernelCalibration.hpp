@@ -91,6 +91,10 @@ struct ProjectionCalibration final {
   // Whether the int8 prefill tile of uniform Q4_K runs in one row of grid, and simdgroups of a threadgroup share a short
   // chunk's few long tiles.
   bool int8Teams = false;
+  // Apple10 paired-nibble 4-bit prefill tile (Int8TilePairs64) and Q4_K matrix-int8 decode.
+  bool int8Pair4 = false;
+  // Apple10 double-buffered byte-staged Q6_K int8 prefill tile.
+  bool int8Q6k = false;
   // Column tiles a core from which an unsplit Q4_K decode plan runs one 48-row group.
   uint32_t q4kWideFromTiles = kNever;
 };
@@ -256,6 +260,8 @@ inline constexpr ProjectionCalibration kApple10Projection{
     .prefillFused = true,
     .int8ReadsAhead = true,
     .int8Teams = true,
+    .int8Pair4 = true,
+    .int8Q6k = true,
     // Pays on wide grids only.
     .q4kWideFromTiles = 6,
 };
@@ -284,6 +290,8 @@ inline constexpr ProjectionCalibration kApple11Projection = [] {
   row.int8ReadsAhead = false;
   row.matrixInt8Rows = 16;
   row.int8Teams = false;
+  row.int8Pair4 = false;
+  row.int8Q6k = false;
   row.matrixSplits.pairedTailFromInputs = kApple11PairedTailInputs;
   row.q4kWideFromTiles = kNever;
   return row;

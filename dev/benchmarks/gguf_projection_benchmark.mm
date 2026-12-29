@@ -492,13 +492,19 @@ int main(int argc, char **argv) {
                               .residual = epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix
                                               ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
-                              .prepared = c.codes
-                                              ? PreparedInput{input,
-                                                              c.plan.configuration().tile == LinearTile::GgufMatrixInt8
-                                                                  ? int8MatrixInput(images.back().format)
-                                                                  : int8PrefillInput(images.back().format)}
-                                          : c.plan.input() == LinearInput::Table16 ? table
-                                                                                   : PreparedInput{}};
+                              .prepared =
+                                  c.codes
+                                      ? PreparedInput{input,
+                                                      c.plan.configuration().tile == LinearTile::GgufMatrixInt8
+                                                          ? int8MatrixInput(images.back().format)
+                                                      : c.plan.configuration().tile == LinearTile::GgufPrefillInt8 &&
+                                                              c.plan.configuration().splits == 1 &&
+                                                              linear.calibration().projection.int8Pair4 &&
+                                                              quant_prefill_int8_pair4_format(images.back().format)
+                                                          ? LinearInput::Int8TilePairs64
+                                                          : int8PrefillInput(images.back().format)}
+                                  : c.plan.input() == LinearInput::Table16 ? table
+                                                                           : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;
         for (uint32_t i = 0; i < copies / step; ++i, next += step) {
           if (c.apart) {
