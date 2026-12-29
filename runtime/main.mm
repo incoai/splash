@@ -133,6 +133,7 @@ void printUsage(std::string_view executable) {
       " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off] [--ane-calibration again]"
+      " [--ane-layers DIRECTORY]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
@@ -144,6 +145,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " device-check");
   writeStderrLine("       " + command + " families");
   writeStderrLine("       " + command + " video-frames VIDEO_FILE");
+  writeStderrLine("       " + command + " ane-layers DIRECTORY MODEL_ROOT|remove");
 }
 
 // Reports the exception in flight on stderr and returns its exit status from sysexits(3).

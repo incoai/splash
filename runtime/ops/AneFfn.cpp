@@ -167,7 +167,6 @@ std::string kernel(const char *name, Rotation rotation) {
   return std::string(name) + (rotation == Rotation::Inputs ? "_inputs" : "_intermediate");
 }
 
-// The Hadamard signs D of the rotations R = D H / sqrt(n); a block of n values takes the first n.
 std::array<float, ANE_FFN_INTERMEDIATE_BLOCK> rotationSigns() {
   std::array<float, ANE_FFN_INTERMEDIATE_BLOCK> signs{};
   std::ranges::copy(aneRotationSigns(ANE_FFN_INTERMEDIATE_BLOCK), signs.begin());
