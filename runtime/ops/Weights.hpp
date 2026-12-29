@@ -31,7 +31,12 @@ inline constexpr uint32_t kRegisterTableTiles = 4;
 
 // The most table tiles at which the register tile is faster than the staged tile.
 [[nodiscard]] constexpr uint32_t registerTiles(uint32_t format) noexcept {
-  return gridLookup(format) ? 0 : format == GGUF_FMT_Q2K ? 1 : kRegisterTableTiles;
+  switch (format) {
+  case GGUF_FMT_IQ1S: case GGUF_FMT_IQ1M: return 0;
+  case GGUF_FMT_Q2K: return 1;
+  case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS: case GGUF_FMT_IQ2S: return 2;
+  default: return kRegisterTableTiles;
+  }
 }
 
 // Whether decoding costs next to nothing beside the matmul, so that few prefill threadgroups are not worth it.

@@ -601,6 +601,38 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, ui
           ", dense and sparse inputs within fp64, lanes equal to one-lane projections, fp32 plain outputs rounding to bf16's");
 }
 
+void smallProjectionRows(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t K = 2048, N = 512, columns = N + kPadding;
+  const std::array<Fmt, 4> formats{IQ3XXS, IQ2S, IQ3S, Q4K};
+  uint32_t cases = 0;
+  for (const Fmt format : formats) {
+    if (!testedFormat(format) || !quant_register_format(uint32_t(format))) continue;
+    const Tensor weights = tensor(backend, format, N, K);
+    const std::array<std::pair<LinearTile, uint32_t>, 6> rowCases{{
+        {LinearTile::GgufColumn, 1}, {LinearTile::GgufColumn, 2}, {LinearTile::GgufColumn, 3},
+        {LinearTile::GgufColumn, 4}, {LinearTile::GgufRegister, 8}, {LinearTile::GgufRegister, 16}}};
+    for (const auto &[tile, rows] : rowCases) {
+      const LinearWorkload work{{columns, K}, rows, LinearEpilogue::None};
+      const LinearConfig config{.tile = tile, .splits = 1};
+      const LinearPlan plan = Linear::plan(work, config, FloatOutput::BFloat16);
+      const std::string label = std::string(fmtName(format)) + " " + tileName(tile) + " rows=" + std::to_string(rows);
+      if (plan.configuration().tile != tile) {
+        fail(label + ": the plan changed the requested tile");
+        continue;
+      }
+      const std::vector<float> x = activations(Inputs::Dense, rows, K);
+      const std::vector<Dot> dots = products({&weights}, columns, x, rows);
+      const auto input = storageRows(x, K, rows, plan.storageRows());
+      const Outcome out = run(backend, linear, plan, projection({&weights}, columns), nullptr, input, {}, kPoisonNaN,
+                              N, label);
+      checkValues(out, within(dots, tile == LinearTile::GgufColumn), {}, {}, work, rows, N, label);
+      ++cases;
+    }
+  }
+  section("small projection rows: " + std::to_string(cases) + " column (1-4) and register (8, 16) cases for IQ3_XXS, "
+          "IQ2_S, IQ3_S and Q4_K within fp64");
+}
+
 // Within fp64, and every row the bits of its row in a 64-row plan. Blocks of `block` groups move no output.
 void matrixWalk(MetalBackend &backend, const Linear &linear, uint32_t N, uint32_t K, const std::vector<uint32_t> &counts,
                 uint32_t block) {
@@ -2709,6 +2741,7 @@ int main(int argc, char **argv) {
         }
       }
       if (wants("column")) columnTile(backend, linear);
+      if (wants("small-rows")) smallProjectionRows(backend, linear);
       if (wants("side-by-side")) sideBySidePlans(backend);
       if (wants("four-segments")) fourSegments(backend);
       if (wants("prefill") || unjudgedAlone) prefill(backend, linear, 1024, tileFormats(LinearTile::GgufStaged));

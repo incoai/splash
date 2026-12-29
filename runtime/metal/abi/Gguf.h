@@ -43,6 +43,7 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 // Whether a staged tile splits K, as the code that adds partials slows a tile that does not, and a fragment tile's rows.
 #define GGUF_CONSTANT_STAGED_SPLIT 9
 #define GGUF_CONSTANT_STAGED_ROWS 10
+#define GGUF_CONSTANT_COLUMN_ROWS 11
 // One simdgroup staging the same GGUF_STAGED_COLUMNS columns of both tensors of a gate/up pair.
 #define GGUF_GATE_UP_THREADS 32u
 // Rows of a bf16 prefill row group: the first `whole_groups` groups have GGUF_PREFILL_GROUP_ROWS, the rest are short.
@@ -79,12 +80,13 @@ inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
 // Column tile: a GEMV of at most GGUF_COLUMN_ROWS live rows, one column a lane.
 // GGUF_COLUMN_SPLITS simdgroups each sum their part of K.
 #define GGUF_COLUMN_ROWS 2u
+#define GGUF_COLUMN_MOST_ROWS 4u
 #define GGUF_COLUMN_COLUMNS 32u
 #define GGUF_COLUMN_SPLITS 8u
 #define GGUF_COLUMN_THREADS (GGUF_COLUMN_SPLITS * 32u)
 // Also embedded in the matrix tile's and the prefill mix's parameters, where `rows` can be any number.
 struct GgufColumnParams {
-  uint32_t rows;        // live rows, 1 to GGUF_COLUMN_ROWS on the column tile
+  uint32_t rows;        // live rows, 1 to GGUF_COLUMN_MOST_ROWS on the column tile
   uint32_t input_size;  // K
   uint32_t out_stride;  // columns of a destination row
   uint32_t out_offset;  // first destination column of the tensor

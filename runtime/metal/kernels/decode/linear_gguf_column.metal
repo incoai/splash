@@ -7,6 +7,8 @@
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/split_reduce.h"
 
+constant uint kColumnRows [[function_constant(GGUF_CONSTANT_COLUMN_ROWS)]];
+
 namespace gguf_column {
 
 struct Planes {
@@ -16,15 +18,15 @@ struct Planes {
 // The codebook formats' pair table and each simdgroup's parts of the live rows' sums.
 template <bool GateUp> struct Shared {
   half2 table[kQuantPairTableEntries];
-  float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][GGUF_COLUMN_ROWS][32];
+  float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][GGUF_COLUMN_MOST_ROWS][32];
 };
 
-template <GgufEpilogue Ep, bool GateUp, class Out>
-inline void project(device const bfloat *input, Planes planes, Planes up, device const bfloat *aux,
+template <ushort Rows, GgufEpilogue Ep, bool GateUp, class Out>
+inline void project_rows(device const bfloat *input, Planes planes, Planes up, device const bfloat *aux,
                     device Out *output, device coherent(device) float *partials, device atomic_uint *counters,
-                    const GgufColumnParams p, uint tile, uint split, uint sg, uint lane,
+                    const GgufColumnParams p, uint rows, uint tile, uint split, uint sg, uint lane,
                     threadgroup Shared<GateUp> &shared) {
-  constexpr ushort Rows = GGUF_COLUMN_ROWS, Tensors = GateUp ? 2 : 1;
+  constexpr ushort Tensors = GateUp ? 2 : 1;
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
   const uint begin = split * groups / p.splits, end = (split + 1) * groups / p.splits;
   const uint first = begin + sg * (end - begin) / GGUF_COLUMN_SPLITS,
@@ -34,10 +36,14 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   fused_formats()(p.format, [&](auto f) {
     typedef decltype(f) F;
     quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
-    column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared.table,
-                        sums[0]);
-    if constexpr (GateUp)
-      column_dot<F, Rows>(input, p.rows, K, up.w0, up.w1, up.meta, column, first, last, shared.table, sums[1]);
+    const auto dot = [&](Planes at, thread float (&sum)[Rows]) __attribute__((always_inline)) {
+      if constexpr (Rows > GGUF_COLUMN_ROWS)
+        column_dot_turns<F, Rows>(input, rows, K, at.w0, at.w1, at.meta, column, first, last, shared.table, sum);
+      else
+        column_dot<F, Rows>(input, rows, K, at.w0, at.w1, at.meta, column, first, last, shared.table, sum);
+    };
+    dot(planes, sums[0]);
+    if constexpr (GateUp) dot(up, sums[1]);
   });
 #pragma unroll
   for (ushort t = 0; t < Tensors; ++t)
@@ -49,7 +55,7 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   for (ushort t = 0; t < Tensors; ++t)
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
-      if (r >= p.rows) break;
+      if (r >= rows) break;
       float total = 0.0f;
       for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][t][r][lane];
       sums[t][r] = total;
@@ -58,18 +64,18 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   if (p.splits > 1) {
     // [split][row][column]; the last partition to arrive adds them in split order (kernels/common/split_reduce.h).
     const uint width = Tensors * p.out_stride;
-    const auto at = [&](uint s, uint t, uint r) { return (ulong(s) * p.rows + r) * width + t * p.out_stride + destination; };
+    const auto at = [&](uint s, uint t, uint r) { return (ulong(s) * rows + r) * width + t * p.out_stride + destination; };
 #pragma unroll
     for (ushort t = 0; t < Tensors; ++t)
 #pragma unroll
       for (ushort r = 0; r < Rows; ++r) {
-        if (r >= p.rows) break;
+        if (r >= rows) break;
         partials[at(split, t, r)] = sums[t][r];
       }
     device atomic_uint *counter = counters + p.out_offset / GGUF_COLUMN_COLUMNS + tile;
     if (!split_arrive_last_simdgroup(counter, p.splits, lane)) return;
     float totals[Rows * Tensors];
-    split_sums(totals, p.splits, p.rows * Tensors, [&](uint s, uint i) {
+    split_sums(totals, p.splits, rows * Tensors, [&](uint s, uint i) {
       const uint t = i % Tensors, r = i / Tensors;
       return s == split ? sums[t][r] : partials[at(s, t, r)];
     });
@@ -79,13 +85,25 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   }
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) {
-    if (r >= p.rows) break;
+    if (r >= rows) break;
     const ulong at = ulong(r) * p.out_stride + destination;
     if constexpr (GateUp)
       output[at] = Out(float(bfloat(sums[1][r])) * splash_silu(float(bfloat(sums[0][r]))));
     else
       output[at] = gguf_epilogue<Ep, Out>(sums[0][r], aux, at);
   }
+}
+template <GgufEpilogue Ep, bool GateUp, class Out>
+inline void project(device const bfloat *input, Planes planes, Planes up, device const bfloat *aux,
+                    device Out *output, device coherent(device) float *partials, device atomic_uint *counters,
+                    const GgufColumnParams p, uint tile, uint split, uint sg, uint lane,
+                    threadgroup Shared<GateUp> &shared) {
+  if (kColumnRows)
+    project_rows<GGUF_COLUMN_MOST_ROWS, Ep, GateUp>(input, planes, up, aux, output, partials, counters, p, kColumnRows,
+                                                    tile, split, sg, lane, shared);
+  else
+    project_rows<GGUF_COLUMN_ROWS, Ep, GateUp>(input, planes, up, aux, output, partials, counters, p, p.rows, tile,
+                                               split, sg, lane, shared);
 }
 
 // Fused hyper-connection up projection and stream average (LinearEpilogue::HyperMix), bit for bit gguf_column_a's.

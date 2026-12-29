@@ -212,8 +212,9 @@ void decodeStepsRunRowGroups() {
       const LinearConfig plain = step.plan(mixUp, rows).configuration();
       const std::optional<LinearPlan> mix = step.hyperMixPlan(mixUp, rows);
       const bool staged = plain.tile == LinearTile::GgufStaged || plain.tile == LinearTile::GgufRegister,
-                 replaced = staged && rows > kMaximumDecodeTileRows;
-      if (mix.has_value() != (!staged || replaced) ||
+                 replaced = staged && rows > kMaximumDecodeTileRows,
+                 oversizedColumn = plain.tile == LinearTile::GgufColumn && rows > GGUF_COLUMN_ROWS;
+      if (mix.has_value() != ((!staged || replaced) && !oversizedColumn) ||
           (mix && (mix->workload().epilogue != LinearEpilogue::HyperMix ||
                    mix->configuration() != (replaced ? LinearConfig{.tile = LinearTile::GgufPrefill} : plain))))
         broke("hyper-connection mix", family, cores, {{mixUp.outputSize, mixUp.inputSize}, rows, LinearEpilogue::HyperMix});
@@ -723,20 +724,20 @@ void ggufPlans() {
                        m3.plan({down.matrix, kMaximumDecodeTileRows, LinearEpilogue::Residual},
                                blockProjection(5120, 17408, 1)).scratchSize().partials),
           "Apple9 GGUF decode scratch bound");
-  // Apple9 stages the IQ2, IQ3_XXS and IQ1 formats, and Q2_K from two lanes, where every segment's format does.
   for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
     const auto plan = [&](std::initializer_list<uint32_t> formats) {
       const uint32_t n = uint32_t(formats.size()) * 1024;
       return m3.plan({{n, 5120}, lanes * 8, LinearEpilogue::None},
                      blockProjection(n, 5120, formats));
     };
-    const LinearTile iq = LinearTile::GgufStaged, q2k = lanes >= 2 ? LinearTile::GgufStaged : LinearTile::GgufRegister;
-    bool staged = true;
-    for (const uint32_t format :
-         {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ2S, GGUF_FMT_IQ1S, GGUF_FMT_IQ1M})
-      staged = staged && plan({format}).configuration().tile == iq;
-    require(staged && plan({GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2S, GGUF_FMT_IQ1M}).configuration().tile == iq,
-            "Apple9 stages the IQ2, IQ3_XXS and IQ1 formats");
+    const LinearTile iq = lanes >= 3 ? LinearTile::GgufStaged : LinearTile::GgufRegister,
+                     q2k = lanes >= 2 ? LinearTile::GgufStaged : LinearTile::GgufRegister;
+    for (const uint32_t format : {GGUF_FMT_IQ1S, GGUF_FMT_IQ1M})
+      require(plan({format}).configuration().tile == LinearTile::GgufStaged, "Apple9 stages the IQ1 formats");
+    for (const uint32_t format : {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ2S})
+      require(plan({format}).configuration().tile == iq, "Apple9 stages the IQ2 formats and IQ3_XXS from three lanes");
+    require(plan({GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2S, GGUF_FMT_IQ1M}).configuration().tile == iq,
+            "Apple9 stages segments of several formats where each does");
     require(plan({GGUF_FMT_Q2K}).configuration().tile == q2k, "Apple9 stages Q2_K from two lanes");
     for (const uint32_t format : {GGUF_FMT_Q4K, GGUF_FMT_Q6K, GGUF_FMT_IQ4XS, GGUF_FMT_IQ3S, GGUF_FMT_Q80,
                                   GGUF_FMT_Q40, GGUF_FMT_Q50, GGUF_FMT_Q51, GGUF_FMT_MXFP4, GGUF_FMT_BF16})
@@ -842,7 +843,7 @@ void ggufPlans() {
   // Apple9's staged tile splits K by the register tile's tiers of eight partitions.
   for (const auto [n, k, splits] : {std::tuple{17408U, 5120U, 4U}, {5120U, 17408U, 8U}, {320U, 10240U, 8U}}) {
     const LinearPlan decode = m3.plan({{n, k}, 8, LinearEpilogue::None},
-                                      blockProjection(n, k, 1, GGUF_FMT_IQ2XXS));
+                                      blockProjection(n, k, 1, GGUF_FMT_IQ1S));
     require(decode.configuration() == LinearConfig{.tile = LinearTile::GgufStaged, .splits = splits},
             "Apple9 staged split tiers");
   }
@@ -887,7 +888,8 @@ void ggufPlans() {
       for (const uint32_t rows : {8U, 33U, 64U}) {
         const LinearConfig decode =
             device.plan({down.matrix, rows, LinearEpilogue::Residual}, iq).configuration();
-        require((decode.tile == LinearTile::GgufStaged) == (family == 9), "GGUF decode tile default");
+        const LinearTile apple9 = rows <= 16 ? LinearTile::GgufRegister : LinearTile::GgufStaged;
+        require(family == 9 ? decode.tile == apple9 : decode.tile != LinearTile::GgufStaged, "GGUF decode tile default");
       }
       // The gate runs into the gate scratch; the decode scratch bound covers the partials of either format's.
       for (const uint32_t n : {1024U, 17408U}) {
@@ -907,7 +909,8 @@ void ggufPlans() {
             const uint32_t splits = plan->configuration().splits;
             const bool matrixTile = plan->configuration().tile == LinearTile::GgufMatrix;
             const uint64_t partialRows = matrixTile ? rows : plan->storageRows();
-            const uint32_t counterColumns = matrixTile ? GGUF_COLUMN_COLUMNS : plan->stagedColumns();
+            const uint32_t counterColumns = matrixTile ? GGUF_COLUMN_COLUMNS
+                : plan->configuration().tile == LinearTile::GgufRegister ? GGUF_TILE_COLUMNS : plan->stagedColumns();
             require(bound.partials >= need.partials && bound.counters >= need.counters &&
                         need.partials == (splits > 1 ? uint64_t{splits} * partialRows * n * 4 : 0) &&
                         need.counters == (splits > 1 ? n / counterColumns * 4 : 0),
@@ -980,12 +983,12 @@ void columnPlans() {
             const LinearWorkload w{{4096, k}, rows, e};
             const LinearPlan plan = linear.plan(w, up, gateUp ? &gate : nullptr);
             const LinearConfig c = plan.configuration();
-            if (rows > GGUF_COLUMN_ROWS) {
-              require(c.tile != LinearTile::GgufColumn, "a plan of more than two rows ran the column tile");
+            if (rows > (family == 9 ? GGUF_COLUMN_MOST_ROWS : GGUF_COLUMN_ROWS)) {
+              require(c.tile != LinearTile::GgufColumn, "column tile selected beyond the device row limit");
               continue;
             }
             require(c.tile == LinearTile::GgufColumn && c.oneGateUpPass == gateUp,
-                    "a plan of one or two rows runs the column tile");
+                    "expected a column tile within the device row limit");
             require(c.splits == 1 || !quant_four_bits(format), "a projection of four bits or more split");
             const LinearScratchSize split{0, 0, uint64_t{c.splits} * rows * (gateUp ? 2 : 1) * 4096 * sizeof(float),
                                           4096 / GGUF_COLUMN_COLUMNS * sizeof(uint32_t)};
@@ -999,14 +1002,14 @@ void columnPlans() {
           }
       }
   for (const auto &[w, config, rule] :
-       {std::tuple{LinearWorkload{{4096, 2048}, GGUF_COLUMN_ROWS + 1, LinearEpilogue::None},
+       {std::tuple{LinearWorkload{{4096, 2048}, GGUF_COLUMN_MOST_ROWS + 1, LinearEpilogue::None},
                    LinearConfig{.tile = LinearTile::GgufColumn}, "more rows"},
         {LinearWorkload{{4096, 2048}, 1, LinearEpilogue::None},
          LinearConfig{.tile = LinearTile::GgufColumn, .splits = 16}, "a partition of fewer groups than simdgroups"},
         {LinearWorkload{{4096, 2048}, 1, LinearEpilogue::UpWithGate},
          LinearConfig{.tile = LinearTile::GgufColumn}, "an up-with-gate"}})
     rejects([&] { (void)Linear::plan(w, config, FloatOutput::BFloat16); },
-            "the column block tile takes up to GGUF_COLUMN_ROWS rows, a group per simdgroup, no up-with-gate",
+            "the column block tile takes up to GGUF_COLUMN_MOST_ROWS rows, a group per simdgroup, no up-with-gate",
             std::string("the column tile ran ") + rule);
   std::cout << "column plans: ok\n";
 }
@@ -1049,9 +1052,9 @@ void decodeTileRows() {
     for (const auto &[p, epilogue, gate] :
          {std::tuple{&down, LinearEpilogue::Residual, static_cast<const Projection *>(nullptr)},
           {&iq, LinearEpilogue::None, nullptr}, {&af4, LinearEpilogue::GateUp, &af4Gate}})
-      for (uint32_t rows = GGUF_COLUMN_ROWS + 1; rows <= kMaximumDecodeTileRows; ++rows) {
+      for (uint32_t rows = (family == 9 ? GGUF_COLUMN_MOST_ROWS : GGUF_COLUMN_ROWS) + 1; rows <= kMaximumDecodeTileRows; ++rows) {
         const LinearPlan plan = linear.plan(*p, rows, epilogue, gate),
-                         tiles = linear.plan(*p, tableTiles(rows) * 8, epilogue, gate);
+                         tiles = linear.plan(*p, tableTiles(rows) * GGUF_TABLE16_ROWS, epilogue, gate);
         if (plan.configuration() != tiles.configuration() || plan.storageRows() != tiles.storageRows() ||
             plan.storageRows() < rows)
           broke("a plan on the decode tiles departed from its table tiles' plan", family, cores, plan.workload());

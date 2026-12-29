@@ -1507,12 +1507,16 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   const bool stages = trellisStaged(plans.calibration());
   std::vector<uint32_t> starts{1, 3, 9, 16, 17, 33, 49, 65, 97, 129, 193, 257, 321, 385, 449};
   if (stages) {
-    starts = {1, 3};
-    for (uint32_t rows = 4; rows <= kMaximumStagedRows; ++rows)
+    starts = {1, 2, 3, 4, 5};
+    for (uint32_t rows = 6; rows <= kMaximumStagedRows; ++rows)
       if (stagedTileRows(rows) != stagedTileRows(rows - 1)) starts.push_back(rows);
     starts.insert(starts.end(), {193, 257, 385});
   }
-  if (dense != starts) misses.push_back(name + ": a decode step's classes start at other rows");
+  if (dense != starts) {
+    std::string actual;
+    for (const auto row : dense) actual += " " + std::to_string(row);
+    misses.push_back(name + ": unexpected decode class starts" + actual);
+  }
   // A class priced by a line has a neighbour on both sides.
   const std::vector<uint32_t> between = plans.betweenRowClasses();
   for (const uint32_t first : between) {
