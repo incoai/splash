@@ -210,7 +210,7 @@ public:
   // `passes` a command (BatchPlan::passes); a stop token does not end the request, so every decode cycle runs.
   Run run(std::span<const uint32_t> ids, std::span<const uint32_t> commands, uint32_t passes, uint32_t cycles = 0,
           ops::AneFfn *split = nullptr, uint32_t maxNewTokens = 2,
-          model::VerifyRows verifyRows = model::VerifyRows::Auto) {
+          model::VerifyRows verifyRows = model::VerifyRows::Auto, bool corruptRetainedKvAfterFirstCommand = false) {
     model::RuntimeContext context = this->context();
     context.verifyRows = verifyRows;
     context.aneFfn = split;
@@ -229,17 +229,16 @@ public:
     result.first = rows - std::min(rows, model::ExecutionLimits::draftContextTokens);
     std::optional<uint32_t> firstToken;
     uint32_t offset = 0;
-    for (const uint32_t count : commands) {
+    for (size_t command = 0; command < commands.size(); ++command) {
+      const uint32_t count = commands[command];
       BatchPlan plan{.kind = WorkKind::Prefill, .items = {{request.id, count, offset}},
                      .decodeStage = DecodeStage::Regular, .passes = passes};
       ModelBatchItem item = windowed(ModelBatchItem{request.id, offset, count, pageTable_, 1});
       item.inputTokens = ids.subspan(offset, count);
       const bool splits = split && split->splits(count);
-      // The chunks of a command run again, and of one a split that stopped for now takes no more, are the split arena's.
-      const uint32_t arenaRows = !split                                                 ? chunkRows_
-                                 : split->mostCommandRows() > ops::AneFfn::kMaximumRows ? ops::AneFfn::kStepRows
-                                                                                        : std::max(chunkRows_, ops::AneFfn::kMaximumRows);
-      const uint32_t stepRows = splits ? split->firstStepRows(count) : count > chunkRows_ ? arenaRows : chunkRows_;
+      // A GPU rerun uses the family's ordinary command chunks.
+      const uint32_t arenaRows = chunkRows_;
+      const uint32_t stepRows = splits ? split->firstStepRows(count) : count > chunkRows_ ? arenaRows : count;
       const uint64_t reruns = executor.telemetry().aneFfnReruns;
       for (uint32_t pass = 0; pass < passes; ++pass) {
         const std::vector<ModelStepResult> results = executor.prefill(plan, std::span(&item, 1));
@@ -247,6 +246,12 @@ public:
                 "prefill failed: " + (results.empty() ? std::string("no result") : results[0].failure));
         firstToken = results[0].firstToken;
         if (pass + 1 < passes) plan = followingPass(plan, executor.commandLimits().layers);
+      }
+      if (corruptRetainedKvAfterFirstCommand && command == 0 && commands.size() > 1) {
+        const auto retainedKeySlots = pages_->layerSpans(pageTable_.front(), 3);
+        require(!retainedKeySlots.front().empty(), "the retained KV page has no key bytes");
+        constexpr uint16_t corruptedKey = 0x447AU;
+        std::memcpy(retainedKeySlots.front().data(), &corruptedKey, sizeof(corruptedKey));
       }
       const uint32_t begin = std::max(offset, result.first);
       offset += count;
@@ -261,8 +266,8 @@ public:
         if (first >= last) continue;
         const std::span<const uint16_t> captured = model::RuntimeInstrumentation::lastCapturedRows(executor, chunk, before);
         const uint64_t values = uint64_t{last - first} * kLayers * hidden_;
-      require(captured.size() >= values, "a command captured fewer rows than its draft's context holds of it");
-      result.captured.insert(result.captured.end(), captured.begin(), captured.begin() + values);
+        require(captured.size() >= values, "a command captured fewer rows than its draft's context holds of it");
+        result.captured.insert(result.captured.end(), captured.begin(), captured.begin() + values);
         before += last - first;
       }
     }
@@ -1145,12 +1150,15 @@ int runLayerPrograms(const char *metallib) {
   // Whatever fails of an output projection ends its command, which the GPU computes again alone, to the bit; the next
   // command's weights are fed in. A layer's first evaluation is its first step's output projection, the others' order
   // follows the chip's.
-  using Faults = ane::ProgramInstrumentation::Faults;
-  const std::span<const uint32_t> given = std::span(ids).first(4096);
+  const std::span<const uint32_t> given = std::span(ids).first(4097);
+  const std::array<uint32_t, 2> commands{4096, 1};
+  const std::array<uint32_t, 3> gpuCommands{2048, 2048, 1};
   const std::array<uint32_t, 1> whole{4096};
-  const std::array<uint32_t, 2> gpuChunks{ops::AneFfn::kMaximumRows, ops::AneFfn::kMaximumRows};
-  const Run alone = harness.run(given, gpuChunks, 1);
-  const Run after = harness.run(given, whole, 1, false, fed.get());
+  const Run alone = harness.run(given, gpuCommands, 1, 1);
+  const Run corrupted = harness.run(given, gpuCommands, 1, 1, nullptr, 2, model::VerifyRows::Auto, true);
+  using Faults = ane::ProgramInstrumentation::Faults;
+  if (corrupted.captured == alone.captured && corrupted.logits == alone.logits && corrupted.decoded == alone.decoded)
+    fail("a changed retained KV byte did not change the same-request continuation");
   const std::pair<const char *, Faults (*)(uint64_t)> kinds[] = {
       {"a throwing", [](uint64_t at) { return Faults{.throwingEnqueue = at}; }},
       {"a failed", [](uint64_t at) { return Faults{.failingEvaluation = at}; }},
@@ -1168,24 +1176,27 @@ int runLayerPrograms(const char *metallib) {
       faults.after = second;
       ane::ProgramInstrumentation::arm(faults);
       faulty->takeLayers(ffns, std::move(made));
-      const Run got = harness.run(given, whole, 1, false, faulty.get());
+      const Run got = harness.run(given, commands, 1, 1, faulty.get());
       ane::ProgramInstrumentation::arm({});
-      if (got.reruns != 1) fail(label + ": the GPU ran " + std::to_string(got.reruns) + " commands again");
-      if (got.logits != alone.logits) fail(label + ": other logits than the GPU's alone");
-      if (got.captured != alone.captured) {
-        size_t first = 0, differ = 0;
-        const size_t width = size_t{hidden} * kLayers, rows = std::min(got.captured.size(), alone.captured.size()) / width;
-        for (size_t row = rows; row--;)
-          if (!std::equal(got.captured.begin() + row * width, got.captured.begin() + (row + 1) * width, alone.captured.begin() + row * width))
-            first = row, ++differ;
-        fail(label + ": " + std::to_string(differ) + " of " + std::to_string(rows) + " rows differ from the GPU's alone, from row " + std::to_string(first));
-      }
-      const Run next = harness.run(given, whole, 1, false, faulty.get());
-      // What a stalled one may still write lies where the weights are fed in: the GPU runs on alone.
       const bool stalled = arm(at).stalledEvaluation != 0;
-      if (next.reruns || (!stalled && faulty->throughLayers()) ||
-          next.captured != (stalled ? alone : after).captured || (stalled && next.logits != alone.logits))
-        fail(label + ": the next command " + (stalled ? "was not the GPU's alone: " : "'s weights were not fed in: ") + faulty->reason());
+      const Run &expected = alone;
+      if (got.reruns != 1) fail(label + ": the GPU ran " + std::to_string(got.reruns) + " commands again");
+      if (got.captured != expected.captured) {
+        size_t first = 0, differ = 0;
+        const size_t width = size_t{hidden} * kLayers, rows = std::min(got.captured.size(), expected.captured.size()) / width;
+        for (size_t row = rows; row--;)
+          if (!std::equal(got.captured.begin() + row * width, got.captured.begin() + (row + 1) * width,
+                          expected.captured.begin() + row * width))
+            first = row, ++differ;
+        fail(label + ": " + std::to_string(differ) + " of " + std::to_string(rows) +
+             " continuation rows differ from the control, from row " + std::to_string(first));
+      }
+      if (!stalled && faulty->throughLayers()) fail(label + ": the next command's weights were not fed in: " + faulty->reason());
+      if (got.logits != expected.logits) fail(label + ": continuation logits differ from the same-geometry control");
+      if (got.decoded != expected.decoded)
+        fail(label + ": decoded logits differ from the same-geometry control");
+      if (got.copied != expected.copied)
+        fail(label + ": decode copied a different number of prompt tokens");
     }
   // A server's start (engine::aneFfnModel) with a directory of programs: none written, all written, one lost since. The
   // split it prepares runs them where all are there, in the bytes planned, and else has its weights fed in; it computes
