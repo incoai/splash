@@ -611,8 +611,9 @@ with TypeSafeClient(
   effect.
 - A question has a `type`, `instructions`, which may be left out, and `criteria`:
   `true` and `false` or none for `noul`, 1 to 255 entries for `choice` and
-  `score`. Any other field returns 422, as do the hosted API's `assets`: images
-  are not supported.
+  `score`. Any other field returns 422, as do the hosted API's `assets`.
+- On a vision model, `images` takes an ordered array of base64 image data URLs.
+  The same images precede every question and count toward each prompt's limit.
 - `confidence` is `1 - H(p) / log(K)`, how far the probabilities concentrate, and a
   score is the mean level, weighted by probability.
 - All questions are checked before the first runs. They run one after another

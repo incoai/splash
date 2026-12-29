@@ -482,6 +482,16 @@ class ProtocolPythonTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assert_fatal_event(p.IssueCode.INVALID_COUNT, event)
 
+    def test_score_request_with_an_image_roundtrips(self):
+        # A score request reads the logits where its prompt ends, whatever
+        # the prompt holds, so it carries images as a generation request does.
+        request = replace(
+            example_score_request(),
+            prompt_tokens=example_image_request().prompt_tokens,
+            image_spans=example_image_request().image_spans,
+        )
+        self.assertEqual(decode_client(p.serialize_message(request)), request)
+
     def test_maximum_score_domain_roundtrips_without_truncation(self):
         request = replace(example_score_request(), score_tokens=tuple(range(255)))
         self.assertEqual(decode_client(p.serialize_message(request)), request)

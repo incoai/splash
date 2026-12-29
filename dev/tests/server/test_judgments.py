@@ -368,10 +368,10 @@ class JudgmentTests(HarnessTestCase):
         for sent in (body, body | {"temperature": 0.0}, nulls):
             payload = harness.post("/v1/systemone", sent)
             self.assertEqual(payload["answers"].keys(), questions.keys())
-        [error] = harness.post("/v1/systemone", body | {"images": []}, status=422)[
+        [error] = harness.post("/v1/systemone", body | {"videos": []}, status=422)[
             "detail"
         ]
-        self.assertEqual(error["loc"], ["body", "images"])
+        self.assertEqual(error["loc"], ["body", "videos"])
 
     def test_systemone_singleton_domains_need_no_native_request(self):
         runtime = FakeRuntime()
