@@ -383,6 +383,25 @@ const OracleTokens kMuseGlimmerTokens{
                        13929, 811, 706, 392, 1556, 4205, 200008, 200022, 1556, 200023, 3926, 39641, 610, 220, 29, 24,
                        10388, 1789, 1416, 341, 1492, 10404, 1327, 436, 262, 736, 1978, 26, 39151, 6031, 650, 8387,
                        220, 926, 26, 200008, 200022, 140680, 328, 76976, 200023}};
+// Mistral 5 Nano uses high effort for the thinking prompts and low for the empty reasoning block.
+const OracleTokens kNemoChonkTokens{
+    .vocabulary = 262144,
+    // <s>[MODEL_SETTINGS]...[/MODEL_SETTINGS][INST]...[/INST][THINK]
+    .thinkingPrompt = {1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 2550, 5904, 7891,
+                       3824, 4585, 1032, 1049, 1413, 1032, 2385, 1044, 3351, 4351, 4091, 2906, 1834, 31215, 25173,
+                       5906, 2072, 5873, 1046, 4, 34},
+    .thinkEnd = 35,
+    .thinkingEnds = {std::vector<uint32_t>{35},
+                     std::vector<uint32_t>{47151, 1322, 1327, 17927, 3107, 1044, 1408, 2025, 1376, 10401,
+                                           1327, 8619, 7098, 1517, 1327, 24609, 9371, 5693, 1452, 35}},
+    // <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][MODEL_SETTINGS]...[/MODEL_SETTINGS][INST]Hello[/INST][THINK]
+    .samplingSeed = {1, 17, 161531, 17272, 5906, 111586, 1046, 10722, 4091, 9529, 1398, 2615, 54949, 1413, 19439,
+                     1327, 2818, 5906, 24747, 1327, 3236, 2615, 3502, 5873, 1046, 18, 36, 3745, 69242, 1322, 7435,
+                     1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 21424, 4, 34},
+    // ...[/INST][THINK][/THINK]
+    .productionSeed = {1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 6957, 83607,
+                       1848, 1032, 1049, 1044, 17060, 4091, 3824, 1413, 3644, 12938, 2715, 1517, 1263, 2092, 4171,
+                       1046, 47943, 11336, 2072, 15292, 1032, 3280, 1046, 4, 34, 35}};
 // main chooses them before any check runs.
 const OracleTokens *targetTokens = &kQwenTokens;
 // Their logits are set to -inf (QwenTargetDimensions::tokens).
@@ -392,6 +411,7 @@ uint32_t imagePatchPixels = splash::ops::kImagePatchPixels;
 [[nodiscard]] const OracleTokens &oracleTokens(const model::ModelDescriptor &descriptor) {
   if (std::holds_alternative<model::Inkling2LoopLayout>(descriptor.target)) return kInklingTokens;
   if (std::holds_alternative<model::MuseGlimmerLayout>(descriptor.target)) return kMuseGlimmerTokens;
+  if (std::holds_alternative<model::NemoChonkLayout>(descriptor.target)) return kNemoChonkTokens;
   return std::holds_alternative<model::FlintLayout>(descriptor.target) ? kFlintTokens : kQwenTokens;
 }
 
@@ -7154,6 +7174,8 @@ int main(int argc, char **argv) {
     const auto descriptor = model::servedFor(model::inspectModelRoot(modelRoot), maxContext);
     if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format)) fail(*refusal);
     targetTokens = &oracleTokens(descriptor);
+    require(targetTokens->vocabulary == descriptor.capabilities.vocabularySize,
+            "the oracle token fixture has the wrong vocabulary for this model");
     imagePatchPixels = descriptor.capabilities.imagePatchPixels;
     targetPaddingRows =
         std::visit([](const auto &layout) { return layout.vocabularySize - layout.tokens(); }, descriptor.target);
