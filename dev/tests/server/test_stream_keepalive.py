@@ -268,6 +268,7 @@ class StreamKeepaliveTests(HarnessTestCase):
             tool_policy=policy,
             may_call_tools=True,
             chat_format=QWEN,
+            count_reasoning=mock.Mock(),
             response_validator=None,
             deadline=100,
             events=SimpleNamespace(get=next_event),
