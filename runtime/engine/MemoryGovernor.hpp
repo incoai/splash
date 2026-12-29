@@ -183,6 +183,8 @@ public:
   }
   // What free() would find, up to `enough`; takes nothing. `kept` chains are left out.
   [[nodiscard]] uint64_t available(const ClaimSpec &spec, const Need &need, const RestoredChains *kept = nullptr) const;
+  // Whether the host's spare memory above its margin and immediate reclaims hold `need` under Normal pressure.
+  [[nodiscard]] bool hostHolds(const ClaimSpec &spec, const Need &need, const RestoredChains *kept = nullptr) const;
   // For a claim of no bytes; only tryReserve() weighs a Floor claim against wired memory.
   [[nodiscard]] bool admits(ClaimClass cls) const noexcept;
   // Whether copies written ahead of need pay off.

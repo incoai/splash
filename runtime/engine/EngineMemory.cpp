@@ -89,8 +89,21 @@ KvMode Engine::placement(const Request &active) const {
   if (imagesRefusal(active, probedTokens(active)))
     return KvMode::Spill;
   // Otherwise it stays Resident if memory holds its KV beside what the lanes still grow into.
-  return residentRoom(active, claimFor(active, ClaimClass::Start), tokens).holds() ? KvMode::Resident
-                                                                                   : KvMode::Spill;
+  const ClaimSpec spec = claimFor(active, ClaimClass::Start);
+  if (!residentRoom(active, spec, tokens).holds())
+    return KvMode::Spill;
+  // Without Normal host headroom and immediate reclaims, Resident growth would rely on host exemption past the margin.
+  RestoredChains own;
+  const auto chain = active.admissionProbe ? active.admissionProbe->restoredChain() : std::span<const uint64_t>{};
+  own.add(chain);
+  const uint32_t held = cache_.residentChainPages(chain);
+  const LaneDemand lanes = laneDemand();
+  const uint32_t projectedPages = kvBlocksFor(tokens + model::ExecutionLimits::speculativeScratchTokens);
+  const uint32_t blocks = projectedPages - std::min(projectedPages, held) + lanes.fullPages;
+  Need need = cache_.growthNeed(blocks);
+  need.bytes += model_.startStateBytes() + lanes.bytes;
+  need.afterStart = true;
+  return governor().hostHolds(spec, need, &own) ? KvMode::Resident : KvMode::Spill;
 }
 
 Engine::ResidentRoom Engine::residentRoom(const Request &active, const ClaimSpec &spec, uint64_t tokens) const {
