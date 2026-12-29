@@ -340,7 +340,7 @@ std::string startMemoryRefusal(std::string_view why) {
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
-      !loaded.draft.actualAllocatedBytes ||
+      !loaded.draftActualAllocatedBytes() ||
       (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
@@ -603,7 +603,8 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
       .stateSlotBytes = model::SlotFile::slotBytesFor(states.cachedBytes()),
       .cachedStateBytes = states.cachedBytes(),
       .groupPages = model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens,
-      .lanes = lanes};
+      .lanes = lanes,
+      .speculativeScratchTokens = config.model.decodeWriteRows() - 1};
   const kv::SlotFormat kvFormat(kvLayout);
   for (const kv::Component part : kv::kAllComponents)
     if (kvLayout.components() & kv::componentBit(part))
@@ -736,7 +737,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     ModelMemoryProfile modelProfile{
         config.model.name, config.model.capabilities.maximumContextTokens, kvLayout, footprint, config.stateFormat,
         streamed.plan ? streamed.plan->spill : KvSpillPlan{}, stores.expertBytes ? in.groupPages : 0,
-        requestedContextTokens};
+        requestedContextTokens, config.model.decodeWriteRows() - 1};
     EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
     while (result.plan && modelProfile.footprint.runtime.holdShardedSelection(asked, result.plan->maximumContextTokens()))
       result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
@@ -902,7 +903,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   if (model::SparseRowStore *table = loaded.streamedTable())
     table->commit();
   weights = {.targetWeightsBytes = loaded.targetActualAllocatedBytes(),
-             .draftWeightsBytes = loaded.draft.actualAllocatedBytes,
+             .draftWeightsBytes = loaded.draftActualAllocatedBytes(),
              .visionWeightsBytes = loaded.vision.actualAllocatedBytes,
              .streamedTableBytes = loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0};
   // The store's chunks above the floor it starts at, now, so that the host checks of its growth see it whole.
@@ -1173,7 +1174,7 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
     const model::ModelMemoryActual &modelMemory) const {
   ActualMemoryReport report;
   report.targetWeightsBytes = model_.targetActualAllocatedBytes();
-  report.draftWeightsBytes = model_.draft.actualAllocatedBytes;
+  report.draftWeightsBytes = model_.draftActualAllocatedBytes();
   report.visionWeightsBytes = model_.vision.actualAllocatedBytes - model_.unheldVisionBytes();
   report.stateAllocatedBytes = modelMemory.stateActualAllocatedBytes;
   report.sharedPrefillBytes = modelMemory.sharedPrefillActualAllocatedBytes;

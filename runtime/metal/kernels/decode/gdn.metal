@@ -12,8 +12,10 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   constexpr uint KeyWidth = KeyHeads * HeadDim;
   constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
   constexpr uint Steps = 4, Columns = HeadDim / Steps;
-  const uint rows = params.rows, path = retained_rows[0];
-  if (uint(popcount(path)) < rows)
+  const uint path = retained_rows[0];
+  // rows == 0 folds the whole accepted path (SoloSpec's dynamic decode fold).
+  const uint rows = params.rows ? params.rows : uint(popcount(path));
+  if (!rows || uint(popcount(path)) < rows)
     return;
   const uint value_head = group.x, layer = group.y;
   const GdnTape step = gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(

@@ -166,7 +166,7 @@ inline kv::AttentionParams everyRow(std::span<const kv::ChunkedPrefillParams> se
   kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
                              .first_sequence = 0,
                              .rows = rows.rows,
-                             .trees = rows.tree ? 1U : 0U,
+                             .trees = rows.tree ? (sequences.front().bidirectional ? 2U : 1U) : 0U,
                              .last_rows = 0,
                              .kv = layer,
                              .sequence = {},

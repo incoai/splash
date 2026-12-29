@@ -181,7 +181,8 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
 
 def _lora_files(lora):
     """The assembly's files of the PEFT LoRA adapter in the directory lora
-    (assembly.LORA_FILES), which the engine checks as it loads them."""
+    (assembly.LORA_FILES), which the engine checks as it loads them. A
+    SoloSpec adapter also holds its matched LiteTree head (assembly.SOLOSPEC_FILES)."""
     files = {"lora/" + name: lora / name for name in assembly.LORA_FILES}
     missing = [path.name for path in files.values() if not path.is_file()]
     if missing:
@@ -189,6 +190,17 @@ def _lora_files(lora):
             f"lora {lora} is not a PEFT LoRA adapter's directory: it holds no "
             + " and no ".join(missing)
         )
+    litetree = lora / "litetree"
+    if litetree.exists() or litetree.is_symlink():
+        files.update({"lora/" + name: lora / name for name in assembly.SOLOSPEC_FILES})
+        missing = [
+            name for name in assembly.SOLOSPEC_FILES if not (lora / name).is_file()
+        ]
+        if missing:
+            raise ModelError(
+                f"lora {lora} has a litetree folder but holds no "
+                + " and no ".join(missing)
+            )
     return files
 
 
