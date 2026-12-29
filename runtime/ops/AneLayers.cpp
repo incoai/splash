@@ -220,7 +220,7 @@ bool isGeneratedProgramDirectory(int rootFd, const std::string &name) {
   return valid;
 }
 
-std::map<std::string, LayerEntries> collectLayerEntries(int rootFd, std::string_view onlyLayer = {}) {
+std::map<std::string, LayerEntries> collectOwnedLayerEntries(int rootFd, std::string_view onlyLayer = {}) {
   std::map<std::string, LayerEntries> found;
   const int streamFd = ::dup(rootFd);
   if (streamFd < 0) return found;
@@ -257,6 +257,7 @@ std::map<std::string, LayerEntries> collectLayerEntries(int rootFd, std::string_
   }
   ::closedir(stream);
   if (!complete) return {};
+  std::erase_if(found, [](const auto &entry) { return entry.second.programs.empty(); });
   return found;
 }
 
@@ -417,7 +418,7 @@ void AneLayers::forget(uint32_t layer) {
   const std::filesystem::path rootPath = normalizedRootPath(directory_);
   const std::optional<Descriptor> root = openDirectoryNoFollow(rootPath);
   if (!root) return;
-  std::map<std::string, LayerEntries> layers = collectLayerEntries(root->get(), keys_[layer]);
+  std::map<std::string, LayerEntries> layers = collectOwnedLayerEntries(root->get(), keys_[layer]);
   const auto found = layers.find(keys_[layer]);
   if (found == layers.end()) return;
   std::ranges::sort(found->second.programs);
@@ -431,7 +432,7 @@ uint32_t AneLayers::clear(const std::filesystem::path &directory, const ane::Pro
   const std::filesystem::path rootPath = normalizedRootPath(directory);
   const std::optional<Descriptor> root = openDirectoryNoFollow(rootPath);
   if (!root) return 0;
-  std::map<std::string, LayerEntries> layers = collectLayerEntries(root->get());
+  std::map<std::string, LayerEntries> layers = collectOwnedLayerEntries(root->get());
   uint32_t removed = 0;
   for (auto &[base, entries] : layers) {
     std::ranges::sort(entries.programs);
@@ -463,7 +464,10 @@ void AneLayers::build(uint32_t layer) {
   struct stat existing {};
   if (::fstatat(root->get(), scaleName.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
     if (!S_ISREG(existing.st_mode)) throw std::runtime_error("refusing non-file layer scales");
-    if (::unlinkat(root->get(), scaleName.c_str(), 0) != 0) throw std::runtime_error("unable to replace layer scales");
+    const std::map<std::string, LayerEntries> existingLayers = collectOwnedLayerEntries(root->get(), keys_[layer]);
+    const auto existingLayer = existingLayers.find(keys_[layer]);
+    if (existingLayer == existingLayers.end() || existingLayer->second.programs.empty())
+      throw std::runtime_error("refusing to replace orphan layer scales");
   } else if (errno != ENOENT) {
     throw std::runtime_error("unable to inspect layer scales");
   }

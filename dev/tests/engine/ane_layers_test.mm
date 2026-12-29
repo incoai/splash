@@ -396,6 +396,10 @@ void run(const char *metallib) {
       std::ofstream out(path);
       out << contents;
     };
+    const auto readText = [](const std::filesystem::path &path) {
+      std::ifstream input(path);
+      return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    };
     const auto presentNoFollow = [](const std::filesystem::path &path) {
       std::error_code error;
       return std::filesystem::symlink_status(path, error).type() != std::filesystem::file_type::not_found && !error;
@@ -416,6 +420,8 @@ void run(const char *metallib) {
     writeText(cleared.path() / (realBase + ".scales." + std::to_string(getpid())), "partial scales");
     writeText(cleared.path() / "another file", "kept");
     const std::string generated = "layers-0123456789abcdef-007";
+    const std::filesystem::path orphanScale = cleared.path() / "layers-0123456789abcdef-015.scales";
+    writeText(orphanScale, "unowned scales");
     const std::vector<std::filesystem::path> preservedFiles{
         cleared.path() / "layers-not-a-layer",
         cleared.path() / "layers-notes.txt",
@@ -436,6 +442,7 @@ void run(const char *metallib) {
         cleared.path() / "layers-0123456789abcdef-07.scales",
         cleared.path() / "layers-0123456789abcdef-0007.scales",
         cleared.path() / (generated + "-0"),
+        orphanScale,
     };
     for (const auto &path : preservedFiles) writeText(path, "keep");
     const std::filesystem::path wrongTypeScales = cleared.path() / (generated + ".scales");
@@ -528,8 +535,27 @@ void run(const char *metallib) {
               presentNoFollow(symlinkInsideProgram / "weights.bin") && presentNoFollow(externalTarget),
           "Program::discard preserves mixed directories and symlinks");
     check(!AneLayers::clear(cleared.path(), limits) && presentNoFollow(mixedProgram / "unrelated.txt") &&
-              presentNoFollow(dirLink) && presentNoFollow(scaleLink),
+              presentNoFollow(dirLink) && presentNoFollow(scaleLink) && presentNoFollow(orphanScale),
           "repeated clear leaves unrelated entries and symlinks untouched");
+    const test::TemporaryDirectory orphaned("splash-ane-layers-orphan-scale");
+    AneLayers orphanedLayers(backend, model.layers, {kChannels}, "orphan scale model", orphaned.path(), limits);
+    orphanedLayers.build(0);
+    const std::string orphanedBase = findLayerBase(orphaned.path());
+    const std::filesystem::path orphanedScale = orphaned.path() / (orphanedBase + ".scales");
+    const std::string orphanedContents = "unrelated exact-name scales";
+    writeText(orphanedScale, orphanedContents);
+    std::filesystem::remove_all(orphaned.path() / (orphanedBase + "-0"));
+    std::filesystem::remove_all(orphaned.path() / (orphanedBase + "-1"));
+    std::string orphanedBuildError;
+    try {
+      orphanedLayers.build(0);
+    } catch (const std::exception &error) {
+      orphanedBuildError = error.what();
+    }
+    check(orphanedBuildError.find("orphan layer scales") != std::string::npos &&
+              readText(orphanedScale) == orphanedContents && AneLayers::clear(orphaned.path(), limits) == 0 &&
+              readText(orphanedScale) == orphanedContents,
+          "replacement and clear preserve a regular orphan scale file");
     const test::TemporaryDirectory rootTarget("splash-ane-layers-root-target");
     AneLayers rootTargetLayer(backend, model.layers, {kChannels}, "root target model", rootTarget.path(), limits);
     rootTargetLayer.build(0);
@@ -547,20 +573,23 @@ void run(const char *metallib) {
     check(AneLayers::clear(rootTarget.path(), limits) == 1 && !rootTargetLayer.kept(0),
           "root target clears normally when addressed directly");
     const test::TemporaryDirectory partials("splash-ane-layers-partials");
-    writeText(partials.path() / "layers-1111111111111111-000-0" / "model.mil", "mil");
-    writeText(partials.path() / "layers-1111111111111111-000-0" / "weights.bin", "weights");
-    writeText(partials.path() / "layers-1111111111111111-000-0" / "model.mil.4242.partial", "partial");
-    writeText(partials.path() / "layers-1111111111111111-000-0" / "weights.bin.4242.partial", "partial");
-    writeText(partials.path() / "layers-1111111111111111-001-1" / "model.mil.4243.partial", "partial");
-    std::filesystem::create_directory(partials.path() / "layers-1111111111111111-002-0");
-    writeText(partials.path() / "layers-1111111111111111-003-0" / "model.mil", "mil");
-    writeText(partials.path() / "layers-1111111111111111-004-1" / "weights.bin", "weights");
-    writeText(partials.path() / "layers-1111111111111111-005.scales", "scales");
-    writeText(partials.path() / "layers-1111111111111111-006.scales.4244", "partial scales");
-    writeText(partials.path() / "layers-1111111111111111-007.scales.bak", "backup");
-    check(AneLayers::clear(partials.path(), limits) == 7 &&
-              presentNoFollow(partials.path() / "layers-1111111111111111-007.scales.bak") &&
-              !AneLayers::clear(partials.path(), limits),
+    const std::string partialLayerPrefix = "layers-1111111111111111-";
+    writeText(partials.path() / (partialLayerPrefix + "000-0") / "model.mil", "mil");
+    writeText(partials.path() / (partialLayerPrefix + "000-0") / "weights.bin", "weights");
+    writeText(partials.path() / (partialLayerPrefix + "000-0") / "model.mil.4242.partial", "partial");
+    writeText(partials.path() / (partialLayerPrefix + "000-0") / "weights.bin.4242.partial", "partial");
+    writeText(partials.path() / (partialLayerPrefix + "001-1") / "model.mil.4243.partial", "partial");
+    std::filesystem::create_directory(partials.path() / (partialLayerPrefix + "002-0"));
+    writeText(partials.path() / (partialLayerPrefix + "003-0") / "model.mil", "mil");
+    writeText(partials.path() / (partialLayerPrefix + "004-1") / "weights.bin", "weights");
+    writeText(partials.path() / (partialLayerPrefix + "005.scales"), "scales");
+    writeText(partials.path() / (partialLayerPrefix + "006.scales.4244"), "partial scales");
+    writeText(partials.path() / (partialLayerPrefix + "007.scales.bak"), "backup");
+    const std::filesystem::path orphanScales = partials.path() / (partialLayerPrefix + "005.scales");
+    const uint32_t partialsRemoved = AneLayers::clear(partials.path(), limits);
+    check(partialsRemoved == 5 && presentNoFollow(orphanScales) &&
+              presentNoFollow(partials.path() / (partialLayerPrefix + "007.scales.bak")) &&
+              !AneLayers::clear(partials.path(), limits) && presentNoFollow(orphanScales),
           "clear removes partial sets and generated temporary names while keeping backups");
     const test::TemporaryDirectory interrupted("splash-ane-layers-interrupted");
     AneLayers interruptedLayers(backend, model.layers, {kChannels}, "interrupted model", interrupted.path(), limits);
