@@ -20,6 +20,9 @@ repository's own metadata and pairs the DFlash2 draft trained for it. It loads:
 | [Fine-grained FP8](models.md#fine-grained-fp8-targets) | `Qwen/Qwen3.8-27B-FP8` |
 | [Integers](models.md#integer-targets) of GPTQ, AWQ, AutoRound or compressed-tensors | `RedHatAI/Qwen3.8-27B-INT4`, `cyankiwi/Qwen3.8-27B-AWQ-INT4` |
 
+Cohere Transcribe 2 speech-recognition models install without a draft and
+serve [audio transcription](api.md#audio-transcription) instead of chat.
+
 The first start installs the Python dependencies and downloads the model and its
 draft. Every start asks the Hub for a newer commit ([revisions](#revisions)),
 loads the weights and warms up (`Warming up · 3 of 11 steps`). The first start

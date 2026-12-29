@@ -148,8 +148,13 @@ def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
             tokenizer, files = upstream.borrowed_tokenizer(
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
-        repo = _draft(inspected.family, draft)
-        files |= upstream.draft_files(repo, inspected)
+        repo = None
+        if inspected.family.draft_repo is None:
+            if draft is not None:
+                raise ModelError(f"{inspected.family.name} has no DFlash2 draft")
+        else:
+            repo = _draft(inspected.family, draft)
+            files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     files |= adapter
     record = upstream.assembly_record(

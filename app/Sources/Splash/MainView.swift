@@ -59,7 +59,12 @@ struct MainView: View {
         } else {
             switch state.section {
             case .server: ServerView()
-            case .chat: ChatScreen()
+            case .chat:
+                if state.audioMode {
+                    TranscriptionScreen()
+                } else {
+                    ChatScreen()
+                }
             }
         }
     }
@@ -105,7 +110,9 @@ struct SectionSwitch: View {
 
     var body: some View {
         Segments(selected: state.section, height: 28, pick: { state.section = $0 }, segments: [
-            .init(title: "Chat", value: .chat, help: "Chat with the model that runs (⌘2)"),
+            .init(title: state.audioMode ? "Transcribe" : "Chat", value: .chat,
+                  help: state.audioMode ? "Transcribe audio with the model that runs (⌘2)"
+                    : "Chat with the model that runs (⌘2)"),
         ])
     }
 }
@@ -201,7 +208,7 @@ struct GivesKeyboardBack: ViewModifier {
                 if let holder = window.firstResponder as? NSView,
                    !view.bounds.insetBy(dx: -1, dy: -1).contains(view.convert(holder.visibleRect, from: holder)) { return }
                 window.makeFirstResponder(nil)
-                if state.section == .chat { state.draft.focus() }
+                if state.section == .chat && !state.audioMode { state.draft.focus() }
             }
     }
 }
@@ -253,7 +260,7 @@ struct SidebarButton: View {
         .buttonStyle(HoverStyle(padding: EdgeInsets(), shape: AnyShape(.circle)))
         .accessibilityLabel(state.showsSidebar ? "Hide Sidebar" : "Show Sidebar")
         .help(state.showsSidebar ? "Hide Sidebar (⌘B)" : "Show Sidebar (⌘B)")
-        .disabled(state.section == .server)
+        .disabled(state.section == .server || state.audioMode)
     }
 }
 

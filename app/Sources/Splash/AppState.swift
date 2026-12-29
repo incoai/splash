@@ -37,6 +37,8 @@ final class AppState {
     let chatContext = ChatContext()
     /// The message being written in each chat, kept while the window shows something else.
     let draft: Draft
+    /// The audio file, options and transcript of the Transcription screen.
+    let transcription = TranscriptionStore()
     /// The open conversation's page, kept while the window shows something else, so that the Chat
     /// shows again at once.
     let transcript: Transcript
@@ -393,6 +395,7 @@ final class AppState {
         guard canStart(model) else { return }
         selection = model
         chats.stop()
+        transcription.cancel()
         // A local file can have changed since the last listing. Filter the original choices
         // against the preparation actually used for the start.
         server.start(model, settings: model.hasPrefix("/") ? requestedSettings(for: model) : settings(for: model))
@@ -405,8 +408,20 @@ final class AppState {
 
     func stop() {
         chats.stop()
+        transcription.cancel()
         server.stop()
     }
+
+    /// The model the window serves, or the one picked before a start, when its family transcribes
+    /// audio rather than chat; nil for a chat model or no model.
+    var audioModel: String? {
+        let model = server.running ? server.model : selection
+        return model.flatMap { family(of: $0).isAudio ? $0 : nil }
+    }
+
+    /// Whether the window serves (or picked) an audio transcription model, which the Chat switch
+    /// shows as the Transcription screen.
+    var audioMode: Bool { audioModel != nil }
 
     /// Starts `model` again with the launch options its failure asks for, or without the projector
     /// or draft chosen for it, or takes it off the list (`Server.remedy`).
@@ -538,15 +553,16 @@ final class AppState {
         guard !attachments.isEmpty else { return nil }
         let pdfs = attachments.filter { $0.kind == .pdf }
         guard vision else { return pdfs.isEmpty ? "This model can’t see images" : "This model can’t read PDFs" }
-        guard let limits else { return nil }
-        if let pdf = pdfs.first(where: { $0.bytes > limits.pdf_bytes }) {
-            return "\(pdf.name ?? "This PDF") is larger than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
+        guard let limits, let pdfBytes = limits.pdf_bytes, let pdfPages = limits.pdf_pages,
+              let imageBytes = limits.image_bytes else { return nil }
+        if let pdf = pdfs.first(where: { $0.bytes > pdfBytes }) {
+            return "\(pdf.name ?? "This PDF") is larger than the model’s \(Format.size(Int64(pdfBytes))) limit"
         }
-        if let pdf = pdfs.first(where: { ($0.pages ?? 0) > limits.pdf_pages }) {
-            return "\(pdf.name ?? "This PDF") has more than the model’s \(limits.pdf_pages) pages"
+        if let pdf = pdfs.first(where: { ($0.pages ?? 0) > pdfPages }) {
+            return "\(pdf.name ?? "This PDF") has more than the model’s \(pdfPages) pages"
         }
-        if attachments.contains(where: { $0.kind == .image && $0.bytes > limits.image_bytes }) {
-            return "An image is larger than the model’s \(Format.size(Int64(limits.image_bytes))) limit"
+        if attachments.contains(where: { $0.kind == .image && $0.bytes > imageBytes }) {
+            return "An image is larger than the model’s \(Format.size(Int64(imageBytes))) limit"
         }
         // A new chat leaves the earlier ones behind.
         return problem(together: attachments, "These", limits)
@@ -555,16 +571,18 @@ final class AppState {
 
     /// Why one request can't take `all`, named by `whose`; a PDF's pages count among its images, and base64 makes all a third larger.
     nonisolated private static func problem(together all: [Attachment], _ whose: String, _ limits: Server.Limits) -> String? {
+        guard let pdfBytes = limits.pdf_bytes, let pdfPages = limits.pdf_pages, let images = limits.images,
+              let requestBytes = limits.request_bytes else { return nil }
         let pdfs = all.filter { $0.kind == .pdf }
         let pages = pdfs.reduce(0) { $0 + ($1.pages ?? 1) }
-        if pdfs.reduce(0, { $0 + $1.bytes }) > limits.pdf_bytes {
-            return "\(whose) PDFs are larger together than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
+        if pdfs.reduce(0, { $0 + $1.bytes }) > pdfBytes {
+            return "\(whose) PDFs are larger together than the model’s \(Format.size(Int64(pdfBytes))) limit"
         }
-        if all.count - pdfs.count + pages > limits.images {
-            return "\(whose) images and PDF pages are more than the model’s \(limits.images)"
+        if all.count - pdfs.count + pages > images {
+            return "\(whose) images and PDF pages are more than the model’s \(images)"
         }
-        if pages > limits.pdf_pages { return "\(whose) PDFs have more pages together than the model’s \(limits.pdf_pages)" }
-        if (all.reduce(0) { $0 + $1.bytes } + 2) / 3 * 4 > limits.request_bytes {
+        if pages > pdfPages { return "\(whose) PDFs have more pages together than the model’s \(pdfPages)" }
+        if (all.reduce(0) { $0 + $1.bytes } + 2) / 3 * 4 > requestBytes {
             return "\(whose) attachments are larger than one message to the model takes"
         }
         return nil

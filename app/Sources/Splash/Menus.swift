@@ -29,7 +29,7 @@ struct MenuBarPanel: View {
                 Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10).padding(.bottom, 6)
             }
-            if server.phase == .ready {
+            if server.phase == .ready && !state.audioMode {
                 totals(server.activity)
             }
             if let download = state.downloadStatus {
@@ -37,7 +37,7 @@ struct MenuBarPanel: View {
             }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             PanelRow(title: "Open Server") { show(.server) }
-            PanelRow(title: "Open Chat") { show(.chat) }
+            PanelRow(title: state.audioMode ? "Open Transcription" : "Open Chat") { show(.chat) }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             if !state.installed.isEmpty {
                 // Not animated: rows that slide in draw over the ones they move past.
@@ -63,7 +63,11 @@ struct MenuBarPanel: View {
                 PanelRow(title: "Stop \(state.displayName(of: stop.model))") { state.stop() }
                     .disabled(!stop.enabled)
             }
-            if server.phase == .ready {
+            if server.phase == .ready && state.audioMode {
+                CopyButton(copy: state.copyAPIAddress) { PanelLabel(title: "Copy API Address", indent: true, check: $0) }
+                    .buttonStyle(.hoverFlush)
+            }
+            if server.phase == .ready && !state.audioMode {
                 PanelRow(title: "Coding Agents", open: agents) { agents.toggle() }
                 if agents {
                     ForEach(Agent.allCases) { agent in

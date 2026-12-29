@@ -46,6 +46,22 @@ from pathlib import Path
 # wrote; (handed over) or (fenced) where a kernel fences for the device.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
+        "asr_head_norm asr_head_norm_rope",
+        "x",
+        "each threadgroup stages one head before writing that head's normalized or rotated pairs",
+    ),
+    (
+        "asr_add_scaled asr_add_f32_inplace",
+        "residual",
+        "each thread adds to its own element",
+    ),
+    ("asr_gelu_f32_inplace", "values", "each thread rewrites its own element"),
+    (
+        "asr_log_softmax_f32",
+        "values",
+        "each threadgroup normalizes one row and each thread rewrites the columns it read",
+    ),
+    (
         "dense_linear_*_residual gguf_prefill_*_dense_*residual ane_ffn_join"
         " dense_linear_*_silu_gated gguf_prefill_*_dense_silu_gated",
         "output",

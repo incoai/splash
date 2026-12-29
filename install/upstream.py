@@ -41,6 +41,10 @@ TIKTOKEN_MODEL = "tiktoken.model"
 CHAT_TEMPLATE = "chat_template.jinja"
 # Where an MLX repository may keep its image processor's configuration.
 PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
+# Where Cohere Transcribe 2 keeps its word alignment tokenizer, and the files
+# of it an audio family's MLX target must supply and the assembly links.
+ALIGNMENT_TOKENIZER = "alignment_tokenizer/"
+ALIGNMENT_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 # A draft's own embedding of its mask token (docs/models.md, Drafts).
 DRAFT_MASK_EMBEDDING = "mask_embedding.safetensors"
 # What a prepare did, as `prepare --json-progress` reports it; KEPT: a newer commit or
@@ -708,6 +712,28 @@ def mlx_target(repo, language_only, scratch):
     config = repo.file("config.json")
     checked = _model_check("mlx-affine", "none", config, None, None)
     family = families.named(checked["family"])
+    if family.audio:
+        if "processor_config.json" not in repo.files:
+            raise models.ModelError(
+                f"target repository {repo.name} is missing: processor_config.json. "
+                "Configuration, tokenizer, alignment tokenizer and processor must "
+                "come from the target repository"
+            )
+        missing_alignment = sorted(
+            ALIGNMENT_TOKENIZER + name
+            for name in ALIGNMENT_TOKENIZER_FILES
+            if ALIGNMENT_TOKENIZER + name not in repo.files
+        )
+        if missing_alignment:
+            raise models.ModelError(
+                f"target repository {repo.name} is missing: "
+                + ", ".join(missing_alignment)
+                + ". Configuration, tokenizer, alignment tokenizer and processor "
+                "must come from the target repository"
+            )
+        _validate_asr_processor(
+            models.read_json(repo.file("processor_config.json")), family
+        )
     if tiktoken and family.tokenizer_release is None:
         raise models.ModelError(
             f"target repository {repo.name} holds only a tiktoken tokenizer "
@@ -726,6 +752,12 @@ def mlx_target(repo, language_only, scratch):
         # A checkpoint that lacks only the processor can serve text.
         refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
+    if family.audio:
+        files["processor_config.json"] = "processor_config.json"
+        files |= {
+            ALIGNMENT_TOKENIZER + name: ALIGNMENT_TOKENIZER + name
+            for name in ALIGNMENT_TOKENIZER_FILES
+        }
     # A tiktoken tokenizer's chat template, where it keeps one beside it,
     # renders its chats over its release's (borrowed_tokenizer).
     names = (CHAT_TEMPLATE,) if tiktoken else TOKENIZER_FILES
@@ -928,6 +960,30 @@ def safetensors_headers(repo, shards, scratch):
     for name, header in zip(names, hub._interruptible(read)):
         (directory / name).write_bytes(header)
     return directory
+
+
+def _validate_asr_processor(config, family):
+    """A Cohere Transcribe 2 target's audio preprocessing configuration: the
+    released log-mel extractor, whose values the engine's feature extraction
+    implements. A processor asking for another is rejected before any
+    download."""
+    extractor = config.get("feature_extractor") if isinstance(config, dict) else None
+    if not isinstance(extractor, dict):
+        raise models.ModelError("unsupported audio preprocessing configuration")
+    expected = {
+        "feature_size": 128,
+        "sampling_rate": 16000,
+        "n_fft": 512,
+        "win_length": 400,
+        "hop_length": 160,
+        "preemphasis": 0.97,
+        "max_audio_clip_s": 35,
+        "overlap_chunk_second": 5,
+        "padding_side": "right",
+    }
+    for key, value in expected.items():
+        if extractor.get(key) != value:
+            raise models.ModelError("unsupported audio preprocessing configuration")
 
 
 def _same_floats(stated, expected):
@@ -1212,7 +1268,9 @@ def _start_as_installed(selection, installed, draft, changes, answered):
             f"update it ({'; '.join(changes)})",
             lambda: _reassemble(selection, installed, draft),
         )
-        if not assembled or (draft and assembled.identity() != draft.identity()):
+        if assembled is _RETAINED or (
+            draft and assembled.identity() != draft.identity()
+        ):
             return KEPT
         return UPDATED if answered else UNREACHABLE
     if (replaced := _retain_installed(selection)) is None:
@@ -1276,19 +1334,27 @@ def _install_commit(selection, target, installed):
         )
     if installed is None:
         _install(selection, target, None)
-    elif not _keeping_installation(
-        selection,
-        installed,
-        f"install {selection.repo_id}@{target.revision}",
-        lambda: _install(selection, target, installed),
+    elif (
+        _keeping_installation(
+            selection,
+            installed,
+            f"install {selection.repo_id}@{target.revision}",
+            lambda: _install(selection, target, installed),
+        )
+        is _RETAINED
     ):
         return KEPT
     return UPDATED if target.listed else UNREACHABLE
 
 
+# A successful install without a draft returns None.
+_RETAINED = object()
+
+
 def _keeping_installation(selection, installed, attempt, install):
-    """install()'s result; where it fails, start the verified installation instead, with
-    a warning that names attempt, and return None."""
+    """Run install(), and return what it returns; if it fails, start the
+    verified installation instead, with a warning naming the attempt that
+    failed, and return _RETAINED."""
     try:
         return install()
     except (models.ModelError, OSError) as error:
@@ -1299,7 +1365,7 @@ def _keeping_installation(selection, installed, attempt, install):
         )
         if _retain_installed(selection) is not None:
             raise
-        return None
+        return _RETAINED
 
 
 def _retain_installed(selection):
@@ -1330,18 +1396,27 @@ def _install(
         if language_only is None:
             language_only = selection.language_only
         target = inspect_target(repo, selection.variant, language_only, Path(scratch))
+        if target.family.draft_repo is None and (
+            selection.draft_model or selection.draft_revision
+        ):
+            raise models.ModelError(
+                f"{target.family.name} has no DFlash2 draft to select with "
+                "--draft-model or --draft-revision"
+            )
         # A tokenizer its release serves is checked before the draft is.
         tokenizer, borrowed = None, {}
         if target.tokenizer is not None:
             tokenizer, borrowed = _tokenizer(
                 target.tokenizer, repo, installed, selection
             )
-        if draft is None:
+        if draft is None and target.family.draft_repo is not None:
             draft = _resolve_draft(target.family, selection, installed, repo)
         # A file linked at two paths downloads once.
         names = set(target.files.values())
         # Until publish pins them, a removal must leave the files this links.
-        links = repo.located(names) | draft.located(draft.files)
+        links = repo.located(names)
+        if draft is not None:
+            links.update(draft.located(draft.files))
         links.update(borrowed.values())
         downloading.enter_context(assembly.keeping(selection.models_root, links))
         following = sum(size for size, _ in repo.missing(names))
@@ -1350,9 +1425,10 @@ def _install(
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
+        draft_note = f"draft {draft.name}; " if draft is not None else ""
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
-            f"draft {draft.name}; vision {vision}.",
+            f"{draft_note}vision {vision}.",
             flush=True,
         )
         downloaded = repo.download(names)
@@ -1426,13 +1502,16 @@ def _keeping_table(repo, installed):
 def assembly_record(model, target, repo, draft, installed=None, tokenizer=None):
     """The record of model's assembly of target, but for the files it links (publish); a
     tower's refusal is new from the Hub's listing or installed's of the same commit."""
+    sources = {"target": repo.identity()}
+    if draft is not None:
+        sources["draft"] = draft.identity()
     record = {
         "version": 1,
         "model": model,
         "family": target.family.name,
         "target_format": target.format,
         "vision_format": target.vision_format,
-        "sources": {"target": repo.identity(), "draft": draft.identity()},
+        "sources": sources,
     }
     if tokenizer is not None:
         record["sources"]["tokenizer"] = tokenizer.identity()
@@ -1473,6 +1552,8 @@ def _reasoning(family, files):
     offers Thinking's choices; None where a start refuses it."""
     # Imported here: it takes Jinja, and transformers once it is asked, whose
     # warnings a start silences too (launcher.py).
+    if families.named(family).chat_format is None:
+        return None
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
     from server import chat_templates
 
@@ -1630,13 +1711,16 @@ def _changes(installed, family, draft):
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
-    recorded = installed["sources"]["draft"]
-    if draft.identity() != recorded:
-        changes.append(
-            f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
-            if draft.name == recorded["repo"]
-            else f"its draft is now {_at(draft)}"
-        )
+    recorded = installed["sources"].get("draft")
+    if family.draft_repo is not None:
+        if draft is None or draft.identity() != recorded:
+            changes.append(
+                f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
+                if draft is not None
+                and recorded is not None
+                and draft.name == recorded["repo"]
+                else f"its draft is now {_at(draft) if draft is not None else 'none'}"
+            )
     borrowed = installed["sources"].get("tokenizer")
     release = family.tokenizer_release
     if borrowed and release and borrowed != release.identity():
@@ -1655,6 +1739,8 @@ def _changes(installed, family, draft):
 def _resolve_draft(family, selection, installed, target):
     """The draft's repository at its commit, by one request where the Hub answered for
     the target; else the installed one, or one the Hub cache holds."""
+    if family.draft_repo is None:
+        return None
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:
@@ -1767,6 +1853,8 @@ def _draft(target, installed, draft, following=0):
     """The draft's repository and downloaded files by assembly path: draft, or the
     installed one where draft cannot be fetched."""
     family = target.family
+    if family.draft_repo is None:
+        return None, {}
     recorded = installed and installed["sources"]["draft"]
     if draft.identity() != recorded:
         try:

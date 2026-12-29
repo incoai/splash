@@ -112,11 +112,15 @@ QWEN4_TOKENIZER = TokenizerRelease(
 class ModelFamily:
     # As the engine names it.
     name: str
-    # Installations follow its default branch, as they follow the target's.
-    draft_repo: str
+    # The repository of the DFlash2 draft released for the family, as its
+    # release publishes it (config.json and BF16 safetensors). Installations
+    # follow its default branch as they follow the target's; None for an
+    # audio model, which has no draft.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
-    # shares with the engine (server/chat_format.py).
-    chat_format: ChatFormat
+    # shares with the engine (server/chat_format.py); None for an audio
+    # model, which serves transcription rather than chat.
+    chat_format: ChatFormat | None
     # The sampling a request gets unless it names its own.
     sampling: SamplingDefaults
     # Whether the family's models have a vision tower, which an installation loads
@@ -140,6 +144,10 @@ class ModelFamily:
     # The release whose tokenizer serves an MLX target with only a tiktoken one; None
     # where a target must hold a tokenizer.json.
     tokenizer_release: TokenizerRelease | None = None
+    # Whether its models transcribe audio rather than serve chat completions:
+    # they are installed from an MLX safetensors checkpoint with a processor
+    # config and loaded by the engine's audio path (server/transcribe.py).
+    audio: bool = False
 
 
 # One more with each release whose loaders read a new kind of tower of a family with
@@ -211,14 +219,47 @@ FAMILIES = (
     ),
 )
 
+# Families served by the transcription API rather than chat: no DFlash2 draft,
+# no vision tower, and loaded by the engine's audio path
+# (server/transcribe.py). They are named beside the chat families by named()
+# and are not offered as chat options to the app (option_report).
+AUDIO_FAMILIES = (
+    # Cohere Transcribe 2 (the 2B FastConformer encoder-decoder and its Nano
+    # sibling).
+    ModelFamily(
+        "Cohere-Transcribe-2.0",
+        None,
+        None,
+        SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
+        vision=False,
+        audio=True,
+    ),
+)
+
 
 def named(name):
     """The family called name, or None."""
-    return next((family for family in FAMILIES if family.name == name), None)
+    return next(
+        (family for family in (*FAMILIES, *AUDIO_FAMILIES) if family.name == name),
+        None,
+    )
 
 
 # As ServeOption.needs, for the launcher's own options.
 LAUNCHER_NEEDS = {"--language-only": "vision"}
+# The options of `splash serve` a transcription model (audio family) can use;
+# the app's Server screen offers only these for its audio models (the rest
+# configure chat, drafting, caching or the chat web page).
+AUDIO_SERVE_OPTIONS = frozenset(
+    {
+        "--host",
+        "--allowed-host",
+        "--allowed-origin",
+        "--api-key",
+        "--served-model-name",
+        "--max-request-size",
+    }
+)
 
 
 def option_report(engine_facts):
@@ -230,16 +271,25 @@ def option_report(engine_facts):
         if option.needs is not None
     } | LAUNCHER_NEEDS
     report = {}
-    for family in FAMILIES:
+    for family in (*FAMILIES, *AUDIO_FAMILIES):
         engine = engine_facts[family.name]
+        chat = family.chat_format
         facts = engine | {
             "vision": family.vision,
-            "reasoning_switch": family.chat_format.reasoning_switch,
-            "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
+            "reasoning_switch": bool(chat and chat.reasoning_switch),
+            "prompt_switches_reasoning": bool(chat and chat.prompt_switches_reasoning),
             "loops": family.loops,
         }
+        unusable = {flag for flag, fact in needs.items() if not facts[fact]}
+        if family.audio:
+            unusable |= {
+                option.flag
+                for option in serve_options.SERVE_OPTIONS
+                if option.flag not in AUDIO_SERVE_OPTIONS
+            }
         report[family.name] = {
-            "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
+            "audio": family.audio,
+            "unusable": sorted(unusable),
             "former_drafts": list(family.former_drafts),
             "tower_sources": TOWER_SOURCES,
             "context_tokens": engine["context_tokens"],

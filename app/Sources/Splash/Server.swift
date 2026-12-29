@@ -105,11 +105,15 @@ final class Server {
 
     /// What a request may carry (`/v1/models`' `limits`); a PDF's pages count among its images.
     struct Limits: Decodable, Equatable, Sendable {
-        let request_bytes: Int
-        let images: Int
-        let image_bytes: Int
-        let pdf_bytes: Int
-        let pdf_pages: Int
+        /// The largest request body; every server sets this.
+        let request_bytes: Int?
+        /// Images and PDFs a chat request takes; nil for a transcription server, which takes audio.
+        let images: Int?
+        let image_bytes: Int?
+        let pdf_bytes: Int?
+        let pdf_pages: Int?
+        /// Seconds of audio one request takes; nil for a chat server.
+        var audio_seconds: Double? = nil
     }
     private(set) var reasoning: ModelReasoning?
     private(set) var activity = Activity()
