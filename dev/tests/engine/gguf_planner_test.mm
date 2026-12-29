@@ -4,6 +4,7 @@
 #include "Inkling2Fixtures.hpp"
 #include "MuseGlimmerCheckpoints.hpp"
 #include "MuseGlimmerFixtures.hpp"
+#include "NemoChonkFixtures.hpp"
 #include "OqhFixture.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
@@ -1146,7 +1147,7 @@ void checkFlint(const std::filesystem::path &directory) {
   const Plan streamed = planned(metadata(g), tensors, {.streamExperts = true});
   check(!streamed.error && streamsExperts(flint, streamed) &&
             expertsOf(streamed) == std::vector<bool>{false, false, true, true} &&
-            model::gguf::streamedExperts(std::span(streamed.images).subspan(2, 2)).size() == 2,
+            model::gguf::streamedExperts(std::span(streamed.images).first(4)).size() == 2,
         "planner streams the experts of the MoE layers alone");
 
   const auto withKey = [&](const test_gguf::Key &replacement) {
@@ -1958,6 +1959,106 @@ void checkInkling2(const std::filesystem::path &directory) {
         "planner reads Unsloth's layout by its own names");
 }
 
+// Small targets in the formats of released files, planned from headers alone.
+void checkNemoChonk(const std::filesystem::path &directory) {
+  using splash::test::NemoChonkFixture;
+  using splash::test::NemoChonkFixtureNames;
+  using splash::test::SyntheticTensor;
+  const model::NemoChonkLayout g{splash::test::nemoChonkFixtureSizes()};
+  // The formats and rows of the first block's mixer inputs, which are not all in one.
+  using Runs = std::vector<std::pair<uint32_t, uint64_t>>;
+  const auto inputs = [&](const model::gguf::Image &image) {
+    Runs runs;
+    for (const model::gguf::Repack &repack : image.repacks) {
+      if (repack.columns != g.hiddenSize) break;
+      runs.emplace_back(repack.format, repack.rows);
+    }
+    return runs;
+  };
+  const uint64_t q = 1024, k = 3072, v = 1536, z = 512;
+
+  std::vector<Tensor> converted = NemoChonkFixture(NemoChonkFixtureNames::Gguf).gguf;
+  for (Tensor &tensor : converted) {
+    tensor.data.clear();
+    tensor.dims.resize(4, 1); // some files state four dimensions
+  }
+  const auto planned = [&](const std::vector<test_gguf::Key> &keys, const std::vector<Tensor> &tensors) -> Plan {
+    const auto path = directory / "nemochonk.gguf";
+    splash::test::writeFile(path, test_gguf::file(keys, tensors));
+    try {
+      const model::OpenGguf gguf({path}, model::SourceContents::Headers);
+      return {model::ggufTargetPlan(g).images(gguf.file(), {.streamExperts = true}), std::nullopt};
+    } catch (const model::GgufError &error) {
+      return {{}, error.what()};
+    }
+  };
+  struct Release final {
+    const char *name;
+    TensorTypes types; // the rest as converted
+    Runs runs;
+  };
+  const Release releases[] = {
+      {"ISTA's IQ mixes",
+       {{"attn_q.weight", kIQ3_S}, {"attn_k.weight", ggmlType("IQ2_XS")}, {"attn_v.weight", ggmlType("IQ3_XXS")},
+        {"attn_gate.weight", ggmlType("IQ2_S")}, {"ffn_up_exps.weight", ggmlType("IQ1_S")}},
+       {{GGUF_FMT_IQ3S, q}, {GGUF_FMT_IQ2XS, k}, {GGUF_FMT_IQ3XXS, v}, {GGUF_FMT_IQ2S, z}}},
+      {"unsloth's K-quants, beta and alpha quantized",
+       {{"attn_q.weight", kQ5_K}, {"attn_k.weight", kQ4_K}, {"attn_v.weight", kQ5_K}, {"attn_gate.weight", kQ6_K},
+        {"ssm_beta.weight", kQ8_0}, {"ssm_alpha.weight", kQ8_0}, {"indexer.attn_q_b.weight", kQ6_K}},
+       {{GGUF_FMT_Q5K, q}, {GGUF_FMT_Q4K, k}, {GGUF_FMT_Q5K, v}, {GGUF_FMT_Q6K, z}}},
+      {"LM Studio's F16 factors, Q8_0 head weights and prediction block",
+       {{"hc_attn_mix.weight", model::ggml::kF16}, {"hc_ffn_mix.weight", model::ggml::kF16},
+        {"indexer.proj.weight", kQ8_0}, {"ffn_up_exps.weight", ggmlType("MXFP4")}},
+       {{GGUF_FMT_BF16, q + k + v + z}}},
+  };
+  for (const Release &release : releases) {
+    const bool predicts = release.types.contains("indexer.proj.weight");
+    std::vector<Tensor> tensors = converted;
+    for (Tensor &tensor : tensors)
+      if (const uint32_t type = typeOf(release.types, tensor.name); type != model::ggml::kF32) tensor.type = type;
+    if (predicts) tensors.push_back({"blk.6.nextn.enorm.weight", {g.hiddenSize}, model::ggml::kF32, {}});
+    const Plan plan = planned(NemoChonkFixture::keys(predicts ? 1 : 0), tensors);
+    check(!plan.error && inputs(plan.images[0]) == release.runs && plan.images[2].experts &&
+              !plan.images[2].experts->projections[0].rows &&
+              model::gguf::streamedExperts(std::span(plan.images).first(g.layers)).size() == 3,
+          std::string("planner plans NemoChonk in ") + release.name + (plan.error ? ": " + *plan.error : ""));
+  }
+  for (const test_gguf::Key &key :
+       {test_gguf::stringKey("nemochonk.router_bias_space", "logit"),
+        test_gguf::float32Key("nemochonk.ssm.decay_min", -20.0F),
+        test_gguf::uint32Key("nemochonk.hyper_connection.count", 4),
+        test_gguf::int32ArrayKey("nemochonk.attention.head_count_kv", {0, 0, 0, 1, 0, 1})}) {
+    std::vector<test_gguf::Key> keys = NemoChonkFixture::keys();
+    std::erase_if(keys, [&](const test_gguf::Key &old) { return old.name == key.name; });
+    keys.push_back(key);
+    check(names(planned(keys, converted), {"does not match the target: " + key.name.substr(10)}),
+          "planner refuses a NemoChonk GGUF by its " + key.name);
+  }
+
+  // oQ's 8 bits, beside the modules it leaves in BF16.
+  std::vector<SyntheticTensor> tensors;
+  for (SyntheticTensor tensor : NemoChonkFixture(NemoChonkFixtureNames::OQ).checkpoint) {
+    tensor.data.clear();
+    const std::string module = tensor.name.substr(0, tensor.name.rfind('.'));
+    tensors.push_back(tensor);
+    if (tensor.dtype != "BF16" || tensor.shape.size() != 2 || module.ends_with(".gate") ||
+        module.ends_with(".w_decay_beta") || module.ends_with(".indexer.wk") || module.ends_with(".weights_proj"))
+      continue;
+    const uint64_t rows = tensor.shape[0], columns = tensor.shape[1], groups = columns / 64;
+    tensors.back() = {tensor.name, "U32", {rows, columns / 4}};
+    tensors.push_back({module + ".scales", "BF16", {rows, groups}});
+    tensors.push_back({module + ".biases", "BF16", {rows, groups}});
+  }
+  const auto root = directory / "nemochonk";
+  splash::test::writeSyntheticHeader(root / "model.safetensors", tensors);
+  const model::SafetensorsCheckpoint checkpoint(root, model::SourceContents::Headers);
+  const std::vector<model::gguf::Image> images =
+      model::safetensorsTargetPlan(g).images(checkpoint, {.streamExperts = true}).images;
+  check(inputs(images[0]) == Runs{{GGUF_FMT_AF8G64, q + k + v + z}} && !images[2].experts->projections[0].rows &&
+            images[2].experts->projections[1].format == GGUF_FMT_MXFP4,
+        "planner plans a NemoChonk checkpoint in oQ's 8 bits");
+}
+
 // A section made of rows of tensors that several layers share, in the order listed.
 void checkGatheredValues(const std::filesystem::path &directory) {
   const model::Inkling2LoopLayout g = inkling2Layout();
@@ -1970,8 +2071,10 @@ void checkGatheredValues(const std::filesystem::path &directory) {
   const auto path = directory / "gathered.gguf";
   using Kind = model::gguf::Section::Kind;
   // Layer l's rows: shared_a's row l + 1, shared_b's rows 0 and 1, shared_a's row l.
-  const auto gathered = [&](const std::vector<Tensor> &written, uint64_t first) -> Plan {
-    splash::test::writeFile(path, test_gguf::file({test_gguf::stringKey("general.architecture", "test")}, written));
+  const auto gathered = [&](const std::vector<Tensor> &written, uint64_t first,
+                            std::vector<test_gguf::Key> keys = {}) -> Plan {
+    keys.push_back(test_gguf::stringKey("general.architecture", "test"));
+    splash::test::writeFile(path, test_gguf::file(keys, written));
     try {
       model::WeightSource source(path);
       const model::GgufFile gguf(source);
@@ -2014,6 +2117,14 @@ void checkGatheredValues(const std::filesystem::path &directory) {
   std::vector<Tensor> missing = tensors;
   std::erase_if(missing, [](const Tensor &tensor) { return tensor.name == "shared_b.weight"; });
   check(names(gathered(missing, 1), {"shared_b.weight (missing)"}), "planner names a missing gathered tensor");
+  // A family that names its own sections would multiply rotated weights by unrotated inputs.
+  std::vector<Tensor> rotated = tensors;
+  rotated.push_back({"rotated.weight", {GGUF_ROTATION_BLOCK, 1}, model::ggml::kF32,
+                     floatValues(GGUF_ROTATION_BLOCK, 1503)});
+  std::vector<test_gguf::Key> rotation = rotationKeys({"rotated.weight"});
+  rotation.pop_back(); // names the token table, which this one leaves as it is
+  check(names(gathered(rotated, 1, rotation), {"rotated weights are supported for Qwen's dense targets only"}),
+        "planner refuses rotated weights where no input is rotated");
 }
 
 // In the 16-bit form whose blocks tile the width its planes hold, a slice's width for a shared expert.
@@ -3304,7 +3415,7 @@ void checkSafetensorsHeaders(const std::filesystem::path &directory) {
     } catch (const std::exception &error) {
       refused = error.what();
     }
-    check(refused == "safetensors data range is invalid",
+    check(refused == "safetensors data range is invalid: " + (headers / "model.safetensors").string(),
           "a checkpoint of headers alone opened as files was not refused: " + name);
     const std::string dropped = tensors[tensors.size() / 2].name;
     std::erase_if(tensors, [&](const splash::test::SyntheticTensor &tensor) { return tensor.name == dropped; });
@@ -4027,6 +4138,7 @@ int main() {
     guarded("planner on NVFP4 activation scales", [&] { checkNvfp4InputScale(directory.path()); });
     guarded("planner on gathered values", [&] { checkGatheredValues(directory.path()); });
     guarded("planner on Inkling-2-Mini", [&] { checkInkling2(directory.path()); });
+    guarded("planner on NemoChonk", [&] { checkNemoChonk(directory.path()); });
     guarded("planner on a safetensors checkpoint's 16-bit widths",
             [&] { checkSafetensorsFloat16Widths(directory.path()); });
     guarded("planner on a safetensors checkpoint's affine groups of 128",

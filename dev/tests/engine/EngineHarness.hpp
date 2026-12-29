@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -43,8 +44,8 @@ struct HarnessOptions final {
   std::optional<FakeMemory::Config> memory;
   GovernorLimits limits{};
   const TimingProfile *timing = nullptr;  // with it, commands take the profile's time on the clock
-  // The model's command limits (Executor::groupRows, passes, maximumLanes),
-  // set before the engine reads them.
+  // The model's lanes; `shape` sets its other command limits before the engine reads them.
+  uint32_t lanes = model::ExecutionLimits::defaultLanes;
   std::function<void(Executor &)> shape;
   std::optional<engine::CacheWindowPolicy> window;
   std::shared_ptr<model::DiskBudget> writeBudget{};
@@ -67,7 +68,7 @@ public:
         storage(options_.pages, options_.pageBytes, options_.extentPages),
         pool(memory ? storage.through(*memory, governor->allocationAdmission()) : storage, 0),
         tier(kvTier(options_)), cache(pool, tier ? &*tier : nullptr, options_.writeBudget, std::nullopt, options_.window),
-        model(),
+        model(options_.lanes),
         engine((options_.shape ? options_.shape(model) : void(), config(options_, governor)), cache, model, events) {
     guardReleases(storage, engine);
     // The accounts a start books (RuntimeResources::create).
@@ -124,15 +125,49 @@ public:
   // Ticks as the native loop does, again at once after progress, else at the
   // next instant anything is due, until done() or `steps` ticks; requires
   // done().
-  void runUntil(const std::function<bool()> &done, std::string_view what, uint32_t steps = 100'000) {
+  void runUntil(std::string_view what, const std::function<bool()> &done, uint32_t steps = 100'000) {
     for (uint32_t step = 0; step < steps && !done(); ++step)
       if (!tick())
         advanceTo(nextInstant());
     require(done(), what);
   }
   void runUntilIdle(uint32_t steps = 100'000) {
-    runUntil([&] { return idle(engine); }, "the engine did not become idle", steps);
+    runUntil("the engine did not become idle", [&] { return idle(engine); }, steps);
   }
+  // Submits the request and runs until it generated `tokens`.
+  void decode(engine::EngineRequest request, size_t tokens = 1) {
+    const uint64_t id = request.id;
+    engine.submit(std::move(request));
+    runUntil("the request did not decode", [&] { return events.outputs[id].size() >= tokens; });
+  }
+  // Submits the requests in order and runs until all ended.
+  template <typename... Requests> void serve(Requests &&...requests) {
+    (engine.submit(std::forward<Requests>(requests)), ...);
+    runUntilIdle();
+  }
+  // The same at a test's own instant: the clock moves there first, never back.
+  bool tickAt(double now) {
+    if (now > now_)
+      advanceTo(now);
+    return tick();
+  }
+  // Runs on from `now` until done() holds; `now` follows the clock.
+  void tickUntil(double &now, std::string_view what, const std::function<bool()> &done) {
+    if (now > now_)
+      advanceTo(now);
+    runUntil(what, done, 1000);
+    now = now_ + 1;
+  }
+  void tickUntilIdle(double &now) {
+    tickUntil(now, "the engine did not become idle", [&] { return idle(engine); });
+  }
+  // The host's pressure, its memory as it is.
+  void setPressure(engine::MemoryPressure pressure) {
+    memory->setHost(memory->otherBytes(), pressure);
+    governor->setPressure(pressure);
+  }
+  // auto [cache, model, events, engine] = harness.parts();
+  [[nodiscard]] auto parts() { return std::tie(cache, model, events, engine); }
   [[nodiscard]] double now() const noexcept { return now_; }
   // Moves the clock on, landing what is due by then.
   void advanceTo(double milliseconds) {

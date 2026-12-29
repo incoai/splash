@@ -64,6 +64,9 @@ class _Decoder:
     def __init__(self, worker):
         self.worker = worker
         self.fd = worker.process.stdout.fileno()
+        # select.select takes no descriptor past 1023, and each connection holds one.
+        self.poller = select.poll()
+        self.poller.register(self.fd, select.POLLIN)
 
     def read(self, size):
         """`size` bytes, or fewer where the decoder ends first."""
@@ -72,8 +75,7 @@ class _Decoder:
         filled = 0
         while filled < size:
             self.worker.check()
-            ready, _, _ = select.select([self.fd], [], [], document_worker.POLL_SECONDS)
-            if not ready:
+            if not self.poller.poll(1000 * document_worker.POLL_SECONDS):
                 continue
             count = os.readv(self.fd, [view[filled:]])
             if not count:

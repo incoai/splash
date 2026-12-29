@@ -12,6 +12,7 @@ struct LaunchOptions: View {
         let groups = Self.groups(for: family, settings: state.options)
         GroupedSection {
             ForEach(Self.options(.main, for: family)) { OptionRow(option: $0, family: family) }
+            StartsLastModelRow()
             if state.server.phase == .ready, let cost = state.server.lanesCost {
                 LanesCostNote(cost: cost)
             }
@@ -57,8 +58,11 @@ struct LaunchOptions: View {
                 Spacer()
                 // Laid out while hidden, so that the header keeps its height.
                 let defaults = state.options.defaults(for: family)
-                let changed = state.options != defaults
-                Button("Restore Defaults") { state.options = defaults }
+                let changed = state.options != defaults || state.startsLastModel
+                Button("Restore Defaults") {
+                    state.options = defaults
+                    state.startsLastModel = false
+                }
                     .buttonStyle(.hover)
                     .foregroundStyle(.tint)
                     .font(.callout)
@@ -143,6 +147,24 @@ extension EnvironmentValues {
     @Entry var optionRowHovered = false
     @Entry var optionRowModified = false
     @Entry var optionRowNeeds: String?
+}
+
+/// Set as the launch options are, though it is the app's own and no flag of the server's.
+private struct StartsLastModelRow: View {
+    @Environment(AppState.self) private var state
+    @State private var hovered = false
+
+    var body: some View {
+        @Bindable var state = state
+        Toggle(isOn: $state.startsLastModel) {
+            OptionLabel(title: "Start when Splash opens",
+                        help: "Starts the last model you picked each time Splash opens, after an update too.")
+        }
+        .environment(\.optionRowHovered, hovered)
+        .environment(\.optionRowModified, state.startsLastModel)
+        .contentShape(.rect)
+        .onHover { hovered = $0 }
+    }
 }
 
 private struct LanesCostNote: View {
@@ -309,7 +331,8 @@ private struct OptionRow: View {
                         OptionLabel(title: option.title, help: option.help)
                     }
                 case .choice(_, _, let custom):
-                    let chosen = Binding(get: { value.wrappedValue == family.standard(option.flag) ? nil : value.wrappedValue },
+                    let listed = value.wrappedValue.map { family.listed(option.flag, $0) }
+                    let chosen = Binding(get: { listed == family.standard(option.flag) ? nil : listed },
                                          set: { value.wrappedValue = $0 })
                     ChoicePicker(title: option.title, help: option.help, choices: option.choices(for: family), custom: custom,
                                  family: family, takes: takes, value: chosen)

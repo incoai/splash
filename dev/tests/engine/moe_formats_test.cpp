@@ -31,6 +31,7 @@ namespace {
 ops::QuantizedSegment experts(uint32_t format) {
   ops::QuantizedSegment segment;
   segment.formatId = format;
+  segment.outputSize = 1;
   if (format != ops::QuantizedSegment::kFloat32)
     segment.layout = format == GGUF_FMT_COUNT ? ops::QuantizedSegment::Layout::Trellis
                                               : ops::QuantizedSegment::Layout::Planes;
@@ -91,6 +92,27 @@ void otherRules() {
       {{block(oqh, oqh), block(unset, unset)}, 0}, {{}, 0}};
   for (const auto &[blocks, routes] : cases)
     require(ops::moeInt8Routes(pointers(blocks)) == routes, "the int8 passes take other experts than their formats'");
+  // Ungated blocks, whose passes take int8 rows each by its own format.
+  const auto ungated = [](uint32_t up, uint32_t down) {
+    ops::BlockMoeWeights weights = block(up, down);
+    weights.gate = {};
+    return weights;
+  };
+  const ops::BlockMoeWeights both = ungated(GGUF_FMT_IQ1S, GGUF_FMT_IQ1M),
+                             down = ungated(GGUF_FMT_IQ2XS, GGUF_FMT_IQ3XXS),
+                             up = ungated(GGUF_FMT_IQ3S, GGUF_FMT_IQ2S),
+                             neither = ungated(GGUF_FMT_IQ2S, GGUF_FMT_MXFP4);
+  require(ops::moeInt8GateUp(both) && ops::moeInt8Down(both) && !ops::moeInt8GateUp(down) && ops::moeInt8Down(down) &&
+              ops::moeInt8GateUp(up) && !ops::moeInt8Down(up) && !ops::moeInt8GateUp(neither) &&
+              !ops::moeInt8Down(neither),
+          "ungated experts take int8 rows by other formats than theirs");
+  for (const ops::BlockMoeWeights &one : {both, down, up})
+    require(ops::moeInt8Routes(pointers({neither, one})) == ops::kInt8UngatedRoutesPerExpert,
+            "a pass of ungated experts that takes int8 rows does not run");
+  require(!ops::moeInt8Routes(pointers({neither})) && ops::moeCodedIntermediate(pointers({both, down})) &&
+              !ops::moeCodedIntermediate(pointers({both, up})) && !ops::moeCodedIntermediate(pointers({shared})) &&
+              !ops::moeCodedIntermediate({}),
+          "the intermediate is coded for other down passes than those on int8 rows");
   const std::vector<ops::BlockMoeWeights> routed{block(oqh, oqh, GGUF_FMT_BF16), block(oqh, oqh, GGUF_FMT_BF16),
                                                  block(unset, unset)};
   require(ops::moeRouterFormat(pointers(routed)) == GGUF_FMT_BF16 &&
