@@ -1,11 +1,8 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/state_codec.h"
 
-// The cached form of a GDN state's recurrent layers (ops::StateCodec,
-// common/state_codec.h's arithmetic): one thread per
-// SPLASH_STATE_CODEC_THREAD_VALUES consecutive values of a value row, two
-// threads per block of SPLASH_STATE_CODEC_BLOCK, which any even threadgroup
-// width keeps neighbours in one simdgroup.
+// The cached form of a GDN state's recurrent layers (common/state_codec.h): two threads per block, which any even
+// threadgroup width keeps neighbours in one simdgroup.
 
 constant constexpr uint kValues = SPLASH_STATE_CODEC_THREAD_VALUES;
 static_assert(SPLASH_STATE_CODEC_BLOCK == 2 * SPLASH_STATE_CODEC_THREAD_VALUES,
@@ -14,15 +11,13 @@ static_assert(SPLASH_STATE_CODEC_BLOCK == 2 * SPLASH_STATE_CODEC_THREAD_VALUES,
 template <class State>
 inline void state_quantize_thread(device const State *state, device char *codes, constant StateCodecParams &p,
                                   uint index, uint layer) {
-  // Both threads of a block are in or out together: threads_per_layer is
-  // even and the pairs start at even threads.
+  // Both threads of a block are in or out together: threads_per_layer is even.
   if (index >= p.threads_per_layer)
     return;
   device const State *values = reinterpret_cast<device const State *>(
       reinterpret_cast<device const char *>(state) + ulong(layer) * p.state_layer_bytes) + ulong(index) * kValues;
-  // The block's scale from one pass over the values and their codes from a
-  // second: Apple11's compiler (macOS 27.0) crashed in register allocation
-  // when the thread held its values in an array across the shuffle.
+  // Two passes over the values: Apple11's compiler crashes in register allocation when an array of them lives across
+  // the shuffle.
   uint amax = 0;
   for (uint i = 0; i < kValues; i += 4) {
     const float4 four = float4(*reinterpret_cast<device const vec<State, 4> *>(values + i));
@@ -58,8 +53,7 @@ inline void state_dequantize_thread(device const char *codes, device State *stat
     *reinterpret_cast<device vec<State, 4> *>(values + i) = vec<State, 4>(float4(in[i / 4]) * scale);
 }
 
-// A cached state that keeps the running format (ops::StateCodec::addCopy):
-// each layer's state bytes as they are, 16 a thread.
+// A cached state that keeps the running format: 16 bytes a thread.
 kernel void state_copy(device const uchar *from [[buffer(0)]], device uchar *to [[buffer(1)]],
                        constant StateCodecParams &p [[buffer(2)]], uint2 position [[thread_position_in_grid]]) {
   if (position.x >= p.threads_per_layer)
@@ -83,7 +77,6 @@ kernel void state_copy(device const uchar *from [[buffer(0)]], device uchar *to 
     state_dequantize_thread<State>(codes, state, p, position.x, position.y);                         \
   }
 
-// The running state in fp32 and, as Name_bf16_state, in bf16 (GdnStateFormat).
 STATE_CODEC_KERNELS(, float)
 STATE_CODEC_KERNELS(_bf16_state, bfloat)
 #undef STATE_CODEC_KERNELS

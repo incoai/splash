@@ -4,11 +4,8 @@ import Testing
 
 @testable import Splash
 
-/// What a quit would cut off, which a quit of the user's asks about first, and whose quit that is.
 @MainActor
 struct QuitTests {
-    /// A quit asks only where it would cut off requests being answered, a download or a terminal's
-    /// program, and says each; a model that only runs is no loss.
     @Test func aQuitCostsWhatItCutsOff() {
         let download = "Flash is still downloading. If you quit, it stops. Download it again later to go on: the files it finished are kept."
         #expect(AppState.QuitCost(model: "27B").message == nil)
@@ -21,8 +18,6 @@ struct QuitTests {
             == "27B is answering 2 requests.\n\n\(download)\n\nA terminal is running a program.")
     }
 
-    /// A quit of the app's own menus and ⌘Q, which comes as no quit event, is the user's, and so is
-    /// the Dock's; a quit event whose sender cannot be told, this app's or another process's is not.
     @Test func onlyTheUsersQuitAsks() {
         #expect(AppDelegate.isUserQuit(nil))
         // One made here names no sender: the system names it on the way.
@@ -31,14 +26,11 @@ struct QuitTests {
             returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
         #expect(!AppDelegate.isUserQuit(event))
         #expect(!AppDelegate.isDock(getpid()))
-        // The Dock runs where a user is logged in.
         if let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first {
             #expect(AppDelegate.isDock(dock.processIdentifier))
         }
     }
 
-    /// The requests the model answers, as its status says, are what a quit would cut off; the model
-    /// idle is not.
     @Test func aQuitCutsOffTheRequestsTheStatusSays() async throws {
         let fake = try FakeRuntime("splash-quit", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -56,13 +48,10 @@ struct QuitTests {
         #expect(state.quitCost.message == "\(state.displayName(of: model)) is answering a request.")
     }
 
-    /// A quit while the launch reads the records of earlier installations stops them and installs
-    /// none of the Hugging Face cache's models after: the quit, which waits for the app's programs,
-    /// waited for that installation to end on its own.
     @Test func aQuitDuringTheRecordsInstallsNothingAfter() async throws {
         let fake = try FakeRuntime("splash-quit-records", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
-        // A cached.py that marks which of its steps runs, and runs until it is stopped.
+        // Marks which of its steps runs, and runs until it is stopped.
         try """
         import sys, time
         from pathlib import Path

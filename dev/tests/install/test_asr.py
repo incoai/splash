@@ -143,6 +143,37 @@ class CohereAsrInstallerTests(unittest.TestCase):
         record["family"] = "Qwen4-35B-A3B"
         self.assertFalse(assembly._well_formed(record))
 
+    def test_install_audio_keeps_its_source_files_without_a_draft(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            config = root / "config.json"
+            config.write_text(json.dumps(RELEASED_CONFIG))
+            repo = upstream.hub.Repository.local_files(
+                "example/audio", {"config.json": config}
+            )
+            selection = models.Selection.of(root / "models", repo.name)
+            target = upstream.Target(
+                "mlx-affine",
+                "none",
+                config,
+                root,
+                families.named("Cohere-Transcribe-2.0"),
+                {"config.json": "config.json"},
+            )
+            with (
+                mock.patch.object(upstream, "inspect_target", return_value=target),
+                mock.patch.object(
+                    upstream, "_weights_auto_changes", return_value=False
+                ),
+            ):
+                upstream._install(selection, repo, None)
+            record = assembly.verify(selection.link)
+            self.assertEqual(record["sources"], {"target": repo.identity()})
+            self.assertEqual(
+                [entry["path"] for entry in assembly.source_files(record)],
+                [str(config)],
+            )
+
     def test_changes_take_no_draft_for_an_audio_family(self):
         installed = {
             "version": 1,

@@ -1,22 +1,11 @@
-"""The model families Splash serves, the DFlash2 draft released for each and
-the chat format the server reads and writes each one's output in.
-
-A target's family is the one the engine finds its configuration to describe,
-by the rules it holds every start to (upstream.check_model), never its
-repository's name.
-
-Run as a script, it reports what each family makes of the options of
-`splash serve`, which the desktop app reads as it launches to offer only the
-models of these families, each only the options it can use (option_report):
-
-    python install/families.py
-"""
+"""The model families Splash serves. As a script, it reports what each makes of the
+options of `splash serve`, which the desktop app reads as it launches."""
 
 from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
@@ -26,8 +15,21 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, MUSE_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import (
+    FLINT,
+    INKLING2,
+    MUSE_GLIMMER,
+    NEMOCHONK,
+    QWEN,
+    ChatFormat,
+)
+from server.images import (
+    INKLING_IMAGES,
+    MUSE_IMAGES,
+    PIXTRAL_IMAGES,
+    QWEN_IMAGES,
+    ImageFormat,
+)
 from server.videos import MUSE_VIDEO, VideoFormat
 
 from . import gguf, models
@@ -41,12 +43,11 @@ class SamplingDefaults:
     temperature: float
     top_p: float
     top_k: int
+    min_p: float = 0.0
 
 
-# What Qwen publishes with every model of its families here but
-# Qwen3.5-122B-A10B (generation_config.json): temperature 1.0, top_p 0.95,
-# top_k 20. Each family's values hold with thinking or without, as vLLM's
-# and SGLang's do (docs/api.md, Sampling).
+# What Qwen publishes with every model of its families here but Qwen3.5-122B-A10B, with
+# thinking or without (docs/api.md, Sampling).
 QWEN_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Qwen3.5-122B-A10B's generation_config.json gives, and Ornith-1.5-122B's
 # the same: Qwen's with temperature 0.6.
@@ -60,26 +61,21 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 # What Muse Glimmer's release publishes (generation_config.json), and its GGUF
 # release states (general.sampling.temp, top_p, top_k).
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
+# What Mistral 5 Nano's GGUF releases state (general.sampling.temp, top_p, top_k, min_p).
+NEMOCHONK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
 
 
 @dataclass(frozen=True)
 class TokenizerRelease:
-    """A release whose transformers tokenizer, whole in its tokenizer-compat/,
-    serves the checkpoints made of it that keep only its tiktoken tokenizer
-    (tiktoken.model and its remote code, which Splash does not run): one
-    whose tiktoken tokenizer files are the release's, byte for byte
-    (upstream.borrowed_tokenizer)."""
+    """A release whose transformers tokenizer, in its tokenizer-compat/, serves
+    checkpoints that keep only its tiktoken one (upstream.borrowed_tokenizer)."""
 
     # The release's repository, and the commit whose tokenizer-compat/ files
     # an installation links.
     repo: str
     revision: str
-    # The files of the release's tiktoken tokenizer at that commit, each with
-    # its SHA-256: the vocabulary, the configuration that adds its tokens and
-    # splits text before it, and the remote code that tokenizes and renders
-    # a chat with them. A checkpoint that holds the same bytes has the
-    # release's tokenizer, whose transformers form tokenizer-compat/ is; one
-    # that changes any of them may not.
+    # The SHA-256 of each file of its tiktoken tokenizer: a checkpoint that holds the
+    # same bytes takes the transformers one of its tokenizer-compat/.
     files: tuple[tuple[str, str], ...]
 
     def identity(self):
@@ -87,10 +83,7 @@ class TokenizerRelease:
         return {"repo": self.repo, "revision": self.revision}
 
 
-# Qwen4-35B-A3B's release, whose tokenizer-compat/ its MLX conversions may
-# leave out (dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp and
-# mlx-community/Qwen4-35B-A3B-oQ4e-mtp, whose four files are these, read
-# 12-10). Its tokenizer files have not changed since 419177ea (12-03).
+# Qwen4-35B-A3B's release, whose tokenizer-compat/ its MLX conversions may leave out.
 QWEN4_TOKENIZER = TokenizerRelease(
     "Qwen/Qwen4-35B-A3B",
     "c93e56b88723044caa5fb44d752795e41f7a0cc8",
@@ -117,9 +110,7 @@ QWEN4_TOKENIZER = TokenizerRelease(
 
 @dataclass(frozen=True)
 class ModelFamily:
-    # The family's name, as the engine names it (each target layout's family,
-    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp,
-    # Inkling2Loop.hpp and MuseGlimmer.hpp).
+    # As the engine names it.
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
@@ -132,50 +123,37 @@ class ModelFamily:
     chat_format: ChatFormat | None
     # The sampling a request gets unless it names its own.
     sampling: SamplingDefaults
-    # Whether the family's models have a vision tower, which an installation
-    # loads from the target repository unless --language-only. The models of
-    # a family without one serve text only, whatever their repository holds.
+    # Whether the family's models have a vision tower, which an installation loads
+    # unless --language-only; without one they serve text only.
     vision: bool = True
-    # How its tower takes images (server/images.py), and the weight types of
-    # the GGUF vision projectors (mmproj) an installation loads for it, in
-    # the order it prefers them when a repository holds several
-    # (upstream.select_vision). Qwen's tower loads only exact ones, which
-    # preparation copies or converts without rounding; Inkling's also Q8_0,
-    # last, whose projections preparation keeps in Q8_0; Muse Glimmer's Q8_0
-    # and then Q4_1, kept so too.
     image_format: ImageFormat = QWEN_IMAGES
-    projectors: tuple[str, ...] = ("BF16", "F32", "F16")
-    # The clip projector type of its tower's projectors (gguf.projector_type):
-    # a projector of another type it does not load, whatever its weight
-    # types (a muse-glimmer one beside a muse-glimmer-1.5 one).
+    # The weight types of the GGUF projectors its tower loads, the preferred first.
+    projectors: tuple[str, ...] = ("BF16", "F32", "F16", "Q8_0")
+    # The only clip projector type its tower loads.
     projector_type: str = gguf.QWEN_PROJECTOR
-    # How its tower takes a video (server/videos.py), which its chat format
-    # widens (ChatFormat.video_pad); None for a family whose models take no
-    # video, whose video parts are refused.
+    # None for a family whose models take no video.
     video_format: VideoFormat | None = None
-    # Whether a source whose tower the installer refuses serves text, with
-    # the refusal noted, rather than being refused: Inkling 2's, many of whose
-    # conversions hold no tower, and which 1.7.2 served as text only. Another
-    # family's such source asks for --language-only.
+    # Whether a source whose tower is refused serves text; otherwise the installation
+    # fails and asks for --language-only.
     text_fallback: bool = False
     # Whether its models run a looped adapter's passes (--loop-adapter).
     loops: bool = False
-    # The drafts the family named before draft_repo, newest first. Where its
-    # draft can come only from the Hub cache and the cache lacks it or holds
-    # it in part, the first of them the cache holds whole stands in
-    # (upstream.family_draft), and a --draft-revision commit may be one of
-    # theirs (upstream._draft_names); a start that asks the Hub for the
-    # draft moves an installation of one to draft_repo, as from any other
-    # draft.
+    # Earlier drafts, newest first: the first one cached whole stands in where the
+    # family's own cannot come (upstream.family_draft).
     former_drafts: tuple[str, ...] = ()
-    # The release whose tokenizer serves an MLX target that keeps only its
-    # tiktoken tokenizer (TokenizerRelease); None where a target must hold a
-    # tokenizer.json.
+    # The release whose tokenizer serves an MLX target with only a tiktoken one; None
+    # where a target must hold a tokenizer.json.
     tokenizer_release: TokenizerRelease | None = None
     # Whether its models transcribe audio rather than serve chat completions:
     # they are installed from an MLX safetensors checkpoint with a processor
     # config and loaded by the engine's audio path (server/transcribe.py).
     audio: bool = False
+
+
+# One more with each release whose loaders read a new kind of tower of a family with
+# text_fallback: an installation left text only then asks for its tower again
+# (upstream._lacks_tower).
+TOWER_SOURCES = 2
 
 
 FAMILIES = (
@@ -197,10 +175,7 @@ FAMILIES = (
         QWEN,
         QWEN_SAMPLING,
     ),
-    # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
-    # draft, incoai's fine-tune of RadixArk's, keeps RadixArk's layout:
-    # attention causal over 16 query heads. RadixArk's was its draft until
-    # 1.8.0.
+    # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes.
     ModelFamily(
         "Qwen4-35B-A3B",
         "incoai/Qwen4-35B-A3B-DFlash2",
@@ -212,26 +187,15 @@ FAMILIES = (
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
-    # Its vision tower is its release's and its MLX conversions' own, and an
-    # inkling2v projector beside its GGUFs: Unsloth publishes it in BF16, F16
-    # and F32, ggml-org in BF16 and Q8_0.
     ModelFamily(
         "Inkling-2-Mini",
         "incoai/Inkling-2-Mini-DFlash2",
         INKLING2,
         INKLING2_SAMPLING,
         image_format=INKLING_IMAGES,
-        projectors=("BF16", "F32", "F16", "Q8_0"),
         projector_type=gguf.INKLING_PROJECTOR,
         text_fallback=True,
     ),
-    # Its vision tower is a muse-glimmer-1.5 projector beside its GGUFs: its
-    # publisher's holds the blocks' matrices in Q4_1 and Q8_0 (and so does
-    # Unsloth's, though named Q4_K_M), and other publishers' are BF16, F16 or
-    # Q8_0. Some publishers ship only a muse-glimmer projector, of one summed
-    # patch embedding, the converter's form for 1.0's and 1.5's towers alike
-    # (see gguf.MUSE_GLIMMER_PROJECTOR). Checkpoints can carry a BF16 or
-    # Meta INT4 tower. Unsupported towers fall back to text as Inkling 2's do.
     ModelFamily(
         "Muse-Glimmer-1.5-30B",
         "meta-models/Muse-Glimmer-1.5-30B-assistant",
@@ -242,6 +206,16 @@ FAMILIES = (
         projector_type=gguf.MUSE_GLIMMER_PROJECTOR,
         text_fallback=True,
         video_format=MUSE_VIDEO,
+    ),
+    # Mistral 5 Nano. Some of its MLX conversions leave its tower out.
+    ModelFamily(
+        "NemoChonk-Nano-95B-A7B",
+        "tlwu/NemoChonk-Nano-95B-A7B-DFlash2",
+        NEMOCHONK,
+        NEMOCHONK_SAMPLING,
+        image_format=PIXTRAL_IMAGES,
+        projector_type=gguf.PIXTRAL_PROJECTOR,
+        text_fallback=True,
     ),
 )
 
@@ -271,9 +245,7 @@ def named(name):
     )
 
 
-# The fact a model's family must have for an option of the launcher's own,
-# beside the shared ones (serve_options.SERVE_OPTIONS), to act on it, as
-# ServeOption.needs names one: --language-only leaves out a vision tower.
+# As ServeOption.needs, for the launcher's own options.
 LAUNCHER_NEEDS = {"--language-only": "vision"}
 # The options of `splash serve` a transcription model (audio family) can use;
 # the app's Server screen offers only these for its audio models (the rest
@@ -291,18 +263,8 @@ AUDIO_SERVE_OPTIONS = frozenset(
 
 
 def option_report(engine_facts):
-    """What each family, by name, makes of the options of `splash serve`,
-    from its facts: engine_facts, each family's facts of its layout by name,
-    as the engine's families command gives them, and its own vision tower
-    and what a request's effort does to its reasoning (whether it reaches
-    the model, and whether it turns the reasoning on and off). Each family's
-    report holds the flags of the options that need a fact it lacks
-    (ServeOption.needs, LAUNCHER_NEEDS), which act on none of its models,
-    the drafts the family named before its own (ModelFamily.former_drafts),
-    the context its models serve: their native window, and the most past
-    it, with YaRN; its models' default --activations; the --kv-format
-    values they take; and the sampling a request of them gets where it names
-    none."""
+    """What each family, by name, makes of the options of `splash serve`; engine_facts
+    is what the engine's families command gives."""
     needs = {
         option.flag: option.needs
         for option in serve_options.SERVE_OPTIONS
@@ -317,7 +279,6 @@ def option_report(engine_facts):
             "reasoning_switch": bool(chat and chat.reasoning_switch),
             "prompt_switches_reasoning": bool(chat and chat.prompt_switches_reasoning),
             "loops": family.loops,
-            "thinking_budget": bool(chat and chat.takes_thinking_budget),
         }
         unusable = {flag for flag, fact in needs.items() if not facts[fact]}
         if family.audio:
@@ -330,15 +291,12 @@ def option_report(engine_facts):
             "audio": family.audio,
             "unusable": sorted(unusable),
             "former_drafts": list(family.former_drafts),
+            "tower_sources": TOWER_SOURCES,
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
             "activations": engine["activations"],
             "kv_formats": engine["kv_formats"],
-            "sampling": {
-                "temperature": family.sampling.temperature,
-                "top_p": family.sampling.top_p,
-                "top_k": family.sampling.top_k,
-            },
+            "sampling": asdict(family.sampling),
         }
     return report
 

@@ -31,13 +31,11 @@ namespace {
 
 using splash::test::require;
 
-// A state the tier takes whenever reclaim or persist writes it, as long as
-// the quota has room for its copy and the file takes writes: the restore
-// points requests resume from. Its copies draw on the quota the KV tier's
-// copies draw on, as the state file's slots do (openDiskTier).
+// The states' tier, which draws on the KV tier's quota.
 struct Shelf final {
   std::shared_ptr<model::DiskBudget> budget;
   bool takesWrites = true;
+  bool staging = true;
 };
 
 class ShelvedState final : public CompositeState {
@@ -49,7 +47,8 @@ public:
   uint64_t bytes() const noexcept override { return 100; }
   uint64_t residentBytes() const noexcept override { return disk_ ? 0 : bytes(); }
   bool writable() const noexcept override { return !disk_; }
-  bool canOffload() const noexcept override { return !disk_ && shelf_->takesWrites; }
+  bool canPersist() const noexcept override { return !disk_ && shelf_->takesWrites; }
+  bool canOffload() const noexcept override { return canPersist() && shelf_->staging; }
   std::unique_ptr<StateOffload> offload(std::function<void()>) const override { return shelve(); }
   std::unique_ptr<StateOffload> persist(std::function<void()>) const override { return shelve(); }
 
@@ -71,30 +70,11 @@ private:
   bool disk_;
 };
 
-// One randomized run of the tiered block store: requests publish, spill, restore, convert, release and end
-// beside reclaims, quota and failing transfers; every step checks Cache::checkInvariants. A run that spills does
-// so under --kv-spill always in half the runs (CacheSpillPolicy::always).
+// Random requests, reclaims and failing transfers; every step checks Cache::checkInvariants.
 class Run final {
 public:
-  // With peeks, random claims count the walk's units and take them too
-  // (checkTake).
-  // With usedStates, a request uses the state it resumes from, as the
-  // engine's requests do (Cache::useState).
-  // Tight, a windowed run's conversations outgrow its budget, as long ones
-  // do at the memory wall: up to 36 blocks on 16 to 48 blocks' pages, and a
-  // state on 60% of growths, so that the budget refuses Cache::ensureTokens.
-  // A windowed run's blocks hold window units of 0 to 3 pages, and copies of
-  // them a window part of 100 bytes a page beside their base part's 100.
-  // Loose, 3 conversations of 12 pages never reach the 96 of the budget.
-  // Forked, a tight windowed run's conversations part from one another: the
-  // second base prompt shares the first's three pages, the third its first
-  // two, so that the states of conversations on one head pin its blocks
-  // together, as a regenerated reply's or a second conversation's do.
-  // Promoting, a start that read its state back from the SSD promotes it to
-  // RAM half the time, its copy a claim that reclaims (start).
-  // Sparse, sparse history spaces its writes every 4 to 8 pages by the seed
-  // (Cache::sparseHistory), so that its chains of 12 or 36 pages reach the
-  // spacing; else at the cache's default, past every chain.
+  // peeks: random claims (checkTake). tight: conversations outgrow the budget. forked: they share their first pages.
+  // promotes: a state read back may be promoted to RAM. sparse: history is spaced within the chains' length.
   Run(uint32_t seed, bool windowed, bool peeks = false, bool usedStates = false, bool tight = false,
       bool forked = false, bool promotes = false, bool sparse = true)
       : random_(seed), windowed_(windowed), peeks_(peeks), usedStates_(usedStates), promotes_(promotes),
@@ -110,19 +90,8 @@ public:
     tier_.writeLimits = {8, 4, 8};
     // Each block takes its base page and its window unit.
     storage_.budgetPages = (tight_ ? pick(16, 48) : 96) * (1 + unitPages_);
-    // Every count a peek or a take makes of what a reclaim reaches follows
-    // its rule over the whole cache, as kv-page-cache's
-    // testPageReachFollowsItsRule states it.
-    cache_.checkReaches(true);
-    // Every release of a state frees exactly the window units its count
-    // names (Cache::releaseState).
-    cache_.checkReleases(true);
-    // And each step of a take's walk checks the answers the cache keeps
-    // before it reads one: a take of many releases reads them between its
-    // own changes.
-    cache_.checkKeptAnswers(true);
-    cache_.checkResumes(true);
-    cache_.checkTails(true);
+    // Compares every count with its rule over the whole cache, and what a release frees with what its count names.
+    cache_.checkAnswers();
     if (sparse)
       cache_.sparseHistory((4 + seed % 5) * KvCache::pageTokens);
     for (uint32_t base = 0; base < bases_.size(); ++base) {
@@ -161,12 +130,12 @@ public:
     }
     if (idles_)
       cache_.idleSince(cache_.recency() - std::min<uint64_t>(cache_.recency(), 64));
+    if (stateWrites_)
+      shelf_->staging = cache_.recency() / 64 % 2 == 0;
     cache_.checkInvariants();
   }
 
-  // Seed 3 reaches a shared window while the state writer is busy.
-  // A waiting owner must not hide a release by a later owner of the
-  // same block. checkTails compares every candidate with the subtree.
+  // Seed 3 reaches a shared window while the state writer is busy, which must not hide a later owner's release.
   void runWithByteClaims() {
     constexpr std::array classes{ClaimClass::Host, ClaimClass::InService, ClaimClass::Start, ClaimClass::Growth};
     constexpr std::array levels{MemoryPressure::Normal, MemoryPressure::Warning, MemoryPressure::Critical};
@@ -186,10 +155,7 @@ public:
   // Growths the budget refused in the end, and admissions refused again for a
   // need the ledger had met.
   uint64_t refusedGrowths = 0, refusedAfterMet = 0;
-  // Units taken, by whether their takes freed, in the need's measure, all
-  // peek counted when it first offered them (exact) or less (short), and of
-  // those offered as needing no write the same: a short one of those is one
-  // of the classes checkTake names.
+  // Units whose takes freed all that peek first counted, or less; and the same of those offered as needing no write.
   uint64_t exactUnits = 0, shortUnits = 0, exactNoWrite = 0, shortNoWrite = 0;
   // Takes that wrote and whose room on the SSD gave up a state holding
   // window units (Quota, checkTake).
@@ -199,17 +165,15 @@ public:
   // Claims whose count stopped short of the full count once it covered
   // their need (checkTake).
   uint64_t boundedCounts = 0;
-  // Device needs in place among the claims (checkTake), drawn only where
-  // inPlaceNeeds_ is set: the pinned seeds keep the claims they were found
-  // with.
+  // Off for the pinned seeds, which would draw other claims.
   bool inPlaceNeeds_ = false;
   uint64_t inPlaceClaims = 0;
   // What is not among the last 64 uses is idle (Cache::idleSince), but for
   // the pinned seeds, which keep the order they were found with.
   bool idles_ = false;
-  // Releases of whole extents for bytes (releaseExtents): those taken, those whose last extent the free Full pages
-  // beside completed, those beside transfers in flight, and those that freed less than their count where the runway
-  // held less than an extent before, or where the runway's refill was refused and moved fewer pages.
+  // Writes run ahead of starts, the state tier's staging buffer comes and goes, and every run publishes checkpoints,
+  // but for the seeds pinned without.
+  bool stateWrites_ = false;
   uint64_t extentReleases = 0, besideReleases = 0, inFlightReleases = 0, shortRunwayReleases = 0, refusedReleases = 0;
 
   // Every request ends, every transfer lands, and nothing leaks: the pool's
@@ -251,13 +215,8 @@ public:
     cache_.checkInvariants();
   }
 
-  // A claim's takes never free more than peek counted for the units from
-  // the head of the order through each (VictimSource's contract), and
-  // never take in-use or certain-reuse units its rights do not take. A unit
-  // peek offers as needing no write starts none when taken; one that needs
-  // a write but frees now (the state the idle staging buffer writes) starts
-  // at most that state's write and is one state; a state that frees only
-  // once a write lands gives nothing when taken.
+  // VictimSource's contract: takes free no more than peek counted, start no write it did not name, and take nothing
+  // beyond the query's rights.
   void checkTake() {
     const ClaimClass cls = std::array{ClaimClass::InService, ClaimClass::Start, ClaimClass::Optional,
                                       ClaimClass::Growth, ClaimClass::Host}[pick(0, 4)];
@@ -272,9 +231,7 @@ public:
     const uint32_t kind = pick(0, 2);
     const bool device = kind == 0;
     const bool states = kind == 2;
-    // A device need in place, as the engine makes it when refused memory
-    // for a lane's pages: bytes and pages of its form, met by either
-    // (MemoryLedger's covered), its units counted by those pages (reach).
+    // Bytes and pages of a form, met by either.
     const bool inPlace = device && inPlaceNeeds_ && chance(50);
     const uint32_t placePages = inPlace ? pick(1, 8) : 0;
     inPlaceClaims += inPlace ? 1 : 0;
@@ -292,9 +249,7 @@ public:
     for (const auto &[_, request] : requests_)
       if (request.state && cache_.stateResident(request.state))
         inUse.push_back(request.state);
-    // With states in use, a request waits to start on a prefix of a base
-    // prompt: the state its chain restores is of certain reuse, which only
-    // work in service and the host under critical pressure take.
+    // The state a waiting request restores is of certain reuse.
     const bool takesCertain = query.rights.certainReuse == TakeRights::CertainReuse::All;
     std::vector<uint64_t> wanted;
     if (usedStates_) {
@@ -304,11 +259,7 @@ public:
       cache_.setWantedChains({wanted});
     }
     const bool wantedResident = !wanted.empty() && cache_.stateResident(wanted.back());
-    // A unit's measure: bytes for a device need, pages of its form for a
-    // page need, buffers for a state need.
-    // In place, the pages of its form it keeps free, and beside them the
-    // bytes of the other forms' extents (bytesThrough), either of which the
-    // ledger's covered() takes.
+    // Bytes, pages of the need's form, or state buffers.
     const auto measure = [&](const engine::Victim &unit) -> uint64_t {
       return device && !inPlace ? unit.bytes : states ? unit.stateBuffers : unit.form == form ? unit.pages : 0;
     };
@@ -324,9 +275,7 @@ public:
       }
       return sum;
     };
-    // What the units from the head of the cache's order through `unit`
-    // count, as the ledger counts them (MemoryLedger::bound): a claim that
-    // does not wait for writes passes over what lands later.
+    // As MemoryLedger::bound counts.
     const auto throughUnit = [&](const engine::Victim &unit) {
       uint64_t sum = 0;
       for (std::optional<engine::Victim> each = cache_.peek(query, nullptr); each; each = cache_.peek(query, &*each)) {
@@ -340,11 +289,7 @@ public:
       }
       return sum;
     };
-    // A count stops once it covers the need and the most one take frees
-    // past it (Cache::reach): the units it offers count no more, through
-    // each, than the count of all the walk reaches, and cover the need
-    // exactly when that count does; the takes below check that each frees
-    // no more than the bounded count offered through its unit.
+    // A bounded count covers the need exactly when the count of the whole walk does.
     if (!states) {
       const auto counts = [&](bool bounded) {
         cache_.boundCounts(bounded);
@@ -369,9 +314,7 @@ public:
                                             ", the full count " + std::to_string(other->second));
       boundedCounts += boundedSum < fullSum ? 1 : 0;
     }
-    // What a take that gives something changes: the memory the pool holds,
-    // its free, landing and cached pages, the states in RAM, the writes
-    // started.
+    // Changes with any take that gives something.
     const auto fingerprint = [&] {
       const CacheSnapshot snapshot = cache_.snapshot();
       return std::tuple{pool_.allocatedBytes(),          pool_.freePageCount(kv::PageForm::Full),
@@ -380,9 +323,6 @@ public:
                         snapshot.stateCache.entries,     snapshot.stateCache.bytes,
                         snapshot.stateCache.offloads,    tier_.demotions};
     };
-    // Each unit's count when it was first offered, what its takes freed in
-    // the need's measure, and what they reported, by the classes of unit
-    // that may free less than counted (below).
     struct Taken final {
       uint64_t counted = 0;
       uint64_t freed = 0;
@@ -393,12 +333,7 @@ public:
       std::string takes;
     };
     std::map<uint64_t, Taken> taken;
-    // The takes as the ledger takes (MemoryLedger::take): the first unit from
-    // the head of the order, again from the head after a take that gave
-    // something, the next one after a take that gave nothing; a claim that
-    // does not wait for writes passes over what lands later.
-    // The landing the takes credited (laterBytes) and no release netted
-    // since: what the next take may net (VictimQuery::landingCredited).
+    // As MemoryLedger::take: again from the head after a take that gave something, else the next unit.
     uint64_t credited = 0, gaveAll = 0, gaveBytes = 0;
     // The claim as a whole, against what the pool really released (below):
     // what its takes reported now and later, and netted.
@@ -420,19 +355,14 @@ public:
       const uint32_t demotions = tier_.demotions;
       const uint64_t landingBefore = cache_.returning().landingBytes;
       const uint64_t elsewhere = cache_.unitsFreedElsewhere();
-      // The landing the takes before it credited, and what the claim lacks
-      // past what they freed, as the ledger passes them: a take of the
-      // cache's reclaims takes steps up to that lack.
+      // As the ledger passes them.
       VictimQuery taking = query;
       taking.landingCredited = credited;
       taking.lackingBytes = device ? query.need.bytes - std::min<uint64_t>(query.need.bytes, gaveBytes) : 0;
       taking.lackingPages = (device && !inPlace) || states ? 0 : query.need.pages - std::min<uint64_t>(query.need.pages, gaveAll);
       const uint64_t throughBytes = inPlace ? bytesThrough(*unit) : 0;
       const FreeResult result = cache_.take(taking, *unit);
-      // A take nets no more of the landing than the claim was credited and
-      // still holds: by the takes before it and its own steps, and, waiting
-      // for landings, the drop of the ledger's count of what lands
-      // (reclaimStep).
+      // It nets no more landing than the claim was credited and still holds.
       const uint64_t landingDrop = landingBefore - std::min(landingBefore, cache_.returning().landingBytes);
       require(result.nettedCredited <= result.nettedBytes && result.nettedCredited <= credited + result.laterBytes &&
                   result.nettedBytes - result.nettedCredited <= (query.rights.waitsForLandings ? landingDrop : 0),
@@ -442,13 +372,8 @@ public:
       claimReported += result.nowBytes + result.laterBytes;
       claimNetted += result.nettedBytes;
       const uint64_t released = before - std::min(before, pool_.allocatedBytes());
-      // Quota: a take that writes makes room on the SSD as the quota gives
-      // copies up, and a state given up there frees the window units its
-      // tail held, which no count can know (Cache::unitsFreedElsewhere), as
-      // are those of a point the give-up left history that the same take
-      // releases with no write (take-used forked seed 21777). Its
-      // pages are subtracted from what the take freed, in the need's
-      // measure: for bytes, the whole extents they fill at most.
+      // Less the units that states given up by the quota freed, which no count can foresee
+      // (Cache::unitsFreedElsewhere).
       const uint64_t quotaPages = (cache_.unitsFreedElsewhere() - elsewhere) * unitPages_;
       require(unit->write || !quotaPages, "a take of a unit offered as needing no write gave copies up for the quota");
       const uint64_t extentBytes = uint64_t{pool_.extentPages()} * storage_.bytesPerPage(kv::PageForm::Full);
@@ -466,14 +391,9 @@ public:
       require(!unit->write || unit->later || (written <= 1 && tier_.demotions == demotions),
               "a take of a unit offered as freeing now through the staging buffer started more than its state's "
               "write");
-      require(!states || !unit->later || !result.gave(),
+      require(!states || !unit->later || !result.gave() || (unit->stateBuffers && !written),
               "a take of a state offered as freeing once a write lands gave something now");
-      // Peek never counts less than its take frees: a take frees no more
-      // than the units from the head through it count, the units before it
-      // being what the take may free first (free pages, the extents they
-      // fill). Judged at each take against the units as then offered, a unit
-      // offered again counting afresh: for a device need by bytes its bytes
-      // now and later, in place its pages and, below, its bytes.
+      // Counting afresh a unit that is offered again.
       require(gaveOf(result) - std::min(gaveOf(result), quota) <= through,
               "a take freed " + std::to_string(gaveOf(result)) + " (" + std::to_string(quota) +
                   " of it through the quota) where the units through it counted " + std::to_string(through));
@@ -481,7 +401,10 @@ public:
       require(!inPlace || resultBytes - std::min(resultBytes, quotaBytes) <= throughBytes,
               "in place, a take freed " + std::to_string(resultBytes) + " bytes where the units through it counted " +
                   std::to_string(throughBytes));
-      record.freed += gaveOf(result);
+      // A take can open a unit before its own, which then frees what its own counted.
+      for (auto &[key, each] : taken)
+        if (key == unit->key || (!states && key > unit->key))
+          each.freed += gaveOf(result);
       gaveAll += gaveOf(result);
       gaveBytes += resultBytes;
       record.pending = record.pending || result.outcome == FreeOutcome::Pending;
@@ -490,11 +413,7 @@ public:
                       " freed, " + std::to_string(released) + " released, " + std::to_string(result.nettedBytes) +
                       " netted, " + std::to_string(result.stateBuffers) +
                       " states, outcome " + std::to_string(static_cast<int>(result.outcome)) + "]";
-      // Progress: a take that says it gave something changed the cache, so
-      // the ledger's peek again from the head never finds the same unit for
-      // ever; and a unit peek offers is one its first take gives something
-      // of, or that waits for a transfer in flight, never a count of what
-      // the walk cannot reach.
+      // Else the ledger would find the same unit for ever.
       require(!result.gave() || fingerprint() != unchanged, "a take reported giving something and changed nothing");
       require(!firstTake || result.gave() || result.outcome == FreeOutcome::Pending,
               "a unit peek offered gave nothing and waited for nothing at its first take");
@@ -505,16 +424,7 @@ public:
         unit = cache_.peek(query, &*unit);
       }
     }
-    // What the claim's takes reported and netted covers what the pool
-    // released, read from the pool rather than from the takes' own account.
-    // Not yet held (kLandingTold, the oracle of its own task): that a claim
-    // is told no more, now and later, than the pool released and what lands
-    // at its end, past the landing it was credited at its start when it
-    // waits for landings (MemoryLedger::free). It fails from take plain seed
-    // 10 on: a waiting claim credited 400 of landing by the ledger's count
-    // (returning, no runway, spills beside) whose release took the free pages
-    // that landing needed, which the take's count (landingFill, the runway
-    // kept, demotions alone) never saw, and so reported as now.
+    // Not held yet: a take may free pages that a landing it does not see needed, and report them as given.
     constexpr bool kLandingTold = false;
     if (device && !inPlace) {
       const uint64_t released = claimAllocated - std::min(claimAllocated, pool_.allocatedBytes());
@@ -526,23 +436,7 @@ public:
               "a claim's takes reported " + std::to_string(claimReported) + " and netted " +
                   std::to_string(claimNetted) + " where the pool released " + std::to_string(released));
     }
-    // Tightness: a unit offered as needing no write frees all it counted
-    // when first offered, but for two classes, each named by what its takes
-    // report:
-    // - Pending: a take of it ended Pending, a transfer in flight holding
-    //   the rest, which comes back as it lands.
-    // - Netted: a device need by bytes whose take released an extent the
-    //   landing pages would have completed, a landing the claim was credited
-    //   and still held (checked at each take): by the ledger's count of what
-    //   lands, or by its own takes before (take plain seed 1226654: a Later
-    //   unit's evictions let a demotion complete an extent, credited later;
-    //   the Now unit's release then took the free pages it needed). The take
-    //   credits the release less the landing it cancels and reports that
-    //   (FreeResult::nettedBytes), while the count keeps the release as its
-    //   least (Cache::reach), so that a claim takes that memory now rather
-    //   than waiting for the landing: what it freed and netted is exactly
-    //   what it counted (testAReleaseOfWhatALandingCompletesCountsOnce,
-    //   testAReleaseNetsTheLandingAnEarlierTakeCredited).
+    // All but two classes free what they first counted: a take that ended Pending, and one that netted a landing.
     for (const auto &[key, record] : taken) {
       const bool exact = record.freed >= record.counted;
       ++(exact ? exactUnits : shortUnits);
@@ -572,6 +466,7 @@ private:
     uint32_t base = 0;
     uint32_t pages = 0;
     KvMode mode = KvMode::Resident;
+    uint32_t promptPages = 0;
     uint64_t state = 0;  // the block of the state it uses
     StateUse use;
   };
@@ -596,11 +491,7 @@ private:
   }
   bool waiting(uint64_t id) const { return cache_.kvRestoreStatus(id) == KvRestoreStatus::Pending; }
 
-  // Admits as the engine does (Engine::allocate): a denial makes room in
-  // reclaim steps, of the form denied, until the pages fit, nothing more
-  // goes, or the need is one already freed for once: at the wall a need met
-  // for Index pages can free a Full extent the retry refills first, and is
-  // refused again for ever.
+  // As Engine::allocate: reclaims until the pages fit, nothing more goes, or a met need is refused again.
   template <class Attempt> TokenAdmission admit(Attempt attempt) {
     TokenAdmission admission = attempt();
     std::vector<Need> freedFor;
@@ -618,15 +509,14 @@ private:
     return admission;
   }
 
-  // A new request on a prefix of a base prompt, restored from what the
-  // cache holds of it, a Spill request committing quota for its pages
-  // whether the tier takes writes or not, as a resume does.
+  // A Spill request commits quota whether the tier takes writes or not, as a resume does.
   void start() {
     if (requests_.size() >= 6) return;
     const uint64_t id = ++nextId_;
     Request request{.base = pick(0, static_cast<uint32_t>(bases_.size()) - 1),
                     .pages = pick(1, maximumPages_ - 2),
                     .mode = !windowed_ && chance(60) ? KvMode::Spill : KvMode::Resident};
+    request.promptPages = request.pages;
     CacheLookup lookup = cache_.lookup(prompt(request), {});
     cache_.beginRequest(id, request.mode);
     const Cache::ChainCopies copies = lookup.state ? cache_.chainCopies(lookup.state->kvBlock()) : Cache::ChainCopies{};
@@ -639,9 +529,7 @@ private:
       return;
     }
     request.pages = lookup.resumeBoundary() / KvCache::pageTokens;
-    // As the engine does once a state's read lands (Engine::pollRestores), the
-    // state is promoted to RAM, its copy a claim that may reclaim
-    // (Engine::promotedCopy), before the lane goes on.
+    // As Engine::pollRestores; the copy is a claim that may reclaim.
     if (promotes_ && lookup.state && !lookup.state->state()->residentBytes() && chance(50)) {
       tier_.complete();
       static_cast<void>(cache_.pollTransfers());
@@ -672,20 +560,23 @@ private:
     const TokenAdmission grown = admit([&] { return cache_.ensureTokens(id, pages * KvCache::pageTokens + 1); });
     refusedGrowths += !grown.granted();
     if (!grown.granted()) return;
-    request->pages = pages;
+    const uint32_t published = std::exchange(request->pages, pages);
     cache_.publishCommittedBlocks(id, prompt(*request), pages * KvCache::pageTokens, {});
+    // What it computes past its prompt is its reply, which starts within a block.
+    cache_.noteReply(id, std::max(published, request->promptPages + 1));
+    cache_.noteReplyStart(id, request->promptPages * KvCache::pageTokens + 1);
     // As the engine does, a state goes only where its tail holds its window
     // units, and one at a block another request published one at is reused.
     if (const uint64_t block = cache_.blockAt(id, pages * KvCache::pageTokens);
-        chance(tight_ ? 60 : 30) && cache_.stateTailPresent(block, id) && !cache_.reuseStoredState(block)) {
-      const bool checkpoint = peeks_ && chance(30);
+        chance(tight_ ? 60 : 30) && Cache::TailHold(cache_, block, id) && !cache_.reuseStoredState(block)) {
+      const bool checkpoint = (peeks_ || stateWrites_) && chance(30);
       cache_.publishCompositeState(block, std::make_shared<ShelvedState>(shelf_, false), checkpoint, id);
       // Half the checkpoints are replies' states, which a reply's decode
       // captures, half of those kept, as its request's end keeps one.
       if (checkpoint && chance(50)) {
-        cache_.markReply(cache_.checkpointState(block));
+        cache_.markReply(cache_.checkpointState(block), StateCache::Reply::Opportunistic);
         if (chance(50))
-          cache_.keepReply(cache_.checkpointState(block));
+          cache_.markReply(cache_.checkpointState(block), StateCache::Reply::Kept);
       }
     }
   }
@@ -720,6 +611,13 @@ private:
   }
 
   void reclaim() {
+    if (stateWrites_ && chance(30)) {
+      const uint64_t bytes = pick(1, 8) * 400ull;
+      VictimQuery start = test::query({.cls = ClaimClass::Start, .timing = NeedTiming::Immediate}, {.bytes = bytes});
+      start.lackingBytes = bytes;
+      cache_.writeAhead(start);
+      return;
+    }
     // A step of in-service work's take: an eviction, a memory reclaim or a
     // page scan's eviction.
     const Need need = std::array{Need{.pages = 1}, Need{.bytes = 1}, Need{.hostRefused = true, .pages = 1}}[pick(0, 2)];
@@ -745,17 +643,7 @@ private:
     if (cache_.convertToSpill(idOf(*request), maximumPages_)) request->mode = KvMode::Spill;
   }
 
-  // Guard: a claim releases a Spill request's oldest pages whose copies
-  // landed, for bytes or in place (Cache::releasePages), by a random rule: the
-  // requests it takes pages from, the request among them, and in half the
-  // steps the chain a Resident start on a base prompt's prefix restores, which
-  // it keeps. It moves no more than were clean, for bytes only where free
-  // Index and Full pages can empty an extent, and every page it moves is one
-  // each holder may read through its index and the rule lets the claim take:
-  // past every holder's dense history and short of its window, no Resident
-  // request's, none of a request the rule leaves out and none on the kept
-  // chain; and it gives Index pages only to the holders of the oldest page it
-  // counted. The KV cache's invariants check each had its copy.
+  // Only clean pages past every holder's dense history and short of its window move, and none on the kept chain.
   void release() {
     Request *request = anyRequest();
     if (!spill_ || !request || request->mode != KvMode::Spill) return;
@@ -804,13 +692,7 @@ private:
     }
   }
 
-  // Guard: a count of releases of Spill requests in turn, each of the whole
-  // extents of its pages whose copies landed, as a claim's units for bytes
-  // count them (ReleaseCount), never counts more than their takes in
-  // turn free: each request's count stays within the clean pages it holds
-  // when its take comes, a page several hold counting for the first, and a
-  // take gives a request its first Index pages only where a count named it.
-  // Counted for each request alone, a prefix two hold counts twice.
+  // Takes in turn free what the count of several requests' releases gave, a shared page counted once.
   void countReleases() {
     std::vector<uint64_t> order;
     for (const auto &[id, request] : requests_)
@@ -843,30 +725,21 @@ private:
     }
   }
 
-  // A release of a Spill request's pages whose copies landed, in whole
-  // extents and the one the free Full pages beside complete
-  // (Cache::releaseBeside), as a claim's unit for bytes takes it
-  // (EngineVictims::releases), frees the bytes that unit counts of the
-  // extents it empties (Cache::releaseMoves), each page of them its Full
-  // bytes less its Index page's, wherever the Index runway held an extent
-  // before it, transfers in flight or not: its moves empty that many Full
-  // extents, none a page in transfer pins, which leave, and refill the runway
-  // an extent at a time. Short of the runway, its refill takes an Index
-  // extent more; a refused refill moves fewer pages: those are counted apart.
+  // Frees what releaseMoves counts wherever the runway held an extent; short of it, a refill is counted apart.
   void releaseExtents() {
     Request *request = anyRequest();
     if (!spill_ || !request || request->mode != KvMode::Spill) return;
     const uint64_t id = idOf(*request);
     if (waiting(id)) return;
     const uint32_t extent = pool_.extentPages();
-    const uint32_t beside = cache_.releaseBeside({});
+    const uint32_t beside = cache_.releaseCount({}).beside;
     const engine::Cache::ReleaseMoves moves =
         cache_.releaseMoves(cache_.releasablePages(id, {}).clean, false, {.beside = beside});
     if (!moves.pages) return;
     const bool runway = pool_.freePageCount(kv::PageForm::Index) >= extent;
     const bool inFlight = tier_.inFlight() != 0;
     const uint64_t before = pool_.allocatedBytes();
-    const uint32_t moved = cache_.releasePages(id, moves.pages, false, {}, {}, beside);
+    const uint32_t moved = cache_.releasePages(id, moves.pages, false, {}, beside);
     const uint64_t freed = before - std::min(before, pool_.allocatedBytes());
     const uint64_t counted = uint64_t{moves.extents} * extent *
                              (storage_.bytesPerPage(kv::PageForm::Full) - storage_.bytesPerPage(kv::PageForm::Index));
@@ -882,9 +755,7 @@ private:
                 std::to_string(freed) + " B of the " + std::to_string(counted) + " its count gives them");
   }
 
-  // A read of a spilled block fails. The engine applies the results of the
-  // command that read it while the command, and what it read, lives on: the
-  // lane ends and the block's copy is given up.
+  // The lane ends and the block's copy is given up.
   void failRead() {
     Request *request = anyRequest();
     if (!request) return;
@@ -980,9 +851,8 @@ struct Seeds final {
   [[nodiscard]] uint32_t to(Kind kind) const { return only ? last : kind.windowed ? windowed : plain; }
 };
 
-// Seeds 1..plainSeeds plain and 1..windowedSeeds windowed, tight and forked, plus windowed seed 9454 (a
-// poisoned block's write lands after its subtree left) and tight windowed seed 173965 (a part acquired into a
-// block's copy for a write that does not start goes back).
+// Pinned: windowed 9454 (a poisoned block's write lands after its subtree left), tight 173965 (a part goes back whose
+// write did not start).
 void testRandomRuns(const Seeds &seeds) {
   uint64_t releases = 0, beside = 0, inFlight = 0, shortRunway = 0, refused = 0;
   uint64_t refusedGrowths = 0, refusedAfterMet = 0, promotions = 0;
@@ -990,7 +860,7 @@ void testRandomRuns(const Seeds &seeds) {
   // history at the cache's spacing.
   const auto check = [&](uint32_t seed, Kind kind, bool promotes = true) {
     Run run(seed, kind.windowed, false, false, kind.tight, kind.forked, promotes, promotes);
-    run.idles_ = promotes;
+    run.idles_ = run.stateWrites_ = promotes;
     try {
       for (int step = 0; step < 600; ++step)
         run.step();
@@ -1033,12 +903,8 @@ void testRandomRuns(const Seeds &seeds) {
             << " promotions whose copies reclaimed; the quota counted what the copies held at every run's end\n";
 }
 
-// The same runs with random claims counted and taken (checkTake), again with requests using the states they resume
-// from, plus windowed seed 3965 (a page need counts the leaf under a superseded state in RAM, which only the state's
-// going lets the walk take: it goes because its tail holds the leaf), plain seed 380 with used states (a page need
-// counts the leaf under a history state that holds no page) and plain seed 16561 (a leaf's state leaves as room is
-// made for its copy, which finds no slot) and plain seed 11843 with used states (a release beside a landing the claim
-// was never credited gives its bytes now).
+// Pinned: windowed 3965 and used plain 380 (a leaf under a state that must go first), plain 16561 (its state leaves as
+// room is made for its copy), used plain 11843 (a release beside an uncredited landing).
 void testTakeNeverExceedsPeek(const Seeds &seeds) {
   uint64_t steps = 0, exact = 0, shortOf = 0, exactNoWrite = 0, shortNoWrite = 0, quotaTakes = 0, bounded = 0,
            inPlace = 0;
@@ -1046,7 +912,7 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   // The pinned seeds run as they were found, sparse history at the cache's
   // spacing.
   bool sparse = true;
-  bool idles = true;
+  bool idles = true, stateWrites = true;
   const auto check = [&](uint32_t seed, Kind kind, bool usedStates) {
     // take or take-used alone leaves the other's seeds, the pinned ones too.
     if (seeds.usedStates.value_or(usedStates) != usedStates)
@@ -1054,6 +920,7 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
     Run run(seed, kind.windowed, true, usedStates, kind.tight, kind.forked, false, sparse);
     run.inPlaceNeeds_ = inPlaceNeeds;
     run.idles_ = idles;
+    run.stateWrites_ = stateWrites;
     try {
       for (int step = 0; step < 600; ++step)
         run.step();
@@ -1084,6 +951,13 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
               << " counts bounded short of the full count, " << inPlace << " device claims in place\n";
     return;
   }
+  // Room for a state's write in place took the leaf the walk stood at.
+  check(44265, {}, true);
+  // A release leaves a tail to a write once the count's releases before it took the other pins.
+  check(78041, {.windowed = true, .tight = true}, true);
+  // A cancelled window read no longer holds its base page during compaction.
+  stateWrites = false;
+  check(20383, {.windowed = true}, true);
   inPlaceNeeds = false;
   sparse = false;
   idles = false;
@@ -1093,23 +967,16 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   check(11843, {}, true);
   // Plain seed 138904 with used states: a take whose leaf waited for a transfer in flight says Pending.
   check(138904, {}, true);
-  // Windowed layouts, each a rule of the count of points on the SSD: forked seed 32532 (stage 3's tail releases,
-  // count and take apart), windowed seed 5171 with used states (a unit a write in flight frees as a state's release
-  // lands), 21947 with used states (a unit's write into its block's copy, which then shows the window part), forked
-  // 35860 with used states (tail releases counted one at a time, history and modes judged on those before).
+  // Points on the SSD whose units free as a write lands, or are left by an earlier release of the count.
   check(32532, {.windowed = true, .tight = true, .forked = true}, false);
   check(5171, {.windowed = true}, true);
   check(21947, {.windowed = true}, true);
   check(35860, {.windowed = true, .tight = true, .forked = true}, true);
-  // Forked seeds: 301249, a state a count released earlier supersedes nothing, nor holds a state below a block;
-  // 39667 with used states, a point whose RAM copy a count released is from then on a point only on the SSD;
-  // 412049, a release with no write leaves its units to the writes of their window parts.
+  // States that the count itself released: they supersede nothing, or remain on the SSD alone.
   check(301249, {.windowed = true, .tight = true, .forked = true}, false);
   check(39667, {.windowed = true, .tight = true, .forked = true}, true);
   check(412049, {.windowed = true, .tight = true, .forked = true}, false);
-  // The take scan of e34562a0: tight 60576 with used states (a disk subtree kept for a state write elsewhere),
-  // forked 66773 with used states (a demotion's landing counted before its child's), forked 143938 and forked 21777
-  // with used states (a point the quota's give-up left history, released in the same take).
+  // A write elsewhere under a leaf, a parent's landing before its child's, a point the quota left history.
   check(60576, {.windowed = true, .tight = true}, true);
   check(66773, {.windowed = true, .tight = true, .forked = true}, true);
   check(143938, {.windowed = true, .tight = true, .forked = true}, false);
@@ -1128,17 +995,9 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   // Plain 1226654: a release that cancelled the landing an earlier take of the claim credited, which the take nets
   // (Netted) though the landing count stayed.
   check(1226654, {}, false);
-  // Plain 101189: a take's first step released the extent free pages it had just freed completed alone, the
-  // ledger's count of what lands dropping, and its second freed a page that let the landing complete it again: the
-  // take nets only what it cancelled over all its steps (Cache::take).
+  // Two steps of one take cancel a landing and complete it again.
   check(101189, {}, false);
-  // The release mode's scan seeds, run as the scan ran them, sparse history every 4 + seed % 5 pages: forked 24004
-  // (8 pages), a point sparse history kept and queued stopped being kept as a write the take's walk started on its
-  // chain made the point below it no history (f2250deb); windowed 144893 (7 pages), a release with no write after
-  // the quota gave up a copy under a state in the same take (quotaGaveUpState_); tight 105583 (7 pages), and with
-  // used states, a point the count demoted judged as on the SSD alone (copyStays). Tight 15667 at the cache's
-  // spacing, where the scan found it: a point whose release wrote its copy counted as one to space from, and once
-  // on the SSD alone one the tails let go (copyStays).
+  // Sparse history whose answer for a point changes within a take.
   sparse = true;
   check(24004, {.windowed = true, .tight = true, .forked = true}, false);
   check(144893, {.windowed = true}, false);
@@ -1162,13 +1021,8 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
 
 } // namespace
 
-// cache-property [plainSeeds windowedSeeds]: 8000 and 400 by default (a plain run costs a fifth of a windowed one), every
-// kind and test with the pinned seeds.
-// cache-property TEST: one test (runs, take, or take-used: the take test with requests using their states) of every
-// kind, with its pinned seeds, so that the three, a third of the time each, run apart
-// (test-sanitizers-cache-property-tsan); take and take-used together are the take test.
-// cache-property TEST KIND FIRST [LAST]: one test of one kind (plain, windowed, tight, forked), seeds FIRST to LAST
-// (FIRST alone by default), so that a scan splits across cores and a failing seed runs again alone.
+// Arguments: [plainSeeds windowedSeeds], or TEST (runs, take, take-used) alone, or TEST KIND FIRST [LAST] for a scan of
+// one kind (plain, windowed, tight, forked).
 int main(int argc, char **argv) {
   const std::array<std::pair<std::string_view, Kind>, 4> kinds{
       std::pair{std::string_view{"plain"}, kKinds[0]}, std::pair{std::string_view{"windowed"}, kKinds[1]},

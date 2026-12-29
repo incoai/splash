@@ -11,13 +11,10 @@ constexpr uint64_t alignUp(uint64_t bytes, uint64_t alignment) noexcept {
   return (bytes + alignment - 1) / alignment * alignment;
 }
 
-// What a write stores where a slot holds no page bytes: less than a read
-// unit, the most a pitch or the base leaves.
+// Written where a slot holds no page bytes, always less than a read unit.
 constexpr std::array<std::byte, SlotFormat::kReadAlignmentBytes> kZeros{};
 
-// The pitch rule (SlotFormat): the smallest alignUp(record, 2^j) at which
-// each of `records` records from `base`, itself aligned, lies within the
-// fewest aligned units it can. A whole number of units always does.
+// The smallest alignUp(record, 2^j) at which each record from `base` lies within the fewest aligned units it can.
 uint64_t pitchFor(uint64_t base, uint64_t record, uint32_t records) noexcept {
   constexpr uint64_t unit = SlotFormat::kReadAlignmentBytes;
   const uint64_t units = alignUp(record, unit);
@@ -31,7 +28,6 @@ uint64_t pitchFor(uint64_t base, uint64_t record, uint32_t records) noexcept {
   return units;
 }
 
-// Whether `layer` holds the layout's tensors of one page.
 bool holdsLayer(const Layout &layout, const SlotFormat::LayerSpans &layer) noexcept {
   for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
     if (layer[tensor].size() != (tensor % 2 ? layout.scaleBytesPerLayerPage() : layout.dataBytesPerLayerPage()))
@@ -39,10 +35,7 @@ bool holdsLayer(const Layout &layout, const SlotFormat::LayerSpans &layer) noexc
   return true;
 }
 
-// Visits block `place`'s pieces of a page's layer in record order. Each
-// tensor's slab holds every head's tokens of the page in turn ([head][token]
-// [...], values token-major as a spillable layout's are), so a head's block
-// is one run of 1/(heads x blocks) of the slab.
+// Visits block `place`'s pieces in record order; a slab is [head][token], so a head's block is one run.
 template <class Visit>
 void visitRecord(const Layout &layout, const SlotFormat::LayerSpans &layer, uint32_t place, Visit visit) {
   for (const std::span<std::byte> slab : layer) {

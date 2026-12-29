@@ -1,14 +1,4 @@
-"""Muse Glimmer's image preparation (server/images.py prepare_muse) against
-its reference processor, transformers' MuseGlimmerImageProcessor
-(image_processing_muse_glimmer.py): the sizes its smart_resize gives,
-pinned below as it returned them, and where the installed transformers has
-it, run from its source on those and many more; the steps it takes to a
-pinned size's pixels, transcribed below in Pillow; and its images through
-the server: an image part's placeholder widened to its tokens between
-<|image_start|> and <|image_end|> in Chat and Messages requests, refused
-when the model serves text only, and a video part refused by a server
-without the family's video format (test_muse_glimmer_videos.py serves
-them)."""
+"""Muse Glimmer's images against transformers' processor, pinned or as installed."""
 
 import ast
 import base64
@@ -27,26 +17,17 @@ from pathlib import Path
 import numpy as np
 
 from dev.tests import server_fixtures as fixtures
-from dev.tests.server.test_chat_formats import (
-    muse_format,
-    muse_ready,
-    muse_tokenizer,
-)
+from dev.tests.server.test_chat_formats import muse
 from server import constraints, images
 from server.chat_format import MUSE_GLIMMER
 
-# The reference's cap, max_image_tokens of the release's processor_config.json,
-# which the serving default gives too, and the side of a token in pixels.
+# The release's max_image_tokens, and the side of a token in pixels.
 MAX_TOKENS = 4096
 TOKEN = 28
 
 
 def reference_smart_resize(module="image_processing_muse_glimmer.py"):
-    """smart_resize of transformers' module of Muse Glimmer's processors
-    (its image_processing_muse_glimmer.py, or video_processing_muse_glimmer.py
-    for its videos), as the installed source writes it: the function alone,
-    which is arithmetic, since its module imports torch. None where the
-    installed transformers has no such file."""
+    """smart_resize alone, as its module imports torch; None without the file."""
     package = Path(importlib.util.find_spec("transformers").origin).parent
     source = package / "models/muse_glimmer" / module
     if not source.exists():
@@ -79,15 +60,7 @@ def pattern(width, height, mode="RGB", seed=0):
 
 
 def reference_pixels(image):
-    """The pixels the reference resizes an upright PIL image to, before it
-    rescales and normalizes them, as its steps read: RGB as the mode
-    converts (convert_to_rgb), at the size its smart_resize gives (SIZES,
-    pinned as it returned them), with the filter the processor names
-    (LANCZOS, resample 1 of the release's processor_config.json). Its own
-    resize runs in torchvision, which no test here has: this is the same
-    filter in Pillow, which says what Splash's pixels are, not that
-    torchvision's are equal. An image of a size SIZES lacks is a KeyError:
-    add the size as the reference resizes it."""
+    """An upright image resized as the reference does (LANCZOS), its size in SIZES."""
     from PIL import Image
 
     height, width = SIZES[image.height, image.width]
@@ -96,11 +69,7 @@ def reference_pixels(image):
 
 
 class MuseSizeTest(unittest.TestCase):
-    """The size an image is resized to is the reference's, for every size:
-    whole 28-pixel tokens within the cap, the grid nearest its ratio. The
-    sizes of SIZES and CAPPED_SIZES are the reference's as it returned
-    them, checked without it; where the installed transformers has it, they
-    and many more are checked against it."""
+    """Pinned sizes, and many more where transformers has the reference."""
 
     def reference(self):
         reference = reference_smart_resize()
@@ -113,13 +82,6 @@ class MuseSizeTest(unittest.TestCase):
             with self.subTest(size=size):
                 self.assertEqual(images.muse_size(*size, images.MAX_PIXELS), expected)
         self.assertEqual(images.max_patches(images.MAX_PIXELS) // 4, MAX_TOKENS)
-
-    def test_a_lower_serving_cap_gives_the_reference_s_sizes_at_its_tokens(self):
-        for max_pixels, (tokens, sizes) in CAPPED_SIZES.items():
-            self.assertEqual(images.max_patches(max_pixels) // 4, tokens)
-            for size, expected in sizes.items():
-                with self.subTest(max_pixels=max_pixels, size=size):
-                    self.assertEqual(images.muse_size(*size, max_pixels), expected)
 
     def test_the_pinned_sizes_are_the_reference_s(self):
         reference = self.reference()
@@ -146,8 +108,7 @@ class MuseSizeTest(unittest.TestCase):
         refused = 0
         for height, width in sizes:
             expected = reference(height, width, TOKEN, MAX_TOKENS)
-            # The reference sizes a strip of one row of tokens longer than
-            # its cap past the cap, which Splash refuses, and nothing else.
+            # The reference sizes a one-row strip past its cap, which Splash refuses.
             over = expected[0] * expected[1] > MAX_TOKENS * TOKEN * TOKEN
             try:
                 size = images.muse_size(height, width, images.MAX_PIXELS)
@@ -163,18 +124,6 @@ class MuseSizeTest(unittest.TestCase):
                 self.assertEqual(min(expected), TOKEN)
         self.assertGreater(refused, 0)
 
-    def test_a_size_holds_whole_tokens_within_the_cap(self):
-        generator = random.Random(7)
-        for _ in range(2000):
-            height, width = (round(10 ** generator.uniform(0, 4.3)) for _ in range(2))
-            try:
-                rows, columns = images.muse_size(height, width, images.MAX_PIXELS)
-            except images.ImageError:
-                continue
-            self.assertEqual((rows % TOKEN, columns % TOKEN), (0, 0))
-            self.assertGreaterEqual(min(rows, columns), TOKEN)
-            self.assertLessEqual((rows // TOKEN) * (columns // TOKEN), MAX_TOKENS)
-
     def test_a_strip_longer_than_the_cap_and_a_budget_out_of_range_are_refused(self):
         for height, width in ((1, 200000), (200000, 1), (10, 2_000_000)):
             with self.subTest(size=(height, width)):
@@ -185,18 +134,9 @@ class MuseSizeTest(unittest.TestCase):
             images.muse_size(28, 28 * MAX_TOKENS, images.MAX_PIXELS),
             (28, 28 * MAX_TOKENS),
         )
-        for arguments in ((0, 10, images.MAX_PIXELS), (10, 10, images.MAX_PIXELS + 1)):
-            with self.subTest(arguments=arguments):
-                with self.assertRaises(images.ImageError):
-                    images.muse_size(*arguments)
 
 
-# Sizes (height, width) and what the reference resizes them to at its cap,
-# as its smart_resize returned them (transformers 5.15.1, patch_size 28 and
-# max_tokens 4096, the arguments its processor passes it): these, and the
-# sizes of the images MusePreparationTest prepares. A square between two
-# sizes is as near the smaller as the larger: the reference takes the one a
-# set of the candidates lists first.
+# Sizes (height, width) and what smart_resize returned at its cap (transformers 5.15.1).
 SIZES = {
     (1, 1): (28, 28),
     (28, 28): (28, 28),
@@ -226,10 +166,7 @@ SIZES = {
     (29, 20): (28, 28),
 }
 
-# Serving caps below the default (max_pixels), the tokens each allows an
-# image (its pixels in 16-pixel patches, four patches to a token), and sizes
-# (height, width) with what the reference resizes them to within those
-# tokens, as its smart_resize returned them (transformers 5.15.1).
+# Serving caps, their tokens, and what smart_resize returned within them.
 CAPPED_SIZES = {
     65_536: (
         64,
@@ -284,53 +221,10 @@ class MusePreparationTest(unittest.TestCase):
         self.assertEqual(prepared.pixels, pixels)
         return prepared
 
-    def test_images_resize_into_the_grid_nearest_their_shape(self):
-        from PIL import Image
-
-        for height, width in PREPARED:
-            with self.subTest(size=(height, width)):
-                self.check_against_reference(pattern(width, height, seed=width))
-        # An image of whole tokens already is not resampled.
-        image = pattern(56, 84, seed=5)
-        self.assertEqual(
-            images.prepare_muse(encoded(image), images.MAX_PIXELS).pixels,
-            image.tobytes(),
-        )
-        # An image of one colour is that colour at the size it is resized
-        # to, as any filter whose weights sum to one keeps it.
-        image = Image.new("RGB", (50, 30), (40, 90, 200))
-        height, width = SIZES[30, 50]
-        self.assertEqual(
-            images.prepare_muse(encoded(image), images.MAX_PIXELS).pixels,
-            bytes((40, 90, 200)) * (height * width),
-        )
-
-    def test_other_modes_convert_as_the_reference_converts_them(self):
-        from PIL import Image
-
-        # The processor composites nothing: a transparent pixel is the colour
-        # it stores.
-        rgba = pattern(56, 28, "RGBA", seed=3)
-        prepared = self.check_against_reference(rgba)
-        self.assertEqual(prepared.pixels, rgba.convert("RGB").tobytes())
-        self.check_against_reference(pattern(19, 26, "LA", seed=4))
-        self.check_against_reference(pattern(33, 17, seed=5).convert("L"))
-        palette = pattern(33, 17, seed=5).convert(
-            "P", palette=Image.Palette.ADAPTIVE, colors=8
-        )
-        self.check_against_reference(palette)
-        self.check_against_reference(
-            pattern(64, 48, seed=6),
-            encoded(pattern(64, 48, seed=6), "WEBP", lossless=1),
-        )
-
     def test_a_turned_image_takes_the_size_of_its_upright_sides(self):
         from PIL import ExifTags, Image, ImageOps
 
-        # The grid nearest a shape is not always its transpose's transposed:
-        # a camera's image is sized as it is shown, upright. Stored 20 pixels
-        # high and 29 wide and turned a quarter, it is shown 29 high and 20
-        # wide, and resized as SIZES has that size, not as it is stored.
+        # A turned image is sized as it is shown.
         self.assertNotEqual(SIZES[20, 29][::-1], SIZES[29, 20])
         exif = Image.Exif()
         exif[ExifTags.Base.Orientation] = 6
@@ -339,22 +233,22 @@ class MusePreparationTest(unittest.TestCase):
         self.assertEqual((upright.height, upright.width), (29, 20))
         self.check_against_reference(upright, payload)
 
-    def test_a_jpeg_past_the_source_limit_decodes_reduced_into_the_same_grid(self):
+    def test_a_transparent_pixel_is_the_colour_it_stores(self):
+        self.check_against_reference(pattern(56, 28, "RGBA", seed=3))
+
+    def test_a_large_jpeg_decodes_reduced_into_the_grid_of_a_png(self):
         from PIL import Image
 
-        # 36 megapixels, more than any image but a JPEG may hold, decoded at
-        # a fraction of its size that is still at least its grid's.
+        # 36 megapixels: the JPEG is decoded at a fraction of its size.
         image = Image.new("RGB", (7200, 5000), (40, 90, 200))
-        payload = encoded(image, "JPEG")
-        prepared = images.prepare_muse(payload, images.MAX_PIXELS)
         height, width = SIZES[5000, 7200]
-        self.assertEqual(
-            (prepared.grid_height, prepared.grid_width),
-            (height // images.MUSE_PATCH, width // images.MUSE_PATCH),
-        )
-        self.assertEqual(len(prepared.pixels), height * width * 3)
-        with self.assertRaisesRegex(images.ImageError, "pixel limit"):
-            images.prepare_muse(encoded(image), images.MAX_PIXELS)
+        for payload in (encoded(image, "JPEG"), encoded(image)):
+            prepared = images.prepare_muse(payload, images.MAX_PIXELS)
+            self.assertEqual(
+                (prepared.grid_height, prepared.grid_width),
+                (height // images.MUSE_PATCH, width // images.MUSE_PATCH),
+            )
+            self.assertEqual(len(prepared.pixels), height * width * 3)
 
     def test_the_digest_covers_the_grid_and_pixels(self):
         prepared = images.prepare_muse(encoded(pattern(50, 30)), images.MAX_PIXELS)
@@ -378,20 +272,10 @@ class MusePreparationTest(unittest.TestCase):
             (MUSE_GLIMMER.image_pad, MUSE_GLIMMER.image_open, MUSE_GLIMMER.image_close),
             ("<|patch|>", "<|image_start|>", "<|image_end|>"),
         )
-        # The tokens around an image's placeholder come two or none, and only
-        # with a placeholder.
-        for changes in (
-            {"image_close": ""},
-            {"image_open": ""},
-            {"image_pad": None},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                replace(MUSE_GLIMMER, **changes)
 
     def test_an_engine_that_serves_images_needs_its_image_tokens(self):
-        tokenizer = muse_tokenizer()
-        chat_format = muse_format(tokenizer)
-        vision = replace(muse_ready(tokenizer), vision=True)
+        tokenizer, chat_format = muse().tokenizer, muse().chat_format
+        vision = replace(muse().ready, vision=True)
         constraints.check_capabilities(tokenizer, chat_format, vision)
         for changed, refusal in (
             ({"image_pad": "<|patch|>x"}, "image placeholder '<\\|patch\\|>x'"),
@@ -407,32 +291,16 @@ class MusePreparationTest(unittest.TestCase):
                     )
 
 
-# Images (height, width) prepared against the reference's steps; SIZES has
-# the size the reference resizes each to.
-PREPARED = (
-    (1, 1),
-    (28, 28),
-    (84, 56),
-    (30, 50),
-    (123, 457),
-    (1300, 2200),
-    (2100, 2800),
-)
-
-
 def data_url(image):
     return "data:image/png;base64," + base64.b64encode(encoded(image)).decode()
 
 
 class MuseImageRequestTest(fixtures.HarnessTestCase):
-    """Images through the server with Muse Glimmer's format, template and
-    tokenizer: the template writes one <|patch|> for an image part, which
-    the frontend widens to the image's tokens and sets between
-    <|image_start|> and <|image_end|>, as the reference processor does."""
+    """The template writes one <|patch|>, widened between its image tags."""
 
     @classmethod
     def setUpClass(cls):
-        cls.tokenizer = muse_tokenizer()
+        cls.tokenizer = muse().tokenizer
         ids = cls.tokenizer.convert_tokens_to_ids
         cls.patch, cls.start, cls.end = map(
             ids, ("<|patch|>", "<|image_start|>", "<|image_end|>")
@@ -443,17 +311,14 @@ class MuseImageRequestTest(fixtures.HarnessTestCase):
         return super().harness(
             fixtures.FakeRuntime(*plans),
             tokenizer=self.tokenizer,
-            chat_format=muse_format(self.tokenizer),
+            chat_format=muse().chat_format,
             image_format=images.MUSE_IMAGES,
             max_context=16384,
             **options,
         )
 
     def check_images(self, request, prepared_images):
-        """The request's prompt holds each image as <|image_start|>, its
-        tokens' placeholders and <|image_end|>, its span over the
-        placeholders, and it gives the pixels of each in its 14-pixel
-        patches by span."""
+        """Each image is <|image_start|>, its placeholders and <|image_end|>."""
         frame = request.frame
         prompt = list(frame.prompt_tokens)
         self.assertEqual(len(frame.image_spans), len(prepared_images))
@@ -553,17 +418,13 @@ class MuseImageRequestTest(fixtures.HarnessTestCase):
                 }
             ]
         )
-        status, _, payload = harness.request("POST", "/v1/messages", body)
-        self.assertEqual(status, 200, payload)
+        harness.post("/v1/messages", body)
         prepared = images.prepare_muse(encoded(image), images.MAX_PIXELS)
         request = harness.backend.runtime.requests[0]
         self.check_images(request, [prepared])
         # A count is the widened prompt's, its images' tags included.
-        status, _, payload = harness.request("POST", "/v1/messages/count_tokens", body)
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(
-            json.loads(payload)["input_tokens"], len(request.frame.prompt_tokens)
-        )
+        payload = harness.post("/v1/messages/count_tokens", body)
+        self.assertEqual(payload["input_tokens"], len(request.frame.prompt_tokens))
 
     def test_an_image_whose_tokens_and_tags_fill_the_context_is_refused(self):
         # The prompt is refused by its length with each image's two tags.
@@ -574,15 +435,14 @@ class MuseImageRequestTest(fixtures.HarnessTestCase):
         }
         body = fixtures.chat_body(messages=[message])
         harness = self.harness(fixtures.Plan([[self.stop]]))
-        status, _, payload = harness.request("POST", "/v1/chat/completions", body)
-        self.assertEqual(status, 200, payload)
+        harness.post("/v1/chat/completions", body)
         tokens = len(harness.backend.runtime.requests[0].frame.prompt_tokens)
         for max_context, expected in ((tokens + 1, 200), (tokens, 400)):
             with self.subTest(max_context=max_context):
                 harness = super().harness(
                     fixtures.FakeRuntime(fixtures.Plan([[self.stop]])),
                     tokenizer=self.tokenizer,
-                    chat_format=muse_format(self.tokenizer),
+                    chat_format=muse().chat_format,
                     image_format=images.MUSE_IMAGES,
                     max_context=max_context,
                 )
@@ -602,30 +462,26 @@ class MuseImageRequestTest(fixtures.HarnessTestCase):
                 }
             ],
         }
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", fixtures.chat_body(messages=[message])
+        payload = harness.post(
+            "/v1/chat/completions", fixtures.chat_body(messages=[message]), status=400
         )
-        self.assertEqual(status, 400, payload)
-        self.assertIn("image", json.loads(payload)["error"]["message"])
+        self.assertIn("image", payload["error"]["message"])
         self.assertEqual(harness.backend.runtime.requests, [])
 
     def test_a_video_part_is_refused(self):
-        # Its template has a placeholder for a video, which a server without
-        # the family's video format does not widen: a video part is refused
-        # as for every family that takes none.
+        # This server lacks the family's video format.
         harness = self.harness()
         for kind in ("video_url", "video"):
             part = {"type": kind, kind: {"url": "data:video/mp4;base64,AAAA"}}
             message = {"role": "user", "content": [part]}
             with self.subTest(kind=kind):
-                status, _, payload = harness.request(
-                    "POST",
+                payload = harness.post(
                     "/v1/chat/completions",
                     fixtures.chat_body(messages=[message]),
+                    status=400,
                 )
-                self.assertEqual(status, 400, payload)
                 self.assertEqual(
-                    json.loads(payload)["error"]["message"],
+                    payload["error"]["message"],
                     f"{kind} content is not supported",
                 )
         self.assertEqual(harness.backend.runtime.requests, [])

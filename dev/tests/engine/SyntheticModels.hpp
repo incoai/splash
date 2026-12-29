@@ -28,11 +28,8 @@
 
 namespace splash::test {
 
-// A small model whose weights load and whose geometry the runtime plans:
-// four target and two draft layers of the 2048-wide hidden state a compiled
-// draft attention takes, the draft reading a GDN layer and the attention
-// layer, with Qwen3.8-27B's attention and GDN heads and a two-block vision
-// tower.
+// A small model whose weights load: four target and two draft layers of the 2048-wide hidden state a compiled draft
+// attention takes, with Qwen3.8-27B's heads and a two-block vision tower.
 struct PlannedModel final {
   model::Qwen3_8Layout target;
   model::DFlashDraftLayout draft;
@@ -69,9 +66,7 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   return result;
 }
 
-// A model under root whose weights load, which nothing but the host
-// refuses: `name` names its descriptor and build, its draft's attention heads
-// are `draftHeads` and its weights `fill`.
+// A model under root whose weights load, which nothing but the host refuses.
 inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
                                                      const std::string &name,
                                                      model::DraftAttentionHeads draftHeads = {},
@@ -89,12 +84,8 @@ inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, c
   config.hostMemory = [] {
     return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
   };
-  // The tests of this model check the start's memory and context rules, not
-  // the Neural Engine split, which takes its 2048-wide FFN: it stays off. The
-  // split fails at every start here (its check against the GPU alone is 0/0
-  // on these zero weights), so a start would serve the GPU alone at the
-  // split's smaller context, after freeing the prefill arena its setup
-  // borrowed just before the KV runway.
+  // The split would fail at every start here, as its check against the GPU is 0/0 on zero weights, and the start would
+  // then serve a smaller context.
   config.aneFfn.enabled = false;
   return config;
 }
@@ -115,11 +106,8 @@ reading(std::optional<engine::DiskVolume> volume) {
 inline constexpr uint32_t kMoeExperts = 128;
 inline constexpr uint32_t kMoeLayers = 8;
 
-// A MoE model under root whose weights load: the planned model's draft and
-// vision tower beside kMoeLayers layers of Qwen3.6-35B-A3B's geometry, each
-// with kMoeExperts routed experts, eight a token. Its experts above their
-// smallest store, a layer's, take more than the arenas of its prefill groups
-// and the first 64K tokens of its KV. Its weights are `fill`.
+// A MoE model under root whose weights load, of Qwen3.6-35B-A3B's geometry. Its experts above their smallest store take
+// more than its prefill groups' arenas and the KV of 64K tokens.
 inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const std::filesystem::path &root,
                                                 SyntheticFill fill = SyntheticFill::Zeros) {
   const PlannedModel planned = plannedModel();
@@ -144,13 +132,8 @@ inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const 
   return config;
 }
 
-// A Qwen3.8-Flash-Next model under root whose weights load, a block-sparse
-// target whose KV spills: a GGUF of its family's tensors
-// (gguf_fixtures::targetTensors) with its attention, GDN, indexer and PLE
-// heads but a hidden state of 256 values, a vocabulary of 256 tokens, eight
-// layers, every second one full attention, and four routed experts a layer,
-// a PLE table of `pleRows` rows, and a draft of one layer that reads four of
-// them; no vision tower.
+// A Qwen3.8-Flash-Next model under root whose weights load, whose K/V spills: its family's heads, but a hidden state of
+// 256, eight layers and a PLE table of `pleRows` rows; no vision tower.
 inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, const std::filesystem::path &root,
                                                       uint64_t pleRows = gguf_fixtures::kPleTableRows) {
   model::Qwen4ExpLayout target;
@@ -208,15 +191,8 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   return config;
 }
 
-// A Muse Glimmer model under root whose weights load: a GGUF of its family's
-// tensors (gguf_fixtures::museGlimmerTensors) with its attention's heads and
-// window, which its kernels are compiled for, but the planned model's hidden
-// state of 2048 values, which a compiled draft attention takes, a vocabulary
-// of 1024 tokens and four layers, the last of them its full attention
-// without RoPE, and a draft of two layers that reads two of them; no vision
-// tower. Its weights are `fill`: zeros, or for Hashed the GGUF's random
-// values of bounded scales (gguf_fixtures::museGlimmerRandomTensors) and the
-// draft's hashed ones.
+// A Muse Glimmer model under root whose weights load: its family's heads and window, but a hidden state of 2048 and
+// four layers; no vision tower. Hashed weights are the GGUF's random values.
 inline engine::RuntimeResourcesConfig museGlimmerConfig(const char *metallibPath, const std::filesystem::path &root,
                                                         SyntheticFill fill = SyntheticFill::Zeros) {
   const model::MuseGlimmerLayout target = gguf_fixtures::museGlimmerLayout(2048, 1024, 1024);
@@ -229,7 +205,8 @@ inline engine::RuntimeResourcesConfig museGlimmerConfig(const char *metallibPath
                                       target);
   constexpr std::array<uint32_t, 2> draftReads{1, 3};
   const model::DFlashDraftLayout draft =
-      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, target.rotaryTheta, draftReads, {},
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, target.rotaryTheta, draftReads,
+                         {.longestBlock = SPLASH_DRAFT_LONG_QUERY_ROWS},
                          target.rmsEpsilon);
   test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft), fill);
   engine::RuntimeResourcesConfig config;

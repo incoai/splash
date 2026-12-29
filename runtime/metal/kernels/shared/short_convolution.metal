@@ -8,35 +8,16 @@
 
 using namespace metal;
 
-// The short convolution (metal/abi/ShortConvolution.h): a threadgroup a tile
-// of rows of a sequence, a thread a quad of its channels, row after row.
+// The short convolution (metal/abi/ShortConvolution.h): a threadgroup a tile of rows, a thread a quad of channels.
 constant constexpr int kStateRows = int(SHORT_CONVOLUTION_STATE_ROWS);
 constant constexpr uint kCaptures = SHORT_CONVOLUTION_CAPTURES;
 
-// The buffers of a dispatch's captures.
 struct ShortConvolutionCaptured {
   device bfloat *state[kCaptures];
 };
 
-// The convolution over each of a command's sequences' rows (a prompt
-// chunk's sequences, or a verify step's lanes), threadgroup (tile, channel
-// group, sequence) of sequence s's rows its entry of the command's layout:
-// tap k of channel c reads the input k rows back (`input` its channel 0 of the
-// command's first row, rows p.input_stride values apart), before the
-// sequence's first row from its state (its channels from `state_column`, the
-// tape's too). The sum of the taps' products and the row's input, over the
-// divisor, is rounded to bf16 and written as the output asks
-// (ops::ShortConvOutput): Out bf16 (Plain, or RoundedSum of an fp32 residual)
-// or fp32 (Sum of a bf16 residual or none); Residual is the other type. A
-// prompt's rows are a chain, whose inputs a thread reads once and passes down
-// its tile; the tile that holds a sequence's last row writes its state after
-// its rows (write_state), and one that holds the last of a capture's rows the
-// capture's. A verify block's rows (p.tree, a row's place in `tree`) count
-// back along their paths and copy their input into the tape, which the commit
-// reads; a prompt's bind another buffer for the tree and the tape, which they
-// do not touch. A sequence whose rows run past the command's writes nothing.
-// `lanes` holds each sequence's state before its rows, then with write_state
-// its state after them.
+// Tap k of a channel reads the input k rows back, before the sequence's first row from its state. A verify block's rows
+// (p.tree) count back along their paths and copy their input into the tape, which the commit reads.
 template <class Out, class Residual>
 inline void short_convolution_tile(device const bfloat *input, uint state_column, constant ulong *lanes,
                                    device const float *taps, device const bfloat *dynamic_taps,
@@ -53,14 +34,13 @@ inline void short_convolution_tile(device const bfloat *input, uint state_column
   const ulong column = state_column + c;
   device const bfloat *sequence = input + ulong(rows.first) * p.input_stride + c;
   device const bfloat *state = splash_lane_buffer<const bfloat>(lanes, s, sets, 0) + column;
-  // Row t of the sequence, or before its first of its state.
+  // t < 0: the sequence's state.
   const auto at = [&](int t) __attribute__((always_inline)) {
     return *reinterpret_cast<device const bfloat4 *>(t >= 0 ? sequence + ulong(t) * p.input_stride
                                                             : state + ulong(kStateRows + t) * p.state_stride);
   };
   if (!p.captures_only) {
     const ShortConvolutionTaps<float4> weights(taps, c);
-    // Every channel of a dynamic head shares the row's taps of the head.
     device const bfloat *dynamic = dynamic_taps + (p.heads ? c / (p.channels / p.heads) : 0u) * SHORT_CONVOLUTION_TAPS;
     bfloat4 back1 = 0.0bf, back2 = 0.0bf, back3 = 0.0bf;
     if (!p.tree) {
@@ -93,7 +73,7 @@ inline void short_convolution_tile(device const bfloat *input, uint state_column
       back1 = own;
     }
   }
-  // The state after the sequence's first `count` rows, oldest first.
+  // Oldest row first.
   const auto write = [&](device bfloat *to, uint count) __attribute__((always_inline)) {
 #pragma unroll
     for (int j = 0; j < kStateRows; ++j)
@@ -127,14 +107,7 @@ SHORT_CONVOLUTION(short_convolution, bfloat, float)
 SHORT_CONVOLUTION(short_convolution_sum, float, bfloat)
 #undef SHORT_CONVOLUTION
 
-// Two convolutions of one shape in one dispatch, plain, a prompt chunk's or a
-// verify step's keys and values (ops::ShortConvolution::addConvolutionPair):
-// grid (tile, channel group, sequence), the first convolution's channel
-// groups, then the second's, each a threadgroup of short_convolution's over
-// its own input (from column input_column of input0's rows, pair_input_column
-// of input1's), taps, dynamic taps and output and its own state and tape
-// columns (state_column, pair_state_column), so each writes the bits of its
-// own dispatch.
+// Two plain convolutions of one shape in one dispatch: the first's channel groups, then the second's.
 kernel void short_convolution_pair(
     device const bfloat *input0 [[buffer(0)]], device const bfloat *input1 [[buffer(1)]],
     device const float *taps0 [[buffer(2)]], device const float *taps1 [[buffer(3)]],
@@ -149,7 +122,7 @@ kernel void short_convolution_pair(
   const uint groups = grid.y / 2;
   const bool second = group.y >= groups;
   device const float *taps = second ? taps1 : taps0;
-  // Plain: no residual, whose slot is the taps, which it never reads.
+  // Plain never reads the residual, whose slot binds the taps.
   const ShortConvolutionCaptured captured{{capture0, capture1, capture2, capture3}};
   short_convolution_tile(second ? input1 + p.pair_input_column : input0 + p.input_column,
                          second ? p.pair_state_column : p.state_column, lanes, taps,
@@ -157,17 +130,8 @@ kernel void short_convolution_pair(
                          captured, p, group.x, group.z, (second ? group.y - groups : group.y) * threads.x + tid);
 }
 
-// The state after each lane's accepted path of its verify block, a row mask
-// the GPU wrote (acceptance's retained rows, paths[l]), of every column of
-// the lanes' state matrices (p.channels of them, whole runs of
-// SHORT_CONVOLUTION_COMMIT_COLUMNS, rows of p.state_stride): its rows on the
-// path, which the step's convolutions copied into the tape, then the state
-// before; threadgroup (j, y, lane) writes state row j's columns, a run a
-// thread. A fold (p.captures) takes the path's first p.capture_rows[0] rows
-// alone, the state the commit writes where the lane retained exactly those,
-// and a path of fewer leaves its state after as it was. A lane whose rows run
-// past the step's writes nothing. `lanes` holds each lane's state before the
-// step, then its state after it.
+// The state after each lane's accepted path (paths[l], a row mask the GPU wrote). A fold (p.captures) takes the path's
+// first p.capture_rows[0] rows alone, and a shorter path leaves its state after as it was.
 kernel void short_convolution_commit(device const bfloat *tape [[buffer(0)]],
                                      device const uint *paths [[buffer(1)]],
                                      device const SplashLaneRows *layout [[buffer(2)]],

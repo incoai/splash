@@ -1694,7 +1694,7 @@ struct CohereAsr::Impl final {
     ops::asr::addHeadNorm(graph, w.encK, layer.kNorm, rows, heads, D, 0, eps, &w.encFreq);
     const ops::DenseAttentionTensors attention{
         {w.encQ, D, E}, {w.encK, D, E}, {w.encV, D, E}, {w.encAttn, D, E}};
-    ops::DenseAttention::add(graph, attention, heads, D, rows,
+    ops::DenseAttention(backend.capabilities()).add(graph, attention, heads, D, rows,
                              1.0F / std::sqrt(float(D)));
     addDense(graph, dense, layer.o, E, E, w.encAttn, delta, rows);
     ops::asr::addAddScaled(graph, x, delta, count, 1.0F);
