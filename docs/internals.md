@@ -1539,7 +1539,8 @@ ready, or if one of its lanes must yield. Its work is lost and runs again later.
 Prompts of the same priority wait for its end.
 
 Other prompts join a command that has room for them if that spares them a
-command of their own. A lane that reads spilled history limits who can join. A
+command of their own. When one prompt ends, a prefix of the next can join
+if the rest then fits one decode gap on its own. A lane that reads spilled history limits who can join. A
 command cuts a prompt only at whole tiles of 8 rows, so that a prompt's rows
 share their attention lists with the same rows whatever runs beside it. The
 halves of the Neural Engine split are the exception.

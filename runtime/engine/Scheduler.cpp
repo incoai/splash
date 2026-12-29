@@ -647,13 +647,40 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
       continue;
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, joins});
-    model::ChunkFill fill;
-    for (const model::PrefillLane &lane : with)
-      fill.add(lane.rows);
-    if (fill.rows > unitRows || fill.lanesPastChunk > 1 || !withinPairs(with) ||
-        (cut && predicted(with) > budget))
-      continue;
-    const std::vector<double> own = group ? readTimes(*view, joins, in) : std::vector<double>{};
+    const auto fits = [&] {
+      model::ChunkFill fill;
+      for (const model::PrefillLane &lane : with)
+        fill.add(lane.rows);
+      return fill.rows <= unitRows && fill.lanesPastChunk <= 1 && withinPairs(with) &&
+             (!cut || predicted(with) <= budget);
+    };
+    if (!fits()) {
+      // As one prompt ends, take enough of the next to spare it a cut.
+      if (!cut || lanes.front().rows != leader.remaining() || joins != view->remaining() ||
+          cutRows(*view, joins).first == joins)
+        continue;
+      const double gap = config_.decodeGapMilliseconds;
+      // Search one cost line, above the minimum for a split unit.
+      const uint32_t first = tilesUp(limits_.minimumUnitRows) / kTileRows;
+      if (first > joins / kTileRows)
+        continue;
+      const auto tiles = std::views::iota(first, joins / kTileRows + 1);
+      const auto past = std::ranges::partition_point(tiles, [&](uint32_t count) {
+        const model::PrefillLane unit{view->processed, count * kTileRows};
+        return predicted({&unit, 1}) <= gap;
+      });
+      if (past == tiles.begin())
+        continue;
+      const uint32_t capacity = *(past - 1) * kTileRows;
+      const uint32_t prefix = tilesUp(joins - capacity);
+      if (!prefix || prefix >= joins || joins - prefix < limits_.minimumUnitRows)
+        continue;
+      const model::PrefillLane rest{view->processed + prefix, joins - prefix};
+      with.back().rows = prefix;
+      if (!fits() || predicted({&rest, 1}) > gap || !withinPairs({&rest, 1}))
+        continue;
+    }
+    const std::vector<double> own = group ? readTimes(*view, with.back().rows, in) : std::vector<double>{};
     const double readsLeft = result.readsLeft + (own.empty() ? 0.0 : own.back());
     const uint32_t joined = passesFor(with, group, readsLeft);
     const auto mayHoldIndexPages = [&](const Lane &member) {
