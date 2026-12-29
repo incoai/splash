@@ -62,9 +62,12 @@ inline void tile_sums(device const bfloat *rows, uint K, Planes planes, uint col
                                                GGUF_COLUMN_SPLITS, shared.table, ushort(lane), fold);
   };
   // Selected once, outside the K loop.
-  constexpr bool shortTile = Fragments == 1 && (F::Id == GGUF_FMT_Q4K || F::Id == GGUF_FMT_Q5K ||
-                                                F::Id == GGUF_FMT_Q6K || F::Id == GGUF_FMT_Q80 ||
-                                                is_same<F, FmtAF4G64>::value || is_same<F, FmtAF4G128>::value);
+  constexpr bool shortTile =
+      Fragments == 1 && (F::Id == GGUF_FMT_Q4K || F::Id == GGUF_FMT_Q5K || F::Id == GGUF_FMT_Q6K ||
+                         F::Id == GGUF_FMT_Q80 || F::Id == GGUF_FMT_IQ4XS || F::Id == GGUF_FMT_IQ4NL ||
+                         F::Id == GGUF_FMT_IQ3S || F::Id == GGUF_FMT_IQ3XXS || F::Id == GGUF_FMT_IQ2XXS ||
+                         F::Id == GGUF_FMT_IQ2XS || F::Id == GGUF_FMT_IQ2S ||
+                         is_same<F, FmtAF4G64>::value || is_same<F, FmtAF4G128>::value);
   if (shortTile && live <= 8)
     sums(integral_constant<ushort, 8>());
   else if (Walked && live <= GGUF_FRAGMENT_ROWS)
