@@ -216,10 +216,10 @@ inline void prefill_int8_k4_tile(device const char *row_codes, device const floa
 #pragma clang loop unroll(disable)
       for (int g = g_from; g < g_end; ++g) {
         const int gl = g - g_from;
+        const GroupData cur = read_ahead ? ahead : load_group(g);
         const float4 sa = scales[g * 8];
         const float4 s0 = tg_s4[gl * 8 + x];
         const float4 s1 = tg_s4[gl * 8 + x + 4];
-        const GroupData cur = read_ahead ? ahead : load_group(g);
         if (read_ahead) ahead = load_group(min(g + 1, groups - 1));
 #pragma unroll
         for (int col = 0; col < 4; ++col) {
@@ -342,19 +342,26 @@ inline void prefill_int8_4bit_tile(device const char *row_codes, device const fl
                    : reinterpret_cast<device const uint4 *>(af_meta + (g / 2) * int(QUANT_TILE_ROWS) * 4);
       const uint4 ma = pairs[0], mb = pairs[4];
       run_group(Int8ByteRows{codes[(g + 1) * 64], codes[(g + 1) * 64 + 1]}, load_w(g + 1), false);
+      float4 sx0, sx1, sy0, sy1;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        if constexpr (kUniform) {
+          const half2 ha = as_type<half2>(ma[c]), hb = as_type<half2>(mb[c]);
+          sx0[c] = float(ha.x); sy0[c] = sx0[c] * float(ha.y);
+          sx1[c] = float(hb.x); sy1[c] = sx1[c] * float(hb.y);
+        } else {
+          const bfloat2 ba = as_type<bfloat2>(ma[c]), bb = as_type<bfloat2>(mb[c]);
+          sx0[c] = float(ba.x); sy0[c] = float(ba.y);
+          sx1[c] = float(bb.x); sy1[c] = float(bb.y);
+        }
+      }
       const auto fold = [&](int f, thread const auto &acc) __attribute__((always_inline)) {
 #pragma unroll
         for (int e = 0; e < kInt8Elements; ++e) {
-          const uint mw = (e / 8 ? mb : ma)[e % 4];
+          const float sx = (e / 8 ? sx1 : sx0)[e % 4];
+          const float sy = (e / 8 ? sy1 : sy0)[e % 4];
           const int r = 2 * f + e / 4 % 2;
-          if constexpr (kUniform) {
-            const half2 h = as_type<half2>(mw);
-            const float2 sz(float(h.x), float(h.x) * float(h.y));
-            sums[f][e] = fma(own[r] * sz.x, float(acc[e]), fma(sz.y, total[r], sums[f][e]));
-          } else {
-            const bfloat2 bf = as_type<bfloat2>(mw);
-            sums[f][e] = fma(own[r] * float(bf.x), float(acc[e]), fma(float(bf.y), total[r], sums[f][e]));
-          }
+          sums[f][e] = fma(own[r] * sx, float(acc[e]), fma(sy, total[r], sums[f][e]));
         }
       };
       fold(0, acc0);

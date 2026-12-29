@@ -261,7 +261,7 @@ inline constexpr ProjectionCalibration kApple10Projection{
     .int8ReadsAhead = true,
     .int8Teams = true,
     .int8Pair4 = true,
-    .int8Q6k = true,
+    .int8Q6k = false,
     // Pays on wide grids only.
     .q4kWideFromTiles = 6,
 };

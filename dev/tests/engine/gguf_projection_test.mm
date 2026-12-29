@@ -2186,8 +2186,8 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
     if (tileOf(alone, 168) != LinearTile::GgufPrefillInt8 || tileOf(alone, 65) != LinearTile::GgufPrefillInt8)
       fail("planner: Q8_0 alone past 64 rows is not on the int8 tile");
     if (tileOf(alone, 64) == LinearTile::GgufPrefillInt8) fail("planner: Q8_0 at 64 rows is on the int8 tile");
-    if (tileOf(withQ6k, 168) != LinearTile::GgufPrefillInt8)
-      fail("planner: Q8_0 beside Q6_K is not on the int8 tile");
+    if ((tileOf(withQ6k, 168) == LinearTile::GgufPrefillInt8) != linear.calibration().projection.int8Q6k)
+      fail("planner: Q8_0 beside Q6_K did not match int8Q6k");
     if (tileOf(withQ3k, 168) == LinearTile::GgufPrefillInt8) fail("planner: Q8_0 beside Q3_K is on the int8 tile");
     if (tileOf(besideFloats, 168) != LinearTile::GgufPrefillInt8)
       fail("planner: Q8_0 beside F32 rows is not on the int8 tile");

@@ -204,26 +204,28 @@ void draftPlans() {
     for (const Int8Activations setting : {Int8Activations::On, Int8Activations::EveryStep, Int8Activations::Off}) {
       const ExecutionPlans plans(device(family), setting);
       const Linear &draft = plans.draftLinear(), &target = plans.linear();
-      require(draft.int8Activations() == Int8Activations::Off &&
-                  plans.draftDecodeLinear().int8Activations() == Int8Activations::Off,
-              "a draft's plans took int8 activations");
+      const Int8Activations expectedDraft =
+          target.calibration().projection.int8Pair4 ? setting : Int8Activations::Off;
+      require(draft.int8Activations() == expectedDraft &&
+                  plans.draftDecodeLinear().int8Activations() == expectedDraft,
+              "a draft's plans took unexpected int8 activations");
       require(plans.draftBlockRows(16, 1) == (family >= 10 ? 16 : 8) && plans.draftBlockRows(16, 2) == 8,
               "a draft's block is not its longest for a lane alone on neural accelerators and eight rows elsewhere");
-      const Linear bf16(device(family), Int8Activations::Off, StepKind::Prefill);
+      const Linear expected(device(family), expectedDraft, StepKind::Prefill);
       for (uint32_t rows : {1U, 64U, 2048U}) {
         const LinearConfig own = draft.plan(context, rows, LinearEpilogue::None).configuration(),
                            targets = target.plan(context, rows, LinearEpilogue::None).configuration(),
-                           expectedBf16 = bf16.plan(context, rows, LinearEpilogue::None).configuration();
+                           expectedCfg = expected.plan(context, rows, LinearEpilogue::None).configuration();
         const bool int8 = family >= 10 && setting != Int8Activations::Off &&
                           (rows == 2048 || setting == Int8Activations::EveryStep);
         require((targets.tile == LinearTile::GgufPrefillInt8 || targets.tile == LinearTile::GgufMatrixInt8) == int8 &&
-                    own == expectedBf16,
-                "a draft's prefill chunk took the int8 prefill tile or left the target's bf16 plan");
+                    own == expectedCfg,
+                "a draft's prefill chunk departed from its expected plan");
       }
       for (uint32_t lanes = 1; lanes <= 4; ++lanes)
         require(draft.plan(context, lanes * SPLASH_DRAFT_QUERY_ROWS).configuration() ==
-                    bf16.plan(context, lanes * SPLASH_DRAFT_QUERY_ROWS).configuration(),
-                "a draft's decode plan departed from the bf16 plan");
+                    expected.plan(context, lanes * SPLASH_DRAFT_QUERY_ROWS).configuration(),
+                "a draft's decode plan departed from its expected plan");
     }
 }
 
