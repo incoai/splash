@@ -72,6 +72,7 @@ $(METAL_TEST_ENV) $T/gguf-moe-e512 $T/production-and-test.metallib chained-stres
 $(METAL_TEST_ENV) $T/gguf-moe-sigmoid $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-biased $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-ungated $T/production-and-test.metallib
+$(METAL_TEST_ENV) $T/moe-resident-routing $(LIB)
 $(METAL_TEST_ENV) $T/expert-store $(LIB)
 $(METAL_TEST_ENV) $T/kv-block-cache $(LIB)
 $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
@@ -257,6 +258,7 @@ $T/gguf-moe-biased: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INT
 $T/gguf-moe-ungated: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=1024 -DGGUF_MOE_EXPERTS=512 \
 	-DGGUF_MOE_TOP_K=8 -DGGUF_MOE_ROUTER=SigmoidNormalized -DGGUF_MOE_SHARED_SLICES=0 -DGGUF_MOE_SHARED_GATE=false \
 	-DGGUF_MOE_SELECTION_BIAS=true -DGGUF_MOE_ROUTED_SCALE=3.16f -DGGUF_MOE_ACTIVATION=ClampedSquare
+$T/moe-resident-routing: dev/tests/engine/moe_resident_routing_test.mm $(LIB)
 $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
 $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)

@@ -195,6 +195,11 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
         writeHostSteps(w, counters.pickup, counters.work, counters.resume);
       });
     }
+    w.object("cache_bias", [&] {
+      w.field("bias", experts->cacheBias)
+          .field("routes", experts->biasedRoutes)
+          .field("swapped", experts->swappedRoutes);
+    });
     w.field("failure", experts->failure);
   });
 }

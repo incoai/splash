@@ -5,20 +5,46 @@
 #include "metal/kernels/common/short_convolution_row.h"
 
 // Selects each row's top_k experts, by descending score then ascending id, and their fp32 weights, one row per
-// threadgroup. A biased selection ranks by sigmoid(score) + bias but weighs by the sigmoid alone.
+// threadgroup. A biased selection ranks by sigmoid(score) + bias but weighs by the sigmoid alone. A resident one prefers
+// the experts in memory (MoeResidentRouteParams).
 enum class MoeRouter : uint { Softmax, SigmoidNormalized };
 inline uint moe_route_rows(constant MoeRouteParams &params) { return params.rows; }
 inline uint moe_route_rows(constant MoeBiasedRouteParams &params) { return params.route.rows; }
 inline uint moe_route_top_k(constant MoeRouteParams &params) { return params.top_k; }
 inline uint moe_route_top_k(constant MoeBiasedRouteParams &params) { return params.route.top_k; }
+inline uint moe_route_experts(constant MoeRouteParams &params) { return params.experts; }
+inline uint moe_route_experts(constant MoeBiasedRouteParams &params) { return params.route.experts; }
 inline float moe_route_scale(constant MoeRouteParams &) { return 1.0f; }
 inline float moe_route_scale(constant MoeBiasedRouteParams &params) { return params.scale; }
-template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate, class Params>
+struct MoeResidentRouting {
+  device const uint *slots; // the block's slot table
+  device const SplashLaneRows *lane_rows;
+  device atomic_uint *counts;
+  constant MoeResidentRouteParams *params;
+};
+// The best key left among the simdgroup's, the lowest expert among equals; `own` where this lane holds it, in best_slot.
+template <uint ExpertsPerLane>
+inline uint moe_best_route(thread const float *keys, uint simd_lane, thread uint &best_slot, thread bool &own) {
+  float best = -numeric_limits<float>::infinity();
+  best_slot = 0;
+  for (uint slot = 0; slot < ExpertsPerLane; ++slot) {
+    if (keys[slot] > best) {
+      best = keys[slot];
+      best_slot = slot;
+    }
+  }
+  const float row_best = simd_max(best);
+  const uint candidate = best == row_best ? simd_lane + 32 * best_slot : 0xFFFFFFFFu;
+  const uint winner = simd_min(candidate);
+  own = candidate == winner;
+  return winner;
+}
+template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate, bool Resident, class Params>
 inline void moe_route_selection(device const float *scores, device const float *bias, device bfloat *input,
                                 device const float *shared_gate, device uint *selected, device float *routing_weights,
                                 constant Params &params, uint row, uint thread_index, uint simd_lane, uint simd_group,
                                 threadgroup float *row_scores, threadgroup float *ordered,
-                                threadgroup float *scalar_partials) {
+                                threadgroup float *scalar_partials, MoeResidentRouting residents) {
   constexpr bool Biased = is_same<Params, MoeBiasedRouteParams>::value;
   constexpr uint Simdgroups = Slots / 32;
   constexpr uint ExpertsPerLane = Slots / 32;
@@ -70,25 +96,62 @@ inline void moe_route_selection(device const float *scores, device const float *
   float lane_scores[ExpertsPerLane];
   for (uint slot = 0; slot < ExpertsPerLane; ++slot)
     lane_scores[slot] = row_scores[simd_lane + 32 * slot];
-  for (uint rank = 0; rank < moe_route_top_k(params); ++rank) {
-    float best = -numeric_limits<float>::infinity();
-    uint best_slot = 0;
+  // What the ranks from `keep` on compare; the ranks below take their experts out of both.
+  float lane_preferred[Resident ? ExpertsPerLane : 1];
+  uint keep = moe_route_top_k(params);
+  bool lacks = false;
+  if constexpr (Resident) {
+    keep = min(keep, residents.params->keep);
     for (uint slot = 0; slot < ExpertsPerLane; ++slot) {
-      if (lane_scores[slot] > best) {
-        best = lane_scores[slot];
-        best_slot = slot;
+      const uint expert = simd_lane + 32 * slot;
+      const bool held = expert < moe_route_experts(params) && !(residents.slots[expert] & MOE_SLOT_ABSENT);
+      lacks |= expert < moe_route_experts(params) && !held;
+      lane_preferred[slot] = held ? lane_scores[slot] + residents.params->bias : lane_scores[slot];
+    }
+  }
+  uint preferred = 0; // this lane's, a bit a slot
+  uint slot;
+  bool own;
+  for (uint rank = 0; rank < moe_route_top_k(params); ++rank) {
+    uint winner;
+    if (rank < keep) {
+      winner = moe_best_route<ExpertsPerLane>(lane_scores, simd_lane, slot, own);
+      if (own) {
+        lane_scores[slot] = -numeric_limits<float>::infinity();
+        if constexpr (Resident)
+          lane_preferred[slot] = -numeric_limits<float>::infinity();
+      }
+    } else {
+      winner = moe_best_route<ExpertsPerLane>(lane_preferred, simd_lane, slot, own);
+      if (own) {
+        lane_preferred[slot] = -numeric_limits<float>::infinity();
+        preferred |= 1u << slot;
       }
     }
-    const float row_best = simd_max(best);
-    const uint candidate =
-        best == row_best ? simd_lane + 32 * best_slot : 0xFFFFFFFFu;
-    const uint winner = simd_min(candidate);
-    if (candidate == winner)
-      lane_scores[best_slot] = -numeric_limits<float>::infinity();
     if (simd_lane == 0) {
-      // The bias only ranked it.
-      ordered[rank] = Biased ? splash_sigmoid(row_logits[winner]) : row_best;
+      // Biases only ranked it.
+      ordered[rank] = Biased ? splash_sigmoid(row_logits[winner]) : row_scores[winner];
       selected[row_routes + rank] = winner;
+    }
+  }
+  if constexpr (Resident) {
+    bool counted = false;
+    for (uint lane = 0; lane < residents.params->lanes; ++lane)
+      counted |= row >= residents.lane_rows[lane].first &&
+                 row < residents.lane_rows[lane].first + residents.lane_rows[lane].rows;
+    if (counted && simd_any(lacks)) {
+      // The experts the scores alone would have taken.
+      uint swapped = 0;
+      for (uint rank = keep; rank < moe_route_top_k(params); ++rank) {
+        moe_best_route<ExpertsPerLane>(lane_scores, simd_lane, slot, own);
+        if (own)
+          lane_scores[slot] = -numeric_limits<float>::infinity();
+        swapped += simd_sum(uint(own && !(preferred & (1u << slot))));
+      }
+      if (simd_lane == 0) {
+        atomic_fetch_add_explicit(&residents.counts[MOE_RESIDENT_ROUTES], moe_route_top_k(params), memory_order_relaxed);
+        atomic_fetch_add_explicit(&residents.counts[MOE_RESIDENT_SWAPPED], swapped, memory_order_relaxed);
+      }
     }
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -112,15 +175,26 @@ inline void moe_route_selection(device const float *scores, device const float *
   }
 }
 
-// One kernel per compiled routing (ops::kCompiledMoeRoutings), named by its select suffix.
-#define MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, SharedGate, input, shared_gate) \
+// Two kernels per compiled routing (ops::kCompiledMoeRoutings), named by its select suffix; "_resident" prefers the experts
+// in memory.
+#define MOE_ROUTE_SELECT_THREAD                                                \
+      uint group [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint simd_lane [[thread_index_in_simdgroup]],                            \
+      uint simd_group [[simdgroup_index_in_threadgroup]]
+#define MOE_ROUTE_SELECT_RESIDENTS(first, last)                                \
+      device const uint *slots [[buffer(first)]],                              \
+      device const SplashLaneRows *lane_rows [[buffer(first + 1)]],            \
+      device atomic_uint *counts [[buffer(first + 2)]],                        \
+      constant MoeResidentRouteParams &params [[buffer(last)]]
+#define MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, SharedGate, Resident, bias, input, shared_gate, params, residents) \
     threadgroup float row_scores[Slots];                                       \
     threadgroup float ordered[Slots];                                          \
     threadgroup float scalar_partials[Slots / 32];                             \
-    moe_route_selection<Slots, Router, Shared, SharedGate>(                    \
-        scores, nullptr, input, shared_gate, selected, routing_weights,        \
+    moe_route_selection<Slots, Router, Shared, SharedGate, Resident>(          \
+        scores, bias, input, shared_gate, selected, routing_weights,           \
         params, group, thread_index, simd_lane, simd_group, row_scores,        \
-        ordered, scalar_partials);
+        ordered, scalar_partials, residents);
 #define MOE_ROUTE_SELECT_ENTRY(Name, Slots, Router, Shared)                    \
   kernel void Name(                                                            \
       device const float *scores [[buffer(0)]],                                \
@@ -129,11 +203,20 @@ inline void moe_route_selection(device const float *scores, device const float *
       device uint *selected [[buffer(3)]],                                     \
       device float *routing_weights [[buffer(4)]],                             \
       constant MoeRouteParams &params [[buffer(5)]],                           \
-      uint group [[threadgroup_position_in_grid]],                             \
-      uint thread_index [[thread_index_in_threadgroup]],                       \
-      uint simd_lane [[thread_index_in_simdgroup]],                            \
-      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
-    MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, true, input, shared_gate)     \
+      MOE_ROUTE_SELECT_THREAD) {                                               \
+    MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, true, false, nullptr, input,  \
+                          shared_gate, params, MoeResidentRouting{})           \
+  }                                                                            \
+  kernel void Name##_resident(                                                 \
+      device const float *scores [[buffer(0)]],                                \
+      device bfloat *input [[buffer(1)]],                                      \
+      device const float *shared_gate [[buffer(2)]],                           \
+      device uint *selected [[buffer(3)]],                                     \
+      device float *routing_weights [[buffer(4)]],                             \
+      MOE_ROUTE_SELECT_RESIDENTS(5, 8), MOE_ROUTE_SELECT_THREAD) {             \
+    const MoeResidentRouting residents{slots, lane_rows, counts, &params};     \
+    MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, true, true, nullptr, input,   \
+                          shared_gate, params.route.route, residents)          \
   }
 #define MOE_ROUTE_SELECT_UNGATED_ENTRY(Name, Slots, Router, Shared)            \
   kernel void Name(                                                            \
@@ -141,40 +224,53 @@ inline void moe_route_selection(device const float *scores, device const float *
       device uint *selected [[buffer(1)]],                                     \
       device float *routing_weights [[buffer(2)]],                             \
       constant MoeRouteParams &params [[buffer(3)]],                           \
-      uint group [[threadgroup_position_in_grid]],                             \
-      uint thread_index [[thread_index_in_threadgroup]],                       \
-      uint simd_lane [[thread_index_in_simdgroup]],                            \
-      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
-    MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, false, nullptr, nullptr)      \
+      MOE_ROUTE_SELECT_THREAD) {                                               \
+    MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, false, false, nullptr,        \
+                          nullptr, nullptr, params, MoeResidentRouting{})      \
+  }                                                                            \
+  kernel void Name##_resident(                                                 \
+      device const float *scores [[buffer(0)]],                                \
+      device uint *selected [[buffer(1)]],                                     \
+      device float *routing_weights [[buffer(2)]],                             \
+      MOE_ROUTE_SELECT_RESIDENTS(3, 6), MOE_ROUTE_SELECT_THREAD) {             \
+    const MoeResidentRouting residents{slots, lane_rows, counts, &params};     \
+    MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, false, true, nullptr,         \
+                          nullptr, nullptr, params.route.route, residents)     \
   }
-MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32, SPLASH_MOE_EXPERT_SLOTS, MoeRouter::Softmax, 1)
-MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, MoeRouter::Softmax, 1)
-MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_sigmoid_s2, SPLASH_MOE_EXPERT_SLOTS,
-                               MoeRouter::SigmoidNormalized, 2)
-#undef MOE_ROUTE_SELECT_UNGATED_ENTRY
-#undef MOE_ROUTE_SELECT_ENTRY
-#undef MOE_ROUTE_SELECT_BODY
-
 #define MOE_ROUTE_SELECT_BIASED_ENTRY(Name, Slots)                             \
   kernel void Name(                                                            \
       device const float *scores [[buffer(0)]],                                \
       device const float *bias [[buffer(1)]],                                  \
       device uint *selected [[buffer(2)]],                                     \
       device float *routing_weights [[buffer(3)]],                             \
-      constant MoeBiasedRouteParams &p [[buffer(4)]],                          \
-      uint group [[threadgroup_position_in_grid]],                             \
-      uint thread_index [[thread_index_in_threadgroup]],                       \
-      uint simd_lane [[thread_index_in_simdgroup]],                            \
-      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
-    threadgroup float row_scores[Slots];                                       \
-    threadgroup float ordered[Slots];                                          \
-    moe_route_selection<Slots, MoeRouter::SigmoidNormalized, 0, false>(        \
-        scores, bias, nullptr, nullptr, selected, routing_weights, p, group,   \
-        thread_index, simd_lane, simd_group, row_scores, ordered, nullptr);    \
+      constant MoeBiasedRouteParams &params [[buffer(4)]],                     \
+      MOE_ROUTE_SELECT_THREAD) {                                               \
+    MOE_ROUTE_SELECT_BODY(Slots, MoeRouter::SigmoidNormalized, 0, false,       \
+                          false, bias, nullptr, nullptr, params,               \
+                          MoeResidentRouting{})                                \
+  }                                                                            \
+  kernel void Name##_resident(                                                 \
+      device const float *scores [[buffer(0)]],                                \
+      device const float *bias [[buffer(1)]],                                  \
+      device uint *selected [[buffer(2)]],                                     \
+      device float *routing_weights [[buffer(3)]],                             \
+      MOE_ROUTE_SELECT_RESIDENTS(4, 7), MOE_ROUTE_SELECT_THREAD) {             \
+    const MoeResidentRouting residents{slots, lane_rows, counts, &params};     \
+    MOE_ROUTE_SELECT_BODY(Slots, MoeRouter::SigmoidNormalized, 0, false, true, \
+                          bias, nullptr, nullptr, params.route, residents)     \
   }
+MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32, SPLASH_MOE_EXPERT_SLOTS, MoeRouter::Softmax, 1)
+MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, MoeRouter::Softmax, 1)
+MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_sigmoid_s2, SPLASH_MOE_EXPERT_SLOTS,
+                               MoeRouter::SigmoidNormalized, 2)
 MOE_ROUTE_SELECT_BIASED_ENTRY(moe_route_select_f32_sigmoid_biased_s0, SPLASH_MOE_EXPERT_SLOTS)
 MOE_ROUTE_SELECT_BIASED_ENTRY(moe_route_select_f32_e512_sigmoid_biased_s0, SPLASH_MOE_WIDE_EXPERT_SLOTS)
 #undef MOE_ROUTE_SELECT_BIASED_ENTRY
+#undef MOE_ROUTE_SELECT_UNGATED_ENTRY
+#undef MOE_ROUTE_SELECT_ENTRY
+#undef MOE_ROUTE_SELECT_BODY
+#undef MOE_ROUTE_SELECT_RESIDENTS
+#undef MOE_ROUTE_SELECT_THREAD
 
 // Whether the route's row lies past the last lane's rows, which no lane verifies.
 template <uint Shared, bool Verified>

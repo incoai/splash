@@ -65,4 +65,6 @@ expert_memory_off | --expert-memory off | auto auto --expert-memory off
 expert_memory_auto | --expert-memory auto --ple-memory auto | auto auto
 expert_file_cache | --expert-file-cache on | auto auto --expert-file-cache on
 expert_file_cache_off | --expert-file-cache off | auto auto
+expert_cache_bias | --expert-cache-bias 0.3 | auto auto --expert-cache-bias 0.3
+expert_cache_bias_off | --expert-cache-bias 0 | auto auto
 sparse_kv_memory | --sparse-kv-memory 1200M | auto auto --sparse-kv-memory 1258291200

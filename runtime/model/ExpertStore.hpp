@@ -40,6 +40,8 @@ struct ExpertStoreOptions final {
   uint64_t loanBytes = 0;
   // Keep demand reads of small decode steps as reclaimable system file pages, outside memoryBytes.
   bool fileCache = false;
+  // Added to the scores of the experts in memory where a decode step selects its lower ranks (MoeResidentRouteParams).
+  double cacheBias = 0;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {

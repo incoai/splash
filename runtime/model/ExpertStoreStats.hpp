@@ -46,6 +46,11 @@ struct ExpertStoreStats final {
     LatencyStats pickup, work, resume;
   };
   Use uses[2];
+  // The bias decode steps' selections give experts in memory; the routes they chose while their block lacked an expert,
+  // and those of them the scores alone would have given to another.
+  double cacheBias = 0;
+  uint64_t biasedRoutes = 0;
+  uint64_t swappedRoutes = 0;
   // Why a load failed, which fails every later load too.
   std::string failure;
 };

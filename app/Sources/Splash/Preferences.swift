@@ -531,6 +531,13 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil),
             requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
         LaunchOption(
+            flag: "--expert-cache-bias", title: "Expert cache bias",
+            help: "Replies prefer experts already in memory: faster output with fewer SSD reads, which can differ from the model’s own. 0 is off.",
+            section: .memory,
+            kind: .choice(standard: "0", choices: [], custom: Value(prompt: "0.3", message: "A number from 0 to 2.",
+                                                                   parse: { Double($0).flatMap { (0...2).contains($0) ? String($0) : nil } })),
+            requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
+        LaunchOption(
             flag: "--ple-memory", title: "PLE table",
             help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B, or the token table of Mistral 5 Nano; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),

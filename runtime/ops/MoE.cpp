@@ -487,9 +487,13 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const uint32_t lanes = group.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
+  // Where every expert is in memory the bias changes no route.
+  const bool prefers = lanes && weights.stream && weights.residentBias > 0;
+  const MoeResidentSelection residents{weights.residentBias, weights.slotTable, buffers.laneRows,
+                                       weights.residentCounts, lanes};
   MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().router);
+                 plan.configuration().router, prefers ? &residents : nullptr);
   // The grouping writes the passes' grids too, of live tiles alone: threadgroups that return at once still cost time.
   // It puts a streamed block's absent experts last and copies the slot table into expertSlots.
   metal::BufferList grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes,
@@ -567,21 +571,30 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan,
+                    const MoeResidentSelection *residents) {
   // The select kernel of this width reads the fp32 scores in rows of as many expert slots.
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerPlan);
   const MoeRouteParams route{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
-  if (shape.selectionBias) {
-    graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},
-              {rows, 1, 1}, {width, 1, 1});
-    return;
-  }
   metal::BufferList bindings{scores};
+  if (shape.selectionBias) bindings.push_back(selectionBias);
   if (shape.sharedGate) bindings.insert(bindings.end(), {input, sharedScalarGate.plane0});
   bindings.insert(bindings.end(), {selected, routingWeights});
-  graph.add(select, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});
+  const metal::DispatchSize grid{rows, 1, 1}, group{width, 1, 1};
+  const MoeBiasedRouteParams biased{route, shape.routedScale};
+  if (residents) {
+    bindings.insert(bindings.end(), {residents->slotTable, residents->laneRows, residents->counts});
+    // A selection by sigmoids ranks numbers that move by at most a quarter of their logit.
+    const float bias = shape.selectionBias ? residents->bias / 4 : residents->bias;
+    graph.add(select + "_resident", std::move(bindings),
+              MoeResidentRouteParams{biased, bias, (shape.expertsPerToken + 1) / 2, residents->lanes}, grid, group);
+  } else if (shape.selectionBias) {
+    graph.add(select, std::move(bindings), biased, grid, group);
+  } else {
+    graph.add(select, std::move(bindings), route, grid, group);
+  }
 }
 
 uint32_t MoE::expertLoadGroups(const MoeExpertLoadParams &params) noexcept {

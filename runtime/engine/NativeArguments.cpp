@@ -60,6 +60,13 @@ double parseDecodeShare(std::string_view value) {
   return result;
 }
 
+double parseExpertCacheBias(std::string_view value) {
+  double result = 0.0;
+  if (!parseFinite(value, result) || result < 0.0 || result > 2.0)
+    throw UsageError("--expert-cache-bias requires a number from 0 to 2");
+  return result;
+}
+
 // Whole milliseconds, up to the loop stall after which the server takes the engine for hung.
 double parseDecodeGap(std::string_view value) {
   uint32_t milliseconds = 0;
@@ -181,6 +188,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       resources.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--expert-file-cache") {
       resources.expertFileCache = isFirst("on", "off");
+    } else if (option == "--expert-cache-bias") {
+      resources.expertCacheBias = parseExpertCacheBias(value);
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))

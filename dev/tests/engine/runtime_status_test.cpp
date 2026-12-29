@@ -813,6 +813,9 @@ void testStreamedExpertsStatus() {
                               .p50Milliseconds = 0.512, .p95Milliseconds = 2.048, .p99Milliseconds = 8.192},
                      .resume = {.count = 500, .totalMilliseconds = 48.5, .maximumMilliseconds = 12.5,
                                 .p50Milliseconds = 0.128, .p95Milliseconds = 0.128, .p99Milliseconds = 16.384}};
+  experts.cacheBias = 0.5;
+  experts.biasedRoutes = 32000;
+  experts.swappedRoutes = 1600;
   experts.failure = "injected";
   const std::string none = "{\"p50\":0,\"p95\":0,\"p99\":0,\"max\":0,\"total\":0,\"samples\":0}";
   require(status(experts).find(
@@ -828,7 +831,8 @@ void testStreamedExpertsStatus() {
               "{\"pickup_ms\":{\"p50\":0.032,\"p95\":0.032,\"p99\":0.064,\"max\":0.09,\"total\":11.5,"
               "\"samples\":500},\"work_ms\":{\"p50\":0.512,\"p95\":2.048,\"p99\":8.192,\"max\":9.5,"
               "\"total\":240,\"samples\":500},\"resume_ms\":{\"p50\":0.128,\"p95\":0.128,\"p99\":16.384,"
-              "\"max\":12.5,\"total\":48.5,\"samples\":500}}},\"failure\":\"injected\"}") != std::string::npos,
+              "\"max\":12.5,\"total\":48.5,\"samples\":500}}},"
+              "\"cache_bias\":{\"bias\":0.5,\"routes\":32000,\"swapped\":1600},\"failure\":\"injected\"}") != std::string::npos,
           "streamed experts' status differs");
   // Both uses' reads count among the weights' reads beside the SSD cache's.
   experts.uses[0].readBytes = 27000;

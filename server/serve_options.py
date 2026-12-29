@@ -300,6 +300,16 @@ def parse_decode_share(value):
     return share
 
 
+def parse_expert_cache_bias(value):
+    try:
+        bias = float(value)
+    except ValueError:
+        bias = math.nan
+    if not 0 <= bias <= 2:
+        raise argparse.ArgumentTypeError("must be a number from 0 to 2 such as 0.3")
+    return bias
+
+
 # Must equal the engine's own value.
 DEFAULT_DECODE_GAP_MS = 500
 # Past its loop-stall budget the server takes a silent engine for hung.
@@ -632,6 +642,24 @@ SERVE_OPTIONS = (
             "no page can take longer; see streamed experts",
         ),
         engine=EngineArgument("--expert-file-cache"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--expert-cache-bias",
+        "memory",
+        dict(
+            type=parse_expert_cache_bias,
+            default=0.0,
+            metavar="BIAS",
+            help="how much a reply's tokens prefer the streamed experts in "
+            "memory, from 0 to 2: added to their router scores for the lower "
+            "half of the experts a token uses, so fewer are read from the SSD "
+            "and output is faster, but it can differ from the model's own; "
+            "the best half, the experts' weights and prompts stay as the "
+            "model routes them (default: 0, off; 0.3 is a start; see streamed "
+            "experts)",
+        ),
+        engine=EngineArgument("--expert-cache-bias"),
         needs="experts",
     ),
     ServeOption(

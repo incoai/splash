@@ -172,6 +172,7 @@ Completion suggests commands, installed and suggested models
 | `--ple-file-cache` | `auto` | Whether macOS keeps the PLE rows read from the SSD in its file cache, outside `--max-memory`: `on`, `off`, or `auto`, only for an MLX checkpoint on a Mac of 48 GB or more. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE models: memory for the experts, e.g. `16G`; the others are read from the SSD when a token needs them. `off` loads them all; auto loads them all where they fit. See [streamed experts](#streamed-experts). |
 | `--expert-file-cache` | `off` | `on` lets macOS keep streamed experts it read in its file cache, outside `--max-memory`. Try it where the experts in use are many more than `--expert-memory` holds. See [streamed experts](#streamed-experts). |
+| `--expert-cache-bias` | `0` | How much replies prefer streamed experts already in memory, from `0` to `2`: fewer SSD reads and faster output, which can differ from the model's own. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for KV read back from the SSD, e.g. `1200M`. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before Splash frees the model's memory; the next request loads it again. `off` keeps it. Chats are written to the SSD cache first, the oldest first. A cache too small for all of them keeps the newest; once `--max-cache-disk-writes` is spent, those not yet written are lost. 80,000 tokens take about 0.9 GiB with Qwen4-35B-A3B ([size](#ssd-cache)). |
 | `--max-cache-disk` | `auto` | Size of the SSD cache: `auto` takes a quarter of the free space, at most 32 GiB; a size such as `16G`; `0` turns it off. See [SSD cache](#ssd-cache). |
@@ -472,6 +473,14 @@ outside `--max-memory` and up to about the size of the expert files, until memor
 runs short. It helps where the experts a conversation uses are many more than
 memory holds; a read that finds nothing there takes longer, so it is off by
 default.
+
+`--expert-cache-bias 0.3` makes replies prefer the experts already in memory. The
+better half of the experts a token uses is chosen as before. For the rest, an
+expert in memory wins over one on the SSD whose router score is less than the bias
+above its own; every expert keeps the weight its own score gives it. Prompts are
+read without it, and it changes nothing where memory holds every expert. The
+output can differ from the model's own, so try it on your tasks. Under
+`cache_bias`, `/status` counts the routes it swapped.
 
 Do not change the model's files while they are served: a changed file or an
 expert that cannot be read, tried twice, restarts the engine. `/status` reports
