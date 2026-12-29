@@ -2,9 +2,11 @@
 // in simdgroup, then partition order, so a value does not depend on the other columns or rows.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/HyperConnection.h"
 #include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
+#include "metal/kernels/common/hyper_streams.h"
 #include "metal/kernels/common/logit_key.h"
 #include "metal/kernels/common/row_walk.h"
 #include "metal/kernels/common/split_reduce.h"
@@ -510,3 +512,57 @@ GGUF_MATRIX_TRELLIS_STAGED(48) GGUF_MATRIX_TRELLIS_STAGED(56) GGUF_MATRIX_TRELLI
 #undef GGUF_SEGMENT_INDEX
 #undef GGUF_SEGMENTS
 #undef GGUF_SEGMENT
+
+// Coded hyper-connection up projection over bf16 low rows directly through register-decoded Q8_0 matmul2d(16, 32, 32),
+// fused with the stream mix. One threadgroup computes all four streams of 32 rows x 32 hidden columns without staging.
+template <bool Adds>
+kernel void gguf_prefill_matrix_q80_u_streams(
+    device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *meta [[buffer(2)]],
+    device bfloat *output [[buffer(3)]], device const bfloat *streams [[buffer(4)]],
+    device const float *norm [[buffer(5)]], device const uchar *codes [[buffer(6)]],
+    device const bfloat *branch [[buffer(7)]], device const float *branch_weights [[buffer(8)]],
+    constant GgufMatrixParams &params [[buffer(9)]], uint x [[threadgroup_position_in_grid]],
+    uint grid [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint stream [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Streams = HYPER_CONNECTION_MAXIMUM_STREAMS;
+  constexpr ushort Rows = GGUF_PREFILL_INT8_ROWS, Cols = GGUF_COLUMN_COLUMNS;
+  alignas(bfloat4) threadgroup bfloat gates[Streams][Rows][Cols];
+  constant GgufColumnParams &p = params.column;
+  const uint width = p.out_stride, hidden = width / Streams, inputs = p.input_size, groups = inputs / 32;
+  const uint2 at = row_group_walk(x, grid, (p.rows + Rows - 1) / Rows, params.walk);
+  const uint column0 = at.x * Cols, row0 = at.y * Rows;
+  threadgroup half2 *none = nullptr;
+  matrix_sums<FmtQ80, Rows>(
+      low + ulong(row0) * inputs, inputs, w0, w0, meta, stream * hidden + column0, 0, groups, 1, none, ushort(lane),
+      [&](ushort fi, auto elements) __attribute__((always_inline)) {
+        const uint base = uint(fi) * GGUF_FRAGMENT_ROWS;
+        elements([&](uint row, uint col, float v) __attribute__((always_inline)) {
+          gates[stream][base + row][col] = bfloat(v);
+        });
+      });
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const float *inverses = reinterpret_cast<device const float *>(codes + hyper_code_inverses(width, p.rows));
+  for (uint i = stream * 32 + lane; i < Rows * (Cols / 4); i += Streams * 32) {
+    const uint row = i / (Cols / 4), col = (i % (Cols / 4)) * 4;
+    if (row0 + row >= p.rows) continue;
+    const uint r = row0 + row;
+    const float4 added =
+        Adds ? float4(*reinterpret_cast<device const bfloat4 *>(branch + ulong(r) * hidden + column0 + col))
+             : float4(0.0f);
+    float4 sum = 0.0f;
+#pragma unroll
+    for (uint s = 0; s < Streams; ++s) {
+      const uint of_stream = r * Streams + s, value = s * hidden + column0 + col;
+      float4 v = float4(*reinterpret_cast<device const bfloat4 *>(streams + ulong(r) * width + value));
+      if (Adds) v = float4(bfloat4(hyper_combined(v, added, branch_weights[of_stream])));
+      const float4 normed = v * *reinterpret_cast<device const float4 *>(norm + value) * inverses[of_stream];
+      const float4 gate = float4(*reinterpret_cast<threadgroup const bfloat4 *>(&gates[s][row][col]));
+      sum = hyper_mix_accum(sum, normed, gate);
+    }
+    *reinterpret_cast<device bfloat4 *>(output + ulong(r) * hidden + column0 + col) = hyper_mix_finish(sum);
+  }
+}
+template [[host_name("gguf_prefill_matrix_q80_u_streams")]] kernel decltype(gguf_prefill_matrix_q80_u_streams<false>)
+    gguf_prefill_matrix_q80_u_streams<false>;
+template [[host_name("gguf_prefill_matrix_q80_u_streams_branch")]] kernel decltype(gguf_prefill_matrix_q80_u_streams<true>)
+    gguf_prefill_matrix_q80_u_streams<true>;
