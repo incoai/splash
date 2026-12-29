@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -429,13 +430,40 @@ struct MoeCombine final {
   MoeCombineParams params{};
 };
 
+// Opt-in confidence-adaptive expert pruning and looped pass top-k capping.
+// Default values keep every routed expert, matching unpruned routing bit-for-bit.
+struct MoeRoutePruning final {
+  float topP = 1.0F;
+  uint32_t minK = 0;
+  uint32_t loopPassTopK = 0;
+
+  bool operator==(const MoeRoutePruning &) const = default;
+
+  [[nodiscard]] bool valid() const noexcept {
+    return std::isfinite(topP) && topP > 0.0F && topP <= 1.0F;
+  }
+  [[nodiscard]] constexpr bool enabled() const noexcept {
+    return topP < 1.0F || loopPassTopK != 0;
+  }
+  [[nodiscard]] constexpr uint32_t effectiveMaxK(uint32_t topK, uint32_t pass) const noexcept {
+    return pass > 0 && loopPassTopK != 0 && loopPassTopK < topK ? loopPassTopK : topK;
+  }
+  [[nodiscard]] constexpr uint32_t effectiveMinK(uint32_t topK, uint32_t pass) const noexcept {
+    const uint32_t cap = effectiveMaxK(topK, pass);
+    if (topP >= 1.0F) return cap;
+    const uint32_t floor = minK != 0 ? minK : 1U;
+    return floor < cap ? floor : cap;
+  }
+};
+
 struct MoE final {
   // 1 to SPLASH_PREFILL_EXPERT_ROWS rows.
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
   // A step is addRouting, a streamed block's load with addResident beside it, then addRouted. Steps that share a load
   // route first, then run in turn.
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                         const BlockMoeWeights &weights, const MoePlan &plan);
+                         const BlockMoeWeights &weights, const MoePlan &plan,
+                         MoeRoutePruning pruning = {}, uint32_t pass = 0);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
   // Separate steps for callers that supply a computed expert result before combining.
@@ -456,7 +484,7 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatPlan routerPlan);
+                        MoeShape shape, FloatPlan routerPlan, MoeRoutePruning pruning = {}, uint32_t pass = 0);
   // Repacks job j's projection z, whose plane s is at byte sources[(3j + z) * params.source_planes + s] of
   // `staging`, into slot slots[j]. The host step before it writes sources, slots and grid.
   static void addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,

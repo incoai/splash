@@ -458,6 +458,7 @@ void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer inp
 }
 
 const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index]->ffn; }
+uint32_t Qwen4ExpTarget::moePass(uint32_t index) const noexcept { return weights_.layout.loop().pass(index); }
 
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;

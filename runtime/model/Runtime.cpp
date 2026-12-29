@@ -621,6 +621,7 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
+    targetModel->setExpertPruning(value.expertPruning);
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     std::vector<MetalBuffer> scratchBuffers = targetModel->scratchBuffers();

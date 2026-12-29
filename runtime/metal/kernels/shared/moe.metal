@@ -11,6 +11,12 @@ inline uint moe_route_rows(constant MoeRouteParams &params) { return params.rows
 inline uint moe_route_rows(constant MoeBiasedRouteParams &params) { return params.route.rows; }
 inline uint moe_route_top_k(constant MoeRouteParams &params) { return params.top_k; }
 inline uint moe_route_top_k(constant MoeBiasedRouteParams &params) { return params.route.top_k; }
+inline float moe_route_top_p(constant MoeRouteParams &params) { return params.top_p; }
+inline float moe_route_top_p(constant MoeBiasedRouteParams &params) { return params.route.top_p; }
+inline uint moe_route_min_k(constant MoeRouteParams &params) { return params.min_k; }
+inline uint moe_route_min_k(constant MoeBiasedRouteParams &params) { return params.route.min_k; }
+inline uint moe_route_max_k(constant MoeRouteParams &params) { return params.max_k; }
+inline uint moe_route_max_k(constant MoeBiasedRouteParams &params) { return params.route.max_k; }
 inline float moe_route_scale(constant MoeRouteParams &) { return 1.0f; }
 inline float moe_route_scale(constant MoeBiasedRouteParams &params) { return params.scale; }
 template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate, class Params>
@@ -92,22 +98,79 @@ inline void moe_route_selection(device const float *scores, device const float *
     }
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint rank = simd_lane; rank < moe_route_top_k(params); rank += 32) {
-    float denominator = 0.0f;
-    if constexpr (Router == MoeRouter::Softmax) {
-      for (uint other = 0; other < moe_route_top_k(params); ++other) {
-        denominator +=
-            fast::exp2((ordered[other] - ordered[0]) * 1.44269504089f);
+  const uint top_k = moe_route_top_k(params);
+  const float top_p = moe_route_top_p(params);
+  const uint max_k = moe_route_max_k(params);
+  if (top_p >= 1.0f && max_k >= top_k) {
+    for (uint rank = simd_lane; rank < top_k; rank += 32) {
+      float denominator = 0.0f;
+      if constexpr (Router == MoeRouter::Softmax) {
+        for (uint other = 0; other < top_k; ++other) {
+          denominator +=
+              fast::exp2((ordered[other] - ordered[0]) * 1.44269504089f);
+        }
+        routing_weights[row_routes + rank] =
+            fast::exp2((ordered[rank] - ordered[0]) * 1.44269504089f) /
+            denominator;
+      } else {
+        // A biased selection's `ordered` holds the sigmoids.
+        for (uint other = 0; other < top_k; ++other)
+          denominator += Biased ? ordered[other] : splash_sigmoid(ordered[other]);
+        routing_weights[row_routes + rank] = (Biased ? ordered[rank] : splash_sigmoid(ordered[rank])) /
+                                             (denominator + 1e-20f) * moe_route_scale(params);
       }
-      routing_weights[row_routes + rank] =
-          fast::exp2((ordered[rank] - ordered[0]) * 1.44269504089f) /
-          denominator;
+    }
+    return;
+  }
+  // Opt-in confidence-adaptive pruning and/or looped pass top-k cap.
+  if constexpr (Router == MoeRouter::Softmax) {
+    const float score0 = ordered[0];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint rank = simd_lane; rank < top_k; rank += 32)
+      ordered[rank] = fast::exp2((ordered[rank] - score0) * 1.44269504089f);
+  } else if constexpr (!Biased) {
+    for (uint rank = simd_lane; rank < top_k; rank += 32)
+      ordered[rank] = splash_sigmoid(ordered[rank]);
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  uint kept = top_k;
+  float kept_denominator = 0.0f;
+  if (simd_lane == 0) {
+    float full_denominator = 0.0f;
+    for (uint r = 0; r < top_k; ++r)
+      full_denominator += ordered[r];
+    const uint cap = min(max(max_k, 1u), top_k);
+    const uint floor_k = min(max(moe_route_min_k(params), 1u), cap);
+    if (top_p >= 1.0f) {
+      kept = cap;
     } else {
-      // A biased selection's `ordered` holds the sigmoids.
-      for (uint other = 0; other < moe_route_top_k(params); ++other)
-        denominator += Biased ? ordered[other] : splash_sigmoid(ordered[other]);
-      routing_weights[row_routes + rank] = (Biased ? ordered[rank] : splash_sigmoid(ordered[rank])) /
-                                           (denominator + 1e-20f) * moe_route_scale(params);
+      const float target = top_p * full_denominator;
+      float prefix = 0.0f;
+      uint count = 0;
+      while (count < cap) {
+        prefix += ordered[count];
+        ++count;
+        if (count >= floor_k && prefix >= target)
+          break;
+      }
+      kept = count;
+    }
+    for (uint r = 0; r < kept; ++r)
+      kept_denominator += ordered[r];
+    // Overwrite dropped tail slots on lane 0, the same lane that wrote selected[] above.
+    for (uint r = kept; r < top_k; ++r)
+      selected[row_routes + r] = ~0u;
+  }
+  kept = simd_broadcast_first(kept);
+  kept_denominator = simd_broadcast_first(kept_denominator);
+  for (uint rank = simd_lane; rank < top_k; rank += 32) {
+    if (rank < kept) {
+      if constexpr (Router == MoeRouter::Softmax)
+        routing_weights[row_routes + rank] = ordered[rank] / kept_denominator;
+      else
+        routing_weights[row_routes + rank] = ordered[rank] / (kept_denominator + 1e-20f) * moe_route_scale(params);
+    } else {
+      routing_weights[row_routes + rank] = 0.0f;
     }
   }
 }
@@ -214,8 +277,9 @@ inline void moe_group_routes_phase(
   for (uint route = thread_index; route < routes; route += threads) {
     if (moe_shared_slice(route % routes_per_row, params.top_k) >= Shared &&
         !moe_unverified_route<Shared, Verified>(lane_rows, params, route)) {
-      atomic_fetch_add_explicit(&counts[selected[route]], 1u,
-                                memory_order_relaxed);
+      const uint expert = selected[route];
+      if (expert < params.experts)
+        atomic_fetch_add_explicit(&counts[expert], 1u, memory_order_relaxed);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -252,11 +316,12 @@ inline void moe_group_routes_phase(
   for (uint route = thread_index; route < routes; route += threads) {
     if (moe_shared_slice(route % routes_per_row, params.top_k) < Shared)
       continue;
-    if (moe_unverified_route<Shared, Verified>(lane_rows, params, route)) {
+    const uint expert = selected[route];
+    if (expert >= params.experts ||
+        moe_unverified_route<Shared, Verified>(lane_rows, params, route)) {
       route_rows[route] = ~0u;
       continue;
     }
-    const uint expert = selected[route];
     const uint row = first_rows[expert] +
                      atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
     grouped_routes[row] = route;

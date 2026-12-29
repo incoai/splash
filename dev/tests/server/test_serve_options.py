@@ -169,6 +169,21 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--expert-top-p": values(
+        "--expert-top-p",
+        {"1": 1.0, "1.0": 1.0, "0.85": 0.85},
+        ("", "0", "-0.5", "1.01", "nan", "inf", "1e-300", "bad"),
+    ),
+    "--expert-min-k": values(
+        "--expert-min-k",
+        {"0": 0, "1": 1, "4": 4},
+        ("", "-1", "1.5", str(2**32), "bad"),
+    ),
+    "--loop-pass-top-k": values(
+        "--loop-pass-top-k",
+        {"0": 0, "2": 2, "4": 4},
+        ("", "-1", "1.5", str(2**32), "bad"),
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {

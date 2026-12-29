@@ -56,6 +56,7 @@ using splash::ops::ExpertChunks;
 using splash::ops::QuantizedSegment;
 using splash::ops::MoE;
 using splash::ops::MoeConfig;
+using splash::ops::MoeRoutePruning;
 using splash::ops::MoeScratch;
 using splash::ops::MoeExpertTile;
 using splash::ops::MoePlan;
@@ -2225,6 +2226,264 @@ void streamedAlternates(MetalBackend &backend) {
   }
 }
 
+// moe_combine_shared skips routed slots whose routeRows entry is ~0u without reading expertOutput there.
+void combineSharedSkippedRoutes(MetalBackend &backend) {
+  if constexpr (kSharedSlices == 0) return;
+  if (!matrixTile(backend)) return;
+  std::mt19937 rng(733);
+  const Model m = makeModel(backend, kShape, Q4K, true, rng);
+  constexpr uint32_t kRows = 33u;
+  const MoePlan plan = MoE::plan(
+      kShape, kRows,
+      {.expertTile = MoeExpertTile::M32, .matrixTile = true, .downColumnTiles = splash::ops::kMoeDownColumnTiles});
+  Buffers b = randomRows(backend, kRows, rng);
+  allocate(backend, b, plan);
+  const uint32_t routes = kRows * kRoutes;
+  // Reserve grouped row 0 as an all-zero sentinel row for the unskipped reference run.
+  std::vector<uint32_t> skippedIndex(routes, UINT32_MAX);
+  std::vector<uint32_t> zeroedIndex(routes, 0u);
+  std::vector<float> skippedWeights(routes, 7.5f);
+  std::vector<float> zeroedWeights(routes, 0.0f);
+  uint32_t nextGrouped = 1u;
+  for (uint32_t r = 0; r < kRows; ++r) {
+    const uint32_t keep = r % 5 == 2 ? 0u : (r % 2 == 0 ? 1u : std::min(2u, kTopK));
+    for (uint32_t slot = 0; slot < keep; ++slot) {
+      skippedIndex[r * kRoutes + slot] = nextGrouped;
+      zeroedIndex[r * kRoutes + slot] = nextGrouped;
+      const float w = 0.25f * float(1 + (r + slot) % 3);
+      skippedWeights[r * kRoutes + slot] = w;
+      zeroedWeights[r * kRoutes + slot] = w;
+      ++nextGrouped;
+    }
+  }
+  // Shared slices remain packed contiguously per slice, matching moe_group_routes_phase.
+  const uint32_t sharedBase = nextGrouped;
+  for (uint32_t slice = 0; slice < kSharedSlices; ++slice) {
+    for (uint32_t r = 0; r < kRows; ++r) {
+      const uint32_t grouped = sharedBase + slice * kRows + r;
+      const uint32_t at = r * kRoutes + kTopK + slice;
+      skippedIndex[at] = grouped;
+      zeroedIndex[at] = grouped;
+      const float w = 0.5f * float(1 + slice);
+      skippedWeights[at] = w;
+      zeroedWeights[at] = w;
+    }
+  }
+  const uint32_t totalGrouped = sharedBase + kSharedSlices * kRows;
+  std::vector<__bf16> expertOut(uint64_t{routes} * kHidden, __bf16(0.0f));
+  for (uint32_t g = 1; g < totalGrouped; ++g)
+    for (uint32_t d = 0; d < kHidden; ++d)
+      expertOut[uint64_t{g} * kHidden + d] = __bf16(0.125f * float(int((g * 13 + d) % 17) - 8));
+  std::vector<__bf16> inter(uint64_t{routes} * kIntermediate, __bf16(0.0f));
+  for (uint32_t g = sharedBase; g < totalGrouped; ++g)
+    for (uint32_t d = 0; d < kIntermediate; ++d)
+      inter[uint64_t{g} * kIntermediate + d] = __bf16(0.0625f * float(int((g * 7 + d) % 15) - 7));
+  b.moe.scratch.expertOutput = upload(backend, expertOut.data(), expertOut.size() * sizeof(__bf16), "skip-experts");
+  b.moe.scratch.expertIntermediate = upload(backend, inter.data(), inter.size() * sizeof(__bf16), "skip-inter");
+
+  const auto runCombine = [&](const std::vector<uint32_t> &index, const std::vector<float> &weights) {
+    b.moe.scratch.routeRows = upload(backend, index.data(), index.size() * sizeof(uint32_t), "skip-routes");
+    b.moe.scratch.routingWeights = upload(backend, weights.data(), weights.size() * sizeof(float), "skip-weights");
+    std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+    CommandGraph graph;
+    MoE::addCombine(graph, b.moe, m.weights, plan);
+    require(std::ranges::any_of(graph.dispatches(), [](const ComputeDispatch &d) {
+              return withoutSlices(d.pipelineName) == "moe_combine_shared";
+            }),
+            "combineSharedSkippedRoutes did not dispatch moe_combine_shared");
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    return bytesOf(b.moe.output, uint64_t{kRows} * kHidden * sizeof(__bf16));
+  };
+  require(runCombine(skippedIndex, skippedWeights) == runCombine(zeroedIndex, zeroedWeights),
+          "moe_combine_shared did not skip ~0u routed slots identically to zeroed routes");
+}
+
+// Opt-in confidence-adaptive expert pruning and looped pass-2+ capping: default is 0-ULP identical,
+// top_p/min_k prunes confident tails and renormalizes kept weights, and loop_pass_top_k caps pass > 0 only.
+int routePruning(MetalBackend &backend) {
+  std::mt19937 rng(739);
+  const MoeShape shape = kShape;
+  Model m = makeModel(backend, shape, Q4K, true, rng);
+  // Craft router weights so even rows peak sharply on expert 0 (>97% mass for both softmax and sigmoid) with
+  // tail experts 1..kTopK-1, while odd rows spread evenly across expert 0 and disjoint experts kTopK..2*kTopK-2
+  // so pruning even rows' tails eliminates whole expert tiles at every batch size.
+  static_assert(2 * kTopK - 1 <= kExperts, "routePruning requires disjoint tail experts for even and odd rows");
+  m.router.values.assign(uint64_t{kExperts} * kHidden, 0.0f);
+  for (uint32_t e = 0; e < kExperts; ++e) {
+    m.router.values[uint64_t{e} * kHidden + 0] =
+        e == 0 ? 8.0f : (e == 1 ? -4.0f : (e < kTopK ? -7.0f : -9.0f));
+    m.router.values[uint64_t{e} * kHidden + 1] =
+        (e == 0 || (e >= kTopK && e < 2 * kTopK - 1)) ? 2.0f : -9.0f;
+  }
+  m.router.segment = floatSegment(backend, m.router.values, kExperts, kHidden);
+  m.weights.router = m.router.segment;
+  if constexpr (kShape.selectionBias) {
+    m.bias.assign(kExperts, 0.0f);
+    m.weights.selectionBias = upload(backend, m.bias.data(), m.bias.size() * sizeof(float), "prune-bias");
+  }
+  constexpr uint32_t kRows = 33u;
+  Buffers b = randomRows(backend, kRows, rng);
+  for (uint32_t r = 0; r < kRows; ++r) {
+    for (uint32_t c = 0; c < kHidden; ++c) b.input[uint64_t{r} * kHidden + c] = bf16(0.0f);
+    b.input[uint64_t{r} * kHidden + (r % 2)] = bf16(1.0f);
+    b.input[uint64_t{r} * kHidden + 2 + (r % 7)] = bf16(0.25f);
+  }
+  uploadRows(backend, b);
+
+  // Invalid top_p values are rejected before encoding.
+  {
+    const MoePlan plan = MoE::plan(shape, 8u, MoeConfig{MoeExpertTile::M8});
+    allocate(backend, b, plan);
+    for (const float bad : {0.0f, -0.25f, 1.01f, std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity()}) {
+      bool threw = false;
+      try {
+        CommandGraph graph;
+        MoE::addRouting(graph, b.moe, m.weights, plan, MoeRoutePruning{.topP = bad}, 0);
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      require(threw, "MoE::addRouting accepted invalid top_p");
+    }
+  }
+
+  struct PrunedRun {
+    std::vector<uint32_t> selected;
+    std::vector<uint32_t> routeRows;
+    std::vector<float> weights;
+    std::vector<uint8_t> output;
+    uint32_t tileCount = 0;
+  };
+  const auto runStep = [&](const MoePlan &plan, MoeRoutePruning pruning, uint32_t pass, bool expectCombineShared) {
+    allocate(backend, b, plan);
+    std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+    std::memset(b.moe.scratch.tileCount.contents(), 0xff, b.moe.scratch.tileCount.sizeBytes());
+    CommandGraph graph;
+    MoE::addRouting(graph, b.moe, m.weights, plan, pruning, pass);
+    MoE::addRouted(graph, b.moe, m.weights, plan);
+    const std::vector<ComputeDispatch> step(graph.dispatches().begin(), graph.dispatches().end());
+    if (expectCombineShared) {
+      require(std::ranges::any_of(step, [](const ComputeDispatch &d) {
+                return withoutSlices(d.pipelineName) == "moe_combine_shared";
+              }),
+              "routePruning prefill matrix plan did not dispatch moe_combine_shared");
+    }
+    static_cast<void>(backend.submitCommandAsync(step).wait());
+    const uint32_t rows = plan.rows(), routes = rows * kRoutes;
+    PrunedRun out;
+    const auto *sel = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+    const auto *rr = static_cast<const uint32_t *>(b.moe.scratch.routeRows.contents());
+    const auto *rw = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+    out.selected.assign(sel, sel + routes);
+    out.routeRows.assign(rr, rr + routes);
+    out.weights.assign(rw, rw + routes);
+    out.output = bytesOf(b.moe.output, uint64_t{rows} * kHidden * sizeof(__bf16));
+    out.tileCount = *static_cast<const uint32_t *>(b.moe.scratch.tileCount.contents());
+    const auto *vals = static_cast<const __bf16 *>(b.moe.output.contents());
+    for (uint64_t i = 0; i < uint64_t{rows} * kHidden; ++i)
+      require(std::isfinite(float(vals[i])), "routePruning produced non-finite output");
+    if (expectCombineShared) {
+      std::vector<ComputeDispatch> whole;
+      for (const ComputeDispatch &dispatch : step) whole.push_back(sharedInDown(dispatch));
+      static_cast<void>(backend.submitCommandAsync(whole).wait());
+      require(out.output == bytesOf(b.moe.output, out.output.size()),
+              "routePruning moe_combine_shared output differs from sharedInDown");
+    }
+    return out;
+  };
+  const auto checkPrunedInvariants = [&](const PrunedRun &run, uint32_t rows, uint32_t minKept, uint32_t maxKept,
+                                         uint32_t expectedEvenKept, const std::string &label) {
+    for (uint32_t r = 0; r < rows; ++r) {
+      uint32_t kept = 0;
+      float weightSum = 0.0f;
+      bool sawSkip = false;
+      for (uint32_t slot = 0; slot < kTopK; ++slot) {
+        const uint32_t at = r * kRoutes + slot;
+        if (run.selected[at] == UINT32_MAX) {
+          sawSkip = true;
+          require(run.routeRows[at] == UINT32_MAX && run.weights[at] == 0.0f,
+                  label + ": skipped slot did not clear routeRows and routingWeights");
+        } else {
+          require(!sawSkip && run.selected[at] < kExperts && run.routeRows[at] != UINT32_MAX,
+                  label + ": live slot appeared after a skipped slot or had invalid indices");
+          weightSum += run.weights[at];
+          ++kept;
+        }
+      }
+      require(kept >= minKept && kept <= maxKept,
+              label + ": kept expert count outside [minKept, maxKept]");
+      if (r % 2 == 0)
+        require(kept == expectedEvenKept, label + ": peaked row kept unexpected expert count");
+      require(std::fabs(weightSum - kShape.routedScale) <= 1e-4f * kShape.routedScale,
+              label + ": renormalized kept weights do not sum to routedScale");
+      for (uint32_t slice = 0; slice < kSharedSlices; ++slice) {
+        const uint32_t at = r * kRoutes + kTopK + slice;
+        require(run.selected[at] == kExperts + slice && run.routeRows[at] != UINT32_MAX,
+                label + ": shared slice was altered by routed pruning");
+      }
+    }
+  };
+
+  std::vector<std::pair<MoePlan, bool>> plans{
+      {MoE::plan(shape, 8u, MoeConfig{MoeExpertTile::M8}), false},
+      {MoE::plan(shape, kRows, MoeConfig{MoeExpertTile::M32}), false},
+  };
+  if (matrixTile(backend) && kSharedSlices > 0)
+    plans.emplace_back(
+        MoE::plan(shape, kRows,
+                  {.expertTile = MoeExpertTile::M32, .matrixTile = true,
+                   .downColumnTiles = splash::ops::kMoeDownColumnTiles}),
+        true);
+
+  const uint32_t passCap = std::max(1u, kTopK / 2);
+  for (const auto &[plan, usesCombineShared] : plans) {
+    const uint32_t rows = plan.rows();
+    const PrunedRun base = runStep(plan, MoeRoutePruning{}, 0, usesCombineShared);
+    // Default pruning on pass 1 is bitwise 0-ULP identical to baseline.
+    const PrunedRun basePass1 = runStep(plan, MoeRoutePruning{}, 1, usesCombineShared);
+    require(base.selected == basePass1.selected && base.weights == basePass1.weights &&
+                base.output == basePass1.output && base.tileCount == basePass1.tileCount,
+            "default MoeRoutePruning differed across passes");
+
+    // top_p with default minK=0 (floor 1) prunes peaked even rows down to 1 expert and eliminates tail tiles.
+    const PrunedRun topPOnly = runStep(plan, {.topP = 0.85f, .minK = 0, .loopPassTopK = 0}, 0, usesCombineShared);
+    checkPrunedInvariants(topPOnly, rows, 1u, kTopK, 1u, "topP=0.85 minK=0");
+    if (kTopK > 1) {
+      uint32_t liveRoutes = 0;
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t slot = 0; slot < kTopK; ++slot) liveRoutes += topPOnly.selected[r * kRoutes + slot] < kExperts;
+      require(liveRoutes < rows * kTopK, "top_p pruning did not reduce live route count");
+      require(topPOnly.tileCount < base.tileCount, "top_p pruning did not reduce live tile count");
+    }
+
+    // top_p with minK=2 enforces at least 2 experts on peaked rows.
+    const uint32_t minK = std::min(2u, kTopK);
+    const PrunedRun topPMinK = runStep(plan, {.topP = 0.85f, .minK = minK, .loopPassTopK = 0}, 0, usesCombineShared);
+    checkPrunedInvariants(topPMinK, rows, minK, kTopK, minK, "topP=0.85 minK=2");
+
+    // loopPassTopK leaves pass 0 bitwise identical to baseline and caps pass > 0 to passCap.
+    const MoeRoutePruning passOnly{.topP = 1.0f, .minK = 0, .loopPassTopK = passCap};
+    const PrunedRun pass0 = runStep(plan, passOnly, 0, usesCombineShared);
+    require(pass0.selected == base.selected && pass0.weights == base.weights &&
+                pass0.output == base.output && pass0.tileCount == base.tileCount,
+            "loopPassTopK altered pass 0");
+    for (const uint32_t pass : {1u, 2u}) {
+      const PrunedRun capped = runStep(plan, passOnly, pass, usesCombineShared);
+      checkPrunedInvariants(capped, rows, passCap, passCap, passCap, "loopPassTopK pass=" + std::to_string(pass));
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t slot = 0; slot < passCap; ++slot)
+          require(capped.selected[r * kRoutes + slot] == base.selected[r * kRoutes + slot],
+                  "loopPassTopK changed the kept top expert ids");
+    }
+
+    // Combined top_p + min_k + loopPassTopK on pass 1: peaked rows drop to 1, flat rows cap at passCap.
+    const PrunedRun combined =
+        runStep(plan, {.topP = 0.85f, .minK = 1, .loopPassTopK = passCap}, 1, usesCombineShared);
+    checkPrunedInvariants(combined, rows, 1u, passCap, 1u, "topP=0.85 minK=1 loopPassTopK pass=1");
+  }
+  return 0;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
@@ -2254,6 +2513,7 @@ int main(int argc, const char *argv[]) {
       bufferExtents(backend);
       streamedAlternates(backend);
       sharedOutputScatter(backend);
+      combineSharedSkippedRoutes(backend);
       // The float projections and routers do not depend on the routing.
       const bool floats = !kShape.selectionBias;
       const int failures = (floats ? floatProjection(backend) + bfloat16Weights(backend) +
@@ -2261,7 +2521,8 @@ int main(int argc, const char *argv[]) {
                                          floatSegments(backend, 64) + floatSegments(backend, 96) +
                                          floatOnlyChain(backend)
                                    : 0) +
-                           moe(backend) + routingLoads(backend) + (floats ? nativeRouter(backend) : 0) +
+                           moe(backend) + routingLoads(backend) + routePruning(backend) +
+                           (floats ? nativeRouter(backend) : 0) +
                            laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
                            laneRowsRoute(backend, "lanes of 6/2/3 rows, 49 of no lane", 60, {{0, 6}, {6, 2}, {8, 3}}) +
