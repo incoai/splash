@@ -538,6 +538,40 @@ LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilog
 }
 
 // ---------------------------------------------------------------- decode
+// Reusing a projection's prepared input and overwriting its input must both give the same eight rows
+// as the first lane of a two-lane projection.
+void registerInputs(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t N = 256, K = 8192;
+  const Tensor w = tensor(backend, Q80, N, K);
+  const Projection p = projection({&w}, N);
+  const auto plan = [&](uint32_t lanes) {
+    return Linear::plan(decode({N, K}, lanes, LinearEpilogue::None),
+                        {.tile = LinearTile::GgufRegister, .splits = 16}, FloatOutput::BFloat16);
+  };
+  const auto x = activations(Inputs::Dense, 2 * kLaneRows, K);
+  const Outcome ref = run(backend, linear, plan(2), p, nullptr, storageRows(x, K, 2 * kLaneRows, 2 * kLaneRows),
+                          {}, kPoisonNaN, N, "two-lane Q8_0");
+  const auto one = plan(1);
+  const Scratch scratch(backend, one.scratchSize());
+  const Operands o(backend, one, storageRows(x, K, kLaneRows, kLaneRows), {});
+  const Guarded second(backend, o.output.bytes, 0xFF);
+  CommandGraph graph;
+  LinearBuffers b = o.bindings(one, scratch);
+  b.prepared = linear.add(graph, b, p, one);
+  b.output = second.view;
+  static_cast<void>(linear.add(graph, b, p, one));
+  b.prepared = {};
+  b.output = b.input;
+  static_cast<void>(linear.add(graph, b, p, one));
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  if (!scratch.intact() || !o.input.intact() || !o.output.intact() || !second.intact())
+    fail("register inputs: guard or split counter", true);
+  for (const Guarded *result : {&o.output, &second, &o.input})
+    if (!sameRows(ref.output, 0, result->halves(), 0, kLaneRows, N))
+      fail("register inputs: Q8_0 rows differ from the first lane");
+  section("register inputs: reuse and in-place projection");
+}
+
 // Within fp64 at every lane count, split and epilogue, and each lane's rows those of a one-lane projection bit for bit.
 void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, uint32_t K,
                 const std::vector<Fmt> &formats) {
@@ -2708,6 +2742,10 @@ int main(int argc, char **argv) {
       for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
         if (!wants(tile == LinearTile::GgufRegister ? "register" : "staged")) continue;
         decodeTile(backend, linear, tile, kDecodeInputs, tileFormats(tile));
+        if (tile == LinearTile::GgufRegister) {
+          if (testedFormat(Q80)) registerInputs(backend, linear);
+          if (testedFormat(Q6K)) decodeTile(backend, linear, tile, quant_register_unit(GGUF_FMT_Q6K), {Q6K});
+        }
         fusedDecode(backend, linear, tile);
         gateUpPairs(backend, linear, tile);
       }

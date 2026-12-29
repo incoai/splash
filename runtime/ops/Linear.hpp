@@ -438,9 +438,9 @@ private:
   // Returns the activations it leaves in the scratch table.
   LinearInput addGgufInt8(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                           const LinearPlan &plan, const Projection *gate) const;
-  void addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,
-                       const Projection &projection, const LinearPlan &plan,
-                       const Projection *gate) const;
+  PreparedInput addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,
+                                const Projection &projection, const LinearPlan &plan,
+                                const Projection *gate) const;
   void addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
   // `buffers.input` holds the rotated rows and their block sums.
