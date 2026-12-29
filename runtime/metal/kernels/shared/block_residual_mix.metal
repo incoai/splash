@@ -1,6 +1,5 @@
 #pragma clang fp reassociate(off)
-// Contraction is spelled (fma): left to the compiler it differed between
-// kernels of the same sums on Apple11, whose rows then differed by a last bit.
+// Contraction is spelled (fma): the compiler's own choice differs between kernels of the same sums on Apple11.
 #pragma clang fp contract(off)
 #include "metal/abi/BlockResidualMix.h"
 #include "metal/abi/KernelABI.h"
@@ -14,13 +13,8 @@
 
 using namespace metal;
 
-// Block residual mixes (metal/abi/BlockResidualMix.h), through their norms or
-// for message gates: a threadgroup a row, whatever the call's rows, a thread
-// a quad of its columns, which reads its quad of every state once and keeps
-// it, and then its quad of every output, in registers through the row's
-// passes. They are named fields of functions always inlined: an array, or a
-// field a call takes the address of, is memory, and memory alive across a
-// barrier is what shader validation has been seen to lose.
+// Block residual mixes (metal/abi/BlockResidualMix.h): a threadgroup a row, a thread a quad of its columns. The quads
+// are named fields, not arrays: shader validation loses thread memory that lives across a barrier.
 #define MIX_INLINE __attribute__((always_inline)) inline
 constant constexpr uint kMixSimdgroups = BLOCK_RESIDUAL_MIX_THREADS / 32;
 constant constexpr uint kStates = BLOCK_RESIDUAL_MIX_MAXIMUM_STATES;
@@ -30,14 +24,12 @@ static_assert(4 * BLOCK_RESIDUAL_MIX_THREADS >= BLOCK_RESIDUAL_MIX_MAXIMUM_HIDDE
 static_assert(kMixSimdgroups <= 32, "a slot's partials are a lane's each");
 static_assert(kQueries + kMessages <= kMixSimdgroups, "a query's softmax is a simdgroup's");
 
-// A quad of a row's states: the stack's, then the current row's, in the last
-// slot whatever the stack's size.
+// The current row sits in the last slot whatever the stack's size.
 static_assert(kStates == 5, "a mix's states are the fields of MixStates");
 constant constexpr uint kCurrent = kStates - 1;
 struct MixStates {
   float4 stack0, stack1, stack2, stack3, current;
   uint stack;
-  // `state(slot, quad)` of each state of the mix, in their order.
   template <class State> __attribute__((always_inline)) void each(State state) const thread {
     if (stack > 0) state(0u, stack0);
     if (stack > 1) state(1u, stack1);
@@ -46,12 +38,11 @@ struct MixStates {
     state(kCurrent, current);
   }
 };
-// A row's quad `quad` in fp32, zeros for a thread past its columns.
+// Zeros for a thread past the row's columns.
 template <class Value>
 MIX_INLINE float4 mix_quad(device const Value *row, constant BlockResidualMixParams &p, uint quad) {
   return quad < p.hidden / 4 ? float4(*reinterpret_cast<device const vec<Value, 4> *>(row + 4 * quad)) : float4(0.0f);
 }
-// The states of a row of which `stack` is the first stack state's.
 MIX_INLINE MixStates mix_states(device const bfloat *stack, float4 current, constant BlockResidualMixParams &p,
                                 uint quad) {
   const auto plane = [&](uint s) __attribute__((always_inline)) {
@@ -60,7 +51,7 @@ MIX_INLINE MixStates mix_states(device const bfloat *stack, float4 current, cons
   return {plane(0), plane(1), plane(2), plane(3), current, p.stack};
 }
 
-// A quad of the pass before's states, which a gated layer's messages mix.
+// The previous pass's states, which a gated layer's messages mix.
 static_assert(kMessageStates == 2, "a message's states are the fields of MessageStates");
 struct MessageStates {
   float4 earlier, later;
@@ -70,7 +61,6 @@ struct MessageStates {
   }
 };
 
-// A quad of a row's outputs, a query's each.
 static_assert(kQueries == 3, "a mix's outputs are the fields of MixOutputs");
 struct MixOutputs {
   float4 output0, output1, output2;
@@ -81,17 +71,13 @@ struct MixOutputs {
   }
 };
 
-// What a row's threads share of a mix of at most States states by at most
-// Queries queries: a partial of each sum a simdgroup, each state's squares
-// and then query q's dot with state s at States (1 + q) + s; and each query's
-// coefficient of each state, its softmax weight times the state's inverse
-// RMS.
+// partials: each state's squares, then query q's dot with state s at States (1 + q) + s, a partial a simdgroup.
+// coefficients: softmax weight times the state's inverse RMS.
 template <uint States, uint Queries> struct MixShared {
   float partials[States * (1 + Queries)][kMixSimdgroups];
   float coefficients[Queries][States];
 };
-// A simdgroup's partial of a thread's `value`, and past the barrier after the
-// partials their total, a simdgroup's a lane.
+// mix_total is valid past the barrier after the partials, a simdgroup's partial a lane.
 MIX_INLINE void mix_partial(threadgroup float *slot, float value, uint lane, uint sg) {
   const float partial = simd_sum(value);
   if (lane == 0) slot[sg] = partial;
@@ -99,12 +85,10 @@ MIX_INLINE void mix_partial(threadgroup float *slot, float value, uint lane, uin
 MIX_INLINE float mix_total(threadgroup const float *slot, uint lane) {
   return simd_sum(lane < kMixSimdgroups ? slot[lane] : 0.0f);
 }
-// The inverse RMS of `hidden` values whose squares' partials a slot holds.
 MIX_INLINE float mix_inverse(threadgroup const float *slot, uint hidden, uint lane) {
   return rsqrt(fma(mix_total(slot, lane), 1.0f / hidden, kRmsEpsilon));
 }
 
-// The partials of a mix's sums.
 template <uint Slots, uint Queries, class States>
 MIX_INLINE void mix_sums(thread const States &states, device const float *weights, uint queries,
                          constant BlockResidualMixParams &p, uint quad, uint lane, uint sg,
@@ -121,9 +105,7 @@ MIX_INLINE void mix_sums(thread const States &states, device const float *weight
       });
     }
 }
-// Past the barrier after them, query q's coefficients, by one simdgroup: the
-// softmax of its scaled scores, a score the dot of the state as it is times
-// the state's inverse RMS.
+// Past the barrier after mix_sums: the softmax of the scaled scores, a score a state's dot times its inverse RMS.
 template <uint Slots, uint Queries, class States>
 MIX_INLINE void mix_coefficients(thread const States &states, uint q, constant BlockResidualMixParams &p, uint lane,
                                  threadgroup MixShared<Slots, Queries> &shared) {
@@ -141,8 +123,7 @@ MIX_INLINE void mix_coefficients(thread const States &states, uint q, constant B
     if (lane == s) shared.coefficients[q][s] = weight[s] / total * inverse[s];
   });
 }
-// Query q's output of the thread's quad, past the barrier after the
-// coefficients.
+// Past the barrier after the coefficients.
 template <uint Slots, uint Queries, class States>
 MIX_INLINE float4 mix_output(thread const States &states, uint q, threadgroup const MixShared<Slots, Queries> &shared) {
   float4 sum = 0.0f;
@@ -153,9 +134,6 @@ MIX_INLINE float4 mix_output(thread const States &states, uint q, threadgroup co
 using MixRow = MixShared<kStates, kQueries>;
 using MessageRow = MixShared<kMessageStates, kMessages>;
 
-// Each query's output through its norm into its bf16 row: the states by their
-// coefficients, the output's inverse RMS, and the normalized and weighted
-// quad.
 MIX_INLINE void mix_norm_row(thread const MixStates &states, device const float *queries, device const float *norm0,
                              device const float *norm1, device const float *norm2, device bfloat *row0,
                              device bfloat *row1, device bfloat *row2, constant BlockResidualMixParams &p, uint quad,
@@ -180,9 +158,7 @@ MIX_INLINE void mix_norm_row(thread const MixStates &states, device const float 
   });
 }
 
-// Each query's output as an fp32 row [queries][hidden] at `output`, its
-// squares' partials in the query's slot; the passes before it as
-// mix_norm_row's.
+// Outputs as fp32 rows [queries][hidden], their squares' partials in the query's slot.
 MIX_INLINE void mix_gate_outputs(thread const MixStates &states, device float *output, constant BlockResidualMixParams &p,
                                  uint quad, uint lane, uint sg, threadgroup MixRow &shared) {
 #pragma unroll
@@ -193,8 +169,7 @@ MIX_INLINE void mix_gate_outputs(thread const MixStates &states, device float *o
       mix_partial(shared.partials[q], dot(value, value), lane, sg);
     }
 }
-// Past the barrier after them, each output's inverse RMS into the row's
-// MessageGateRow, a simdgroup a query.
+// Past the barrier after mix_gate_outputs: a simdgroup a query.
 MIX_INLINE void mix_gate_inverse(device MessageGateRow &row, constant BlockResidualMixParams &p, uint lane, uint sg,
                                  threadgroup const MixRow &shared) {
   if (sg >= p.queries) return;
@@ -213,11 +188,7 @@ MIX_INLINE void mix_gate_row(thread const MixStates &states, device const float 
   mix_gate_inverse(row, p, lane, sg, shared);
 }
 
-// Each query's output through its weighted RMS norm (F32 weights, as a GGUF
-// stores its norms) into its own bf16 rows: the input of the projections
-// after the mix, which prepare their own tables, as after the
-// hyper-connection mix (shared/hyper_connection.metal). Unused norm and
-// output slots bind the first. Grid: rows.
+// Each query's output through its weighted RMS norm into bf16 rows. Unused norm and output slots bind the first.
 template <class Current>
 kernel void block_residual_mix_norm(device const bfloat *stack [[buffer(0)]],
                                     device const Current *current [[buffer(1)]],
@@ -235,9 +206,7 @@ kernel void block_residual_mix_norm(device const bfloat *stack [[buffer(0)]],
   mix_norm_row(states, queries, norm0, norm1, norm2, output0 + at, output1 + at, output2 + at, p, quad, lane, sg, shared);
 }
 
-// Each query's output as fp32 rows [rows][queries][hidden], which the
-// layer's message gates read, and its inverse RMS, which they normalize it
-// by, into the row's MessageGateRow. Grid: rows.
+// Each query's output as fp32 rows [rows][queries][hidden] and its inverse RMS, both read by the layer's message gates.
 kernel void block_residual_mix(device const bfloat *stack [[buffer(0)]], device const float *current [[buffer(1)]],
                                device const float *queries [[buffer(2)]], device float *output [[buffer(3)]],
                                device MessageGateRow *gates [[buffer(4)]], constant BlockResidualMixParams &p [[buffer(5)]],
@@ -250,12 +219,8 @@ kernel void block_residual_mix(device const bfloat *stack [[buffer(0)]], device 
   mix_gate_row(states, queries, output + at * p.queries, gates[row], p, quad, lane, sg, shared);
 }
 
-// block_residual_mix of a gated layer's mixer's inputs, whose current rows
-// are bf16, and in the same passes its messages: the pass before's two states
-// (`previous`, planes p.message_plane values apart) mixed by each of
-// `message_queries`. The gates mix the messages themselves, from the
-// coefficients and the inverse RMS the row's MessageGateRow takes of each.
-// Grid: rows.
+// block_residual_mix, and in the same passes the messages: the previous pass's two states (planes p.message_plane
+// values apart) mixed by each of `message_queries`.
 kernel void block_residual_mix_messages(
     device const bfloat *stack [[buffer(0)]], device const bfloat *current [[buffer(1)]],
     device const float *queries [[buffer(2)]], device float *output [[buffer(3)]],
@@ -293,13 +258,8 @@ kernel void block_residual_mix_messages(
   for (uint s = 0; s < kMessageStates; ++s) gates[row].coefficients[message][s] = messages.coefficients[message][s];
 }
 
-// The thread's quad of the current row of a decode step's mix whose fp32
-// current rows are its mixer's output convolution
-// (BlockResidualMixConvolutionParams): convolved along the row's path in its
-// lane's rows, as short_convolution_sum writes it, onto the residual where the
-// convolution adds one, into `current`, with the row's input into the tape,
-// and mixed as it is, so that no barrier follows; a row of no lane as
-// `current` holds it. `lanes` holds each lane's state before its rows.
+// The quad of a current row the kernel convolves itself (as short_convolution_sum) and mixes at once, so no barrier
+// follows; a row of no lane is read from `current`.
 MIX_INLINE float4 mix_convolved_quad(device const bfloat *input, device const float *taps,
                                      device const bfloat *residual, device float *current,
                                      device const SplashLaneRows *layout, device const SplashTreeRow *tree,
@@ -331,8 +291,6 @@ MIX_INLINE float4 mix_convolved_quad(device const bfloat *input, device const fl
   return value;
 }
 
-// A decode step's mix of one query of convolved rows through its norm, as
-// block_residual_mix_norm, and for a gate, as block_residual_mix. Grid: rows.
 kernel void block_residual_mix_norm_convolved(
     device const bfloat *stack [[buffer(0)]], device float *current [[buffer(1)]],
     device const float *queries [[buffer(2)]], device const float *norm [[buffer(3)]],
@@ -370,8 +328,6 @@ kernel void block_residual_mix_convolved(
   mix_gate_row(states, queries, output + at, gates[row], p, quad, lane, sg, shared);
 }
 
-// The instances: bf16 current rows (a layer's input), and fp32 (_f32, the
-// residual inside a layer).
 #define BLOCK_RESIDUAL_MIX_NORM_INSTANCE(Current, suffix)                                                             \
   template [[host_name("block_residual_mix_norm" suffix)]] kernel void block_residual_mix_norm<Current>(              \
       device const bfloat *, device const Current *, device const float *, device const float *, device const float *, \

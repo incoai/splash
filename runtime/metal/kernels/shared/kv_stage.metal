@@ -1,14 +1,8 @@
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/kv_extent.h"
 
-// Stages one layer of a prefill's history (SplashKvStageParams,
-// ops::PagedAttention::addStageLayer): threadgroup g copies page first_page +
-// g of the pool's layer, each tensor's run of the page in turn, to the same
-// tensor of the staged page, whose storage holds that one layer. It moves
-// bytes, so one kernel serves either format and value order; every run is a
-// whole number of 16-byte chunks, since a page's 32 tokens take 128 bytes of
-// scales a head. A page whose pool entry is SPLASH_KV_PAGE_ABSENT is left to
-// the reads that fill it.
+// Threadgroup g copies page first_page + g, every run whole 16-byte chunks. A page of pool entry SPLASH_KV_PAGE_ABSENT
+// is left to the reads that fill it.
 kernel void paged_kv_stage_layer(device const SplashKvPage *pool_table [[buffer(0)]],
                                  device const SplashKvPage *staged_table [[buffer(1)]],
                                  constant SplashKvStageParams &p [[buffer(2)]],

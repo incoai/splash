@@ -17,12 +17,10 @@ namespace {
 
 constexpr double kMiB = double(1ULL << 20);
 
-// The order waiting claims hold room in, the larger first: the priority,
-// then, within one priority, a decoding lane's KV growth ahead of prefill
-// and starts, whatever arrived first, since its stream stalls while it waits
-// and a prompt or a start only waits a little longer; then the rank.
-auto holdOrder(const ClaimSpec &spec) noexcept {
-  return std::tuple(spec.rank.priority, spec.kvGrowth && spec.rank.decoding, spec.rank);
+// Decode's KV growth comes first within a priority. A pending read keeps its own rank.
+bool holdsAhead(const ClaimState &other, const ClaimSpec &spec) noexcept {
+  const auto order = [](const ClaimRank &r, bool kv) { return std::tuple(r.priority, kv && r.decoding, r); };
+  return other.waiting && order(other.spec.rank, other.waitingForKvGrowth) > order(spec.rank, spec.kvGrowth);
 }
 
 const char *className(ClaimClass cls) noexcept {
@@ -46,19 +44,14 @@ const char *outcomeName(FreeOutcome outcome) noexcept {
   return "short";
 }
 
-// The decisions a request's claim logged since its last grant, a bit each
-// (ClaimState::Logged): an outcome, a need met past the host, and a need
-// refused after it was met; a wait is a pending or a short.
+// One bit per decision a request's claim logged since its last grant.
 constexpr uint8_t decisionBit(FreeOutcome outcome) noexcept { return uint8_t(1U << static_cast<unsigned>(outcome)); }
 constexpr uint8_t kMetPastTheHost = 1U << 3U, kRefusedAfterMet = 1U << 4U;
 constexpr uint8_t kWaits = decisionBit(FreeOutcome::Pending) | decisionBit(FreeOutcome::Short);
-// How long a request's claim waits before its wait logs: past a copy's landing
-// and the tick after it, which is all each next page off the cache waits, and
-// short enough that a wait someone would ask about still shows.
+// Longer than a copy takes to land, which every next page off the cache waits for.
 constexpr double kQuietWaitSeconds = 1.0;
 
-// Whether `decision` on `need` is new to request claim `claim` since its
-// last grant, which it marks: a kind of need is what it lacks, not how much.
+// Marks the decision. A kind of need is what it lacks, not how much.
 bool newDecision(ClaimState &claim, const Need &need, uint8_t decision) {
   const ClaimState::Logged::Lack lack{.bytes = need.bytes != 0,
                                       .hostRefused = need.hostRefused,
@@ -74,8 +67,6 @@ bool newDecision(ClaimState &claim, const Need &need, uint8_t decision) {
   return fresh;
 }
 
-// The start of every line of claim `spec`'s: its class, its request, and
-// what it needs, for a line of a need.
 void describe(std::ostringstream &line, const ClaimSpec &spec, const Need *need) {
   line << std::fixed << std::setprecision(1) << "Memory: " << className(spec.cls) << " claim";
   if (spec.requestId)
@@ -101,22 +92,20 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
   using Lanes = TakeRights::Lanes;
   if (spec.cls == ClaimClass::Floor)
     throw std::logic_error("a Floor claim takes nothing: the start and a weights restore pass only the host's rule");
-  // The engine's own optional work takes no unit, so every right is the
-  // narrowest.
+  // The engine's own optional work takes no unit, so every right is the narrowest.
   if (spec.cls == ClaimClass::Optional && !spec.requestId)
     return {};
   const bool critical = pressure == MemoryPressure::Critical;
   const bool host = spec.cls == ClaimClass::Host;
   const bool inService = spec.cls == ClaimClass::InService;
   const bool hostCritical = host && critical;
-  // A start seeking an immediate exchange takes cache that frees at once
-  // with no loss. The usual waiting start and a host pass on its behalf can
-  // take a queued chain.
+  // An immediate exchange counts only what frees at once, so it may take store growth but no queued chain.
   const bool exchange = spec.cls == ClaimClass::Start && spec.timing == NeedTiming::Immediate;
   const bool waits = (host ? !critical : spec.timing == NeedTiming::CanWait) && !need.hostRefused;
   const bool belowALane = highestLane && *highestLane < spec.priority;
   return {.units = true,
           .waitsForWrites = waits,
+          .unwritten = critical,
           .waitsForLandings = waits && !host,
           .inUse = (inService && waits && spec.reach == ReclaimClass::InUse) || hostCritical,
           .certainReuse = spec.cls == ClaimClass::Growth || (host && !critical && !spec.takesReuse) ? Reuse::None
@@ -124,7 +113,7 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
                                                                          : Reuse::All,
           .reserves = critical || inService || spec.cls == ClaimClass::Start ? Reserves::NextExtent : Reserves::None,
           .rebuiltPools = !belowALane && spec.cls != ClaimClass::Growth,
-          .storeAboveFloor = !belowALane && ((inService && waits) || hostCritical),
+          .storeAboveFloor = !belowALane && ((inService && waits) || hostCritical || (exchange && need.afterStart)),
           .passCommand = inService && waits && spec.supersedes,
           .convertLane = inService && waits && spec.kvGrowth ? spec.requestId : 0,
           .lanes = need.hostRefused || spec.laneNeeds                      ? Lanes::Own
@@ -146,9 +135,7 @@ bool VictimQuery::reaches(uint64_t lane, RequestPriority lanePriority) const noe
   return false;
 }
 
-// What a claim lacks, in each measure that can meet it: device bytes beyond
-// the room it has, free pages of a form in kept extents, pooled state
-// buffers.
+// `bytes` are those beyond the room the claim has, `pages` the free ones of `form` in extents that stay.
 struct MemoryLedger::Lacking final {
   uint64_t bytes = 0;
   uint32_t pages = 0;
@@ -156,14 +143,12 @@ struct MemoryLedger::Lacking final {
   uint32_t buffers = 0;
 
   [[nodiscard]] bool none() const noexcept { return !bytes && !pages && !buffers; }
-  // Whether a unit meets any of the need, in any measure; a need of bytes
-  // counts its state buffers too, and the buffers a lane starts from, once
-  // they leave the model's pool.
+  // A need of bytes counts state buffers too, as they give bytes once they leave the model's pool.
   [[nodiscard]] bool meets(const Victim &victim) const noexcept {
     return (bytes && (victim.bytes || victim.stateBuffers || victim.kind == VictimKind::LaneStart)) ||
            (pages && victim.form == form && victim.pages) || (buffers && victim.stateBuffers);
   }
-  // Whether these amounts, of pages of its form, meet it, in any measure.
+  // Any one measure met is enough.
   [[nodiscard]] bool covered(uint64_t freedBytes, uint32_t freedPages, uint32_t freedBuffers) const noexcept {
     return (bytes && freedBytes >= bytes) || (pages && freedPages >= pages) || (buffers && freedBuffers >= buffers);
   }
@@ -277,17 +262,19 @@ void MemoryLedger::close(ClaimId claim) noexcept { claims_.erase(claim.value); }
 
 const ClaimState &MemoryLedger::claim(ClaimId claim) const { return claims_.at(claim.value); }
 
-uint64_t MemoryLedger::heldByClaims(const ClaimSpec &spec, std::optional<uint64_t> self) const noexcept {
+uint64_t MemoryLedger::heldByClaims(const ClaimSpec &spec, std::optional<uint64_t> self,
+                                    std::span<uint32_t> pages) const noexcept {
   uint64_t held = 0;
   for (const auto &[id, state] : claims_)
-    if (state.waiting && (!self || id != *self) && holdOrder(state.spec) > holdOrder(spec))
+    if (self != id && holdsAhead(state, spec)) {
       held = saturatingAdd(held, state.need.bytes);
+      if (!pages.empty()) pages[static_cast<size_t>(state.need.form)] += state.need.pages;
+    }
   return held;
 }
 
 uint64_t MemoryLedger::heldFor(const ClaimSpec &spec, std::optional<uint64_t> self) const noexcept {
-  // The host's claim is for memory the host lacks, which no room under the
-  // engine's limit returns: nothing held there stands against it.
+  // The host's claim is for memory the host lacks, which no room under the engine's limit returns.
   if (spec.cls == ClaimClass::Host)
     return 0;
   const uint64_t lanes = spec.cls == ClaimClass::Growth ? laneDemandBytes_ : 0;
@@ -299,15 +286,8 @@ uint64_t MemoryLedger::heldBytes(ClaimId claim) const { return heldFor(claims_.a
 std::array<uint32_t, kv::kPageForms> MemoryLedger::heldPages(ClaimId claim, uint64_t roomBytes) const {
   const ClaimState &self = claims_.at(claim.value);
   std::array<uint32_t, kv::kPageForms> held{};
-  for (const auto &[id, state] : claims_)
-    if (state.waiting && id != claim.value && holdOrder(state.spec) > holdOrder(self.spec))
-      held[static_cast<size_t>(state.need.form)] += state.need.pages;
-  // The bytes they lack beyond the room admission would grant them, which
-  // it holds for them already, in each form's pages: a page handed out of a
-  // kept extent's free pages takes room they wait for as an extent would
-  // (the extents their landings complete hold free pages too). A form
-  // without pages has none to hold.
-  const uint64_t bytes = saturatingSubtract(heldByClaims(self.spec, claim.value), roomBytes);
+  // Free pages could otherwise spend the bytes that earlier claims still miss, so those are held in pages too.
+  const uint64_t bytes = saturatingSubtract(heldByClaims(self.spec, claim.value, held), roomBytes);
   for (size_t form = 0; form < held.size(); ++form)
     if (pageBytes_[form]) {
       const uint64_t pages = bytes / pageBytes_[form] + (bytes % pageBytes_[form] != 0);
@@ -345,7 +325,7 @@ uint64_t MemoryLedger::poolReleases() const noexcept {
 uint64_t MemoryLedger::largestGrowthUnit() const {
   uint64_t unit = 0;
   for (const Account &account : accounts_)
-    if (account.pool)
+    if (account.pool && !account.pool->state().lent)
       unit = std::max(unit, account.pool->state().growUnitBytes);
   return unit;
 }
@@ -356,9 +336,7 @@ bool MemoryLedger::copyDemand() const noexcept {
   return uncopiedReachedSeconds_ && nowSeconds_ - *uncopiedReachedSeconds_ <= kCopyDemandSeconds;
 }
 
-// What the units of a run give a claim: counted (bound) or taken (take).
 struct MemoryLedger::Run final {
-  // take: the units taken, by source or pool, and the bytes each freed.
   struct Took final {
     size_t source = 0;
     std::optional<AccountId> pool;
@@ -366,54 +344,31 @@ struct MemoryLedger::Run final {
     uint64_t bytes = 0;
   };
   std::vector<Took> took;
-  // Now and later, with the bytes its state buffers give once they leave
-  // the model's pool.
+  // Freed now and later, with those of its state buffers once they leave the model's pool.
   uint64_t bytes = 0;
-  // take: what the model's pool releases now beyond what it released
-  // before the run, of the buffers its states returned to it.
+  // What the model's pool can release beyond what it could before the run.
   uint64_t pooled = 0;
   uint32_t pages = 0;
   uint32_t buffers = 0;
   bool covered = false;
-  // take: what it freed now and as the transfers it started land.
   FreeResult freed;
-  // take: a unit it reached waits for a transfer in flight, for a claim
-  // that can wait; one that cannot waits for nothing that lands.
+  // A unit it reached waits for a transfer in flight. Set only for a claim that can wait.
   bool pending = false;
   // It reached a cached unit that frees memory only once its copy lands.
   bool uncopied = false;
-  // take: it took a unit whose loss costs work later: a store chunk, the
-  // command between its passes, a release, a conversion, a unit in use, the
-  // buffers the next lane starts from.
+  // It took a unit whose loss costs work later.
   bool costly = false;
 };
 
-// The one order units are counted and taken in: memory nothing needs that
-// frees now (the cache's units that need no write, by its walk); the units of
-// pools that cost only their rebuild; the cache's units that need a write
-// (Victim::write), a state the idle staging buffer writes, which frees at
-// once, and what frees once a write lands; the command between its passes,
-// the pages whose copies landed of the Spill lanes the claim releases, which
-// cost those lanes their blocks' reads, and the claimant's own conversion to
-// Spill; the other pools' units (the expert store's chunks, top first) down
-// to their floors, which cost reads while they stay away; what another
-// request uses, since its state in use costs it a re-prefill of its whole
-// prompt while a store chunk costs only reads until it regrows; last the
-// pooled buffers the next lane starts from, which the claim takes only once
-// nothing else in its reach is left. Within a stage the source registered
-// first goes first, then the pools; each source's own order is kept. What the
-// claim may not take (TakeRights) is left out, by its source or here for the
-// pools, not stopped at; a claim that does not wait for writes passes over
-// what frees only once one lands (Victim::later).
+// Cheapest to lose first. Within a stage sources go before pools, each as registered, and a source in its own order.
 class MemoryLedger::Order final {
 public:
   struct Head final {
     std::optional<Victim> victim;
-    // The unit passed over last, before it in its source's order.
     std::optional<Victim> before;
     size_t source = 0;
     std::optional<AccountId> pool;
-    // A pool's reading, and the bytes above its floor a count passed.
+    // For a pool: its reading, and the bytes and units above its floor counted so far.
     model::PoolState state;
     uint64_t counted = 0;
     uint32_t units = 0;
@@ -429,20 +384,18 @@ public:
       if (!account.pool)
         continue;
       Head head{.pool = AccountId{static_cast<uint8_t>(index)}, .state = account.pool->state()};
-      if (!(head.state.rebuildOnly ? rights.rebuiltPools : rights.storeAboveFloor))
+      if (!head.state.lent && !(head.state.rebuildOnly ? rights.rebuiltPools : rights.storeAboveFloor))
         continue;
       head.victim = poolUnit(head);
       heads.push_back(std::move(head));
     }
   }
 
-  // The order's stages. What frees without a write comes first; from
-  // PassOrRelease on, a unit's loss costs work later (Run::costly), and a
-  // pending unit holds those stages back.
-  enum class Stage : uint8_t { FreeNow, Rebuild, NeedsWrite, PassOrRelease, StoreAboveFloor, InUse, LaneStart };
+  // From PassOrRelease on a loss costs work: a store's chunk reads until it regrows, memory in use a whole prefill.
+  enum class Stage : uint8_t { Lent, FreeNow, Rebuild, NeedsWrite, PassOrRelease, StoreAboveFloor, InUse, LaneStart };
   [[nodiscard]] static Stage stage(const Head &head) {
     if (head.pool)
-      return head.state.rebuildOnly ? Stage::Rebuild : Stage::StoreAboveFloor;
+      return head.state.lent ? Stage::Lent : head.state.rebuildOnly ? Stage::Rebuild : Stage::StoreAboveFloor;
     if (head.victim->kind == VictimKind::LaneStart)
       return Stage::LaneStart;
     if (head.victim->kind != VictimKind::Memory)
@@ -452,8 +405,6 @@ public:
     return head.victim->write ? Stage::NeedsWrite : Stage::FreeNow;
   }
 
-  // Moves past the head's unit, which stays in its source's order (or which
-  // a count took).
   void pass(Head &head) {
     if (head.pool) {
       head.counted += head.victim->bytes;
@@ -465,9 +416,7 @@ public:
     head.victim = ledger_.sources_[head.source]->peek(query_, &*head.before);
   }
 
-  // The head's unit after a take, from its source's head: what a take
-  // freed can bring back units passed over (a leaf whose state went, now
-  // dead, is in another phase of the cache's walk).
+  // Peeks from the source's start: what a take freed can bring back units passed over.
   void again(Head &head) {
     if (head.pool) {
       head.state = ledger_.accounts_[head.pool->value].pool->state();
@@ -487,8 +436,7 @@ private:
     const uint64_t above = saturatingSubtract(head.state.currentBytes, head.state.floorBytes);
     if (!head.state.releaseUnitBytes || head.counted >= above)
       return std::nullopt;
-    // Each unit at its own bytes where the pool lists them (the store's
-    // chunks, top first), else at the next one's.
+    // The pool may list its units; without a list each is as large as the next one.
     const std::vector<uint64_t> &units = head.state.releaseUnits;
     const uint64_t bytes =
         std::min(head.units < units.size() ? units[head.units] : head.state.releaseUnitBytes, above - head.counted);
@@ -512,15 +460,7 @@ uint64_t MemoryLedger::startPooledBytes(const VictimQuery &query) const {
   return saturatingSubtract(bufferBytes_(0, false, false), bufferBytes_(0, true, false));
 }
 
-// The most the order gives a claim, counted without taking: the units
-// take() would take, in its order, each at what its source says it frees
-// at most (VictimSource::peek), and none past the unit that covers the
-// lack. The state buffers of the units counted give a need of bytes what
-// the model's pool would release with them beyond what it releases now
-// (pooledBytes), without keeping the buffers the next lane starts from once
-// the count reaches them. A unit that meets none of the need, or that lands
-// later for an Immediate claim, is skipped. A claim that takes no units
-// (TakeRights::units) counts none and reaches none: no source is walked.
+// The most take() could free, counted in its order without taking.
 MemoryLedger::Run MemoryLedger::bound(const VictimQuery &query, const Lacking &lack) const {
   Run run;
   if (!query.rights.units)
@@ -542,8 +482,7 @@ MemoryLedger::Run MemoryLedger::bound(const VictimQuery &query, const Lacking &l
     const Victim victim = *best->victim;
     if (victim.later && victim.kind == VictimKind::Memory)
       run.uncopied = true;
-    // Kept in an Immediate claim's way until here, to note that the run
-    // reached it.
+    // Skipped only here, after noting that the run reached it.
     if (victim.later && !query.rights.waitsForWrites) {
       order.pass(*best);
       continue;
@@ -564,32 +503,15 @@ MemoryLedger::Run MemoryLedger::bound(const VictimQuery &query, const Lacking &l
   return run;
 }
 
-// Takes the order's units one at a time until what they freed, now and as
-// the transfers they started land, covers the lack, each for what the lack
-// leaves of it (VictimQuery::lackingBytes). After a take that freed
-// something its source is peeked again from its head; a unit whose take
-// frees nothing is passed over: a transfer in flight may hold it (pending),
-// or nothing of it is left. A claim that can wait takes nothing past the
-// cache's units that need a write once a unit is pending: it waits for the
-// transfer rather than take what costs work later. Every take frees
-// something of a finite cache or pool, or passes one of a source's
-// finitely many units, so the walk ends. The state buffers of the units
-// taken give a need of bytes as in bound(), read from the model's pool once
-// their takes returned them to it, so that each counts once: what the pool
-// releases now beyond what it released before the run, an idle buffer a
-// take released being in what that take freed. For a need afterStart,
-// whose count credits them as the pool's, so do those the start then takes
-// from the pool beyond what it took before the run, which it no longer
-// allocates (startPooledBytes). An Immediate claim passes over what lands
-// later.
+// Ends, as every take frees some of a finite cache. State buffers count through the model's pool, so each counts once.
 MemoryLedger::Run MemoryLedger::take(const VictimQuery &query, const Lacking &lack) {
   Order order(*this, query);
   Run run{.freed = {.outcome = FreeOutcome::Met}};
-  // The landing the takes credited that no release netted since.
+  // Landing bytes that earlier takes credited and no release has netted since.
   uint64_t credited = 0;
   const uint64_t pooledBefore = pooledBytes(query, lack, 0);
   const uint64_t before = saturatingAdd(pooledBefore, startPooledBytes(query));
-  // A pending unit holds back the stages after the cache's writes.
+  // A pending unit holds back the stages past NeedsWrite: waiting is better than losing what costs work later.
   Order::Stage ceiling = Order::Stage::LaneStart;
   while (!lack.none() && !lack.covered(run.bytes, run.pages, run.buffers)) {
     Order::Head *best = nullptr;
@@ -615,7 +537,6 @@ MemoryLedger::Run MemoryLedger::take(const VictimQuery &query, const Lacking &la
         ++account.shrinks;
       }
     } else {
-      // The source takes for what the claim lacks still.
       VictimQuery lacking = query;
       lacking.lackingBytes = saturatingSubtract(lack.bytes, run.bytes);
       lacking.lackingPages = static_cast<uint32_t>(saturatingSubtract(lack.pages, run.pages));
@@ -624,8 +545,7 @@ MemoryLedger::Run MemoryLedger::take(const VictimQuery &query, const Lacking &la
       taken = sources_[best->source]->take(lacking, unit);
       if (unit.later && unit.kind == VictimKind::Memory)
         run.uncopied = true;
-      // A release taken first frees what it counted, as far as the claim
-      // lacks it: in place its pages, else its bytes (CountChecks).
+      // A release taken first must free what it counted, up to what the claim lacks.
       if (unit.kind == VictimKind::Release && !unit.later && run.took.empty()) {
         const uint64_t counted = unit.pages ? std::min<uint64_t>(unit.pages, lacking.lackingPages)
                                             : std::min(unit.bytes, lacking.lackingBytes);
@@ -698,24 +618,7 @@ uint64_t MemoryLedger::takeUnsized(const VictimQuery &query) {
   return saturatingSubtract(bytes, saturatingSubtract(startPooled, startPooledBytes(query)));
 }
 
-// The one rule. The units that cost nothing and cannot be sized go first. Then
-// a claim that can wait (never the host's, whose pass's target is net of what
-// lands) waits when what is landing, with its own lanes' owed copies, meets its
-// need (or would, but for claims ahead of it). Else, when the most the
-// order gives (bound) meets the rest, or the claim is lone and lacks bytes, its
-// units are taken one at a time until what they freed now and later meets it
-// (take), and the claim waits for what lands unless they meet it alone; one
-// they do not meet waits while what it reached or started lands, or, lone,
-// while it took something, else is Short. Else nothing is taken, and it waits
-// when every copy in flight or owed would meet it. A claim refused bytes lacks
-// what admission asks beyond the room: its need plus the room held against it.
-// A need met in place lacks no bytes. A need the host refused counts only units
-// that leave memory in place. The host's pass asks with no room
-// (MemoryGovernor::hostPass), since room under the engine's limit returns
-// nothing to the host. State buffers the units free meet a need of bytes once they
-// leave the model's pool, so the units that cost nothing go again (a need in
-// place keeps them). A claim that can wait, short only by the room waiting
-// claims ahead of it hold (heldBytes), waits as their holds end.
+// Waits if what lands meets the need; else takes units if the most they give meets the rest, or if lone.
 FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBytes, MemoryPressure pressure,
                               FreeMode mode) {
   const uint64_t id = claimId.value;
@@ -724,32 +627,25 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
   if (mode == FreeMode::ImmediateExchange)
     spec.timing = NeedTiming::Immediate;
   const VictimQuery query = claimQuery(spec, need, pressure, nullptr);
-  // An in-place page retry has no use for bytes. Leave the model's idle
-  // buffers for the next reply capture unless the retry needs to grow.
+  // A retry in place has no use for bytes, so the model's idle buffers stay for the next reply capture.
   const uint64_t held = heldFor(spec, id);
   const bool inPlace = spec.lone && pressure == MemoryPressure::Warning && need.hostRefused && need.kv &&
                        freeBytes >= saturatingAdd(need.bytes, held);
   FreeResult result{.nowBytes = inPlace ? 0 : takeUnsized(query)};
   const uint64_t room = saturatingAdd(freeBytes, result.nowBytes);
-  // Waiting claims ahead of it hold room it waits for, and the lanes'
-  // projected growth room a pool's growth leaves them.
   const uint64_t forClaim = saturatingSubtract(room, held);
   const uint64_t lackingBytes =
       need.hostRefused || !need.bytes ? 0 : saturatingSubtract(saturatingAdd(need.bytes, held), room);
   const uint32_t lackingPages = need.pages;
   const bool canWait = query.rights.waitsForLandings;
 
-  // What a claim that can wait may wait for: what lands of every transfer
-  // in flight and every owed copy, and the copies its own lane owes; the
-  // pages of its form waiting claims ahead of it take first.
+  // Waiting claims ahead of this one get their held pages from what lands first.
   Returning all, own;
   const size_t form = static_cast<size_t>(need.form);
-  uint64_t heldPagesAbove = 0;
   if (canWait && (lackingBytes || lackingPages)) {
     all = returning();
     if (returningFor_ && spec.requestId)
       own = returningFor_(std::span<const uint64_t>(&spec.requestId, 1));
-    heldPagesAbove = heldPages(ClaimId{id}, room)[form];
   }
   const auto waits = [&](bool owedToo) {
     if (!canWait || (!lackingBytes && !lackingPages))
@@ -760,20 +656,16 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
     if (lackingBytes && (saturatingAdd(forClaim, landing) >= need.bytes ||
                          (!owedToo && saturatingAdd(room, all.landingBytes) >= need.bytes)))
       return true;
-    return lackingPages && (saturatingSubtract(landingPages, heldPagesAbove) >= lackingPages ||
+    return lackingPages && (saturatingSubtract(landingPages, need.heldPages) >= lackingPages ||
                             (!owedToo && all.landingPages[form] >= lackingPages));
   };
-  // What lands and its own lanes' owed copies count before victims also in
-  // part: the units cover only what they do not. The room held ahead of
-  // the claim is in what it lacks already.
+  // What lands counts before victims also in part: units cover only the rest.
   const uint64_t creditBytes = saturatingAdd(all.landingBytes, own.owedBytes);
   const uint64_t creditPages =
-      saturatingSubtract(uint64_t{all.landingPages[form]} + own.owedPages[form], heldPagesAbove);
+      saturatingSubtract(uint64_t{all.landingPages[form]} + own.owedPages[form], need.heldPages);
 
   std::optional<Run> run;
-  // A refusal of bytes the room covers once the units that cost nothing
-  // went is met: the fit is tried again, whatever memory allocated could
-  // meet of it in place.
+  // The room covers a refusal of bytes once the units that cost nothing went, so the fit is tried again.
   if (!need.hostRefused && !lackingBytes && (need.bytes || (!lackingPages && !need.lacksStateBuffers()))) {
     result.outcome = FreeOutcome::Met;
   } else if (waits(false)) {
@@ -786,15 +678,13 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
     const Run most = bound(query, lack);
     if (most.uncopied)
       uncopiedReachedSeconds_ = nowSeconds_;
-    // Short only by the room waiting claims ahead of it hold, it waits
-    // for them: Short would end a lone lane as if at its capacity
-    // (Engine::judge).
-    const bool heldAbove = canWait && lackingBytes && held &&
-                           saturatingAdd(saturatingAdd(most.bytes, creditBytes), held) >= lackingBytes;
-    // A lone claim (ClaimSpec::lone) lacking bytes takes what the order gives
-    // whatever the count: no lane yields for it, and the count adds up each
-    // unit in whole extents of its own, so their takes can free more together
-    // (an extent more, 97.5 MiB, for a Flash-Next lane alone in decode).
+    // Short would end a lone lane as if at its capacity, though claims ahead of it hold what it lacks.
+    const bool heldAbove =
+        canWait &&
+        ((lackingBytes && held && saturatingAdd(saturatingAdd(most.bytes, creditBytes), held) >= lackingBytes) ||
+         (lackingPages && need.heldPages &&
+          uint64_t{most.pages} + all.landingPages[form] + own.owedPages[form] + need.heldPages >= lackingPages));
+    // Units taken together can free more extents than their counts add up to, and no lane yields for a lone claim.
     const bool lone = spec.lone && canWait && lack.bytes && most.bytes;
     if (most.covered || lone) {
       const uint64_t refusals = refusals_;
@@ -804,18 +694,13 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
       if (run->uncopied)
         uncopiedReachedSeconds_ = nowSeconds_;
       FreeResult taken = run->freed;
-      // The buffers its states freed leave the model's pool unless they met
-      // the need in place, so a need of bytes beside an unheldStateBuffer is
-      // met by their bytes.
+      // Buffers that did not meet the need in place leave the model's pool and count as bytes.
       const bool metInPlace = need.stateBuffers && run->buffers >= need.stateBuffers;
       if (run->pooled && !metInPlace)
         taken.nowBytes = saturatingAdd(taken.nowBytes, takeUnsized(query));
       const bool alone = (lackingBytes && run->bytes >= lackingBytes) ||
                          (lackingPages && run->pages >= lackingPages) ||
                          (need.stateBuffers && run->buffers >= need.stateBuffers);
-      // Not met, it waits while what it reached or started lands, or as
-      // every copy in flight or owed would meet it, or, lone, while it took
-      // something or what is held ahead of it would.
       const bool landing = run->pending || taken.laterBytes || waits(true) ||
                            (lone && (!run->took.empty() || heldAbove));
       const FreeOutcome outcome = !run->covered ? (landing ? FreeOutcome::Pending : FreeOutcome::Short)
@@ -826,31 +711,22 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
       result.outcome = waits(true) || heldAbove ? FreeOutcome::Pending : FreeOutcome::Short;
     }
   }
-  // Pending: the claim waits, holding this need. Short: it waits for
-  // nothing. Met: its wait stays as it was, since a need met for one of its
-  // request's allocations does not end the request's wait for another.
+  // Met leaves the wait as it was: another allocation of the same request may still wait.
   if (result.outcome == FreeOutcome::Pending) {
     if (!claim.waiting)
       claim.waitingSinceSeconds = nowSeconds_;
     claim.waiting = true;
     claim.need = need;
+    claim.waitingForKvGrowth = spec.kvGrowth;
   } else if (result.outcome == FreeOutcome::Short) {
     claim.waiting = false;
   }
-  // Met by the room, or by takes that cost no work later (Run::costly): the
-  // cache's own units and the caches the model rebuilds, steps 1 to 4 of the
-  // take order. It is the outcome before the host exemption below, which no
-  // need met that way is.
+  // The outcome before the host exemption below, which is never free of cost.
   const bool metAtNoCost = result.outcome == FreeOutcome::Met && !(run && run->costly);
-  // A request whose claim is not met, or that took what costs work later,
-  // restarts the pools' wait to regrow: a unit regrown now would go back to
-  // its next claim. One met at no cost does not, or requests arriving every
-  // few seconds would keep the pools from ever regrowing.
+  // A unit regrown now would go to this request's next claim; one met at no cost does not restart the wait.
   if (spec.requestId && !metAtNoCost)
     quietSinceSeconds_ = nowSeconds_;
-  // Met past the host on its retry, the line says so: logged short, a
-  // prefill whose every extent the host refused read as short for 67 s
-  // while it ran at its full rate.
+  // Logged as met past the host: such a prefill runs at its full rate and must not read as short.
   const bool exempted =
       mode == FreeMode::AllowHostExemption && need.hostRefused && result.outcome == FreeOutcome::Short;
   if (exempted) {
@@ -859,32 +735,19 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
     claim.hostExempt = true;
     result.outcome = FreeOutcome::Met;
   }
-  // A request's claim logs its decisions, with what their units took: an
-  // outcome, or a need met past the host, once for each kind of need since
-  // the claim's last grant. A retry back to a decision logged since then
-  // logs nothing, whatever it took and however much the need still lacks: a
-  // claim that flips between short and pending as copies land logged 669
-  // lines in one second, and one whose pages came a page at a time a pair
-  // of lines a page (5,216 of a run's 5,812). Nor does a met at no cost: a
-  // decode that took each next page from the cache logged a line a page,
-  // 1-2 a second through a whole reply. Nor does a wait until it has lasted:
-  // the same pages, waiting a tick each for their copies to land, logged a
-  // pending and a granted a page. The grant after a logged wait says the wait
-  // ended (granted). A claim of no request logs each take.
+  // A claim that flips as copies land, or takes a page at a time, would flood the log.
   const bool briefWait =
       result.outcome == FreeOutcome::Pending && nowSeconds_ - claim.waitingSinceSeconds < kQuietWaitSeconds;
   const bool logs = spec.requestId ? !metAtNoCost && !briefWait &&
                                          newDecision(claim, need, exempted ? kMetPastTheHost : decisionBit(result.outcome))
-                                   : run.has_value();
+                                   : run && (result.outcome != FreeOutcome::Pending || result.nowBytes ||
+                                             result.laterBytes);
   if (logs)
     log(spec, need, run ? &*run : nullptr, result, exempted);
   return result;
 }
 
-// free() counted, taking nothing (bound): the units that cost nothing and are sized only when
-// taken count as their sources size them now (peek), and for a claim that
-// can wait what lands and the copies its own request owes count before
-// victims, as free() counts them.
+// Counts as free() does, taking nothing. Units sized only when taken count at what peek gives them.
 uint64_t MemoryLedger::available(const ClaimSpec &spec, const Need &need, uint64_t freeBytes,
                                  MemoryPressure pressure, const RestoredChains *kept) const {
   const VictimQuery query = claimQuery(spec, need, pressure, kept);
@@ -912,28 +775,9 @@ void MemoryLedger::writeAhead(const ClaimSpec &spec, const Need &need, uint64_t 
     source->writeAhead(query);
 }
 
-// Each pass first takes from every pool what it holds above its cap. Then
-// growth into the room beyond what waiting claims and the lanes' projected
-// growth hold, a pool at a time in registration order. Nothing grows while a
-// request's claim waits for memory, or its request to retry what the host
-// refused: the claim takes the memory that appears. A unit takes the room it
-// lacks from cache units that free memory now, in the cache's order, as an
-// Immediate Growth claim: never what is in use, of certain reuse, or frees
-// only once a write lands; it takes the state the idle staging buffer
-// writes. Growing into free room alone, the lanes' KV cached after a burst
-// that shrank the store would keep it at its floor. A count (bound) first
-// finds what the cache funds at most; the host then judges the unit's net
-// change (GrowthHost::admits), and a refusal takes nothing. Serving's passes
-// (GrowthHost::paced) try one unit once kRegrowQuietSeconds passed with no
-// request short of memory or taking what costs work later, and no try, so a
-// regrown unit is not retaken soon after and the cache is walked at most
-// once per quiet period; what a try lacks a temporary tier copies ahead
-// (growthLackBytes) for the next. The start grows each pool as far as the
-// room and the host admit.
+// Growth takes the room claims and lanes leave, and cache that frees now; a paced host one unit a quiet period.
 bool MemoryLedger::grow(uint64_t freeBytes, const GrowthHost &host) {
-  // What a pool holds above its cap, which falls below it when the pool's
-  // use ends (the SSD cache's state staging while its tier takes no cache
-  // write), goes back at every pass, whatever claims wait.
+  // A cap can fall below what its pool holds; the excess goes back at every pass, whatever claims wait.
   for (Account &account : accounts_) {
     const model::PoolState state = account.pool ? account.pool->state() : model::PoolState{};
     if (state.currentBytes <= state.capBytes)
@@ -963,12 +807,16 @@ bool MemoryLedger::grow(uint64_t freeBytes, const GrowthHost &host) {
     Account &account = accounts_[index];
     if (!account.pool)
       continue;
-    // A unit the host refuses even when the cache funds it all is not
-    // counted: the cache is not walked for it.
+    // The cache is not walked for a unit the host refuses even when the cache funds all of it.
     for (uint64_t unit = account.pool->state().growUnitBytes; unit && host.admits(unit, unit);
          unit = account.pool->state().growUnitBytes) {
+      // A lent unit takes free room alone and leaves as much again, for what takes no unit (a finished lane's reply).
+      const bool lent = account.pool->state().lent;
+      const uint64_t needed = lent ? 2 * unit : unit;
       const uint64_t room = saturatingSubtract(freeBytes, grownBytes);
-      const uint64_t lacking = saturatingSubtract(saturatingAdd(unit, heldFor(spec, std::nullopt)), room);
+      const uint64_t lacking = saturatingSubtract(saturatingAdd(needed, heldFor(spec, std::nullopt)), room);
+      if (lent && (lacking || !host.growsLent))
+        break;
       uint64_t funded = 0;
       bool grown = true;
       if (lacking) {
@@ -980,9 +828,8 @@ bool MemoryLedger::grow(uint64_t freeBytes, const GrowthHost &host) {
         grown = run.covered;
         funded = run.bytes;
       }
-      grown = grown && host.admits(unit, funded);
-      // Growth into free room alone that the host refuses is no try: the
-      // cache was not walked.
+      grown = grown && host.admits(needed, funded);
+      // The cache was not walked, so this is no try.
       if (!grown && !lacking)
         break;
       if (grown) {
@@ -1006,8 +853,7 @@ bool MemoryLedger::grow(uint64_t freeBytes, const GrowthHost &host) {
           log_(line.str());
         }
       } else if (lacking && funded < lacking) {
-        // Only what the cache could not give: copies ahead cannot change a
-        // refusal of the host's.
+        // Only what the cache could not give: copies written ahead cannot change a refusal of the host's.
         growthLackBytes_ = lacking;
       }
       if (host.paced) {
@@ -1052,9 +898,7 @@ void MemoryLedger::fill(MemoryGovernorSnapshot &snapshot, uint64_t chargedBytes)
                    .oldestMilliseconds = back.oldestMilliseconds};
   snapshot.claims = {};
   std::optional<double> oldest;
-  // A claim waits while it holds room for a need, or while its request
-  // waits for memory that nothing may return: a start refused so waited 76 s
-  // holding none. Each counts the bytes its latest refusal lacked.
+  // A request also waits when a refused start holds no room; it counts the bytes its last refusal lacked.
   for (const auto &[id, state] : claims_) {
     if (!state.waiting && !state.memoryWaitSinceSeconds)
       continue;

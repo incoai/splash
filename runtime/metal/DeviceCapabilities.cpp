@@ -8,8 +8,6 @@
 namespace splash {
 namespace {
 
-// The widest threadgroups the kernels dispatch: the vocabulary groups of a
-// sampled row and the staged norm.
 constexpr uint64_t kWidestThreadgroup = std::max(SPLASH_TARGET_VOCABULARY_THREADS, SPLASH_STAGED_NORM_THREADS);
 static_assert(kWidestThreadgroup == 1024, "name the width in the reason");
 
@@ -21,7 +19,6 @@ std::string DeviceCapabilities::macosVersion() const {
 }
 
 std::optional<std::string> DeviceCapabilities::validationError() const {
-    // As at startup, the operating system is checked before the device.
     if (!meetsMinimumMacos()) return "macos_26_4_required";
     if (!physicalMemoryBytes) return "physical_memory_unavailable";
     if (!recommendedMaxWorkingSetBytes) {

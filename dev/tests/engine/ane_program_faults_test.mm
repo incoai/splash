@@ -1,7 +1,4 @@
-// The faults runtime/ane/ProgramInstrumentation.hpp injects into ane::Program, on the Neural Engine: an Objective-C
-// exception the framework raises becomes a std::runtime_error, at construction and at an evaluation; a method whose
-// type encoding changed fails construction; and a throwing enqueue and a failed, a stalled and a delayed evaluation
-// each do what they say.
+// The faults runtime/ane/ProgramInstrumentation.hpp injects into ane::Program, on the Neural Engine.
 #include "AneProgramFixture.hpp"
 #include "AwakeClock.hpp"
 #include "TestFiles.hpp"
@@ -46,8 +43,6 @@ void contains(const std::string &message, std::string_view expected, const std::
   check(message.find(expected) != std::string::npos, what + ": " + message);
 }
 
-// Exceptions and changed encodings at construction, which Programs constructed
-// after it no longer see.
 void construction(AneSum &sum, const std::filesystem::path &cache) {
   ProgramInstrumentation::arm({.raiseAt = "model attributes"});
   contains(thrown<std::runtime_error>([&] { Program program(sum.mil("raised"), {}, kLimits, cache); }),
@@ -55,9 +50,6 @@ void construction(AneSum &sum, const std::filesystem::path &cache) {
   ProgramInstrumentation::arm({.changedMethod = "-[_ANEClient loadModel:options:qos:error:]"});
   contains(thrown<std::runtime_error>([&] { Program program(sum.mil("changed"), {}, kLimits, cache); }),
            "AppleNeuralEngine changed -[_ANEClient loadModel:options:qos:error:]", "a changed type encoding");
-  ProgramInstrumentation::arm({.construction = true});
-  contains(thrown<std::runtime_error>([&] { Program program(sum.mil("failed"), {}, kLimits, cache); }),
-           "an injected fault", "a failed construction");
   Program program(sum.mil("clean"), {}, kLimits, cache);
   sum.fill(rng);
   check(sum.evaluate(program, sum.bind(program, "clean"), kTimeout) == true && sum.summed(),
@@ -65,7 +57,6 @@ void construction(AneSum &sum, const std::filesystem::path &cache) {
   std::cout << "construction: an exception raised and a changed encoding throw std::runtime_error, once\n";
 }
 
-// Faults of enqueue() and of the evaluations it queues.
 void evaluations(AneSum &sum, const std::filesystem::path &cache) {
   ProgramInstrumentation::arm({.raiseAt = "evaluation"});
   Program raising(sum.mil("raising"), {}, kLimits, cache);

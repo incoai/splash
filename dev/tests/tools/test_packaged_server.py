@@ -1,6 +1,5 @@
 import base64
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,21 +12,20 @@ from dev.tools import package
 
 
 def stage_release(directory):
-    """The release's runtime, staged in directory from the files it ships."""
-    root = directory / "source"
+    """The release's runtime, staged from this tree's files."""
     stage = directory / "stage"
     stage.mkdir()
-    for folder, names in package.SOURCE_FOLDERS:
-        (root / folder).mkdir(parents=True)
-        for name in names:
-            shutil.copy2(package.ROOT / folder / name, root / folder / name)
-    (root / "build").mkdir()
-    for name in ("splash", "splash.metallib"):
-        (root / "build" / name).write_bytes(b"unused CPU test fixture")
-    for name in package.LICENSE_FILES:
-        shutil.copy2(package.ROOT / name, root / name)
-    with mock.patch.object(package, "ROOT", root):
+    index = {"GIT_DIR": str(directory / "git"), "GIT_WORK_TREE": str(package.ROOT)}
+    with (
+        mock.patch.dict(os.environ, index),
+        mock.patch.object(package, "ENGINE_FILES", ()),
+        mock.patch.object(package, "OPTIONAL_ENGINE_FILES", ()),
+    ):
+        package.git("init", "-q")
+        package.git("add", "install", "server", *package.LICENSE_FILES)
         package.stage_runtime(stage, "test")
+    for name in package.ENGINE_FILES:
+        (stage / "engine" / name).write_bytes(b"unused CPU test fixture")
     return stage
 
 
@@ -56,8 +54,7 @@ class PackagedServerTests(unittest.TestCase):
             self.assertIn("ALPHA 42", result.stdout)
 
     def test_staged_server_starts_as_the_launcher_starts_it(self):
-        # From another directory, which -P keeps off sys.path, with the
-        # release named by PYTHONPATH alone.
+        # From another directory, with the release named by PYTHONPATH alone.
         with tempfile.TemporaryDirectory() as directory:
             stage = stage_release(Path(directory))
             elsewhere = Path(directory) / "elsewhere"
@@ -75,10 +72,7 @@ class PackagedServerTests(unittest.TestCase):
             self.assertIn("--max-context", result.stdout)
 
     def test_staged_launcher_shares_the_origin_rule_without_dependencies(self):
-        # As the entry point runs it, but with no site-packages: the launcher
-        # refuses an origin by the server's rule before .venv exists. Its home
-        # is the test's: a packaged launcher keeps its serve records in
-        # Application Support, and the user's must not get this start's.
+        # With no site-packages, and a home of the test's.
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 [

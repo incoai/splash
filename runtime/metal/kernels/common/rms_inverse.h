@@ -2,16 +2,9 @@
 
 #include "metal/abi/KernelABI.h"
 
-// The epsilon of every RMS norm but those of a kernel compiled for another.
 constant constexpr float kRmsEpsilon = SPLASH_RMS_EPSILON;
 
-// The epsilons a norm is compiled for (SPLASH_RMS_EPSILONS,
-// metal/abi/ExecutionGeometry.h), each a type that a template which computes
-// a norm takes as its Epsilon: a value of the kernel, as a head dimension
-// is, and not an argument, which a function that is not inlined would be
-// handed at run time. RmsEpsilon is every kernel's but those named for
-// another (_e5, _e8): the templates' default, which an entry of another
-// epsilon names after its other values.
+// A type per epsilon, so that it stays a compile-time value in a function that is not inlined.
 #define SPLASH_RMS_EPSILON_TYPE(epsilon, Type, suffix)                         \
   struct Type {                                                                \
     static constexpr constant float value = epsilon;                           \
@@ -19,12 +12,8 @@ constant constexpr float kRmsEpsilon = SPLASH_RMS_EPSILON;
 SPLASH_RMS_EPSILONS(SPLASH_RMS_EPSILON_TYPE)
 #undef SPLASH_RMS_EPSILON_TYPE
 
-// The inverse RMS of `width` values from each thread's sum of squares,
-// reduced per simdgroup and then over the first Simdgroups simdgroups, in
-// order, by thread 0, and returned to every thread: of a norm of Epsilon.
-// `reductions` holds a partial per simdgroup. This and row_squares keep the
-// source order of their float additions (reassociate(off), scoped to their
-// bodies), whichever file includes them.
+// Reduced per simdgroup, then in simdgroup order by thread 0. The float additions
+// keep their source order (reassociate(off)), as row_squares' do.
 template <ushort Simdgroups = 8, class Epsilon = RmsEpsilon>
 inline float rms_inverse_of_sums(float sum, uint width, threadgroup float *reductions,
                                  uint thread_index, uint lane, uint simd_group) {
@@ -43,8 +32,7 @@ inline float rms_inverse_of_sums(float sum, uint width, threadgroup float *reduc
   return reductions[0];
 }
 
-// A thread's squares of columns thread_index + 256 i of a row in device or
-// threadgroup memory, in column order.
+// A thread's columns thread_index + 256 i, in order.
 template <class Row>
 inline float row_squares(Row row, uint width, uint thread_index) {
 #pragma clang fp reassociate(off)
@@ -56,8 +44,6 @@ inline float row_squares(Row row, uint width, uint thread_index) {
   return sum;
 }
 
-// Inverse RMS of one row, reduced across the 256-thread group and returned to
-// every thread.
 template <class Epsilon = RmsEpsilon, class T>
 inline float rms_inverse(device const T *row_input, uint width,
                          threadgroup float *reductions, uint thread_index,

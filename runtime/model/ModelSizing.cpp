@@ -16,12 +16,7 @@
 namespace splash::model {
 namespace {
 
-// The prompt whose table rows an automatic row cache holds, every id its
-// stages read: a cache hits only rows read before, and a 128K-token prompt
-// reads about 1.1M distinct rows of its 2M ids. A larger cache hits no more
-// often (Qwen3.8-Flash-Next, 256 MiB to 2 GiB), while each GiB more in the
-// expert store makes a 24 GB Mac decode 11-23% faster: the rest goes to the
-// experts.
+// The prompt whose table rows an automatic row cache holds.
 constexpr uint64_t kTableShareTokens = 128 * 1024;
 
 uint64_t loadedBytes(std::span<const gguf::Image> images) {
@@ -31,24 +26,20 @@ uint64_t loadedBytes(std::span<const gguf::Image> images) {
   return bytes;
 }
 
-// What a target of `layout` whose images `plan` plans for what streams
-// takes, while their sources are open: what loads while every part `streams`
-// lets stream does, and what each such part adds where it loads instead,
-// the routed experts' slot table with them. Its images begin with
-// `layerImages` layer images, the first MoE layer's `firstMoeLayer`.
+// What a target's weights take with every part `streams` lets stream, and what each such part adds where it loads.
 template <class Layout, class Plan>
 StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::PlanOptions streams,
-                                uint32_t layerImages, uint32_t firstMoeLayer) {
+                                uint32_t layerImages) {
   streams.streamExperts = streams.streamExperts && layout.ffnKind == QwenFfnKind::SparseMoe;
-  StreamableWeights result;
+  StreamableWeights result{.tableName = layout.streamsTokenTable ? "token table" : "PLE table",
+                           .tableLoads = layout.streamsTokenTable};
   std::vector<gguf::Image> streamed;
   try {
     streamed = plan(streams);
   } catch (const GgufError &error) {
     if (!streams.streamTable)
       throw;
-    // A table that cannot stream loads with the weights; whatever else
-    // failed, the plan without it fails again.
+    // A table that cannot stream loads with the weights; any other failure recurs in the plan without it.
     result.tableRefusal = error.what();
     streams.streamTable = false;
     streamed = plan(streams);
@@ -59,24 +50,26 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
       result.tableBytes =
           loadedBytes(plan({.streamExperts = streams.streamExperts, .weights = streams.weights})) - result.loadedBytes;
       const SparseRowStoreOptions rows = streamedTableRows(layout);
-      result.tableRowBytes = image.streamedRows->rowBytes;
-      const uint64_t working =
-          SparseRowStore::workingBytes(image.streamedRows->rowBytes, rows.prefetchRows, rows.stageRows);
-      result.tableMinimumBytes = working + SparseRowStore::cacheBytesFor(1, image.streamedRows->rowBytes);
-      // A stage takes a prefill chunk's ids (SparseRowStoreOptions::stageRows).
+      const uint32_t rowBytes = image.streamedRows->rowBytes;
+      result.tableRowBytes = rowBytes;
+      const uint64_t working = SparseRowStore::workingBytes(rowBytes, rows.prefetchRows, rows.stageRows);
+      // The cache holds every row read ahead until its stage.
+      result.tableMinimumBytes = working + SparseRowStore::cacheBytesFor(rows.prefetchRows, rowBytes);
+      // A stage takes a prefill chunk's ids (SparseRowStoreOptions::stageRows), of which a text repeats most tokens.
       result.tableShareBytes =
-          working + SparseRowStore::cacheBytesFor(
-                        kTableShareTokens / ExecutionLimits::prefillTokenBudget * rows.stageRows,
-                        image.streamedRows->rowBytes);
+          layout.streamsTokenTable
+              ? result.tableMinimumBytes
+              : working + SparseRowStore::cacheBytesFor(
+                              kTableShareTokens / ExecutionLimits::prefillTokenBudget * rows.stageRows, rowBytes);
     }
   if (streams.streamExperts) {
     result.expertBytes =
         loadedBytes(plan({.streamTable = result.tableBytes != 0, .weights = streams.weights})) - result.loadedBytes +
         residentExpertSlotsBytes(layout.experts);
     StreamedBlocks blocks;
-    blocks.blocks = gguf::streamedExperts(
-        std::span(streamed).subspan(firstMoeLayer, layerImages - firstMoeLayer));
+    blocks.blocks = gguf::streamedExperts(std::span(streamed).first(layerImages));
     result.expertMinimumBytes = ExpertStore::minimumBytes(blocks, layout.moeBlockShape());
+    result.expertWholeStoreBytes = ExpertStore::wholeBytes(blocks, layout.moeBlockShape());
   }
   return result;
 }
@@ -94,25 +87,24 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
           return targetWeights(
               layout,
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
-              streams, plan.layerImages, plan.firstMoeLayer);
+              streams, plan.layerImages);
         }
         const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
         return targetWeights(
             layout,
             [&](gguf::PlanOptions options) { return plan.images(checkpoint, readingValues(options)).images; },
-            streams, plan.layerImages, plan.firstMoeLayer);
+            streams, plan.layerImages);
       },
       descriptor.target);
-  result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
+  result.draftBytes = draftImageBytes(root / "draft", descriptor.draft);
+  result.loadedBytes += result.draftBytes;
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
   if (descriptor.lora)
     result.loadedBytes += loraAdapterBytes(
         root / "lora", *descriptor.lora,
         std::visit([](const auto &layout) { return loraTargetShapes(layout); }, descriptor.target));
-  // The tower's image as its source writes it: an Inkling mmproj's Q8_0
-  // projections make its image 329 MiB against the BF16 one's 610.
   if (const auto vision = planVisionLoader(root, descriptor)) result.loadedBytes += vision->image().bytes;
   return result;
 }
