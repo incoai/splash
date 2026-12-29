@@ -68,13 +68,11 @@ public:
                           : ampleOtherBytes_,
                    memory.pressure());
     paused_ = paused;
-    static_cast<void>(governor.evaluate());
   }
   [[nodiscard]] bool paused() const noexcept { return paused_; }
   void setPressure(engine::MemoryPressure pressure) {
     memory.setHost(memory.otherBytes(), pressure);
     governor.setPressure(pressure);
-    static_cast<void>(governor.evaluate());
   }
   // From now on the limit leaves `bytes` of room beside what the engine
   // holds, as if the engine held the rest; none: the limit leaves what it

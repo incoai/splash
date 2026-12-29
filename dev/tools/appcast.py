@@ -1,6 +1,4 @@
-"""The appcast a release of the Splash desktop app carries (release_app.py): it
-offers the release's disk image as the update, with the release notes, signed
-with the release key."""
+"""The Sparkle appcast of a desktop app release, signed with the release key."""
 
 import base64
 import os
@@ -16,23 +14,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from dev.tools import package_app
 
 ROOT = Path(__file__).resolve().parents[2]
-# The release key's item in the login keychain, apart from any other key
-# Sparkle's tools keep there under their service.
+# The release key's account in the login keychain, under Sparkle's own service.
 ACCOUNT = package_app.BUNDLE_ID
 SERVICE = "https://sparkle-project.org"
-# Sparkle's tools, which SwiftPM unpacks, as the app's build does, with the
-# package app/Package.swift pins.
+# Where SwiftPM unpacks the Sparkle package that app/Package.swift pins.
 TOOLS = ROOT / "app/.build/artifacts/sparkle/Sparkle/bin"
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 
 
 def generate(image, notes, version, key_file):
-    """Run Sparkle's generate_appcast on image and notes, in a folder of their
-    own, and return the appcast it writes: image as the download from the
-    release, notes embedded, signed with the private key in key_file or, by
-    default, the login keychain's. It reads the versions Sparkle compares, the
-    bundle's CFBundleVersion and CFBundleShortVersionString, and the minimum
-    macOS, LSMinimumSystemVersion, from the app in image."""
+    """The appcast generate_appcast writes for image and notes, signed with
+    key_file or, by default, the login keychain's key."""
     with tempfile.TemporaryDirectory(prefix=".appcast-", dir=image.parent) as temporary:
         folder = Path(temporary)
         os.link(image, folder / image.name)
@@ -50,9 +42,7 @@ def generate(image, notes, version, key_file):
 
 
 def keychain_holds_key():
-    """Whether a keychain holds the release key's item, which generate signs
-    with unless given a key file. security finds it by its attributes,
-    without reading the key."""
+    """Whether a keychain holds the release key, found without reading it."""
     found = subprocess.run(
         ["security", "find-generic-password", "-s", SERVICE, "-a", ACCOUNT],
         capture_output=True,
@@ -61,13 +51,8 @@ def keychain_holds_key():
 
 
 def check(appcast, image, version, macos_min, build, previous):
-    """Check that appcast offers image alone, as release version's download for
-    macOS macos_min or later, with build, the CFBundleVersion of the app in
-    image, as the version Sparkle compares, signed with the key whose public
-    half every app shipped holds. generate_appcast only warns when the key it
-    signs with is not the one the app in image holds, and then signs nothing.
-    previous is the release before, its tag and build, or None: Sparkle offers
-    the apps that have it only a larger build."""
+    """Check that appcast offers image alone, signed with the release key, where
+    generate_appcast only warns; previous is the last release's tag and build."""
     items = ElementTree.fromstring(appcast).findall("channel/item")
     if len(items) != 1:
         raise RuntimeError(f"the appcast offers {len(items)} updates, not 1")

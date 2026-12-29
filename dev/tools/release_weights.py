@@ -30,11 +30,9 @@ def parse_digests(data):
 
 
 def check(root, models, runners):
-    """Compare even a failed gate's available records (runners = 0).
-    For a successful gate require the full matrix of distinct runners."""
+    """Compare the runners' records; runners = 0 takes what a failed gate left."""
     artifacts = sorted(root.glob("runtime-release-*"))
-    # The last two parts are the job index and SHA. The same runner used
-    # for two jobs still counts only once.
+    # The last two name parts are the job index and SHA: a runner counts once.
     names = {path.name.rsplit("-", 2)[0] for path in artifacts}
     failed = False
     if runners and (runners < 2 or len(names) != runners or len(artifacts) != runners):

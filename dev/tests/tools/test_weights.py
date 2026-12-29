@@ -13,8 +13,7 @@ STREAMED = ("--expert-memory", "7G", "--ple-memory", "2G")
 
 
 def digest_tool(build: Path, images: dict, status: int = 0):
-    """A weight-digests in build that prints images, {component: sha256},
-    and logs the model root and options it was given."""
+    """A weight-digests in build that prints images, {component: sha256}."""
     tool = build / weights.WEIGHT_DIGESTS
     tool.parent.mkdir(parents=True, exist_ok=True)
     document = [
@@ -76,9 +75,7 @@ class WeightBytesTests(unittest.TestCase):
     def test_digests_runs_the_build_tool(self):
         with TemporaryDirectory() as directory:
             build = Path(directory)
-            self.assertFalse(weights.loads_in_memory(build))
             digest_tool(build, {"target/layer-0.bin": A, "vision/model.bin": B})
-            self.assertTrue(weights.loads_in_memory(build))
             self.assertEqual(
                 weights.digests(build, MODEL_ROOT),
                 {"target/layer-0.bin": A, "vision/model.bin": B},

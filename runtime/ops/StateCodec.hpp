@@ -8,12 +8,8 @@
 
 namespace splash::ops {
 
-// GDN recurrent layers as a running state holds them (GdnStateFormat) and as
-// a cached state stores them: per layer, every value's int8 code, row by row,
-// then each block's bf16 scale (metal/abi/StateCodec.h). A layer holds `rows`
-// value rows (every value head's) of `columns` values (a head's key
-// dimensions); consecutive layers are stateLayerBytes apart in the running
-// state and codesLayerBytes apart in the cached one.
+// GDN recurrent layers in a running state and in a cached one: per layer every value's int8 code, row by row, then each
+// block's bf16 scale (metal/abi/StateCodec.h).
 struct StateCodecShape final {
   uint32_t layers = 0;
   uint32_t rows = 0;
@@ -32,18 +28,14 @@ struct StateCodecShape final {
   }
 };
 
-// Quantizes a running state's layers into a cached state's and dequantizes
-// them back, one dispatch over every layer of `shape`; `state` and `codes`
-// start at the first layer. A cached state that keeps the running format
-// (--cached-states exact) is copied instead, byte for byte (addCopy).
+// One dispatch over every layer of `shape`; `state` and `codes` start at the first layer.
 class StateCodec final {
 public:
   static void addQuantize(metal::CommandGraph &graph, metal::MetalBuffer state, metal::MetalBuffer codes,
                           StateCodecShape shape);
   static void addDequantize(metal::CommandGraph &graph, metal::MetalBuffer codes, metal::MetalBuffer state,
                             StateCodecShape shape);
-  // Each layer's state bytes of `shape` from `from`, its layers
-  // stateLayerBytes apart, to `to`, codesLayerBytes apart, as they are.
+  // For a cached state that keeps the running format: each layer's state bytes as they are.
   static void addCopy(metal::CommandGraph &graph, metal::MetalBuffer from, metal::MetalBuffer to,
                       StateCodecShape shape);
 };
