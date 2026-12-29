@@ -51,8 +51,7 @@ class AppcastTests(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def item(self, key=None, **fields):
-        """An item that offers the image, signed with key (the release key by
-        default; False for none), with fields in place of the right ones."""
+        """An item that offers the image, signed with key (False: none)."""
         key = self.key if key is None else key
         signature = ""
         if key:
@@ -81,8 +80,7 @@ class AppcastTests(unittest.TestCase):
         self.check(self.item())
 
     def test_an_update_the_apps_shipped_would_refuse_is_not_published(self):
-        # generate_appcast leaves the item unsigned when its key is not the
-        # app's, and only warns.
+        # generate_appcast leaves an item unsigned, and only warns, for another key.
         for key in (False, Ed25519PrivateKey.generate()):
             with (
                 self.subTest(key=key),
@@ -111,8 +109,7 @@ class AppcastTests(unittest.TestCase):
                 self.check(*items)
 
     def test_an_update_must_have_a_larger_build_than_the_release_before(self):
-        # Sparkle compares CFBundleVersion alone: the apps of the release
-        # before would never be offered a build no larger than theirs.
+        # Sparkle compares CFBundleVersion alone.
         self.check(self.item(), previous=None)
         for build in ("1600", "2492"):
             with (
@@ -171,8 +168,7 @@ class AppcastTests(unittest.TestCase):
         )
 
     def test_the_keychains_release_key_is_found_without_reading_it(self):
-        # By the item generate_appcast reads, and with neither -g nor -w,
-        # which would read the key.
+        # With neither -g nor -w, which would read the key.
         for status, held in ((0, True), (44, False)):
             with mock.patch.object(
                 appcast.subprocess,

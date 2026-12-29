@@ -52,7 +52,6 @@ def main(argv=None):
             repo_id=args.repo,
         )
         print(f"latest -> {args.version}")
-    # Without `latest` naming it, the installer is told the version.
     pinned = f" SPLASH_VERSION={args.version}" if args.no_latest else ""
     print(
         "testers set SPLASH_TOKEN to the supplied read token, then run:\n"

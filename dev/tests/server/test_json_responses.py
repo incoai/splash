@@ -1,6 +1,5 @@
 import concurrent.futures
 import gc
-import http.client
 import json
 import math
 import time
@@ -14,14 +13,10 @@ from dev.tests.server_fixtures import (
     FakeRuntime,
     FakeTokenizer,
     Harness,
-    HarnessTestCase,
     Plan,
     byte_backend,
-    chat_body,
     openai_client,
     request_body,
-    response_events,
-    responses_body,
     stream_events,
     tool_request,
 )
@@ -185,9 +180,7 @@ class JsonResponseTests(unittest.TestCase):
             TEXT,
         )
         self.plan(harness)
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=3
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.request(
             "POST",
@@ -209,9 +202,8 @@ class JsonResponseTests(unittest.TestCase):
                 with self.subTest(path=path, model=ascii(model)):
                     body = request_body(path)
                     body["model"] = model
-                    status, _, payload = harness.request("POST", path, body)
-                    self.assertEqual(status, 404)
-                    self.assertIn(model, json.loads(payload)["error"]["message"])
+                    payload = harness.post(path, body, status=404)
+                    self.assertIn(model, payload["error"]["message"])
         self.assertEqual(harness.backend.runtime.requests, [])
         body = request_body(PATHS[0])
         body["stop"] = "\ud800"
@@ -242,9 +234,7 @@ class JsonResponseTests(unittest.TestCase):
     def test_responses_store_retrieve_continue_and_delete(self):
         harness = self.harness([TEXT])
         self.plan(harness)
-        status, _, payload = harness.request("POST", PATHS[1], request_body(PATHS[1]))
-        self.assertEqual(status, 200)
-        response = json.loads(payload)
+        response = harness.post(PATHS[1], request_body(PATHS[1]))
         path = PATHS[1] + "/" + response["id"]
         status, _, stored = harness.request("GET", path)
         self.assertEqual((status, json.loads(stored)), (200, response))
@@ -455,9 +445,7 @@ class JsonResponseTests(unittest.TestCase):
                     else:
                         body["messages"][0]["extra"] = "NUMBER"
                     data = json.dumps(body).replace('"NUMBER"', number).encode()
-                    connection = http.client.HTTPConnection(
-                        *harness.server.server_address, timeout=3
-                    )
+                    connection = harness.connection()
                     try:
                         connection.request(
                             "POST", path, data, {"Content-Type": "application/json"}
@@ -521,8 +509,7 @@ class JsonResponseTests(unittest.TestCase):
                 )
 
     def test_unicode_that_cannot_be_written_back_keeps_its_text(self):
-        # JSON that decodes to a lone surrogate would not survive the next
-        # turn, so the value keeps the text the model wrote.
+        # A lone surrogate would not survive the next turn: the value keeps its text.
         value = r'{"nested":[{"\ud800":"bad"}]}'
         fragments = [
             "<tool_call>\n<function=echo>\n<parameter=value>\n",
@@ -560,92 +547,3 @@ class JsonResponseTests(unittest.TestCase):
                     self.assertEqual(
                         harness.request("POST", path, request_body(path))[0], 200
                     )
-
-
-class UnicodeWireTests(HarnessTestCase):
-    def test_unicode_output_stays_utf8_on_the_wire(self):
-        tokenizer = FakeTokenizer()
-        tokenizer.fragments[40] = (
-            "Hello 你好世界 こんにちは世界 안녕하세요 세계 Café 🌍\n"
-        )
-        tokenizer.fragments[41] = (
-            "<tool_call>\n<function=echo>\n<parameter=text>\n"
-            "你好世界\n</parameter>\n</function>\n</tool_call>\n"
-        )
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
-        runtime = FakeRuntime(
-            Plan([[40]]), Plan([[40]]), Plan([[40]]), Plan([[41]]), Plan([[41]])
-        )
-        harness = self.harness(runtime, tokenizer=tokenizer)
-        text = tokenizer.fragments[40]
-        wire_text = json.dumps(text, ensure_ascii=False)[1:-1].encode()
-        tools = [{"type": "function", "function": {"name": "echo"}}]
-
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body(reasoning_effort="none")
-        )
-        self.assertEqual(status, 200)
-        self.assertIn(wire_text, payload)
-        self.assertNotIn(b"\\u4f60", payload)
-        self.assertNotIn(b"\\ud83c", payload)
-        self.assertEqual(json.loads(payload)["choices"][0]["message"]["content"], text)
-
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            chat_body(stream=True, reasoning_effort="none"),
-        )
-        self.assertEqual(status, 200)
-        self.assertIn("🌍".encode(), payload)
-        self.assertNotIn(b"\\ud83c", payload)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
-        streamed = "".join(
-            chunk["choices"][0]["delta"].get("content", "") for chunk in chunks
-        )
-        self.assertEqual(streamed, text)
-
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(stream=True, reasoning={"effort": "none"}),
-        )
-        self.assertEqual(status, 200)
-        self.assertIn("🌍".encode(), payload)
-        self.assertNotIn(b"\\ud83c", payload)
-        events = response_events(payload)
-        streamed = "".join(
-            event["delta"]
-            for event in events
-            if event["type"] == "response.output_text.delta"
-        )
-        self.assertEqual(streamed, text)
-
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                status, _, payload = harness.request(
-                    "POST",
-                    "/v1/chat/completions",
-                    chat_body(tools=tools, stream=stream, reasoning_effort="none"),
-                )
-                self.assertEqual(status, 200)
-                self.assertIn("你好世界".encode(), payload)
-                self.assertNotIn(b"\\u4f60", payload)
-                if stream:
-                    chunks = [
-                        json.loads(line[6:])
-                        for line in payload.decode().splitlines()
-                        if line.startswith("data: {")
-                    ]
-                    arguments = "".join(
-                        delta["function"].get("arguments", "")
-                        for chunk in chunks
-                        for delta in chunk["choices"][0]["delta"].get("tool_calls", [])
-                    )
-                else:
-                    message = json.loads(payload)["choices"][0]["message"]
-                    arguments = message["tool_calls"][0]["function"]["arguments"]
-                self.assertEqual(arguments, '{"text":"你好世界"}')

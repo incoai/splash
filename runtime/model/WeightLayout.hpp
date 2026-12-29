@@ -1,7 +1,6 @@
 #pragma once
 
-// Layout constants of the weight files: preparation writes them, the weight
-// store reads them.
+// The weight files' layout, which preparation writes and the weight store reads.
 
 #include <array>
 #include <cstdint>
@@ -15,16 +14,13 @@ inline constexpr uint64_t kBFloat16Bytes = 2;
 
 inline constexpr uint64_t kWeightFileAlignment = 16 * 1024;
 
-// A vision tower's image, written from an upstream source.
 inline constexpr std::string_view kVisionMagic = "MDFV0001";
 
-// offset rounded up to the next section boundary.
 [[nodiscard]] inline constexpr uint64_t alignWeightOffset(uint64_t offset) {
   return (offset + kWeightFileAlignment - 1) & ~(kWeightFileAlignment - 1);
 }
 
-// The 16-byte header a weight file starts with: its eight-byte magic, then
-// its layer and type, little-endian.
+// The magic, then the layer and the type, little-endian.
 [[nodiscard]] inline std::array<uint8_t, 16> weightFileHeader(std::string_view magic, uint32_t layer,
                                                               uint32_t type) {
   if (magic.size() != 8) throw std::invalid_argument("a weight file magic is eight bytes");

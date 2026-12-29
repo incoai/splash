@@ -5,12 +5,9 @@ import Testing
 
 @testable import Splash
 
-/// The composer as the input method and the chat around it see it.
 @MainActor
 @Suite(.serialized)
 struct ComposerTests {
-    /// SwiftUI's updates of the composer, as each piece of a streamed reply makes, leave what the
-    /// input method composes alone; the draft gets the text once it is committed.
     @Test func theComposerKeepsWhatTheInputMethodComposes() async throws {
         let (state, window, folder) = try chat()
         defer { window.orderOut(nil); try? FileManager.default.removeItem(at: folder) }
@@ -19,7 +16,6 @@ struct ComposerTests {
         Self.update(window)
         composer.setMarkedText("zai", selectedRange: NSRange(location: 3, length: 0),
                                replacementRange: NSRange(location: NSNotFound, length: 0))
-        // Something the composer shows changes meanwhile.
         state.draft.focus()
         Self.update(window)
         #expect(composer.hasMarkedText())
@@ -29,8 +25,6 @@ struct ComposerTests {
         #expect(state.draft.text == "你好再次")
     }
 
-    /// The composer takes the keyboard back from the drawer as it closes, by ⌘J or as its last
-    /// terminal closes.
     @Test func theComposerTakesTheKeyboardBackFromTheDrawer() async throws {
         let (state, window, folder) = try chat(drawer: true)
         defer { window.orderOut(nil); state.drawer.endAll(); try? FileManager.default.removeItem(at: folder) }
@@ -42,14 +36,15 @@ struct ComposerTests {
         try await waitFor(window.firstResponder === composer)
         state.toggleDrawer()
         try await waitFor(window.firstResponder === terminal.view)
+        state.toggleSidebar()
+        Self.update(window)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(window.firstResponder === terminal.view)
         state.drawer.close(terminal.id)
         #expect(!state.showsDrawer)
         try await waitFor(window.firstResponder === composer)
     }
 
-    /// Another chat opened takes the text view's edits to undo away, even where its draft's text
-    /// is the same: Undo there never brings back an edit made in the other chat. Kept while the
-    /// texts matched, the edits let Undo put one chat's typing into the other's draft.
     @Test func anotherChatTakesTheEditsToUndoAway() async throws {
         let (state, window, folder) = try chat()
         defer { window.orderOut(nil); try? FileManager.default.removeItem(at: folder) }
@@ -68,7 +63,6 @@ struct ComposerTests {
         #expect(state.draft.text == "Same" && composer.undoManager?.canUndo == false)
     }
 
-    /// A new chat, and a chat's first message, keep the composer's text view, and the keyboard in it.
     @Test func aNewChatKeepsTheComposer() async throws {
         let (state, window, folder) = try chat()
         defer { window.orderOut(nil); try? FileManager.default.removeItem(at: folder) }
@@ -85,11 +79,7 @@ struct ComposerTests {
         try await waitFor(window.firstResponder === composer)
     }
 
-    /// A new chat moves the composer from the conversation's foot to the middle in one animation:
-    /// its text view travels with its controls, rather than being there at once; with Reduce
-    /// Motion it is there at once. The middle is where a new chat drawn without animation has it,
-    /// and the composer reaches it however long a slow Mac, as a virtual one is, takes to draw the
-    /// animation's frames: one there drew a single frame in the first second.
+    /// The middle is where a new chat drawn without animation has the composer.
     @Test func aNewChatMovesTheWholeComposer() async throws {
         let (state, window, folder) = try chat()
         defer { window.orderOut(nil); try? FileManager.default.removeItem(at: folder) }
@@ -118,13 +108,9 @@ struct ComposerTests {
         }
     }
 
-    /// A model becoming ready changes the composer's controls in one animation: Attach Images and
-    /// Thinking fade in as the mark, the model's name and its menu's chevron move along beside them,
-    /// none of them in its place at once while the others move; with Reduce Motion all of them are
-    /// in their places at once, the mark taking its color within `quick`.
     @Test func theComposersControlsChangeWithTheServerAsOne() async throws {
         let fake = try FakeRuntime("splash-composer-stage", launcher: "stepped_server")
-        // Installed, as a model that runs is, so that its name opens the models' menu.
+        // Installed, so that its name opens the models' menu.
         try fake.install("example/Model")
         let state = fake.state()
         defer {
@@ -152,15 +138,13 @@ struct ComposerTests {
         let before = try Self.picture(row, in: window)
 
         signal("warm")
-        // The row as the window first draws it once the server is ready.
         await withCheckedContinuation { ready in
             withObservationTracking { _ = state.server.phase } onChange: { ready.resume() }
         }
         #expect(state.server.phase == .ready)
         Self.update(window)
         let start = try Self.picture(row, in: window)
-        // The row once it has changed and stopped changing, which a slow Mac, as a virtual one is,
-        // reaches long after the animation's length.
+        // A slow Mac settles long after the animation's length.
         var settled = start
         for _ in 0..<30 {
             try await Task.sleep(for: .milliseconds(500))
@@ -172,8 +156,7 @@ struct ComposerTests {
             if stopped { break }
         }
 
-        // The controls as they settle, each a run of columns drawn on the composer: Attach Images,
-        // the mark, the model's name, its menu's chevron, Thinking and Send.
+        // Each control is a run of columns: Attach Images, the mark, the name, its chevron, Thinking, Send.
         let controls = Self.runs(in: settled)
         print("The row's controls before \(Self.runs(in: before)), at the start \(Self.runs(in: start)), settled \(controls)")
         try #require(controls.count >= 5, "the row's controls: \(controls)")
@@ -194,9 +177,6 @@ struct ComposerTests {
         }
     }
 
-    /// A photo attaches without holding the main thread while it is scaled and encoded; images
-    /// join the draft in the order they were attached, a photo before a small image attached after
-    /// it, which is encoded sooner.
     @Test func imagesAttachAwayFromTheMainThreadInTheirOrder() async throws {
         let files = FileManager.default.temporaryDirectory.appending(path: "splash-draft-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: files) }
@@ -210,7 +190,6 @@ struct ComposerTests {
         let kept = try draft.attachments.map { try Data(contentsOf: files.appending(path: $0.file)) }
         #expect(kept.map { NSBitmapImageRep(data: $0)?.pixelsWide } == [2048, 240])
         #expect(draft.attachments.map(\.type) == ["image/jpeg", "image/png"] && draft.thumbnails.count == 2)
-        // One taken off goes, with its file; those taken with the message stay, the message's.
         let first = draft.attachments[0]
         draft.remove(at: 0)
         try await waitFor(!FileManager.default.fileExists(atPath: files.appending(path: first.file).path))
@@ -220,10 +199,6 @@ struct ComposerTests {
         #expect(FileManager.default.fileExists(atPath: files.appending(path: message.attachments[0].file).path))
     }
 
-    /// A new line grows the field in the layout that follows it, before the window shows it: its
-    /// text doesn't scroll up a line for a frame and back. Text cleared elsewhere, as Send does,
-    /// takes it back to one line, a narrower field wraps and grows, and it grows to 220 points at
-    /// most, past which the text scrolls.
     @Test func theFieldIsAsTallAsItsTextWhenItShows() async throws {
         let (state, window, folder) = try chat()
         defer { window.orderOut(nil); try? FileManager.default.removeItem(at: folder) }
@@ -254,19 +229,16 @@ struct ComposerTests {
         composer.insertText(String(repeating: "\nline", count: 20), replacementRange: nowhere)
         Self.update(window)
         #expect(scroll.frame.height == 220)
-        // The caret's line in view, at the text's end.
         #expect(composer.frame.maxY - scroll.contentView.bounds.maxY < 5)
     }
 
-    /// The ring of the composer's context and the Server button's download: its fraction filled in
-    /// its tint from the top clockwise, the rest a faint track, as wide as asked.
     @Test func aRingFillsItsFractionClockwiseFromTheTop() throws {
         let size: CGFloat = 20, scale: CGFloat = 4
         let renderer = ImageRenderer(content: Ring(fraction: 0.25, tint: Color.red, size: size))
         renderer.scale = scale
         let bitmap = NSBitmapImageRep(cgImage: try #require(renderer.cgImage))
         #expect(bitmap.pixelsWide == Int(size * scale) && bitmap.pixelsHigh == Int(size * scale))
-        // Whether the ring is in its tint `degrees` clockwise from the top, within its stroke.
+        // `degrees` clockwise from the top.
         func tinted(_ degrees: Double) -> Bool {
             let center = size * scale / 2, radius = center - scale / 2, angle = degrees * .pi / 180
             let x = Int(center + radius * sin(angle)), y = Int(center - radius * cos(angle))
@@ -277,8 +249,6 @@ struct ComposerTests {
         #expect(!tinted(135) && !tinted(225) && !tinted(315))
     }
 
-    /// A window showing the Chat of a conversation with one exchange.
-    /// A window of the Chat, open on a conversation; with the drawer under it where `drawer`.
     private func chat(drawer: Bool = false) throws -> (AppState, NSWindow, URL) {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-composer-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -312,7 +282,6 @@ struct ComposerTests {
         return window.contentView.flatMap { textViews(in: $0).first { !$0.isFieldEditor } }
     }
 
-    /// A photo as a camera takes one, `width` by `height` pixels, as JPEG.
     private static func photo(width: Int, height: Int) -> Data {
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
                                       samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB,
@@ -340,7 +309,7 @@ struct ComposerTests {
         return bitmap
     }
 
-    /// The brightness of a picture's pixels, from 0 to 1, by row from the top, then by column.
+    /// From 0 to 1, by row from the top, then by column.
     private static func brightness(_ picture: NSBitmapImageRep) -> [[Double]] {
         (0..<picture.pixelsHigh).map { y in
             (0..<picture.pixelsWide).map { x in
@@ -350,8 +319,7 @@ struct ComposerTests {
         }
     }
 
-    /// How much two pictures of one area differ in `columns`: the mean difference of their
-    /// pixels' brightness there, from 0 to 1.
+    /// The mean difference of the pixels' brightness in `columns`, from 0 to 1.
     private static func difference(_ one: NSBitmapImageRep, _ other: NSBitmapImageRep, in columns: Range<Int>) -> Double {
         let one = brightness(one), other = brightness(other)
         let total = zip(one, other).reduce(0.0) { sum, rows in
@@ -360,8 +328,7 @@ struct ComposerTests {
         return total / Double(one.count * columns.count)
     }
 
-    /// The runs of columns where `picture` draws something over its background, the color in its
-    /// middle, from left to right; runs less than 4 points apart are one.
+    /// The runs of columns drawn over the background, the color in the middle; gaps under 4 points join.
     private static func runs(in picture: NSBitmapImageRep) -> [Range<Int>] {
         let rows = brightness(picture)
         let background = rows[rows.count / 2][picture.pixelsWide / 2]
@@ -377,7 +344,6 @@ struct ComposerTests {
         return runs
     }
 
-    /// What SwiftUI owes the window, done now: its views updated for every change made so far.
     private static func update(_ window: NSWindow) {
         window.contentView?.layoutSubtreeIfNeeded()
         window.displayIfNeeded()

@@ -13,8 +13,7 @@ from install import hub, models
 
 
 def in_process(fake):
-    """The installer as run_installer runs it, in this process, where fake
-    stands in for the Hub the environment names."""
+    """The installer in this process, with fake for the Hub."""
 
     def run(arguments, environment, timeout=None):
         with contextlib.ExitStack() as stack:

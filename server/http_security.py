@@ -20,8 +20,7 @@ def authenticate(headers, key):
         return
     authorization = headers.get_all("Authorization", [])
     api_keys = headers.get_all("x-api-key", [])
-    # Anthropic's SDK sends both headers when it has an API key and an auth
-    # token: every credential given must be the key, each header only once.
+    # Anthropic's SDK can send both headers: each only once, and each must be the key.
     supplied = list(api_keys)
     for header in authorization:
         scheme, separator, value = header.partition(" ")
@@ -46,7 +45,6 @@ class OriginRefused(APIError):
     """A request from a page of an origin --allowed-origin does not admit."""
 
     def __init__(self, origin):
-        # Name the fix for the operator.
         super().__init__(
             403,
             f"Origin {origin} is not allowed; restart the server with "
@@ -57,11 +55,7 @@ class OriginRefused(APIError):
 
 
 class RefusedOriginLog:
-    """Prints each origin the server refuses, once. Its browser hides the 403
-    from the page, which sees a network error, so the operator learns here
-    which --allowed-origin would admit it. Any client can send any origin, so
-    past LIMIT origins no more are printed, and the flag value is quoted for a
-    shell."""
+    """Prints each refused origin once, as a browser hides the 403 from its page."""
 
     LIMIT = 32
 
@@ -89,20 +83,12 @@ class RefusedOriginLog:
 
 
 def socket_hosts(name):
-    """The Host names a socket's own name gives a server, of the address it
-    binds and of the one each connection arrives at: an IP socket's address,
-    which a client that connects by address sends as its Host. A UNIX
-    socket's name is its path, which no Host header carries, and gives none:
-    its clients name the server by a loopback name or an --allowed-host one,
-    as a relay that forwards a TCP port to the socket passes them on."""
+    """The Host names a socket's own name gives: an IP address, none for a UNIX path."""
     return {name[0].lower()} if isinstance(name, tuple) else set()
 
 
 def validate_headers(headers, allowed_hosts, allowed_origins):
-    """Refuses a request whose Host or Origin the server does not serve, with
-    OriginRefused for a well-formed Origin that no --allowed-origin admits.
-    Returns what its response owes a browser in Access-Control-Allow-Origin:
-    the origin of a page elsewhere that --allowed-origin admits, or None."""
+    """Refuses a Host or Origin not served; gives Access-Control-Allow-Origin."""
     hosts = headers.get_all("Host", [])
     origins = headers.get_all("Origin", [])
     if len(hosts) != 1 or len(origins) > 1:
@@ -112,8 +98,7 @@ def validate_headers(headers, allowed_hosts, allowed_origins):
     except ValueError:
         raise _forbidden("invalid Host header") from None
     if host not in allowed_hosts:
-        # Only the bind address, loopback and --allowed-host names are served,
-        # which keeps DNS-rebound pages out. Name the fix for the operator.
+        # Keeps DNS-rebound pages out.
         raise _forbidden(
             f"Host {host} is not allowed; restart the server with "
             f"--allowed-host {host} to accept it"
@@ -134,8 +119,5 @@ def validate_headers(headers, allowed_hosts, allowed_origins):
         # The server's own pages.
         return None
     if origin not in allowed_origins:
-        # A browser sends Origin with what a page asks of another origin. Only
-        # the origins --allowed-origin names may, which keeps the pages of
-        # other sites out.
         raise OriginRefused(origins[0])
     return origins[0]

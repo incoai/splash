@@ -1,15 +1,10 @@
-"""The video decoder's worker (server/video_worker.py) under the supervision
-it shares with the document worker (document_worker.Worker): its deadlines,
-memory budget and sandbox, the statuses a decoder ends with and a disk that
-cannot hold its files, run with a stand-in for the engine binary's decoder,
-which test_muse_glimmer_videos runs where the binary is built. FillingDisk
-and no_space stand in for a full disk here, in test_document_worker and in
-test_muse_glimmer_videos."""
+"""The video decoder's worker, with a stand-in for the engine's decoder."""
 
 import errno
 import io
 import math
 import os
+import resource
 import subprocess
 import sys
 import tempfile
@@ -25,10 +20,7 @@ NO_SPACE = os.strerror(errno.ENOSPC)
 
 
 class FillingDisk(io.BytesIO):
-    """The raw file (FileIO) of a temporary file on a disk that fills as it
-    is written: its first write takes all it is offered but the last byte,
-    as one to a filling disk may, and each later one fails with ENOSPC. It
-    keeps what each write was offered."""
+    """A disk that fills: a write takes all but a byte, later ones fail."""
 
     def __init__(self):
         super().__init__()
@@ -42,10 +34,7 @@ class FillingDisk(io.BytesIO):
 
     @classmethod
     def opened(cls, files, buffering=-1, **options):
-        """A temporary file on a new one, kept in `files`, as tempfile opens
-        one: the raw file itself where `buffering` is 0, else buffered
-        (io.BufferedRandom), which reports a write whole until it flushes,
-        and fails again as it closes where a flush failed."""
+        """Opens one as tempfile does: raw where `buffering` is 0, else buffered."""
         files.append(cls())
         return files[-1] if buffering == 0 else io.BufferedRandom(files[-1])
 
@@ -55,9 +44,7 @@ def no_space(**options):
     raise OSError(errno.ENOSPC, NO_SPACE)
 
 
-# The engine binary's decoder, as video_frames reads it: a track of three
-# frames at 10 a second, then each frame asked for at 2 x 1 pixels, each of
-# its bytes its index.
+# Three frames at 10 a second, each asked for at 2 x 1 pixels, its bytes its index.
 DECODER = r"""
 import struct, sys
 sys.stdout.buffer.write(b'{"frames": 3, "fps": 10}\n')
@@ -77,21 +64,18 @@ UNDECODABLE = (
 
 
 def decode(remaining=60.0):
-    """The tracks video_frames chose from, the indices it returned and the
-    frames it took, choosing a track's first frame and its last twice."""
+    """The tracks video_frames chose from, and the frames it took."""
     tracks, taken = [], []
 
     def choose(frames, fps):
         tracks.append((frames, fps))
         return [0, frames - 1, frames - 1]
 
-    def take(position, height, width, rgb):
-        taken.append((position, height, width, bytes(rgb)))
+    def take(height, width, rgb):
+        taken.append((height, width, bytes(rgb)))
 
-    indices = video_worker.video_frames(
-        sys.executable, b"video", ".mp4", choose, take, remaining
-    )
-    return tracks, indices, taken
+    video_worker.video_frames(sys.executable, b"video", ".mp4", choose, take, remaining)
+    return tracks, taken
 
 
 class VideoWorkerTests(unittest.TestCase):
@@ -108,8 +92,7 @@ class VideoWorkerTests(unittest.TestCase):
         return mock.patch.object(video_worker.subprocess, "Popen", spawn)
 
     def refusal(self, script, remaining=60.0):
-        """The status, message and code video_frames fails with where
-        `script` decodes, which it leaves stopped and forgotten."""
+        """What video_frames fails with where `script` decodes."""
         children = []
         with self.decoder(script, children):
             with self.assertRaises(APIError) as caught:
@@ -123,24 +106,30 @@ class VideoWorkerTests(unittest.TestCase):
     def test_frames_come_as_the_decoder_writes_them(self):
         children = []
         with self.decoder(DECODER, children):
-            tracks, indices, taken = decode()
+            tracks, taken = decode()
         self.assertEqual(tracks, [(3, 10)])
-        self.assertEqual(indices, [0, 2, 2])
-        self.assertEqual(
-            taken,
-            [
-                (0, 1, 2, bytes([0]) * 6),
-                (1, 1, 2, bytes([2]) * 6),
-                (2, 1, 2, bytes([2]) * 6),
-            ],
-        )
+        self.assertEqual(taken, [(1, 2, bytes([index]) * 6) for index in (0, 2, 2)])
         self.assertIsNotNone(children[0].poll())
         self.assertFalse(document_worker._workers)
 
+    def test_a_server_of_many_connections_reads_the_decoder(self):
+        # Its pipe's descriptor is past those select.select takes.
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+        held = [os.open(os.devnull, os.O_RDONLY)]
+        while held[-1] < 1024:
+            held.append(os.dup(held[0]))
+        try:
+            with self.decoder(DECODER, []):
+                _, taken = decode()
+        finally:
+            for descriptor in held:
+                os.close(descriptor)
+        self.assertEqual(len(taken), 3)
+
     def test_the_request_s_deadline_times_it_out(self):
-        # Whether the decoder writes nothing or ends its output and hangs,
-        # which its failure waits for under the same supervision; the
-        # deadline leaves the stand-in time to start and end its output.
+        # Whether the decoder writes nothing or ends its output and hangs.
         for script in (SLEEPING, CLOSED):
             with self.subTest(script=script):
                 self.assertEqual(
@@ -214,13 +203,7 @@ class VideoWorkerTests(unittest.TestCase):
         self.assertFalse(document_worker._workers)
 
     def test_a_disk_that_cannot_hold_its_files_refuses_the_video_for_now(self):
-        # The video's copy, which the decoder opens by its path, and the file
-        # the decoder says why it refuses a video in: a disk that cannot hold
-        # either refuses the video with the 503 of one the server cannot take
-        # now, as a decoder that cannot start does, before any decoder
-        # starts. The copy is written unbuffered, the rest of it again where
-        # the disk filled (FillingDisk), which a buffered copy, or a write
-        # that left the rest unwritten, would not; each file is closed.
+        # FillingDisk takes part of a write: the rest must be written again.
         copies, made = [], []
 
         def copy(**options):

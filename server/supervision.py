@@ -1,7 +1,4 @@
-"""Every threshold the server fails, stops or relaunches the engine by,
-derived from the engine's supervision budgets (protocol.SUPERVISION, which
-runtime/Supervision.hpp owns), the restart policy, and the quarantine of
-requests that keep failing the engine."""
+"""When the server fails, stops, relaunches the engine or quarantines a request."""
 
 import math
 import signal
@@ -12,44 +9,32 @@ from dataclasses import dataclass
 
 from . import protocol as wire
 
-# How long a start may take from its spawn to Ready, model load and warmup
-# included, before the server gives up on it.
+# From the engine's spawn to Ready.
 START_TIMEOUT_SECONDS = 600.0
-# While requests are pending, how often the server asks the engine's loop for
-# its status: only an answer shows the loop runs.
+# How often the engine's loop is asked for its status while requests are pending.
 LIVENESS_INTERVAL_SECONDS = 10.0
-# How long /status waits for a live answer before it reports the last one,
-# labeled stale.
+# How long /status waits for a live answer before it reports the last one as stale.
 STATUS_PROBE_SECONDS = 0.05
-# The second relaunch in a row waits this long, each after it twice the one
-# before, up to Thresholds.backoff_cap.
+# The second relaunch in a row waits this long, each later one twice the one before.
 BACKOFF_BASE_SECONDS = 5.0
-# The longest Retry-After a refusal while the engine restarts asks for, the
-# longest every OpenAI and Anthropic SDK follows: the JavaScript ones follow
-# less than a minute, the Python ones up to a minute.
+# The OpenAI and Anthropic JavaScript SDKs follow only a Retry-After under a minute.
 RETRY_AFTER_LIMIT_SECONDS = 59
 
 
 @dataclass(frozen=True, slots=True)
 class Thresholds:
-    # A status request unanswered this long fails the engine: its loop takes
-    # input between steps, and a step may last the loop-stall budget.
+    # The loop takes input between steps, and a step may last the loop-stall budget.
     status_answer: float
-    # How long a frame write may wait for the write lock, or stall once
-    # started, for the same reason (requests, cancels and stops alike).
+    # How long a frame write may wait for the lock, or stall once started.
     write_progress: float
-    # A request's end, a cancel or a stop, that the engine leaves
-    # unacknowledged this long fails it: the command in flight may run the
-    # command watchdog out first.
+    # The command in flight may run its watchdog out before the engine acknowledges.
     end_acknowledgement: float
-    # From SIGTERM to SIGKILL of an engine, and how long its exit is then
-    # waited for.
+    # From SIGTERM to SIGKILL, and then for the exit.
     stop_grace: float
     # An engine that fails sooner after Ready counts toward the backoff.
     short_lived: float
     backoff_cap: float
-    # How much longer than its usual start a relaunch may take while it waits
-    # for memory the host or Metal refused.
+    # How much longer than usual a relaunch may take while it waits for refused memory.
     start_retry_window: float
 
     @classmethod
@@ -68,11 +53,7 @@ class Thresholds:
 
 THRESHOLDS = Thresholds.of(wire.SUPERVISION)
 
-# Start failures a relaunch would meet again whatever this Mac's memory or
-# disk: a setting the engine refuses, a Mac that cannot run Splash, model
-# files it cannot serve, which every relaunch reads again, and a start whose
-# commands another process's GPU memory starved, which a retry would take
-# from that process.
+# COMMAND_MEMORY is here because a retry would only starve another process.
 PERMANENT_START_FAILURES = frozenset(
     {
         wire.StartFailureKind.CONFIGURATION,
@@ -82,9 +63,7 @@ PERMANENT_START_FAILURES = frozenset(
     }
 )
 
-# Start failures for want of memory the host, Metal or the budget refused: a
-# relaunch waits for it as long as it is refused, and its failure says
-# nothing about the engine.
+# Waited for as long as it is refused; says nothing about the engine.
 MEMORY_START_FAILURES = frozenset(
     {
         wire.StartFailureKind.HOST_MEMORY,
@@ -94,20 +73,11 @@ MEMORY_START_FAILURES = frozenset(
     }
 )
 
-# How often the relaunch backoff doubles from BACKOFF_BASE_SECONDS before it
-# reaches its cap.
 BACKOFF_DOUBLINGS = math.ceil(math.log2(THRESHOLDS.backoff_cap / BACKOFF_BASE_SECONDS))
-# The short-lived failure in a row that stops the relaunches: the one whose
-# backoff would reach the cap (the first relaunches at once, the second
-# after BACKOFF_BASE_SECONDS). Relaunching an engine that has failed this
-# often within its probation, at the cap, would go on doing so.
+# The short-lived failure in a row whose backoff would reach the cap.
 CRASH_LOOP_FAILURES = 2 + BACKOFF_DOUBLINGS
 
-# Engine failures a request it ran may have caused: a death by a fault signal,
-# and of an engine that exited on its own, an execution failure it reported
-# or output that broke the protocol. Not a kill (the user's, jetsam's or the
-# server's own, after a fence or past the stop grace), whatever its output
-# showed, a command short of GPU memory, or a start, which runs no request.
+# For an engine that exited on its own; a kill never counts.
 REQUEST_FAILURE_CODES = frozenset(
     {"engine_execution_failed", "metal_execution_failed", "protocol_fatal"}
 )
@@ -125,31 +95,22 @@ FAULT_SIGNALS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class EngineFailure:
-    # The engine's ErrorEvent code, "start_failed", "launch_failed",
-    # "protocol_fatal", or "engine_unhealthy".
+    # The engine's ErrorEvent code, or the server's own word for the failure.
     code: str
     message: str
     # 0 for a start that failed.
     served_seconds: float
-    # The engine's StartFailedEvent for a start it refused.
     start: wire.StartFailedEvent | None = None
     # The engine's executable is missing.
     launch: bool = False
-    # The fingerprints (protocol.request_fingerprint) of the requests the
-    # engine had started when it failed.
+    # Fingerprints of the requests the engine had started when it failed.
     started: frozenset[bytes] = frozenset()
-    # For an engine that failed after Ready, its exit status once it has
-    # exited (runtime.FailureListener), which decides with the code whether
-    # a request it ran may have caused the failure.
+    # For an engine that failed after Ready; None until it has exited.
     exit_status: Callable[[], int | None] | None = None
 
 
 def request_caused(code: str, returncode: int | None) -> bool:
-    """Whether an engine that failed with `code` and exited with `returncode`
-    failed in a way a request it ran may have caused. A signal it died by
-    decides: a fault signal counts, any other is a kill. Only an engine that
-    exited on its own is judged by its code; one that had not exited within
-    the stop grace (None) is killed, and does not count."""
+    """Whether a request may have caused the failure; a kill never counts."""
     if returncode is None:
         return False
     if returncode < 0:
@@ -158,29 +119,20 @@ def request_caused(code: str, returncode: int | None) -> bool:
 
 
 def permanent(failure: EngineFailure) -> bool:
-    """Whether every relaunch would meet `failure` again: the engine's
-    executable is missing, or a start failure in PERMANENT_START_FAILURES."""
+    """Whether every relaunch would meet `failure` again."""
     return failure.launch or (
         failure.start is not None and failure.start.kind in PERMANENT_START_FAILURES
     )
 
 
 class RestartPolicy:
-    """When to relaunch a failed engine: at once after a failure that followed
-    a full probation of service, then after a backoff that doubles with each
-    short-lived failure in a row, up to the cap. Never after a permanent
-    failure, nor at the CRASH_LOOP_FAILURES-th short-lived failure in a row.
-    A start that failed for want of memory (MEMORY_START_FAILURES) backs off
-    as any, and is relaunched for as long as it fails, but neither adds to
-    the failures in a row nor clears them."""
+    """When to relaunch: after a doubling backoff, never after a permanent failure."""
 
     def __init__(self):
         self.thresholds = THRESHOLDS
-        # Failures in a row since a full probation of service, which the
-        # backoff doubles by.
+        # Failures in a row since a full probation of service.
         self.streak = 0
-        # Of those, the short-lived ones a start's want of memory did not
-        # cause.
+        # Of those, the short-lived ones not caused by a want of memory.
         self.short_lived_failures = 0
 
     def after(self, failure: EngineFailure) -> float | None:
@@ -197,45 +149,31 @@ class RestartPolicy:
         self.streak += 1
         if self.streak == 1:
             return 0.0
-        # Doubled until it reaches the cap and no further: doubled on, it no
-        # longer fits a float from the 1026th failure in a row.
+        # Capped doubling: the power would overflow a float from the 1026th failure on.
         return min(
             self.thresholds.backoff_cap,
             BACKOFF_BASE_SECONDS * 2 ** min(self.streak - 2, BACKOFF_DOUBLINGS),
         )
 
 
-# How long a quarantined request is refused, in time the Mac is awake. Every
-# request the engine had started at both failures is refused, not only the
-# one that caused them, so with several lanes a refusal can fall on a request
-# that did nothing, whose retries (the same request but for what its
-# fingerprint leaves out) would fail until the server restarts. Let back, a
-# request that does fail the engine costs at most three failures an hour: one
-# while still a suspect, three once a later failure has replaced the suspects
-# (its run, its re-run, whose failure is not counted, and its client's next).
+# In awake time; bounded, as it can refuse a request that only ran beside the cause.
 QUARANTINE_SECONDS = 3600.0
 
 
 class Quarantine:
-    """Refuses a request, for QUARANTINE_SECONDS, whose fingerprint was among
-    the started requests at each of the last two engine failures a request
-    may have caused. A failure no request could have caused neither adds to
-    the suspects nor clears them."""
+    """Refuses a request that was running at each of the last two engine failures."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._suspects: frozenset[bytes] = frozenset()
-        # Each refused fingerprint and when it is let back (time.monotonic).
-        # Replaced, never changed in place, so refuses() reads it unlocked.
+        # Fingerprint to its release (time.monotonic); replaced whole, for unlocked reads.
         self._refused: dict[bytes, float] = {}
 
     def refuses(self, fingerprint: bytes) -> bool:
         return time.monotonic() < self._refused.get(fingerprint, -math.inf)
 
     def after(self, started: frozenset[bytes]) -> frozenset[bytes]:
-        """Counts a failure a request may have caused, with the fingerprints
-        of the requests the engine had started; returns those it now
-        refuses."""
+        """Counts such a failure and returns the fingerprints it newly refuses."""
         with self._lock:
             now = time.monotonic()
             refused = {

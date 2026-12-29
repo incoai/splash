@@ -1,34 +1,7 @@
-// Target sampling policy against a direct CPU reference.
-//
-// The penalty kernels must rewrite exactly the logits of the penalized lanes'
-// prompt and output tokens, within float rounding of the host arithmetic,
-// from each lane's own penalty table row, counting at a row its path's draft
-// tokens but the anchor's; every other logit stays bitwise. The policy then
-// selects from them, among the tokens each lane admits: a greedy row takes
-// its argmax, and a sampled row draws from its distribution over the whole
-// vocabulary (the tokens min_p leaves, the top-k of those, then top-p of
-// their renormalized mass), row r with its lane's uniform r. Its largest
-// logit and its draw must match an evaluation of the same rules in double:
-// the draw must fall where the reference distribution's cumulative sum in
-// token order places the uniform. Acceptance, which follows a verify block's
-// rows while a row's selection is its child's token, must keep what a
-// sequential decode would. Data within float rounding of a
-// min_p or top_p cut or of a draw's boundary fail as ambiguous, or are
-// allowed either way, instead of passing by chance. A lane selects the same,
-// bit for bit, whatever lanes share its batch; a distribution of one token
-// selects the masked argmax; and a lane that ignores end-of-sequence never
-// selects a stop token. A sampled verify row that tests the children its
-// draft drew selects as the recursion does in double, row by row; the
-// recursion's selections, enumerated, are the target's distribution, and so
-// are those of a tree's anchor and verified children, Monte Carlo, also
-// where a floor on the rows' estimates leaves children unverified (a floor
-// on estimates that read a row's own draws must fail that check); and a row
-// whose target keeps only candidates selects one of them.
-// Extreme repetition penalties saturate to exact, finite outcomes, and rows
-// of non-finite logits select the sentinel 0xFFFFFFFF. The host
-// word helpers and the lifecycle that rebuilds a resumed request's words are
-// checked bitwise.
+// Target sampling against a direct CPU reference: penalties, exclusions, selections, thinking cutoffs and acceptance.
+// Data within float rounding of a cut or of a draw's second best fail as ambiguous instead of passing by chance.
 #include "ChainRows.hpp"
+#include "NoiseReference.hpp"
 #include "PenaltyReference.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -52,13 +25,14 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -69,31 +43,22 @@ using splash::metal::MetalBackend;
 using splash::metal::MetalBuffer;
 using namespace splash::ops;
 
-// A decode lane's rows: the narrow cap's, or a verify block's where the build
-// defines TARGET_SAMPLING_LANE_ROWS (target-sampling-16), whose rows past the
-// eighth read uniforms, mask rows and paths no lane of the narrow cap reaches;
-// and a lane's constraint-mask rows (metal/abi/Sampling.h), one more than a
-// verify block's most rows.
+// target-sampling-16 builds lanes of a verify block's 16 rows.
 #ifndef TARGET_SAMPLING_LANE_ROWS
 #define TARGET_SAMPLING_LANE_ROWS splash::ops::kNarrowLaneRows
 #endif
 constexpr uint32_t kRows = TARGET_SAMPLING_LANE_ROWS;
 constexpr uint32_t kMaskRows = SPLASH_TARGET_VERIFY_ROWS + 1;
-// A lane's tree rows (the selector's draws and next probabilities of each),
-// and the uniforms before its child tests: a verify block's.
 constexpr uint32_t kBlock = SPLASH_TARGET_VERIFY_ROWS;
 constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
-constexpr uint32_t kUniforms = SPLASH_SAMPLING_UNIFORMS;
-constexpr uint32_t kCandidates = SPLASH_DRAFT_CANDIDATES;
-constexpr uint32_t kChildren = SPLASH_TREE_CHILDREN;
 constexpr float kFloatMax = std::numeric_limits<float>::max();
-// Both stop tokens sit below every spike of fillRow; their other places are
-// SPLASH_NO_TOKEN.
+// Below every spike of fillRow.
 constexpr StopTokens kStopTokens{1, 2};
 
 using splash::test::chainRow;
 using splash::test::checkedLanes;
+using splash::test::noiseExponential;
 using splash::test::penaltyMatches;
 using splash::test::referencePenalty;
 using splash::test::rejects;
@@ -102,9 +67,7 @@ using splash::test::require;
 using splash::test::tiled;
 using splash::test::unselectableLogit;
 
-// As many stop tokens as the kernels compare, two in the first shard of the
-// vocabulary and two in the last, so a lane that excludes them skips them in
-// both.
+// Two in the first shard of the vocabulary and two in the last.
 StopTokens shardEdgeStopTokens(uint32_t vocabulary) {
   return {1, 2, vocabulary - 2, vocabulary - 1};
 }
@@ -132,19 +95,15 @@ MetalBuffer allocate(MetalBackend &backend, uint64_t bytes) {
   return buffer;
 }
 
-MetalBuffer filled(MetalBackend &backend, uint64_t bytes, uint8_t value) {
-  MetalBuffer buffer = allocate(backend, bytes);
-  std::memset(buffer.contents(), value, bytes);
-  return buffer;
+void drawNoise(std::span<SamplingPolicy> policies, Random &random) {
+  for (SamplingPolicy &policy : policies)
+    policy.noise = uint64_t{random.next()} << 32 | random.next();
 }
 
-// Lane masks: lane l is bit l.
+// Lane l is bit l.
 static_assert(kLanes <= 64, "a lane mask holds every lane");
 
-// The masks of `lanes` lanes a property of each lane is checked on, whatever
-// the other lanes do: every mask up to the default's four lanes; past them no
-// lane, every lane, each lane alone, and alternate lanes, which set lanes on
-// both sides of the fourth.
+// Every mask of up to four lanes; past them no lane, every lane, each alone, and alternate ones.
 std::vector<uint64_t> laneMasks(uint32_t lanes) {
   const uint64_t all = ~uint64_t{0} >> (64 - lanes);
   std::vector<uint64_t> masks;
@@ -157,11 +116,10 @@ std::vector<uint64_t> laneMasks(uint32_t lanes) {
   return masks;
 }
 
-// The mask of eight lanes `eight` repeated over every lane, as test::tiled
-// repeats a pattern.
+// Over every lane, as test::tiled repeats a pattern.
 constexpr uint64_t tiledMask(uint8_t eight) { return eight * 0x0101010101010101ULL; }
 
-// Each of `lanes` lanes' verify block: its kRows rows at lane x kRows.
+// Each lane's kRows rows at lane x kRows.
 std::vector<LaneRows> blocks(size_t lanes) {
   std::vector<LaneRows> result;
   for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -169,17 +127,12 @@ std::vector<LaneRows> blocks(size_t lanes) {
   return result;
 }
 
-// The step of `lanes` lanes' blocks().
 StepRows blockStep(size_t lanes) {
   const auto count = static_cast<uint32_t>(lanes);
   return {count, count * kRows, kRows};
 }
 
-// Lanes' rows `rows` of a step, as its proposer lays them out on the device
-// in `buffers` (their lane rows), each lane verifying every one of its rows;
-// the step of them: its rows to the last lane's end, those in no lane's of no
-// lane, at the lane cap a step of so many rows takes (verifyLaneCap), or a
-// verify block's where a lane holds more rows than a draft's block.
+// Writes the lanes' rows to `buffers` as a proposer does; the step ends with the last lane's.
 StepRows layOut(const SamplingBuffers &buffers, std::span<const LaneRows> rows) {
   auto *laneRows = static_cast<LaneRows *>(buffers.laneRows.contents());
   uint32_t most = 0;
@@ -191,9 +144,7 @@ StepRows layOut(const SamplingBuffers &buffers, std::span<const LaneRows> rows) 
   return {lanes, end, most > kNarrowLaneRows ? SPLASH_TARGET_VERIFY_ROWS : verifyLaneCap(end, lanes)};
 }
 
-// The row each of `lanes` lanes' first token after a prompt is selected
-// from, and where the selection writes it: lane x stride + offset, by
-// default row `offset` of each lane's block of kRows.
+// Row `offset` of each lane's block of `stride`.
 std::vector<uint32_t> initialRows(size_t lanes, uint32_t offset, uint32_t stride = kRows) {
   std::vector<uint32_t> result;
   for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -201,7 +152,6 @@ std::vector<uint32_t> initialRows(size_t lanes, uint32_t offset, uint32_t stride
   return result;
 }
 
-// Each lane's verify block of `lanes` as a chain, in `tree`.
 void writeChains(const MetalBuffer &tree, std::span<const LaneRows> lanes) {
   auto *rows = static_cast<TreeRow *>(tree.contents());
   for (const LaneRows &lane : lanes)
@@ -209,7 +159,6 @@ void writeChains(const MetalBuffer &tree, std::span<const LaneRows> lanes) {
       rows[lane.first + row] = chainRow(row);
 }
 
-// Each lane's verify block of `lanes` as a chain.
 MetalBuffer chainTree(MetalBackend &backend, std::span<const LaneRows> lanes) {
   MetalBuffer buffer = allocate(backend, rowsEnd(lanes) * sizeof(TreeRow));
   writeChains(buffer, lanes);
@@ -236,20 +185,15 @@ struct Batch final {
   [[nodiscard]] uint32_t *masks() const {
     return static_cast<uint32_t *>(buffers.constraintMasks.contents());
   }
-  [[nodiscard]] float *uniforms() const {
-    return static_cast<float *>(buffers.uniforms.contents());
-  }
   [[nodiscard]] const TargetVocabularyRow &record(uint32_t index) const {
     return static_cast<const TargetVocabularyRow *>(
         buffers.vocabularyRows.contents())[index];
   }
   [[nodiscard]] uint32_t maskWords() const { return (vocabulary + 31) / 32; }
   // Outputs a missing dispatch would leave behind cannot pass as results.
-  // The arrival counts stay at zero, where every draw leaves them.
   void poison() const {
     for (const auto &buffer :
-         {buffers.partialMasses, buffers.vocabularyRows,
-          buffers.vocabularyRanges, buffers.argmaxValues,
+         {buffers.partialMasses, buffers.vocabularyRows, buffers.argmaxValues,
           buffers.argmaxIndices, buffers.outputTokens})
       std::memset(buffer.contents(), 0xA5, buffer.sizeBytes());
   }
@@ -262,7 +206,6 @@ Batch makeBatch(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
               allocate(backend, uint64_t{rows} * vocabulary * sizeof(float)),
               allocate(backend, space.partialMassesBytes),
               allocate(backend, space.vocabularyRowsBytes),
-              allocate(backend, uint64_t{lanes} * kUniforms * sizeof(float)),
               allocate(backend,
                        uint64_t{lanes} * kMaskRows * ((vocabulary + 31) / 32) * 4),
               allocate(backend, uint64_t{rows} * sizeof(uint32_t)),
@@ -270,20 +213,35 @@ Batch makeBatch(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
               allocate(backend, space.argmaxIndicesBytes),
               allocate(backend, uint64_t{rows} * sizeof(uint32_t)),
               chainTree(backend, blocks(lanes)),
-              allocate(backend, space.vocabularyRangesBytes),
-              allocate(backend, space.vocabularyArrivalsBytes),
               allocate(backend, uint64_t{lanes} * sizeof(LaneRows)),
-              // No row tests children unless a test gives it some.
-              filled(backend, uint64_t{rows} * sizeof(uint32_t), 0xff),
-              allocate(backend, uint64_t{lanes} * kPositions * kCandidates * sizeof(uint32_t)),
-              filled(backend, uint64_t{lanes} * kBlock * kChildren, 0xff),
-              allocate(backend, uint64_t{lanes} * kBlock * kCandidates * sizeof(float)),
               allocate(backend, uint64_t{lanes} * kBlock * sizeof(uint32_t))},
           vocabulary, rows};
 }
 
-// Low noise with forty distinct spikes: the production shape, whose best
-// tokens hold no ties. The stop tokens stay below every spike.
+// One command over each policy's block of kRows verify rows, and over a first token from each policy's row.
+void runVerify(MetalBackend &backend, const Sampling &sampling, std::span<const SamplingPolicy> policies,
+               const Batch &batch, const StopTokens &stops, const PenaltyTable &penalties = {}) {
+  CommandGraph graph;
+  sampling.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, penalties);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+}
+void runInitial(MetalBackend &backend, const Sampling &sampling, std::span<const SamplingPolicy> policies,
+                const Batch &batch, std::span<const uint32_t> rows, const StopTokens &stops,
+                const PenaltyTable &penalties = {}) {
+  CommandGraph graph;
+  sampling.addInitial(graph, policies, batch.buffers, rows, stops, penalties);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+}
+
+// `best` far above every other token.
+void fillBest(const Batch &batch, uint32_t row, uint32_t best) {
+  float *values = batch.row(row);
+  for (uint32_t token = 0; token < batch.vocabulary; ++token)
+    values[token] = -4.0F + float(token % 7) * 0.01F;
+  values[best] = 8.0F;
+}
+
+// Low noise with forty distinct spikes, all above the stop tokens.
 void fillRow(float *row, uint32_t vocabulary, Random &random) {
   for (uint32_t token = 0; token < vocabulary; ++token)
     row[token] = -8.0F + 3.0F * random.unit() * random.unit();
@@ -293,8 +251,7 @@ void fillRow(float *row, uint32_t vocabulary, Random &random) {
   }
 }
 
-// The tokens a row may select: those its constraint mask row allows, if it
-// has one, less the stop tokens when its lane ignores end-of-sequence.
+// The tokens a row may select: its mask row's, less the stop tokens its lane excludes.
 struct Admission final {
   const uint32_t *mask = nullptr;
   bool excludesStop = false;
@@ -307,8 +264,7 @@ struct Admission final {
   }
 };
 
-// The row's best count admitted tokens with a selectable logit: value
-// descending, id ascending.
+// Selectable admitted tokens, value descending, id ascending.
 std::vector<uint32_t> referenceBest(const float *row, uint32_t vocabulary,
                                     uint32_t count, Admission admits = {}) {
   std::vector<uint32_t> order;
@@ -324,31 +280,20 @@ std::vector<uint32_t> referenceBest(const float *row, uint32_t vocabulary,
   return order;
 }
 
-// The row's best admitted token, or SPLASH_NO_TOKEN when no admitted logit is
-// selectable.
+// SPLASH_NO_TOKEN when no admitted logit is selectable.
 uint32_t referenceArgmax(const float *row, uint32_t vocabulary,
                          Admission admits = {}) {
   const std::vector<uint32_t> best = referenceBest(row, vocabulary, 1, admits);
   return best.empty() ? SPLASH_NO_TOKEN : best.front();
 }
 
-// How close a top_p cut may lie to a token's preceding mass, relative to the
-// top-k mass, before float sums over the whole vocabulary could keep or cut
-// that token either way.
+// How close, relative to the top-k mass, a top_p cut may lie to a preceding mass before float sums decide the token.
 constexpr double kTopPMargin = 1e-5;
-// How close a logit may lie to the min_p cut, relative to the larger of the
-// cut and the row's maximum, before the float cut could keep or drop it.
+// How close, relative to the larger of the cut and the row's maximum, a logit may lie to the min_p cut.
 constexpr double kMinPMargin = 1e-5;
 
-// A row's distribution: its admitted tokens in the order of the logits
-// (value descending, id ascending); those that weigh at least min_p of the
-// heaviest, which are the ones whose logits are at least max + T * log(min_p);
-// the first top_k of them (all of them for 0 or a top_k past the
-// vocabulary); then those whose preceding mass is at most top_p of the mass
-// kept so far, each weighing exp((logit - max) / T). margin is the distance
-// of the top_p target from the nearest preceding mass, relative to that
-// mass; the tokens within kTopPMargin of it, and those within kMinPMargin of
-// the min_p cut that top_k would keep, are ambiguous.
+// The admitted tokens by logit, cut by min_p, then top_k, then top_p of the mass kept so far; margin is the distance of
+// the top_p target from the nearest preceding mass. Tokens within a margin of a cut are ambiguous.
 struct Distribution final {
   std::vector<uint32_t> order;
   float maximum = 0.0F;
@@ -356,6 +301,8 @@ struct Distribution final {
   double margin = 1.0;
   double ambiguousMass = 0.0;
   std::vector<double> probabilities;
+  // Of the tokens it keeps and the ambiguous ones.
+  std::vector<double> weights;
   std::vector<bool> ambiguous;
 
   [[nodiscard]] double probability(uint32_t token) const {
@@ -380,6 +327,7 @@ Distribution referenceDistribution(const float *row, uint32_t vocabulary,
     return std::exp((double(row[token]) - maximum) / policy.temperature);
   };
   result.ambiguous.assign(vocabulary, false);
+  result.weights.assign(vocabulary, 0.0);
   if (policy.minP > 0.0F) {
     const double cut =
         maximum + double(policy.temperature) * std::log(double(policy.minP));
@@ -395,7 +343,8 @@ Distribution referenceDistribution(const float *row, uint32_t vocabulary,
           row[order[rank]] != result.maximum &&
           (!policy.topK || rank < policy.topK)) {
         result.ambiguous[order[rank]] = true;
-        result.ambiguousMass += weight(order[rank]);
+        result.weights[order[rank]] = weight(order[rank]);
+        result.ambiguousMass += result.weights[order[rank]];
       }
     }
     order.resize(kept);
@@ -416,7 +365,8 @@ Distribution referenceDistribution(const float *row, uint32_t vocabulary,
       result.margin = std::min(result.margin, distance);
       if (distance <= slack) {
         result.ambiguous[order[rank]] = true;
-        result.ambiguousMass += weight(order[rank]);
+        result.weights[order[rank]] = weight(order[rank]);
+        result.ambiguousMass += result.weights[order[rank]];
       }
       if (before > target && kept == order.size())
         kept = rank;
@@ -428,71 +378,43 @@ Distribution referenceDistribution(const float *row, uint32_t vocabulary,
   }
   result.probabilities.assign(vocabulary, 0.0);
   for (const uint32_t token : order)
-    result.mass += weight(token);
+    result.mass += result.weights[token] = weight(token);
   for (const uint32_t token : order)
     result.probabilities[token] = weight(token) / result.mass;
   result.ambiguousMass /= result.mass;
   return result;
 }
 
-// The draw a sampled row must make: the token whose interval of the weights'
-// cumulative sum, in token order, holds uniform times their total, within
-// the float rounding of the GPU's sums and the mass of the tokens the
-// distribution may keep or cut (slack, relative to the total).
-void requireDraw(uint32_t token, const std::vector<double> &weights,
-                 double uniform, double slack, const std::string &label) {
-  const double total = std::accumulate(weights.begin(), weights.end(), 0.0);
-  const double target = uniform * total;
-  const double tolerance = (1e-5 + slack) * total;
-  require(token < weights.size() && (weights[token] > 0.0 || slack > 0.0),
-          label + ": drew token " + std::to_string(token) +
-              ", which has no weight");
-  double before = 0.0;
-  for (uint32_t other = 0; other < token; ++other)
-    before += weights[other];
-  require(before - tolerance <= target &&
-              target <= before + weights[token] + tolerance,
-          label + ": drew token " + std::to_string(token) + " whose interval [" +
-              std::to_string(before / total) + ", " +
-              std::to_string((before + weights[token]) / total) +
-              ") misses " + std::to_string(uniform));
+// The token of the largest weight over its noise at `depth`, within the GPU's float rounding; an ambiguous one may lead
+// or not.
+void requireDraw(uint32_t token, const Distribution &target, uint64_t noise, uint32_t depth,
+                 const std::string &label) {
+  require(token < target.weights.size() && target.weights[token] > 0.0,
+          label + ": drew token " + std::to_string(token) + ", which has no weight");
+  const double drawn = target.weights[token] / noiseExponential(noise, depth, token);
+  for (const uint32_t other : target.order)
+    require(target.ambiguous[other] ||
+                target.weights[other] / noiseExponential(noise, depth, other) <= drawn * (1.0 + 1e-4),
+            label + ": drew token " + std::to_string(token) + ", behind token " + std::to_string(other));
 }
 
-// A row's draw returns its arrival count to zero, where the next one starts.
-void requireArrivalsReturned(const Batch &batch, uint32_t row,
-                             const std::string &label) {
-  require(static_cast<const uint32_t *>(
-              batch.buffers.vocabularyArrivals.contents())[row] == 0,
-          label + ": the draw left its arrival count");
-}
-
-// What the search records of a sampled row besides its end: its largest
-// admitted logit.
 void requireMaximum(const TargetVocabularyRow &record,
                     const Distribution &target, const std::string &label) {
   require(record.maximum == target.maximum,
           label + ": the scan's largest logit differs");
 }
 
-// One verify row of a sampled lane: its largest logit and its draw from its
-// whole distribution with its lane's uniform of the row.
-void requireSampledRow(const Batch &batch, uint32_t index,
+void requireSampledRow(const Batch &batch, uint32_t index, uint64_t noise,
                        const Distribution &target, const std::string &label) {
-  const TargetVocabularyRow &record = batch.record(index);
-  requireArrivalsReturned(batch, index, label);
-  requireMaximum(record, target, label);
-  requireDraw(batch.outputTokens()[index], target.probabilities,
-              batch.uniforms()[index / kRows * kUniforms + index % kRows], target.ambiguousMass, label);
+  requireMaximum(batch.record(index), target, label);
+  requireDraw(batch.outputTokens()[index], target, noise, index % kRows, label);
 }
 
-// The first token after a prompt of a sampled lane, drawn from its row with
-// the lane's first uniform; a selection writes it at its row.
-void requireInitialDraw(const Batch &batch, uint32_t lane, uint32_t row,
+// A selection writes the first token after a prompt at its row.
+void requireInitialDraw(const Batch &batch, uint32_t row, uint64_t noise,
                         const Distribution &target, const std::string &label) {
-  requireArrivalsReturned(batch, row, label);
   requireMaximum(batch.record(row), target, label);
-  requireDraw(batch.outputTokens()[row], target.probabilities,
-              batch.uniforms()[lane * kUniforms], target.ambiguousMass, label);
+  requireDraw(batch.outputTokens()[row], target, noise, 0, label);
 }
 
 std::span<uint32_t> tableRow(const MetalBuffer &table, uint32_t vocabulary,
@@ -501,9 +423,7 @@ std::span<uint32_t> tableRow(const MetalBuffer &table, uint32_t vocabulary,
           vocabulary};
 }
 
-// A table of kLanes state lanes, each row with its own words: prompt bits at
-// a density of its own, small counts, and a few counts at the 2^20-token
-// output limit.
+// Each row with its own words: prompt bits, small counts, and a few at the 2^20-token output limit.
 MetalBuffer penaltyTable(MetalBackend &backend, uint32_t vocabulary) {
   MetalBuffer table = allocate(backend, uint64_t{kLanes} * vocabulary * 4);
   for (uint32_t slot = 0; slot < kLanes; ++slot) {
@@ -522,8 +442,7 @@ MetalBuffer penaltyTable(MetalBackend &backend, uint32_t vocabulary) {
   return table;
 }
 
-// The draft tokens verify row r's context adds: the token count among the
-// lane's verify input rows 1..r.
+// How often the token is among the lane's verify input rows 1..r.
 uint32_t draftedCount(const uint32_t *inputs, uint32_t row, uint32_t token) {
   uint32_t count = 0;
   for (uint32_t input = 1; input <= row; ++input)
@@ -531,9 +450,7 @@ uint32_t draftedCount(const uint32_t *inputs, uint32_t row, uint32_t token) {
   return count;
 }
 
-// Checks every logit of a lane's rows [first, first + rows) against the
-// originals: penalized from the lane's words, or bitwise unchanged. Lane 0's
-// rows are the batch's rows, whatever lane they hold.
+// Penalized from the lane's words, or bitwise unchanged.
 void requirePenalizedRows(const Batch &batch, const std::vector<float> &original,
                           uint32_t lane, uint32_t first, uint32_t rows,
                           std::span<const uint32_t> words,
@@ -562,12 +479,9 @@ void requirePenalizedRows(const Batch &batch, const std::vector<float> &original
   }
 }
 
-// Penalized lanes read table rows that are not their lane indices, and each
-// four lanes past the first four read the first four's rows moved by their
-// own first lane: plan lanes do not follow state lanes.
+// Not the lane indices: plan lanes do not follow state lanes.
 constexpr std::array<std::array<uint32_t, 4>, 4> kTableRows{{{3}, {2, 0}, {1, 3, 0}, {2, 0, 3, 1}}};
 
-// The table rows of `lanes` lanes.
 std::vector<uint32_t> tableRows(uint32_t lanes) {
   std::vector<uint32_t> rows;
   for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -575,20 +489,14 @@ std::vector<uint32_t> tableRows(uint32_t lanes) {
   return rows;
 }
 
-// A sampled lane with every penalty, a constrained greedy lane with
-// presence alone, an unpenalized sampled lane that ignores end-of-sequence,
-// and a greedy lane whose repetition below 1 raises repeated tokens; lanes
-// past four repeat them.
+// Every penalty; presence alone; none, without stop tokens; and a repetition below 1, which raises repeated tokens.
 const std::array<SamplingPolicy, 4> kMixedPolicies{
     SamplingPolicy{32, 0.8F, 0.95F, false, false, {1.3F, 0.5F, 0.25F}},
     SamplingPolicy{1, 0.0F, 1.0F, true, false, {1.0F, 1.5F, 0.0F}},
     SamplingPolicy{20, 1.2F, 0.9F, false, true, {}},
     SamplingPolicy{1, 0.0F, 1.0F, false, false, {0.8F, -2.0F, 2.0F}}};
 
-// Penalized logits of every verify row and of the first token at an offset,
-// and the selections the policy makes from them, at the checked lane counts
-// with penalized and unpenalized lanes side by side. With greedy lanes only,
-// the batch runs the argmax kernels alone.
+// With greedy lanes only the batch runs the argmax kernels alone.
 void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
                bool argmaxPath, uint32_t &changedSelections) {
   Random random(0x70656e + uint64_t{vocabulary} * 8 + lanes * 2 + argmaxPath);
@@ -597,16 +505,13 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
   const MetalBuffer table = penaltyTable(backend, vocabulary);
   for (uint32_t row = 0; row < batch.rows; ++row) {
     fillRow(batch.row(row), vocabulary, random);
-    // A stop token leads every other row, so a lane that ignores
-    // end-of-sequence has something to skip.
+    // A stop token leads every other row, so that excluding it matters.
     if (row % 2)
       batch.row(row)[kStopTokens.ids[0]] = 13.0F;
   }
   for (uint32_t index = 0; index < lanes * kMaskRows * batch.maskWords();
        ++index)
     batch.masks()[index] = 0xB6DB6DB6U ^ index;
-  for (uint32_t uniform = 0; uniform < lanes * kUniforms; ++uniform)
-    batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
   std::vector<SamplingPolicy> policies;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     SamplingPolicy policy = kMixedPolicies[lane % 4];
@@ -614,8 +519,7 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
       policy = {1, 0.0F, 1.0F, false, false,
                 kMixedPolicies[lane % 4 == 2 ? 0 : lane % 4].penalties};
     policies.push_back(policy);
-    // The draft repeats a token, and its tokens are among the row's best, so
-    // the counts they add move selections.
+    // The draft repeats a token among the row's best, so that its counts move selections.
     const std::vector<uint32_t> best =
         referenceBest(batch.row(lane * kRows), vocabulary, 10);
     const std::array<uint32_t, kRows> inputs{
@@ -623,6 +527,7 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
     std::copy(inputs.begin(), inputs.end(),
               batch.inputTokens() + uint64_t{lane} * kRows);
   }
+  drawNoise(policies, random);
   const std::vector<uint32_t> rows = tableRows(lanes);
   const std::vector<float> original(batch.logits(),
                                     batch.logits() + uint64_t{batch.rows} * vocabulary);
@@ -634,10 +539,7 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
   };
 
   batch.poison();
-  CommandGraph verify;
-  sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())),
-                     kStopTokens, {table, rows});
-  static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+  runVerify(backend, sampling, policies, batch, kStopTokens, {table, rows});
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     requirePenalizedRows(batch, original, lane, 0, kRows, words(lane),
                          policies[lane].penalties, true, label + " verify");
@@ -650,7 +552,7 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
               : nullptr,
           policy.excludesStopTokens};
       if (policy.samples()) {
-        requireSampledRow(batch, row,
+        requireSampledRow(batch, row, policy.noise,
                           referenceDistribution(batch.row(row), vocabulary,
                                                 policy, admits),
                           label + " verify row " + std::to_string(row));
@@ -665,18 +567,12 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
     }
   }
 
-  // The first token after each lane's prompt: one row per lane, no draft
-  // tokens; every other row keeps its logits. Row = lane, as a command's
-  // heads write their lanes' final hidden (Runtime::submitInitialSelection),
-  // and a row at an offset into blocks of kRows, which the kernels take
-  // alike, reading a lane's state by its lane and a row's by its row.
+  // Row = lane, as Runtime::submitInitialSelection writes them, and a row at an offset into blocks of kRows.
   for (const auto &[stride, offset] : {std::pair{1U, 0U}, std::pair{kRows, 5U}}) {
     const std::vector<uint32_t> selectedRows = initialRows(policies.size(), offset, stride);
     std::copy(original.begin(), original.end(), batch.logits());
     batch.poison();
-    CommandGraph initial;
-    sampling.addInitial(initial, policies, batch.buffers, selectedRows, kStopTokens, {table, rows});
-    static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+    runInitial(backend, sampling, policies, batch, selectedRows, kStopTokens, {table, rows});
     const std::string layout = " at lane x " + std::to_string(stride) + " + " + std::to_string(offset);
     for (uint32_t row = 0; row < lanes * kRows; ++row)
       if (std::ranges::find(selectedRows, row) == selectedRows.end())
@@ -693,7 +589,8 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
               : nullptr,
           policy.excludesStopTokens};
       if (policy.samples())
-        requireInitialDraw(batch, lane, row, referenceDistribution(selected, vocabulary, policy, admits), lanePrefix);
+        requireInitialDraw(batch, row, policy.noise, referenceDistribution(selected, vocabulary, policy, admits),
+                           lanePrefix);
       else
         require(batch.outputTokens()[row] == referenceArgmax(selected, vocabulary, admits),
                 lanePrefix + ": the initial token lost its penalized argmax");
@@ -701,51 +598,37 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
   }
 }
 
-// Acceptance of `lanes` lanes' chains over a batch's verify input,
-// selections and lane rows (layOut).
 AcceptanceBuffers acceptanceBuffers(MetalBackend &backend, const Batch &batch, uint32_t lanes) {
   return {batch.buffers.inputTokens, batch.buffers.treeRows, batch.buffers.outputTokens,
           allocate(backend, lanes * sizeof(uint32_t)), allocate(backend, lanes * sizeof(uint32_t)),
           allocate(backend, lanes * sizeof(uint32_t)), batch.buffers.laneRows};
 }
 
-// The token a uniform draws from weights in token order, failing on data
-// within float rounding of an interval's end.
-uint32_t referenceDraw(const std::vector<double> &weights, double uniform) {
-  const double total = std::accumulate(weights.begin(), weights.end(), 0.0);
-  const double threshold = uniform * total;
-  double cumulative = 0.0;
-  uint32_t token = 0;
-  while (cumulative + weights[token] <= threshold)
-    cumulative += weights[token++];
-  require(threshold - cumulative > 1e-5 * total && cumulative + weights[token] - threshold > 1e-5 * total,
-          "test data is ambiguous at a draw");
-  return token;
+// None where the second best or an ambiguous token lies within float rounding of the draw.
+std::optional<uint32_t> referenceDraw(const Distribution &target, uint64_t noise, uint32_t depth) {
+  uint32_t best = 0;
+  double first = 0.0, second = 0.0;
+  for (uint32_t token = 0; token < target.weights.size(); ++token) {
+    if (!(target.weights[token] > 0.0))
+      continue;
+    const double score = target.weights[token] / noiseExponential(noise, depth, token);
+    if (score > first) {
+      second = std::exchange(first, score);
+      best = token;
+    } else {
+      second = std::max(second, score);
+    }
+  }
+  return second <= first * (1.0 - 1e-3) && !target.ambiguous[best] ? std::optional(best) : std::nullopt;
 }
 
-// The uniform at the middle of a token's interval of weights in token order.
-float intervalMiddle(const std::vector<double> &weights, uint32_t token) {
-  const double total = std::accumulate(weights.begin(), weights.end(), 0.0);
-  const double before = std::accumulate(weights.begin(), weights.begin() + token, 0.0);
-  return float((before + 0.5 * weights[token]) / total);
-}
-
-// A request's DFlash cycle against a sequential decode. Every verify row of
-// a lane has nearly the same logits, as a model that would repeat itself,
-// so only the draft tokens its context adds keep row r from selecting what
-// row 0 did. Row r must select from the distribution a non-speculative decode
-// would, given the context through draft token r - 1; the drafts are what
-// that decode selects up to a lane's first wrong one, and acceptance must
-// stop there with the same next token. A sampled lane's row r draws with its
-// uniform r, which the test places on its right draft token's interval of the
-// distribution, so its draws follow the drafts until the wrong one, which
-// its draw there, at 0.37 of the mass, does not take.
+// Every verify row has nearly the same logits, so that only its draft tokens' counts move its selection: row r must
+// select what a sequential decode would, and acceptance must stop at the first wrong draft.
 void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
   constexpr uint32_t vocabulary = 1003;
   constexpr uint32_t lanes = 2;
   constexpr std::array<uint32_t, lanes> kSlots{3, 1};
-  // Lane 0 drafts its first wrong token at position 3; lane 1 drafts every
-  // token right and takes the bonus row.
+  // Lane 1 drafts every token right and takes the bonus row.
   constexpr std::array<uint32_t, lanes> kWrongAt{3, kPositions};
   const std::array<SamplingPenalties, lanes> penalties{
       SamplingPenalties{1.2F, 2.0F, 2.0F}, SamplingPenalties{1.0F, 1.5F, 0.0F}};
@@ -766,7 +649,7 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
     for (uint32_t token = 0; token < vocabulary; ++token)
       counts[token] = words[token] & SPLASH_PENALTY_COUNT_MASK;
     uint32_t *inputs = batch.inputTokens() + lane * kRows;
-    float *uniforms = batch.uniforms() + lane * kUniforms;
+    policies[lane].noise = uint64_t{random.next()} << 32 | random.next();
     inputs[0] = 5 + lane;
     std::vector<float> base(vocabulary);
     fillRow(base.data(), vocabulary, random);
@@ -784,23 +667,19 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
           referenceBest(penalized.data(), vocabulary, 8);
       require(penalized[order[0]] - penalized[order[1]] > 1e-4F,
               "test data is ambiguous at a greedy selection");
-      // The draft: the best penalized candidate until the wrong position,
-      // where it takes the eighth best, whose probability is small.
-      const uint32_t draft = row < kWrongAt[lane] ? order[0] : order[7];
       uint32_t selection = order[0];
       if (sampled) {
-        const std::vector<double> weights =
-            referenceDistribution(penalized.data(), vocabulary, policies[lane]).probabilities;
-        require(row >= kWrongAt[lane] || weights[draft] > 1e-3,
-                "a sampled lane drafted a token its target barely draws");
-        uniforms[row] = row < kWrongAt[lane] ? intervalMiddle(weights, draft) : 0.37F;
-        selection = referenceDraw(weights, uniforms[row]);
+        const auto drawn = referenceDraw(referenceDistribution(penalized.data(), vocabulary, policies[lane]),
+                                         policies[lane].noise, row);
+        require(drawn.has_value(), "test data is ambiguous at a draw");
+        selection = *drawn;
       }
+      // The selection until the wrong position, then a candidate near the eighth best.
+      const uint32_t draft = row < kWrongAt[lane] ? selection : order[7] == selection ? order[6] : order[7];
       if (row <= kWrongAt[lane])
         expectedOutput[lane][row] = selection;
       if (row == kPositions)
         break;
-      require(row != kWrongAt[lane] || selection != draft, "the wrong draft is the target's selection");
       inputs[row + 1] = draft;
       ++counts[draft];
     }
@@ -831,12 +710,8 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
   }
 }
 
-// A strictly thinking lane (ThinkingEnds) retains none of its accepted path
-// past a selection of its close or alsoEnds, where a lane that does not think
-// strictly goes on; its selections exclude the stop tokens, so the stop token
-// its first row prefers is not selected. Lanes 0 and 1 select close at row 2,
-// lanes 2 and 3 alsoEnds at row 1, and lanes 0 and 2 think strictly; every
-// lane's draft proposes its target's selections.
+// Strict lanes (ThinkingEnds) retain nothing past a selection of close or alsoEnds, and exclude the stop tokens. Lanes
+// 0 and 1 select close at row 2, lanes 2 and 3 alsoEnds at row 1; lanes 0 and 2 are strict.
 void strictThinkingEnds(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003, lanes = 4, close = 900, alsoEnds = 901;
   static_assert(kRows >= 4, "the lanes end their thinking inside their rows");
@@ -885,10 +760,8 @@ void strictThinkingEnds(MetalBackend &backend) {
   }
 }
 
-// Extreme repetition penalties saturate instead of overflowing: every
-// candidate the penalty drives to the same float limit ties, greedy takes the
-// lowest id among them, and sampling draws evenly among the lowest ids top-k
-// keeps of them, as the uniform places it.
+// Penalties that saturate tie at one float limit: greedy takes the lowest id, and draws are even among the lowest ids
+// top-k keeps.
 void extremes(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003;
   constexpr uint32_t kSaturated = 50;
@@ -898,8 +771,7 @@ void extremes(MetalBackend &backend) {
   const MetalBuffer table = allocate(backend, uint64_t{kLanes} * vocabulary * 4);
   const std::span<uint32_t> words = tableRow(table, vocabulary, 2);
   const std::array<uint32_t, 1> rows{2};
-  // Tokens 100, 107, ... hold the prompt bit and positive logits large enough
-  // to overflow, or, for the mask case, negative ones.
+  // Large enough to overflow, or negative for the mask case.
   std::vector<uint32_t> saturating;
   for (uint32_t index = 0; index < kSaturated; ++index)
     saturating.push_back(100 + 7 * (kSaturated - 1 - index));
@@ -927,27 +799,28 @@ void extremes(MetalBackend &backend) {
       batch.masks()[token / 32] |= 1U << (token % 32);
     const std::vector<float> original(row, row + kRows * vocabulary);
     // The saturated tokens top-k keeps weigh the same; nothing else weighs.
-    std::vector<double> kept(vocabulary, 0.0);
-    for (uint32_t index = 0; index < kTopK; ++index)
-      kept[saturating[index]] = 1.0;
+    Distribution kept;
+    kept.weights.assign(vocabulary, 0.0);
+    kept.ambiguous.assign(vocabulary, false);
+    for (uint32_t index = 0; index < kTopK; ++index) {
+      kept.order.push_back(saturating[index]);
+      kept.weights[saturating[index]] = 1.0;
+    }
     for (const float temperature : {0.0F, 1.0F}) {
-      for (const float uniform : {0.0F, 0.51F, 0.999F}) {
+      for (const uint64_t noise : {1U, 2U, 3U}) {
         std::copy(original.begin(), original.end(), row);
         batch.poison();
-        batch.uniforms()[0] = uniform;
-        const SamplingPolicy policy{temperature > 0.0F ? kTopK : 1U,
+        SamplingPolicy policy{temperature > 0.0F ? kTopK : 1U,
                                     temperature,
                                     1.0F,
                                     c.masked,
                                     false,
                                     {c.repetition, 0.0F, 0.0F}};
-        CommandGraph graph;
-        sampling.addInitial(graph, {&policy, 1}, batch.buffers, initialRows(1, 0),
-                            kStopTokens, {table, rows});
-        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        policy.noise = noise;
+        runInitial(backend, sampling, {&policy, 1}, batch, initialRows(1, 0), kStopTokens, {table, rows});
         const std::string label =
             "repetition " + std::to_string(c.repetition) + " temperature " +
-            std::to_string(temperature) + " uniform " + std::to_string(uniform);
+            std::to_string(temperature) + " noise " + std::to_string(noise);
         const float limit = c.saturatingLogit > 0.0F ? kFloatMax : -kFloatMax;
         for (const uint32_t token : saturating)
           require(row[token] == limit,
@@ -963,21 +836,14 @@ void extremes(MetalBackend &backend) {
         }
         require(batch.record(0).maximum == limit,
                 label + ": the saturated candidates' maximum differs");
-        requireDraw(token, kept, uniform, 0.0, label);
+        requireDraw(token, kept, noise, 0, label);
       }
     }
   }
 }
 
-// Each buffer the selections, their penalties and acceptance reach, at its
-// extent and one element short. A buffer holds the rows of every lane up to
-// the last lane that reads it (metal/abi/Sampling.h). The first token at row
-// 3 of three lanes: a sampled lane, a constrained greedy lane penalized from
-// table row 2, and a greedy lane. The verify rows of three lanes: a greedy
-// lane, a constrained sampled lane, whose rows draw with its uniforms, and a
-// greedy lane penalized from table row 1, whose penalty reads its verify
-// input rows. The acceptance of the three verify lanes, which reads every
-// row's token, tree row and selection.
+// Each buffer the selections, penalties and acceptance reach is refused one element short; it holds the rows up to the
+// last lane that reads it (metal/abi/Sampling.h).
 void bufferExtents(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003, lanes = 3;
   const Sampling sampling(vocabulary);
@@ -1006,12 +872,10 @@ void bufferExtents(MetalBackend &backend) {
   };
   // The workspaces of `rows` selected rows.
   const auto workspace = [](uint64_t rows) {
-    return std::array<uint64_t, 6>{rows * SPLASH_TARGET_SAMPLING_SHARDS * 4,
+    return std::array<uint64_t, 4>{rows * SPLASH_TARGET_SAMPLING_SHARDS * 4,
                                    rows * SPLASH_TARGET_SAMPLING_SHARDS * 4,
                                    rows * SPLASH_TARGET_SAMPLING_SHARDS * sizeof(TargetShardMass),
-                                   rows * sizeof(TargetVocabularyRow),
-                                   rows * SPLASH_TARGET_VOCABULARY_RANGES * sizeof(TargetVocabularyRange),
-                                   rows * 4};
+                                   rows * sizeof(TargetVocabularyRow)};
   };
 
   {
@@ -1020,9 +884,7 @@ void bufferExtents(MetalBackend &backend) {
     const auto encode = [&](CommandGraph &graph, const SamplingBuffers &buffers, const MetalBuffer &words) {
       sampling.addInitial(graph, policies, buffers, initialRows(policies.size(), 3), kStopTokens, {words, tableRows});
     };
-    // The rows up to row 3 of the last lane's block, the third, and their
-    // tree rows, which each lane's root takes; the constrained lane's mask row
-    // and the sampled lane's uniform.
+    // Up to row 3 of the last lane's block, and the constrained lane's mask row.
     const auto rows = workspace(2 * kRows + 3 + 1);
     requireExtents({{&SamplingBuffers::logits, (2 * kRows + 3 + 1) * logitsRow, 4, "sampling logits"},
                     {&SamplingBuffers::constraintMasks, (kMaskRows + 1) * maskRow, 4, "constraint mask"},
@@ -1032,10 +894,6 @@ void bufferExtents(MetalBackend &backend) {
                     {&SamplingBuffers::partialMasses, rows[2], sizeof(TargetShardMass), "sampling mass"},
                     {&SamplingBuffers::vocabularyRows, rows[3], sizeof(TargetVocabularyRow),
                      "sampling vocabulary row"},
-                    {&SamplingBuffers::vocabularyRanges, rows[4], sizeof(TargetVocabularyRange),
-                     "sampling vocabulary range"},
-                    {&SamplingBuffers::vocabularyArrivals, rows[5], 4, "sampling arrival"},
-                    {&SamplingBuffers::uniforms, 4, 4, "sampling uniform"},
                     {&SamplingBuffers::laneRows, lanes * sizeof(LaneRows), sizeof(LaneRows), "sampling lane rows"},
                     {&SamplingBuffers::treeRows, (2 * kRows + 3 + 1) * sizeof(TreeRow), sizeof(TreeRow),
                      "verify tree row"}},
@@ -1051,10 +909,7 @@ void bufferExtents(MetalBackend &backend) {
     const auto encode = [&](CommandGraph &graph, const SamplingBuffers &buffers, const MetalBuffer &words) {
       sampling.addVerify(graph, policies, buffers, blockStep(lanes), kStopTokens, {words, tableRows});
     };
-    // Every row of the step, each lane's up to a block's: its mask rows and
-    // uniforms (a sampled lane's child tests' too), its verify input and tree
-    // rows, which its penalties read, and what its sampled rows test: their
-    // sources and the lanes' draft candidates, draws and next probabilities.
+    // Every row of the step, with the mask, verify input and tree rows its penalties read.
     const auto rows = workspace(3 * kRows);
     requireExtents(
         {{&SamplingBuffers::logits, 3 * kRows * logitsRow, 4, "sampling logits"},
@@ -1064,16 +919,9 @@ void bufferExtents(MetalBackend &backend) {
          {&SamplingBuffers::argmaxIndices, rows[1], 4, "argmax index"},
          {&SamplingBuffers::partialMasses, rows[2], sizeof(TargetShardMass), "sampling mass"},
          {&SamplingBuffers::vocabularyRows, rows[3], sizeof(TargetVocabularyRow), "sampling vocabulary row"},
-         {&SamplingBuffers::vocabularyRanges, rows[4], sizeof(TargetVocabularyRange), "sampling vocabulary range"},
-         {&SamplingBuffers::vocabularyArrivals, rows[5], 4, "sampling arrival"},
-         {&SamplingBuffers::uniforms, (kUniforms + kBlock + kRows * kChildren) * 4, 4, "sampling uniform"},
          {&SamplingBuffers::inputTokens, lanes * kRows * 4, 4, "verify input token"},
          {&SamplingBuffers::treeRows, lanes * kRows * sizeof(TreeRow), sizeof(TreeRow), "verify tree row"},
-         {&SamplingBuffers::laneRows, lanes * sizeof(LaneRows), sizeof(LaneRows), "sampling lane rows"},
-         {&SamplingBuffers::verifySources, lanes * kRows * 4, 4, "verify source"},
-         {&SamplingBuffers::candidates, lanes * kPositions * kCandidates * 4, 4, "draft candidate"},
-         {&SamplingBuffers::treeDraws, lanes * kBlock * kChildren, 1, "draft tree draw"},
-         {&SamplingBuffers::treeNext, lanes * kBlock * kCandidates * 4, 4, "draft tree next"}},
+         {&SamplingBuffers::laneRows, lanes * sizeof(LaneRows), sizeof(LaneRows), "sampling lane rows"}},
         [&](CommandGraph &graph, const SamplingBuffers &buffers) { encode(graph, buffers, table); });
     splash::test::requireExtent(backend, table, 2 * logitsRow, 4, "penalty table",
                                 [&](CommandGraph &graph, const MetalBuffer &words) {
@@ -1100,8 +948,7 @@ void bufferExtents(MetalBackend &backend) {
                                 });
 }
 
-// A penalized lane needs a table row inside the table. A refused request
-// encodes nothing.
+// A penalized lane needs a table row inside the table; a refused request encodes nothing.
 void invalidPenalties(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003;
   Sampling sampling(vocabulary);
@@ -1132,18 +979,14 @@ void invalidPenalties(MetalBackend &backend) {
   require(!graph.empty(), "an unpenalized batch encoded nothing");
 }
 
-// The draft token of one verify position, which verify input row
-// position + 1 holds.
+// Verify input row position + 1 holds it.
 void setDraft(const Batch &batch, uint32_t lane, uint32_t position, uint32_t draft) {
   batch.inputTokens()[lane * kRows + position + 1] = draft;
 }
 
 enum class Shape { Peaked, Flat, Graded, Ties };
 
-// Peaked rows are fillRow's forty spikes, of which a 0.95 nucleus keeps a
-// few; flat ones spread their mass over the whole vocabulary; graded ones
-// descend over 300 tokens, so a nucleus holds tens to hundreds; tied ones
-// take seven values, with -inf at random tokens.
+// Peaked: fillRow. Flat: a mass over the whole vocabulary. Graded: 300 descending tokens. Tied: seven values, and -inf.
 void fillShaped(float *row, uint32_t vocabulary, Shape shape, Random &random) {
   if (shape == Shape::Peaked)
     return fillRow(row, vocabulary, random);
@@ -1163,16 +1006,8 @@ void fillShaped(float *row, uint32_t vocabulary, Shape shape, Random &random) {
           4.0F - 0.02F * float(rank) + 0.005F * random.unit();
 }
 
-// Sampled lanes with the default top-k of 20, larger ones (one past what a
-// group ranks, whose nucleus is searched for rather than walked), a
-// disabled one and one past the vocabulary, constrained or ignoring
-// end-of-sequence, in batches beside greedy lanes that are constrained or
-// ignore end-of-sequence too, over every row shape: every sampled row as
-// requireSampledRow checks it, and every greedy row's argmax among the
-// tokens its lane admits. The first token after a prompt follows the same
-// rules. With minP the sampled lanes cut by min_p first: alone, before a
-// top-k and a nucleus, at 1, which leaves the most likely token and its
-// ties, and so low that it drops nothing; a greedy lane ignores it.
+// Top-k of 20, one past what a group ranks, disabled and past the vocabulary, constrained or without stop tokens,
+// beside greedy lanes, on every row shape. With minP the sampled lanes cut by min_p first; a greedy lane ignores it.
 void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
                  bool minP) {
   Random random(0x77696465 + uint64_t{vocabulary} * 8 + lanes +
@@ -1193,7 +1028,7 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
   const SamplingPolicy heaviest{0, 0.9F, 1.0F, false, false, {}, 1.0F};
   const SamplingPolicy floorless{20, 0.9F, 0.95F, false, true, {}, 1e-30F};
   const SamplingPolicy floorGreedy{1, 0.0F, 1.0F, false, false, {}, 0.5F};
-  // The batches of one to eight lanes; more lanes repeat the eight's.
+  // More lanes repeat the eight's.
   const std::array<std::vector<SamplingPolicy>, 8> batches =
       minP ? std::array<std::vector<SamplingPolicy>, 8>{
                  std::vector{floor}, std::vector{floorNucleus, floorGreedy},
@@ -1211,7 +1046,9 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
                  std::vector{fifty, wide, stoplessGreedy, thousand, narrow, greedy},
                  std::vector{disabled, narrow, fifty, beyond, maskedGreedy, wide, thousand},
                  std::vector{thousand, greedy, wide, disabled, fifty, stoplessGreedy, beyond, narrow}};
-  const std::vector<SamplingPolicy> policies = tiled(batches[std::min(lanes, 8u) - 1], lanes);
+  std::vector<SamplingPolicy> policies = tiled(batches[std::min(lanes, 8u) - 1], lanes);
+  drawNoise(policies, random);
+  // An unconstrained lane must read none of them.
   for (uint32_t index = 0; index < lanes * kMaskRows * batch.maskWords();
        ++index)
     batch.masks()[index] = 0xB6DB6DB6U ^ index;
@@ -1237,8 +1074,7 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
             referenceDistribution(batch.row(index), vocabulary,
                                   policies[lane], admission(lane, row));
     }
-    // Draft tokens from the start and the middle of the distribution, and a
-    // random one, which it may not keep: none changes a draw.
+    // None of these draft tokens changes a draw.
     for (uint32_t position = 0; position < kPositions; ++position) {
       const std::vector<uint32_t> &kept = references[lane * kRows + position].order;
       std::vector<uint32_t> drafts;
@@ -1248,43 +1084,32 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
       setDraft(batch, lane, position, drafts[drafts.size() == 3 ? position % 3 : 0]);
     }
     batch.inputTokens()[lane * kRows] = 7;
-    for (uint32_t uniform = 0; uniform < kUniforms; ++uniform)
-      batch.uniforms()[lane * kUniforms + uniform] =
-          0.5F * (random.unit() + 1.0F);
   }
   const std::string label = std::string(minP ? "min_p" : "sampled") +
                             " rows B" + std::to_string(lanes) + " vocabulary " +
                             std::to_string(vocabulary);
 
   batch.poison();
-  CommandGraph verify;
-  sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), kStopTokens, {});
-  static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+  runVerify(backend, sampling, policies, batch, kStopTokens);
   for (uint32_t index = 0; index < batch.rows; ++index) {
     const uint32_t lane = index / kRows;
     const Admission admits = admission(lane, index % kRows);
     const std::string rowLabel = label + " row " + std::to_string(index);
     if (policies[lane].samples())
-      requireSampledRow(batch, index, references[index], rowLabel);
+      requireSampledRow(batch, index, policies[lane].noise, references[index], rowLabel);
     else
       require(batch.outputTokens()[index] ==
                   referenceArgmax(batch.row(index), vocabulary, admits),
               rowLabel + ": a greedy row lost its argmax");
   }
 
-  // The first token after a prompt, from a row at an offset; a constrained
-  // one reads mask row 0, as a request's first token does. One whose
-  // distribution keeps every token searches nothing.
+  // A constrained first token reads mask row 0; a distribution that keeps every token searches nothing.
   std::vector<SamplingPolicy> initialPolicies = policies;
   initialPolicies.push_back({0, 1.0F, 1.0F, false});
   for (const SamplingPolicy &policy : initialPolicies) {
     for (const uint32_t offset : {1U, 4U}) {
       batch.poison();
-      batch.uniforms()[0] = 0.5F * (random.unit() + 1.0F);
-      CommandGraph initial;
-      sampling.addInitial(initial, {&policy, 1}, batch.buffers, initialRows(1, offset),
-                          kStopTokens, {});
-      static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+      runInitial(backend, sampling, {&policy, 1}, batch, initialRows(1, offset), kStopTokens);
       const Admission admits{policy.constrained ? batch.masks() : nullptr,
                              policy.excludesStopTokens};
       const std::string rowLabel = label + " initial top_k " +
@@ -1292,7 +1117,7 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
                                    std::to_string(policy.minP) + " offset " +
                                    std::to_string(offset);
       if (policy.samples())
-        requireInitialDraw(batch, 0, offset,
+        requireInitialDraw(batch, offset, policy.noise,
                            referenceDistribution(batch.row(offset), vocabulary,
                                                  policy, admits),
                            rowLabel);
@@ -1304,9 +1129,7 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
   }
 }
 
-// Every mixed policy mask against isolated lane execution: a lane's rows
-// select the same, bit for bit, whatever lanes share its batch. The outputs
-// are poisoned, so a missing argmax or draw cannot pass by reading old data.
+// A lane's rows select the same bits whatever lanes share its batch.
 void mixedVerify(MetalBackend &backend, uint32_t lanes, uint64_t samplingMask) {
   constexpr uint32_t vocabulary = 1003;
   Sampling sampling(vocabulary);
@@ -1323,12 +1146,9 @@ void mixedVerify(MetalBackend &backend, uint32_t lanes, uint64_t samplingMask) {
   }
   for (uint32_t row = 0; row < batch.rows; ++row)
     batch.inputTokens()[row] = random.next() % vocabulary;
-  for (uint32_t uniform = 0; uniform < lanes * kUniforms; ++uniform)
-    batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
+  drawNoise(policies, random);
   const auto stops = shardEdgeStopTokens(vocabulary);
-  CommandGraph graph;
-  sampling.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  runVerify(backend, sampling, policies, batch, stops);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     const Batch single = makeBatch(backend, vocabulary, 1);
     single.poison();
@@ -1340,11 +1160,7 @@ void mixedVerify(MetalBackend &backend, uint32_t lanes, uint64_t samplingMask) {
     };
     copy(batch.buffers.logits, single.buffers.logits);
     copy(batch.buffers.inputTokens, single.buffers.inputTokens);
-    copy(batch.buffers.uniforms, single.buffers.uniforms);
-    CommandGraph reference;
-    sampling.addVerify(reference, std::span(policies).subspan(lane, 1),
-                       single.buffers, layOut(single.buffers, blocks(1)), stops, {});
-    static_cast<void>(backend.submitCommandAsync(reference.dispatches()).wait());
+    runVerify(backend, sampling, std::span(policies).subspan(lane, 1), single, stops);
     if (policies[lane].samples())
       require(std::memcmp(&batch.record(lane * kRows), &single.record(0),
                           single.buffers.vocabularyRows.sizeBytes()) == 0,
@@ -1356,16 +1172,8 @@ void mixedVerify(MetalBackend &backend, uint32_t lanes, uint64_t samplingMask) {
   }
 }
 
-// Eight lanes of different row counts, packed one after another (5, 6, 1, 6,
-// 3, 2, 7 and 4 rows from rows 0, 5, 13, 14, 20, 23, 26 and 33, rows 11, 12
-// and 25 of no lane), select and accept as each lane does alone in a block
-// from row 0, bit for bit: its penalized logits, tokens and sampled records,
-// and its retained and accepted counts and rows. A lane whose thinking cutoff
-// is at its first row proposes its end there, as its selector's host chain
-// does. The lanes mix greedy and sampled policies, penalties, a mask, stop
-// exclusion, a retention limit below a lane's rows, and thinking cutoffs at a
-// lane's first row and inside one; a lane of one row checks no proposal. No
-// kernel selects, penalizes or accepts a row of no lane.
+// Lanes of 5, 6, 1, 6, 3, 2, 7 and 4 rows, packed with three rows of no lane between, select and accept as each does
+// alone, and the rows of no lane stay untouched.
 void packedLanes(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003, lanes = 8;
   const std::array<LaneRows, lanes> packed{{{0, 5}, {5, 6}, {13, 1}, {14, 6}, {20, 3}, {23, 2}, {26, 7}, {33, 4}}};
@@ -1387,7 +1195,6 @@ void packedLanes(MetalBackend &backend) {
   const MetalBuffer table = penaltyTable(backend, vocabulary);
   Random random(0x7061636b);
 
-  // A batch of `count` lanes and its acceptance buffers.
   struct Run final {
     Batch batch;
     AcceptanceBuffers acceptance;
@@ -1414,13 +1221,11 @@ void packedLanes(MetalBackend &backend) {
     fillShaped(all.batch.row(row), vocabulary, row % 2 ? Shape::Ties : Shape::Peaked, random);
   for (uint32_t index = 0; index < lanes * kMaskRows * all.batch.maskWords(); ++index)
     all.batch.masks()[index] = 0xB6DB6DB6U ^ (index * 2654435761U);
-  for (uint32_t uniform = 0; uniform < lanes * kUniforms; ++uniform)
-    all.batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
+  drawNoise(policies, random);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     const LaneRows block = packed[lane];
     all.batch.inputTokens()[block.first] = 7 + lane;
-    // Each lane's draft proposes its rows' best tokens, but lane 1's third;
-    // a thinking end at a lane's first row takes the end's.
+    // Each row's best token, but lane 1's third; a cutoff at a lane's first row proposes the end.
     const std::optional<ThinkingCutoff> &cutoff = policies[lane].thinkingCutoff;
     for (uint32_t row = 1; row < block.rows; ++row) {
       const uint32_t best = referenceArgmax(all.batch.row(block.first + row - 1), vocabulary);
@@ -1442,7 +1247,6 @@ void packedLanes(MetalBackend &backend) {
                 alone.batch.logits());
     std::copy_n(all.batch.masks() + uint64_t{lane} * kMaskRows * all.batch.maskWords(),
                 kMaskRows * all.batch.maskWords(), alone.batch.masks());
-    std::copy_n(all.batch.uniforms() + lane * kUniforms, kUniforms, alone.batch.uniforms());
     std::copy_n(inputs.begin() + block.first, block.rows, alone.batch.inputTokens());
     run(alone, std::span(policies).subspan(lane, 1), own, std::span(tableRows).subspan(lane, 1),
         std::span(retainedLimits).subspan(lane, 1));
@@ -1463,69 +1267,73 @@ void packedLanes(MetalBackend &backend) {
                 words(all.acceptance.retainedRows)[lane] == words(alone.acceptance.retainedRows)[0],
             label + ": its acceptance differs from alone");
   }
-  // The greedy lane accepted the three end tokens it proposed and its next
-  // best token, and the one-row lane, whose row took the end's first token,
-  // none.
+  // Lane 0 accepted the three end tokens it proposed and its next best; the one-row lane checks no proposal.
   require(words(all.acceptance.acceptedCounts)[0] == 4 && words(all.acceptance.acceptedCounts)[2] == 0 &&
               words(all.acceptance.retainedCounts)[2] == 1 && all.batch.outputTokens()[13] == end[0],
           "packed lanes accepted other than their drafts and ends");
-  // No kernel selects a row of no lane (rows 11 and 12, after lane 1's
-  // penalized and sampled rows): they keep their logits and their tokens'
-  // poison.
+  // Rows 11 and 12, of no lane, follow lane 1's penalized and sampled rows.
   for (const uint32_t at : {11U, 12U})
     require(all.batch.outputTokens()[at] == 0xA5A5A5A5U &&
                 std::memcmp(all.batch.row(at), logits.data() + uint64_t{at} * vocabulary, vocabulary * 4) == 0,
             "row " + std::to_string(at) + " of no lane was selected or penalized");
 }
 
-// The runtime uploads masks for constrained lanes alone, so an unconstrained
-// lane must select the same first token and verify rows over a mask buffer
-// of all zeros as over one of all ones.
-void unconstrainedRowsIgnoreMasks(MetalBackend &backend) {
-  constexpr uint32_t vocabulary = 1003;
-  constexpr uint32_t lanes = 2;
+// No logit below a ranked head's floor counts, though only top-k reach it and rounding decides top-p's last one;
+// and which policies rank a head.
+void rankedRows(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 1003, lanes = 3, ranks = 20;
   Sampling sampling(vocabulary);
-  const std::array<SamplingPolicy, lanes> policies{
-      SamplingPolicy{},
-      SamplingPolicy{
-          .topK = 0, .temperature = 0.8F, .topP = 0.9F, .minP = 0.05F}};
-  const auto stops = shardEdgeStopTokens(vocabulary);
-  const auto select = [&](uint32_t maskWord) {
-    const Batch batch = makeBatch(backend, vocabulary, lanes);
+  std::array<SamplingPolicy, lanes> policies{SamplingPolicy{}, SamplingPolicy{ranks, 1.0F, 0.95F},
+                                             SamplingPolicy{.topK = ranks, .temperature = 0.8F, .minP = 0.05F}};
+  const auto select = [&](uint32_t seed, std::optional<float> below) {
+    Batch batch = makeBatch(backend, vocabulary, lanes);
     batch.poison();
-    Random random(4127);
+    if (below) batch.buffers.ranks = allocate(backend, uint64_t{batch.rows} * sizeof(GgufRankedRow));
+    Random random(5519 + seed), other(1);
     for (uint32_t row = 0; row < batch.rows; ++row) {
       fillRow(batch.row(row), vocabulary, random);
-      batch.inputTokens()[row] = random.next() % vocabulary;
+      std::vector<float> sorted(batch.row(row), batch.row(row) + vocabulary);
+      std::ranges::sort(sorted, std::greater<>());
+      if (row == kRows) {
+        // The second lane's top-p is the share of its first row's leading tokens.
+        const auto mass = [&](uint32_t tokens) {
+          float sum = 0.0F;
+          for (uint32_t i = 0; i < tokens; ++i) sum += std::exp(sorted[i] - sorted[0]);
+          return sum;
+        };
+        policies[1].topP = mass(4 + seed % 14) / mass(ranks);
+      }
+      if (!below) continue;
+      const float floor = sorted[ranks - 1];
+      static_cast<GgufRankedRow *>(batch.buffers.ranks.contents())[row].floor =
+          std::bit_cast<uint32_t>(floor) | 0x80000000U;
+      for (float &logit : std::span(batch.row(row), vocabulary))
+        if (logit < floor) logit = *below * other.unit() + (*below > 0 ? 0.0F : -9.0F);
     }
-    for (uint32_t uniform = 0; uniform < lanes * kUniforms; ++uniform)
-      batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
-    std::fill_n(batch.masks(), lanes * kMaskRows * batch.maskWords(),
-                maskWord);
-    CommandGraph verify;
-    sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
-    static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
-    std::vector<uint32_t> tokens(batch.outputTokens(),
-                                 batch.outputTokens() + batch.rows);
-    CommandGraph initial;
-    sampling.addInitial(initial, policies, batch.buffers, initialRows(policies.size(), 3), stops, {});
-    static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
-    for (const uint32_t row : initialRows(lanes, 3))
-      tokens.push_back(batch.outputTokens()[row]);
-    return tokens;
+    drawNoise(policies, random);
+    runVerify(backend, sampling, policies, batch, StopTokens{});
+    std::vector<uint32_t> selected(batch.outputTokens(), batch.outputTokens() + batch.rows);
+    for (uint32_t row = kRows; row < batch.rows; ++row)
+      selected.insert(selected.end(), {batch.record(row).end_key, batch.record(row).end_last});
+    return selected;
   };
-  require(select(0) == select(std::numeric_limits<uint32_t>::max()),
-          "an unconstrained lane read its constraint mask");
+  for (uint32_t seed = 0; seed < 28; ++seed) {
+    const std::vector<uint32_t> whole = select(seed, {});
+    require(whole == select(seed, 0.9F) && whole == select(seed, -4.0F),
+            "a logit below a ranked row's floor counted, or its top-p ends elsewhere");
+  }
+  const auto of = [](const SamplingPolicy &policy) { return Sampling::ranks({&policy, 1}); };
+  require(Sampling::ranks(policies) == ranks && of({}) == 1 && of({.excludesStopTokens = true}) == 1 + SPLASH_STOP_TOKENS &&
+              of({.excludedToken = 7}) == 2 && !of({0, 1.0F}) && !of({GGUF_RANKED_TOKENS + 1, 1.0F}) &&
+              !of({.constrained = true}) && !of({.penalties = {.presence = 0.5F}}),
+          "a selection that reads every logit ranked a head, or one that does not read them did not");
+  policies[2] = {0, 1.0F};
+  const std::vector<uint32_t> open = select(0, {});
+  require(!open[open.size() - 2] && open.back() == ~0U, "a row that keeps every token searched for its last");
 }
 
-// Constrained greedy lanes (the argmax kernels) and constrained sampled
-// lanes with top-k 1 (a distribution of one token) must agree with a
-// full-vocabulary CPU argmax, including ties, row offsets and masks: the
-// first token, every greedy verify row's token, and every sampled verify
-// row's draw. Every scratch and output buffer is poisoned, so nothing passes
-// on stale data. The fp32 logits carry offsets below the bf16 spacing of
-// their values, which decide the argmax among equal integer parts: reading
-// them rounded would pick the lowest id instead.
+// Greedy lanes and sampled ones of top-k 1 must select a CPU argmax. The logits differ below the bf16 spacing of their
+// values: read rounded, they would tie.
 void targetTop1(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
   Sampling sampling(vocabulary);
   const Batch batch = makeBatch(backend, vocabulary, lanes);
@@ -1570,10 +1378,7 @@ void targetTop1(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
               "initial target differs from masked CPU argmax");
     }
     batch.poison();
-    CommandGraph initialArgmax;
-    sampling.addInitial(initialArgmax, {&greedy, 1}, batch.buffers, initialRows(1, offset),
-                        stops, {});
-    static_cast<void>(backend.submitCommandAsync(initialArgmax.dispatches()).wait());
+    runInitial(backend, sampling, {&greedy, 1}, batch, initialRows(1, offset), stops);
     require(tokens[offset] == expected(offset, kUnmasked),
             "initial argmax differs from CPU argmax");
   }
@@ -1589,9 +1394,7 @@ void targetTop1(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
   std::vector<SamplingPolicy> policies(lanes);
   for (uint32_t lane = 0; lane < lanes; ++lane)
     policies[lane] = {1, lane % 2 ? 0.8F : 0.0F, 0.5F, true};
-  CommandGraph verify;
-  sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
-  static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+  runVerify(backend, sampling, policies, batch, stops);
   for (uint32_t row = 0; row < batch.rows; ++row) {
     const uint32_t maskRow = row / kRows * kMaskRows + row % kRows + 1;
     const uint32_t id = expected(row, maskRow);
@@ -1604,23 +1407,14 @@ void targetTop1(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
             "a sampled top-1 row drew other than its masked CPU argmax");
   }
   batch.poison();
-  CommandGraph verifyArgmax;
-  sampling.addVerify(verifyArgmax, std::vector<SamplingPolicy>(lanes, greedy),
-                     batch.buffers, layOut(batch.buffers, blocks(lanes)), stops, {});
-  static_cast<void>(backend.submitCommandAsync(verifyArgmax.dispatches()).wait());
+  runVerify(backend, sampling, std::vector<SamplingPolicy>(lanes, greedy), batch, stops);
   for (uint32_t row = 0; row < batch.rows; ++row)
     require(tokens[row] == expected(row, kUnmasked),
             "batched argmax differs from CPU argmax");
 }
 
-// A lane that ignores end-of-sequence never selects a stop token: not in the
-// sample after a prefill chunk, not in any verify row, greedy or sampled,
-// alone or batched beside lanes that keep them, and a stop token its draft
-// proposes is rejected. The four stop tokens lead every row, the one in the
-// last place far ahead, so a lane that keeps them selects it, and accepts it
-// where its draft proposed it, and acceptance cuts its tokens after it; the
-// other lanes take the row's best remaining token. A list of two stop tokens
-// pads its other places with SPLASH_NO_TOKEN, which excludes no token.
+// Four stop tokens lead every row: a lane that excludes them selects the row's next best, first token and verify rows,
+// and rejects one its draft proposes; a lane that keeps them ends at it.
 void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
   Sampling sampling(vocabulary);
@@ -1629,25 +1423,22 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
     return 5 + row * 7919 % (vocabulary - 8);
   };
   for (uint32_t row = 0; row < batch.rows; ++row) {
+    fillBest(batch, row, best(row));
     float *values = batch.row(row);
-    for (uint32_t token = 0; token < vocabulary; ++token)
-      values[token] = -4.0F + float(token % 7) * 0.01F;
-    values[best(row)] = 8.0F;
     for (uint32_t place = 0; place < SPLASH_STOP_TOKENS; ++place)
       values[stops.ids[place]] = place + 1 == SPLASH_STOP_TOKENS ? 12.0F : 10.5F;
   }
-  float *uniforms = batch.uniforms();
   const uint32_t *tokens = batch.outputTokens();
   const uint32_t leading = stops.ids[SPLASH_STOP_TOKENS - 1];
   const auto stop = [&](uint32_t token) { return stops.contains(token); };
 
   for (const bool excludes : {false, true}) {
     for (const float temperature : {0.0F, 0.8F}) {
-      for (const float uniform : {0.0F, 0.5F, 0.999F}) {
+      for (const uint64_t noise : {1U, 2U, 3U}) {
         batch.poison();
-        uniforms[0] = uniform;
         CommandGraph initial;
-        const SamplingPolicy policy{32, temperature, 1.0F, false, excludes};
+        SamplingPolicy policy{32, temperature, 1.0F, false, excludes};
+        policy.noise = noise;
         sampling.addInitial(initial, {&policy, 1}, batch.buffers, initialRows(1, kRows - 1),
                             stops, {});
         static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
@@ -1662,13 +1453,10 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
     }
   }
 
-  // Drafts propose the leading stop token, verify input row 1 of each lane,
-  // which a lane that keeps the stop tokens selects or, sampled, draws at
-  // row 0 with the uniforms at 0.5.
+  // Drafts propose the leading stop token, which a lane that keeps it selects or draws at row 0 by this noise.
   const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, kLanes);
   for (uint32_t lane = 0; lane < kLanes; ++lane)
     batch.inputTokens()[lane * kRows + 1] = leading;
-  std::fill(uniforms, uniforms + kLanes * kUniforms, 0.5F);
   std::array<uint32_t, kLanes> maximumRetained;
   maximumRetained.fill(kRows);
   for (const uint32_t lanes : checkedLanes(kLanes)) {
@@ -1678,12 +1466,10 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
         for (uint32_t lane = 0; lane < lanes; ++lane)
           policies.push_back({32, (samplingMask >> lane & 1U) ? 0.8F : 0.0F,
                               1.0F, false, (excludeMask >> lane & 1U) != 0});
+        for (SamplingPolicy &policy : policies) policy.noise = 11;
         batch.poison();
-        CommandGraph verify;
-        sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
-        static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
-        // Only an excluding lane's distribution leaves out the stop token
-        // drafted at row 0, and none of its rows draws a stop token.
+        runVerify(backend, sampling, policies, batch, stops);
+        // Only an excluding lane's distribution leaves out the stop token drafted at row 0.
         for (uint32_t row = 0; row < lanes * kRows; ++row) {
           const SamplingPolicy &policy = policies[row / kRows];
           if (!policy.samples()) {
@@ -1721,9 +1507,7 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
     }
   }
 
-  // Two stop tokens lead every row and token 0 follows them: a greedy lane
-  // that ignores end-of-sequence skips the two and selects token 0, which a
-  // padding of zeros would skip too.
+  // Token 0 follows the two: a padding of zeros, not SPLASH_NO_TOKEN, would skip it.
   const StopTokens two{leading, stops.ids[SPLASH_STOP_TOKENS - 2]};
   for (uint32_t row = 0; row < batch.rows; ++row) {
     float *values = batch.row(row);
@@ -1732,22 +1516,18 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
   }
   const std::vector<SamplingPolicy> greedy(kLanes, {32, 0.0F, 1.0F, false, true});
   batch.poison();
-  CommandGraph padded;
-  sampling.addVerify(padded, greedy, batch.buffers, layOut(batch.buffers, blocks(greedy.size())), two, {});
-  static_cast<void>(backend.submitCommandAsync(padded.dispatches()).wait());
+  runVerify(backend, sampling, greedy, batch, two);
   for (uint32_t row = 0; row < batch.rows; ++row)
     require(tokens[row] == 0, "the padding of two stop tokens excluded another token");
 }
 
-// A lane's excluded token (SamplingPolicy::excludedToken), the opening of a
-// block its thinking budget has no token left for, is never selected,
-// greedy or sampled, as the first token after a prompt or in verify rows,
-// alone or batched beside lanes that keep it, which select as before. The
-// token leads every row far ahead, so a greedy lane that keeps it selects it
-// and an excluding one the row's next best. Only a selection with an
-// excluding lane dispatches the exclusion, which rewrites the logits, so
-// each selection's rows are filled again. A row whose mask admits that token
-// alone selects the sentinel.
+ptrdiff_t exclusions(const CommandGraph &graph) {
+  return std::ranges::count(graph.dispatches(), std::string("decode_sample_exclude"),
+                            &splash::metal::ComputeDispatch::pipelineName);
+}
+
+// SamplingPolicy::excludedToken is never selected; it leads every row, and a row whose mask admits it alone selects the
+// sentinel. The exclusion rewrites the logits, so each selection's rows are filled again.
 void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
   Sampling sampling(vocabulary);
@@ -1756,27 +1536,19 @@ void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
   const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 16); };
   const auto fill = [&] {
     for (uint32_t row = 0; row < batch.rows; ++row) {
-      float *values = batch.row(row);
-      for (uint32_t token = 0; token < vocabulary; ++token)
-        values[token] = -4.0F + float(token % 7) * 0.01F;
-      values[best(row)] = 8.0F;
-      values[excluded] = 12.0F;
+      fillBest(batch, row, best(row));
+      batch.row(row)[excluded] = 12.0F;
     }
   };
-  const auto exclusions = [](const CommandGraph &graph) {
-    return std::ranges::count(graph.dispatches(), std::string("decode_sample_exclude"),
-                              &splash::metal::ComputeDispatch::pipelineName);
-  };
-  float *uniforms = batch.uniforms();
   const uint32_t *tokens = batch.outputTokens();
 
   for (const bool excludes : {false, true}) {
     for (const float temperature : {0.0F, 0.8F}) {
-      for (const float uniform : {0.0F, 0.5F, 0.999F}) {
+      for (const uint64_t noise : {1U, 2U, 3U}) {
         fill();
         batch.poison();
-        uniforms[0] = uniform;
         SamplingPolicy policy{32, temperature};
+        policy.noise = noise;
         if (excludes)
           policy.excludedToken = excluded;
         CommandGraph initial;
@@ -1793,7 +1565,6 @@ void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
     }
   }
 
-  std::fill(uniforms, uniforms + kLanes * kUniforms, 0.5F);
   for (const uint32_t lanes : checkedLanes(kLanes)) {
     for (const uint64_t excludeMask : laneMasks(lanes)) {
       for (const uint64_t samplingMask : {tiledMask(0), tiledMask(0x55), tiledMask(0xFF)}) {
@@ -1825,12 +1596,7 @@ void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
     }
   }
 
-  // A constrained lane whose every mask row admits the excluded token alone
-  // keeps no selectable logit, whether it excludes the token in every row or
-  // after a token that every row's context ends with (its tokens through the
-  // anchor, read bit 1, and its draft tokens are all that token): greedy or
-  // sampled, its first token and every verify row select the sentinel, as
-  // rows of -inf logits do.
+  // Excluded in every row, or after a token every row's context ends with.
   const std::array<uint32_t, 1> before{vocabulary - 19};
   std::fill(batch.inputTokens(), batch.inputTokens() + kRows, before[0]);
   for (uint32_t row = 0; row < kMaskRows; ++row)
@@ -1845,16 +1611,12 @@ void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
       }
       fill();
       batch.poison();
-      CommandGraph initial;
-      sampling.addInitial(initial, {&policy, 1}, batch.buffers, initialRows(1, kRows - 1), stops, {});
-      static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+      runInitial(backend, sampling, {&policy, 1}, batch, initialRows(1, kRows - 1), stops);
       require(tokens[kRows - 1] == SPLASH_NO_TOKEN,
               "a first token whose mask admits only its excluded token is " + std::to_string(tokens[kRows - 1]));
       fill();
       batch.poison();
-      CommandGraph verify;
-      sampling.addVerify(verify, {&policy, 1}, batch.buffers, layOut(batch.buffers, blocks(1)), stops, {});
-      static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+      runVerify(backend, sampling, {&policy, 1}, batch, stops);
       for (uint32_t row = 0; row < kRows; ++row)
         require(tokens[row] == SPLASH_NO_TOKEN,
                 "verify row " + std::to_string(row) + " whose mask admits only its excluded token selected " +
@@ -1863,32 +1625,19 @@ void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
   }
 }
 
-// A lane whose excluded token waits for the tokens before it
-// (SamplingPolicy::excludedAfter: a spent header budget's recipient after the
-// header's start) excludes it in exactly the rows whose context, the lane's
-// tokens (excludedAfterRead) and then the draft tokens on the row's path past
-// its anchor, ends with those tokens, as the CPU reads the whole context: for
-// every length of them from 1 to SPLASH_EXCLUSION_CONTEXT_TOKENS and every
-// start of them the lane's tokens end with, on a tree whose sibling paths
-// complete them or do not, greedy and sampled, as the first token after a
-// prompt and in verify rows, beside lanes that exclude theirs in every row
-// (excludedToken alone) and lanes that exclude none, at every lane count. The
-// excluded token leads every row, so a greedy row selects it unless it
-// excludes it. A selection with such a lane dispatches only the exclusion that
-// reads paths, and one without only the one of every row.
+// SamplingPolicy::excludedAfter excludes a token in exactly the rows whose context ends with those tokens: every length
+// of them, every part of it that the lane's own tokens hold, and paths of a tree that complete it or do not.
 void excludedAfterHeaders(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
   Sampling sampling(vocabulary);
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   const uint32_t excluded = vocabulary - 7, other = vocabulary - 20;
-  // The tokens before the excluded one; no row's best is one of them.
+  // No row's best is one of them.
   std::array<uint32_t, SPLASH_EXCLUSION_CONTEXT_TOKENS> before{};
   for (uint32_t at = 0; at < before.size(); ++at)
     before[at] = vocabulary - 19 + at;
   const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 32); };
-  // A lane's kind: it excludes after the tokens before (greedy or sampled),
-  // in every row, or nowhere; and how many tokens before it waits for and
-  // how many of their first its tokens end with.
+  // `read`: how many of the tokens before it the lane's own tokens end with.
   enum class Kind { After, SampledAfter, Every, None };
   struct LaneCase final {
     Kind kind;
@@ -1899,16 +1648,14 @@ void excludedAfterHeaders(MetalBackend &backend, uint32_t vocabulary) {
   for (uint32_t length = 1; length <= SPLASH_EXCLUSION_CONTEXT_TOKENS; ++length)
     for (uint32_t read = 0; read <= length; ++read)
       starts.emplace_back(length, read);
-  // The lane's tokens through its anchor: another, then the first `read`.
+  // Another token, then the first `read`.
   const auto laneTokens = [&](const LaneCase &lane) {
     std::vector<uint32_t> tokens{other};
     tokens.insert(tokens.end(), before.begin(), before.begin() + lane.read);
     return tokens;
   };
-  // A comb: rows 1, 3, 5, ... a chain from the anchor, each even row a leaf
-  // beside the chain's next row. Chain rows go on cyclically with the tokens
-  // before, after the lane's own; every other leaf holds the chain's token at
-  // its depth, the rest another token.
+  // A comb: rows 1, 3, 5, ... are a chain, each even row a leaf beside the chain's next row. The chain goes on with the
+  // tokens before; every other leaf holds the chain's token.
   std::array<uint32_t, kRows> parents{}, depths{}, ancestors{1};
   for (uint32_t row = 1; row < kRows; ++row) {
     parents[row] = row == 1 ? 0 : (row % 2 ? row - 2 : row - 1);
@@ -1954,8 +1701,7 @@ void excludedAfterHeaders(MetalBackend &backend, uint32_t vocabulary) {
     }
     return policies;
   };
-  // Whether row `row` of lane `lane` excludes, from the whole context; a
-  // first token's row has no path.
+  // From the whole context; a first token's row has no path.
   const auto expected = [&](const LaneCase &laneCase, uint32_t row, bool first) {
     if (laneCase.kind == Kind::Every || laneCase.kind == Kind::None)
       return laneCase.kind == Kind::Every;
@@ -1968,15 +1714,9 @@ void excludedAfterHeaders(MetalBackend &backend, uint32_t vocabulary) {
   };
   const auto fill = [&](size_t lanes) {
     for (uint32_t row = 0; row < lanes * kRows; ++row) {
-      float *values = batch.row(row);
-      for (uint32_t token = 0; token < vocabulary; ++token)
-        values[token] = -4.0F + float(token % 7) * 0.01F;
-      values[best(row)] = 8.0F;
-      values[excluded] = 12.0F;
+      fillBest(batch, row, best(row));
+      batch.row(row)[excluded] = 12.0F;
     }
-  };
-  const auto dispatches = [](const CommandGraph &graph, const char *name) {
-    return std::ranges::count(graph.dispatches(), std::string(name), &splash::metal::ComputeDispatch::pipelineName);
   };
   const auto check = [&](std::span<const LaneCase> lanes, uint32_t row, uint32_t lane, bool first,
                          const std::string &where) {
@@ -1989,49 +1729,38 @@ void excludedAfterHeaders(MetalBackend &backend, uint32_t vocabulary) {
               where + ": row " + std::to_string(row % kRows) + " of lane " + std::to_string(lane) +
                   (excludes ? " selected its excluded token" : " skipped a token it does not exclude"));
   };
-  std::fill(batch.uniforms(), batch.uniforms() + kLanes * kUniforms, 0.5F);
   const auto run = [&](std::span<const LaneCase> lanes, const std::string &where) {
     std::vector<uint32_t> reads;
     const std::vector<SamplingPolicy> policies = policiesOf(lanes, reads);
-    const bool after = std::ranges::any_of(lanes, [](const LaneCase &lane) {
-      return lane.kind == Kind::After || lane.kind == Kind::SampledAfter;
-    });
-    const bool every = std::ranges::any_of(lanes, [](const LaneCase &lane) { return lane.kind == Kind::Every; });
+    const bool excludes = std::ranges::any_of(lanes, [](const LaneCase &lane) { return lane.kind != Kind::None; });
     // The first token after a prompt, at each lane's last row.
     layOutTree(lanes);
     fill(lanes.size());
     batch.poison();
     CommandGraph initial;
     sampling.addInitial(initial, policies, batch.buffers, initialRows(lanes.size(), kRows - 1), stops, {});
-    require(dispatches(initial, "decode_sample_exclude_after") == (after ? 1 : 0) &&
-                dispatches(initial, "decode_sample_exclude") == (!after && every ? 1 : 0),
+    require(exclusions(initial) == (excludes ? 1 : 0),
             where + ": the first token's exclusion dispatch is wrong");
     static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
     for (uint32_t lane = 0; lane < lanes.size(); ++lane)
       check(lanes, lane * kRows + kRows - 1, lane, true, where + ", first token");
-    // Verify rows.
     layOutTree(lanes);
     fill(lanes.size());
     batch.poison();
     CommandGraph verify;
     sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(lanes.size())), stops, {});
-    require(dispatches(verify, "decode_sample_exclude_after") == (after ? 1 : 0) &&
-                dispatches(verify, "decode_sample_exclude") == (!after && every ? 1 : 0),
+    require(exclusions(verify) == (excludes ? 1 : 0),
             where + ": a verify's exclusion dispatch is wrong");
     static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
     for (uint32_t row = 0; row < lanes.size() * kRows; ++row)
       check(lanes, row, row / kRows, false, where + ", verify");
   };
 
-  // Every length and read start, each beside a sampled lane, a lane that
-  // excludes in every row and one that excludes none.
   for (const auto &[length, read] : starts) {
     const std::array<LaneCase, 4> lanes{LaneCase{Kind::After, length, read}, LaneCase{Kind::SampledAfter, length, read},
                                         LaneCase{Kind::Every, 1, 0}, LaneCase{Kind::None, 1, 0}};
     run(lanes, "length " + std::to_string(length) + " read " + std::to_string(read));
   }
-  // Every lane count, its lanes of every kind and start; and lanes that wait
-  // for nothing dispatch only the exclusion of every row.
   for (const uint32_t count : checkedLanes(kLanes)) {
     std::vector<LaneCase> lanes;
     for (uint32_t lane = 0; lane < count; ++lane) {
@@ -2039,32 +1768,15 @@ void excludedAfterHeaders(MetalBackend &backend, uint32_t vocabulary) {
       lanes.push_back({static_cast<Kind>(lane % 4), length, read});
     }
     run(lanes, std::to_string(count) + " lanes");
-    for (LaneCase &lane : lanes)
-      if (lane.kind == Kind::After || lane.kind == Kind::SampledAfter)
-        lane.kind = Kind::Every;
-    run(lanes, std::to_string(count) + " lanes that wait for nothing");
   }
 }
 
-// A lane's thinking cutoff (SamplingPolicy::thinkingCutoff) takes the end of
-// thinking from its row on whatever the rows' logits, as many of the end's
-// tokens as the selection's rows hold: the first token after a prompt at row
-// 0, or verify rows, whose draft acceptance keeps a drafted row only where it
-// drafted that row's end token. A draft token before the cutoff that ended
-// thinking first, the end's last token, which closes thinking, or the other
-// ending token, leaves the rows their own selections, and a cutoff past the
-// selection's rows dispatches nothing. At a lane's row 0 the end tokens are
-// its proposals (the selector's host chain, ThinkingCutoff::replacedProposals),
-// so acceptance keeps all its rows the end covers, and a row with no
-// selectable logit keeps its sentinel in place of its end token, so the lane
-// still fails. The end of a constrained lane that waits for its mask starts
-// at the first row from its cutoff's on whose mask admits the end's first
-// token, the rows before keeping their own selections, and proposes nothing.
+// SamplingPolicy::thinkingCutoff: from its row on a lane selects the end's tokens, unless a draft before it ended
+// thinking. At row 0 the lane proposes them itself; a constrained lane may wait for a mask that admits the first.
 void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
   const uint32_t close = vocabulary - 3, alsoEnds = vocabulary - 5;
-  // Ends of one token, of fewer than a verify's rows and of more than a
-  // verify block's; their other tokens repeat five that no row prefers.
+  // Of one token, fewer than a verify's rows and more than a verify block's; no row prefers their other tokens.
   std::vector<std::vector<uint32_t>> ends;
   for (const uint32_t length : {1U, 3U, SPLASH_TARGET_VERIFY_ROWS + 3}) {
     std::vector<uint32_t> &end = ends.emplace_back();
@@ -2074,16 +1786,8 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   }
   Sampling sampling(vocabulary);
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
-  // Each row's best token, far above the rest, unless the row prefers top.
   const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 16); };
-  const auto fill = [&](uint32_t row, uint32_t top) {
-    float *values = batch.row(row);
-    for (uint32_t token = 0; token < vocabulary; ++token)
-      values[token] = -4.0F + float(token % 7) * 0.01F;
-    values[top] = 8.0F;
-  };
   const uint32_t *tokens = batch.outputTokens();
-  float *uniforms = batch.uniforms();
   const auto dispatches = [](const CommandGraph &graph, const char *pipeline) {
     return std::ranges::count(graph.dispatches(), std::string(pipeline),
                               &splash::metal::ComputeDispatch::pipelineName);
@@ -2095,9 +1799,8 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   for (const std::vector<uint32_t> &end : ends) {
     for (const float temperature : {0.0F, 0.8F}) {
       for (const uint32_t row : {0U, 1U}) {
-        fill(kRows - 1, best(kRows - 1));
+        fillBest(batch, kRows - 1, best(kRows - 1));
         batch.poison();
-        uniforms[0] = 0.5F;
         SamplingPolicy policy{32, temperature};
         policy.thinkingCutoff = ThinkingCutoff{row, end, alsoEnds};
         CommandGraph initial;
@@ -2108,49 +1811,38 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
       }
     }
   }
-  // A constrained lane whose end waits for its mask selects the end's first
-  // token as its first token only where its first mask row admits it, and
-  // its own selection elsewhere.
+  // A lane that waits for its mask selects the end only where its first mask row admits it.
   uint32_t *masks = batch.masks();
   const uint32_t words = batch.maskWords();
-  // Lane l's mask row `row` refuses `token`.
   const auto refuse = [&](uint32_t lane, uint32_t row, uint32_t token) {
     masks[(uint64_t{lane} * kMaskRows + row) * words + token / 32] &= ~(1U << token % 32);
   };
   for (const std::vector<uint32_t> &end : ends) {
     for (const float temperature : {0.0F, 0.8F}) {
       for (const bool admitted : {false, true}) {
-        fill(kRows - 1, best(kRows - 1));
+        fillBest(batch, kRows - 1, best(kRows - 1));
         std::fill_n(masks, words, ~0U);
         if (!admitted)
           refuse(0, 0, end[0]);
         batch.poison();
-        uniforms[0] = 0.5F;
         SamplingPolicy policy{32, temperature, 1.0F, true};
         policy.thinkingCutoff = ThinkingCutoff{0, end, alsoEnds, true};
-        CommandGraph initial;
-        sampling.addInitial(initial, {&policy, 1}, batch.buffers, initialRows(1, kRows - 1), stops, {});
-        static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+        runInitial(backend, sampling, {&policy, 1}, batch, initialRows(1, kRows - 1), stops);
         require(tokens[kRows - 1] == (admitted ? end[0] : best(kRows - 1)),
                 "a first token's end did not wait for its mask");
       }
     }
   }
 
-  // The first tokens left their rows their trees' roots; the verifies below
-  // take each lane's block as a chain, as its selector lays it out.
+  // The first tokens left their trees' roots; the verifies below take each lane's block as a chain.
   writeChains(batch.buffers.treeRows, blocks(kLanes));
   const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, kLanes);
-  // A verify's chain drafts a token at each row after its anchor: at the
-  // draft's positions in a lane of eight rows, and past them in a lane of
-  // sixteen as the selector's chains do.
+  // A sixteen-row lane drafts past the draft's positions, as the selector's chains do.
   constexpr uint32_t kDrafts = kRows - 1;
-  // A draft token, at verify input row position + 1.
   const auto draft = [&](uint32_t lane, uint32_t position, uint32_t token) {
     batch.inputTokens()[lane * kRows + position + 1] = token;
   };
-  // A lane whose end starts at its row 0 proposes it: its first
-  // replacedProposals() rows after the anchor hold the end's tokens.
+  // Its first replacedProposals() rows after the anchor hold the end's tokens.
   const auto proposeEnds = [&](std::span<const SamplingPolicy> policies) {
     for (uint32_t lane = 0; lane < policies.size(); ++lane)
       if (const auto &cutoff = policies[lane].thinkingCutoff)
@@ -2159,8 +1851,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   };
   std::array<uint32_t, kLanes> maximumRetained;
   maximumRetained.fill(kRows);
-  // Acceptance keeps the drafts up to the first one that is not its row's
-  // token, and that row's token.
+  // Up to the first draft that is not its row's token, and that row's token.
   const auto retainedRows = [](std::span<const uint32_t> drafts, std::span<const uint32_t> rows) {
     const auto mismatch = std::ranges::mismatch(drafts, rows.first(kDrafts));
     return mismatch.in1 == drafts.end() ? kRows : uint32_t(mismatch.in1 - drafts.begin()) + 1;
@@ -2168,7 +1859,6 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   const auto verifyLanes = [&](CommandGraph &verify, std::span<const SamplingPolicy> policies,
                                const std::array<std::array<uint32_t, kRows>, kLanes> &expected,
                                const std::array<std::array<uint32_t, kDrafts>, kLanes> &drafts) {
-    std::fill(uniforms, uniforms + kLanes * kUniforms, 0.5F);
     sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
     require(cutoffDispatches(verify) == 1, "a verify with cutoffs dispatched them other than once");
     sampling.addAcceptance(verify, acceptance, blockStep(policies.size()), maximumRetained, stops);
@@ -2191,7 +1881,6 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
         for (const std::vector<uint32_t> &cuts : {tiled(std::array<uint32_t, 8>{0, 3, 6, 7}, kLanes),
                                                   tiled(std::array<uint32_t, 8>{kRows, 2, 5, 1}, kLanes)}) {
           std::vector<SamplingPolicy> policies;
-          // The token each lane's row selects, and the lane's draft tokens.
           std::array<std::array<uint32_t, kRows>, kLanes> expected{};
           std::array<std::array<uint32_t, kDrafts>, kLanes> drafts{};
           for (uint32_t lane = 0; lane < kLanes; ++lane) {
@@ -2200,17 +1889,15 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
             policy.thinkingCutoff = ThinkingCutoff{cut, end, alsoEnds};
             policies.push_back(policy);
             for (uint32_t row = 0; row < kRows; ++row) {
-              fill(lane * kRows + row, best(lane * kRows + row));
+              fillBest(batch, lane * kRows + row, best(lane * kRows + row));
               expected[lane][row] = best(lane * kRows + row);
               if (row < kDrafts)
                 drafts[lane][row] = best(lane * kRows + row);
             }
-            // Where thinking ends at a draft token the target agrees with
-            // before the cutoff, the rows from the cutoff's on keep their own
-            // selections.
+            // Thinking that a draft token ended before the cutoff leaves every row its own selection.
             if ((kind == Draft::EndsBefore || kind == Draft::AlsoEndsBefore) && cut >= 2 && cut < kRows) {
               const uint32_t at = cut - 2, ending = kind == Draft::EndsBefore ? close : alsoEnds;
-              fill(lane * kRows + at, ending);
+              fillBest(batch, lane * kRows + at, ending);
               expected[lane][at] = drafts[lane][at] = ending;
             } else {
               for (uint32_t index = 0; index < end.size() && cut + index < kRows; ++index) {
@@ -2231,14 +1918,8 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
     }
   }
 
-  // A constrained lane's end that waits for its mask starts at the first row
-  // from its cutoff's on whose mask admits the end's first token, as where a
-  // grammar admits the end only between whole characters: lane l's cutoff is
-  // at row cuts[l], and the masks of that row and the next waits[l] - 1
-  // refuse that token. Those rows keep their own selections, as every row
-  // does where no row of the selection admits it, and a draft token among
-  // them that ends thinking, which their masks admit, leaves every row its
-  // own. Such an end replaces no proposals: only the verify reads its masks.
+  // The masks of row cuts[l] and the next waits[l] - 1 refuse the end's first token: they keep their own selections,
+  // and a draft among them that ends thinking leaves every row its own. Such an end proposes nothing.
   enum class Waiting { Best, DraftsFirst, EndsWhileWaiting };
   using PerLane = std::array<uint32_t, 8>;
   for (const std::vector<uint32_t> &end : ends) {
@@ -2256,7 +1937,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
             policy.thinkingCutoff = ThinkingCutoff{cuts[lane], end, alsoEnds, true};
             policies.push_back(policy);
             for (uint32_t row = 0; row < kRows; ++row) {
-              fill(lane * kRows + row, best(lane * kRows + row));
+              fillBest(batch, lane * kRows + row, best(lane * kRows + row));
               expected[lane][row] = best(lane * kRows + row);
               if (row < kDrafts)
                 drafts[lane][row] = best(lane * kRows + row);
@@ -2267,7 +1948,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
               refuse(lane, row + 1, end[0]);
             if (kind == Waiting::EndsWhileWaiting && end.size() > 1 && cuts[lane] < start && start <= kDrafts) {
               const uint32_t at = start - 1;
-              fill(lane * kRows + at, close);
+              fillBest(batch, lane * kRows + at, close);
               expected[lane][at] = drafts[lane][at] = close;
             } else {
               for (uint32_t index = 0; index < end.size() && start + index < kRows; ++index)
@@ -2288,11 +1969,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
     }
   }
 
-  // At row 0, lane 0 has more end tokens left than verify rows, lane 1 three
-  // and lane 3 the close alone; each one proposes its end in place of its
-  // draft's best tokens. Lane 2's end starts at its row 2, which its draft
-  // keeps; lanes 4 to 7 mix the same, and the lanes past them repeat the
-  // eight.
+  // Lane 0 has more end tokens left than rows, lane 1 three, lane 3 the close alone; lane 2's end starts at row 2.
   const std::vector<uint32_t> &end = ends.back();
   const std::span<const uint32_t> whole(end);
   const std::vector<ThinkingCutoff> started =
@@ -2312,7 +1989,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
       policies.push_back(policy);
       batch.inputTokens()[lane * kRows] = 3 + lane;
       for (uint32_t row = 0; row < kRows; ++row) {
-        fill(lane * kRows + row, best(lane * kRows + row));
+        fillBest(batch, lane * kRows + row, best(lane * kRows + row));
         expected[lane][row] = best(lane * kRows + row);
         if (row < kDrafts) {
           draft(lane, row, best(lane * kRows + row));
@@ -2332,9 +2009,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
     verifyLanes(verify, policies, expected, drafts);
   }
 
-  // Of constrained lanes at row 0, only those whose ends do not wait propose
-  // them, lane 1 three and lane 2 all a verify block's rows after its anchor
-  // hold.
+  // Of constrained lanes at row 0, only those whose ends do not wait propose them.
   const std::vector<ThinkingCutoff> drafting =
       tiled(std::array<ThinkingCutoff, 8>{
                 ThinkingCutoff{0, whole, alsoEnds, true}, ThinkingCutoff{0, whole.last(3), alsoEnds},
@@ -2347,8 +2022,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   for (uint32_t lane = 0; lane < kLanes; ++lane)
     require(drafting[lane].replacedProposals() == replaced[lane], "an end counted the wrong replaced proposals");
 
-  // Lane l's row nonFinite[l] has no selectable logit: it keeps its sentinel,
-  // which acceptance retains after the end tokens before it.
+  // A row without a selectable logit keeps its sentinel, so that the lane still fails.
   constexpr uint32_t kSentinel = 0xFFFFFFFFU;
   const std::vector<uint32_t> nonFinite =
       tiled(std::array<uint32_t, 8>{0, 2, 5, kRows - 1, 1, 3, 6, kRows - 2}, kLanes);
@@ -2359,14 +2033,13 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
       policy.thinkingCutoff = ThinkingCutoff{0, whole, alsoEnds};
       policies.push_back(policy);
       for (uint32_t row = 0; row < kRows; ++row) {
-        fill(lane * kRows + row, best(lane * kRows + row));
+        fillBest(batch, lane * kRows + row, best(lane * kRows + row));
         if (row < kDrafts)
           draft(lane, row, best(lane * kRows + row));
       }
       float *values = batch.row(lane * kRows + nonFinite[lane]);
       std::fill(values, values + vocabulary, std::numeric_limits<float>::quiet_NaN());
     }
-    std::fill(uniforms, uniforms + kLanes * kUniforms, 0.5F);
     proposeEnds(policies);
     batch.poison();
     CommandGraph verify;
@@ -2389,9 +2062,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   sampling.addVerify(graph, uncut, batch.buffers, layOut(batch.buffers, blocks(uncut.size())), stops, {});
   require(cutoffDispatches(graph) == 0, "a verify without a cutoff in its rows dispatched one");
 
-  // Only a constrained lane has masks for its end to wait for, and the
-  // kernel reads them at the end's first token, which must be inside the
-  // vocabulary.
+  // Only a constrained lane has masks to wait for, and the end's first token must be inside the vocabulary.
   SamplingPolicy unconstrained{32, 0.0F};
   unconstrained.thinkingCutoff = ThinkingCutoff{0, end, alsoEnds, true};
   const std::array<uint32_t, 2> outside{vocabulary, close};
@@ -2409,13 +2080,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   }
 }
 
-// Ties where a distribution ends: more tokens tie at the logit where top_k
-// or top_p cuts than a group orders in threadgroup memory, and fewer; the
-// distribution keeps the lowest ids among them, and saturated penalized
-// logits tie the same way. A top_p cut within the ties a top_k cut kept
-// measures against the mass above the ties as well. Draft tokens at both
-// sides of the cut test it exactly: the last tie kept has its probability,
-// the first one cut has none.
+// More tokens tie where top_k or top_p cuts than a group orders in threadgroup memory, and fewer: the lowest ids stay.
 void ties(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 248320;
   Sampling sampling(vocabulary);
@@ -2429,7 +2094,7 @@ void ties(MetalBackend &backend) {
     SamplingPolicy policy;
   };
   // Every tie holds a positive logit whose repetition 1e-37 saturates.
-  for (const Case &c :
+  for (Case c :
        {Case{"top_k within 3000 ties", 3000, 10, {1510, 1.0F, 1.0F, false}},
         Case{"top_k within 600 ties", 600, 10, {310, 0.7F, 1.0F, false}},
         Case{"top_k then top_p within 3000 ties",
@@ -2459,7 +2124,7 @@ void ties(MetalBackend &backend) {
       for (uint32_t index = 0; index < c.above; ++index)
         logits[5 + index * 13] = 5.0F + float(index);
     }
-    // The distribution as the kernels see it: the saturated logits.
+    // As the kernels see them, saturated.
     std::vector<float> expected(batch.row(0), batch.row(0) + vocabulary);
     if (saturated)
       for (const uint32_t token : tied)
@@ -2475,20 +2140,15 @@ void ties(MetalBackend &backend) {
       const uint32_t draft = position % 2 ? tied[kept] : tied[kept - 1];
       setDraft(batch, 0, position, draft);
     }
-    for (uint32_t uniform = 0; uniform < kUniforms; ++uniform)
-      batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
+    drawNoise({&c.policy, 1}, random);
     batch.poison();
-    CommandGraph verify;
-    sampling.addVerify(verify, {&c.policy, 1}, batch.buffers, layOut(batch.buffers, blocks(1)),
-                       kStopTokens, {table, tableRows});
-    static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+    runVerify(backend, sampling, {&c.policy, 1}, batch, kStopTokens, {table, tableRows});
     for (uint32_t row = 0; row < kRows; ++row)
-      requireSampledRow(batch, row, target,
+      requireSampledRow(batch, row, c.policy.noise, target,
                         std::string(c.name) + " row " + std::to_string(row));
   }
 }
 
-// A policy that keeps only its most likely token selects greedily.
 void onlyTheMostLikelyIsGreedy() {
   require(SamplingPolicy{0, 0.8F}.samples() && !SamplingPolicy{}.samples() &&
               !SamplingPolicy{1, 0.8F}.samples() &&
@@ -2496,13 +2156,8 @@ void onlyTheMostLikelyIsGreedy() {
           "a policy that keeps one token sampled");
 }
 
-// Where min_p cuts, on rows whose weights are known: the heaviest token
-// weighs 1, ten weigh 0.3, twenty 0.1 and a hundred 0.01 at temperature 1.
-// min_p keeps the classes that weigh at least it, each tie whole; top_k then
-// counts and top_p measures within what it kept, not within the row; and the
-// cut follows the temperature, which squares the weights at 0.5. Draft
-// tokens of the last class kept and of the first one dropped test the cut
-// from both sides: one has its probability, the other none.
+// One token weighs 1, ten 0.3, twenty 0.1, a hundred 0.01 at temperature 1. min_p keeps whole classes, top_k and top_p
+// cut within what it kept, and the cut follows the temperature.
 void minPCuts(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 4096;
   Sampling sampling(vocabulary);
@@ -2527,13 +2182,12 @@ void minPCuts(MetalBackend &backend) {
   struct Case final {
     const char *name;
     SamplingPolicy policy;
-    // The tokens the distribution keeps, a token of the last class it keeps
-    // and one of the first class it drops.
+    // And a token of the last class it keeps and one of the first it drops.
     uint32_t kept;
     uint32_t last;
     uint32_t dropped;
   };
-  for (const Case &c :
+  for (Case c :
        {Case{"min_p 0.2", {0, 1.0F, 1.0F, false, false, {}, 0.2F}, 11, 109,
              200},
         Case{"min_p 0.05", {0, 1.0F, 1.0F, false, false, {}, 0.05F}, 31, 219,
@@ -2557,26 +2211,17 @@ void minPCuts(MetalBackend &backend) {
       const uint32_t draft = position % 2 ? c.dropped : c.last;
       setDraft(batch, 0, position, draft);
     }
-    for (uint32_t uniform = 0; uniform < kUniforms; ++uniform)
-      batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
+    drawNoise({&c.policy, 1}, random);
     batch.poison();
-    CommandGraph verify;
-    sampling.addVerify(verify, {&c.policy, 1}, batch.buffers, layOut(batch.buffers, blocks(1)), kStopTokens, {});
-    static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+    runVerify(backend, sampling, {&c.policy, 1}, batch, kStopTokens);
     for (uint32_t row = 0; row < kRows; ++row)
-      requireSampledRow(batch, row, target,
+      requireSampledRow(batch, row, c.policy.noise, target,
                         std::string(c.name) + " row " + std::to_string(row));
   }
 }
 
-// DFlash acceptance over broad distributions against a sequential decode,
-// beside a lane with the default top-k of 20 and one that min_p cuts. The
-// draft proposes each position's most likely token until a lane's wrong
-// position, where it proposes a token the target keeps with little
-// probability. Each row draws with its own uniform, which the test places on
-// the right draft token's interval, so acceptance keeps the right tokens,
-// then the wrong position's draw, which is not its draft, or the bonus
-// token from the last row.
+// The draft proposes each position's draw until a lane's wrong one; acceptance keeps the right tokens, then that
+// position's draw, or the bonus token.
 void speculativeWholeVocabulary(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 5003;
   constexpr uint32_t lanes = 4;
@@ -2584,54 +2229,30 @@ void speculativeWholeVocabulary(MetalBackend &backend) {
   Random random(0x77686f6c);
   Sampling sampling(vocabulary);
   const Batch batch = makeBatch(backend, vocabulary, lanes);
-  const std::vector<SamplingPolicy> policies{
+  std::vector<SamplingPolicy> policies{
       {0, 1.0F, 1.0F, false},
       {2000, 0.8F, 0.97F, false},
       {20, 0.9F, 0.9F, false},
       {0, 1.0F, 1.0F, false, false, {}, 0.02F}};
+  drawNoise(policies, random);
   const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, lanes);
   std::array<std::array<uint32_t, kRows>, lanes> expectedOutput{};
   for (uint32_t lane = 0; lane < lanes; ++lane) {
-    float *uniforms = batch.uniforms() + lane * kUniforms;
     uint32_t *inputs = batch.inputTokens() + lane * kRows;
     inputs[0] = 9;
     for (uint32_t row = 0; row < kRows; ++row) {
-      const bool right = row < kWrongAt[lane];
-      // A right draft's row descends over 300 tokens, so its draft's
-      // interval is wide enough to place a draw in; the others are flat or
-      // graded.
-      fillShaped(batch.row(lane * kRows + row), vocabulary,
-                 !right && row % 2 ? Shape::Flat : Shape::Graded, random);
-      const Distribution target = referenceDistribution(
-          batch.row(lane * kRows + row), vocabulary, policies[lane]);
-      // The best token, or from the wrong position on the sixth best.
-      const uint32_t draft =
-          right ? target.order.front() : target.order[std::min<size_t>(5, target.order.size() - 1)];
-      require(!right || (target.probability(draft) > 0.0 && !target.ambiguous[draft]),
-              "a right draft token its target does not keep");
-      // The tokens a top_p cut may keep or cut shift the cumulative sum by at
-      // most their mass: a draw within that of an interval's end, or of an
-      // ambiguous token, is redrawn.
-      const double total = std::accumulate(target.probabilities.begin(), target.probabilities.end(), 0.0);
-      const double slack = (1e-5 + target.ambiguousMass) * total;
-      uint32_t token = 0;
-      for (uint32_t attempt = 0;; ++attempt) {
+      // A row whose draw is ambiguous is filled again.
+      std::optional<uint32_t> drawn;
+      Distribution target;
+      for (uint32_t attempt = 0; !drawn; ++attempt) {
         require(attempt < 100, "test data is ambiguous at every draw");
-        uniforms[row] = right ? intervalMiddle(target.probabilities, draft) : 0.5F * (random.unit() + 1.0F);
-        const double threshold = uniforms[row] * total;
-        double cumulative = 0.0;
-        token = 0;
-        while (cumulative + target.probabilities[token] <= threshold)
-          cumulative += target.probabilities[token++];
-        if (threshold - cumulative > slack && cumulative + target.probabilities[token] - threshold > slack &&
-            !target.ambiguous[token])
-          break;
-        require(!right, "test data is ambiguous at a right draft's draw");
+        fillShaped(batch.row(lane * kRows + row), vocabulary, row % 2 ? Shape::Flat : Shape::Graded, random);
+        target = referenceDistribution(batch.row(lane * kRows + row), vocabulary, policies[lane]);
+        drawn = referenceDraw(target, policies[lane].noise, row);
       }
       if (row <= kWrongAt[lane])
-        expectedOutput[lane][row] = token;
-      require(row != kWrongAt[lane] || row == kPositions || token != draft,
-              "the wrong draft is the target's draw");
+        expectedOutput[lane][row] = *drawn;
+      const uint32_t draft = row != kWrongAt[lane] ? *drawn : target.order[target.order[0] == *drawn];
       if (row < kPositions)
         inputs[row + 1] = draft;
     }
@@ -2657,26 +2278,8 @@ void speculativeWholeVocabulary(MetalBackend &backend) {
   }
 }
 
-// Bracket searches whose distribution ends far below the row's maximum in
-// units of the temperature, or inside a tail of tokens that repetition
-// saturates at the lowest float or spreads over millions, select as the
-// reference does and take about as long as an ordinary row's search: even
-// key splits bound every search to a few passes, where pivots at distances
-// of the temperature alone once took thousands and stalled the batch.
-//
-// kExtremeSearchBound is how many ordinary searches an extreme one may take.
-// What it guards against is a search of hundreds or thousands of passes. The
-// extreme searches' time does not follow the ordinary one's: on a quiet
-// 12-core M6, 1.7.4's ordinary search took 0.48 to 1.32 ms and 1.7.5's takes
-// 0.41 to 0.45, while the saturated tail's kept its 3.6 to 4.8 ms on both, so
-// its ratio rose from 3 to 9 to 7.9 to 11.6; on a 16-core M5 Pro it read 8.2
-// and 9.6 beside another GPU job (ordinary 0.47 and 0.56 ms). A bound of 8
-// failed every quiet run of 1.7.5 on the M6, and one in three of 1.7.4's,
-// whenever its ordinary search ran fast. 24 is twice the largest ratio
-// measured, far under a search that does not converge: on a 32-core M5 Max,
-// whose saturated tail reads 3.1 ordinary searches, the same search run eight
-// times over in the timed command reads 28.8 and fails, and four times over
-// 8.3 and passes (a scratch build).
+// How many ordinary searches one that ends far below the maximum or in a saturated tail may take: a sound one takes
+// up to about twelve, one that splits by the temperature alone hundreds of passes.
 constexpr double kExtremeSearchBound = 24.0;
 void extremeSearches(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 248320;
@@ -2684,8 +2287,7 @@ void extremeSearches(MetalBackend &backend) {
   const Batch batch = makeBatch(backend, vocabulary, 1);
   const MetalBuffer table = allocate(backend, uint64_t{kLanes} * vocabulary * 4);
   const std::array<uint32_t, 1> tableRows{2};
-  // A quarter of the vocabulary is in the prompt: fillRow's negative bulk,
-  // which repetition scales into the tail, and some of its spikes.
+  // fillRow's negative bulk, which repetition scales into the tail, and some spikes.
   std::span<uint32_t> words = tableRow(table, vocabulary, tableRows[0]);
   for (uint32_t token = 0; token < vocabulary; token += 4)
     words[token] = SPLASH_PENALTY_PROMPT_BIT;
@@ -2697,11 +2299,9 @@ void extremeSearches(MetalBackend &backend) {
     setDraft(batch, 0, position, draft);
   }
   batch.inputTokens()[0] = 7;
-  for (uint32_t uniform = 0; uniform < kUniforms; ++uniform)
-    batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
   const std::vector<float> original(batch.logits(),
                                     batch.logits() + batch.rows * vocabulary);
-  // The fastest of a few runs, with the logits the penalties rewrite restored.
+  // The fastest of a few, each on fresh logits.
   const auto run = [&](const SamplingPolicy &policy) {
     double fastest = std::numeric_limits<double>::infinity();
     for (uint32_t attempt = 0; attempt < 3; ++attempt) {
@@ -2716,8 +2316,7 @@ void extremeSearches(MetalBackend &backend) {
     return fastest;
   };
   const double ordinary = run({1000, 1.0F, 1.0F, false});
-  // The default request and Qwen's recommended non-thinking sampling, timed
-  // beside it.
+  // The default request and a common non-thinking one.
   for (const SamplingPolicy &policy : {SamplingPolicy{20, 1.0F, 0.95F, false},
                                        SamplingPolicy{20, 0.7F, 0.8F, false}})
     std::cout << "sampling search top_k 20 temperature " << policy.temperature
@@ -2740,7 +2339,7 @@ void extremeSearches(MetalBackend &backend) {
     std::cout << "extreme search " << c.name << ": " << seconds * 1e3
               << " ms, ordinary " << ordinary * 1e3 << " ms\n";
     for (uint32_t row = 0; row < kRows; ++row)
-      requireSampledRow(batch, row,
+      requireSampledRow(batch, row, c.policy.noise,
                         referenceDistribution(batch.row(row), vocabulary,
                                               c.policy),
                         std::string(c.name) + " row " + std::to_string(row));
@@ -2750,13 +2349,7 @@ void extremeSearches(MetalBackend &backend) {
   }
 }
 
-// A row with no selectable logit, every one NaN (which a non-finite hidden
-// row leaves) or -inf, has no token to select: greedy and sampled policies
-// select 0xFFFFFFFF for a first token and at every verify row, and
-// acceptance retains it as the next anchor. A penalty on one of its tokens
-// leaves that logit, and so the row, as it is (referencePenalty). The model
-// runtime reports that sentinel as the request's own failure, which keeps
-// the rest of the batch serving.
+// Rows of NaN or -inf select 0xFFFFFFFF, which acceptance retains and the runtime reports as the request's own failure.
 void nonFiniteRowsSelectTheSentinel(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003;
   constexpr uint32_t kSentinel = 0xFFFFFFFFU;
@@ -2767,9 +2360,7 @@ void nonFiniteRowsSelectTheSentinel(MetalBackend &backend) {
   for (uint32_t position = 0; position < kPositions; ++position)
     setDraft(batch, 0, position, 3 + random.next() % (vocabulary - 3));
   batch.inputTokens()[0] = 7;
-  for (uint32_t uniform = 0; uniform < 2 * kRows; ++uniform)
-    batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
-  // Token 29 is in the prompt, so repetition rewrites its logit.
+  // Repetition must not make its logit selectable.
   const std::array<uint32_t, 1> penaltyRows{0};
   const PenaltyTable penalties{
       allocate(backend, uint64_t{vocabulary} * sizeof(uint32_t)), penaltyRows};
@@ -2787,18 +2378,12 @@ void nonFiniteRowsSelectTheSentinel(MetalBackend &backend) {
             (policy.penalties.active() ? ", penalized" : "");
         std::fill(batch.logits(), batch.logits() + batch.rows * vocabulary, logit);
         batch.poison();
-        CommandGraph initial;
-        sampling.addInitial(initial, {&policy, 1}, batch.buffers, initialRows(1, 0),
-                            kStopTokens, penalties);
-        static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+        runInitial(backend, sampling, {&policy, 1}, batch, initialRows(1, 0), kStopTokens, penalties);
         require(batch.outputTokens()[0] == kSentinel,
                 label + ": a first token from a row with no selectable logit is " +
                     std::to_string(batch.outputTokens()[0]));
         batch.poison();
-        CommandGraph verify;
-        sampling.addVerify(verify, {&policy, 1}, batch.buffers, layOut(batch.buffers, blocks(1)),
-                           kStopTokens, penalties);
-        static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+        runVerify(backend, sampling, {&policy, 1}, batch, kStopTokens, penalties);
         for (uint32_t row = 0; row < kRows; ++row) {
           require(batch.outputTokens()[row] == kSentinel,
                   label + ": verify row " + std::to_string(row) +
@@ -2823,13 +2408,8 @@ void nonFiniteRowsSelectTheSentinel(MetalBackend &backend) {
   }
 }
 
-// Greedy rows over the layouts of argmax_shard's slices: vocabularies of 1 to
-// 17 tokens, of 63 to 68 around sixteen slices of 4 tokens, and of 1003, with
-// rows starting at every 16-byte offset. A row's maximum, from -FLT_MAX to
-// +inf, sits on a random token and on the last token of one slice and the
-// first of the next; the rest of the row holds NaN, -inf and logits below
-// it, and -0 ties a maximum of +0. A maximum of -inf leaves a row nothing to
-// select, as random masks and stop tokens on slice edges may.
+// Vocabularies and row offsets around argmax_shard's slices: a maximum on a random token and on both sides of a slice
+// edge, among NaN, -inf and ties of -0 with +0.
 void argmaxSlices(MetalBackend &backend) {
   // NaN, and then logits in ascending order.
   constexpr std::array<float, 8> kAscending{
@@ -2873,35 +2453,21 @@ void argmaxSlices(MetalBackend &backend) {
     };
 
     batch.poison();
-    CommandGraph verify;
-    sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())),
-                       stops, {});
-    static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+    runVerify(backend, sampling, policies, batch, stops);
     for (uint32_t row = 0; row < batch.rows; ++row)
       check(row, row / kRows, row % kRows + 1, "verify");
-    // The first token after a prompt from each row, with mask row 0.
     for (uint32_t offset = 0; offset < kRows; ++offset) {
       const std::vector<uint32_t> rows = initialRows(policies.size(), offset);
       batch.poison();
-      CommandGraph initial;
-      sampling.addInitial(initial, policies, batch.buffers, rows, stops, {});
-      static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+      runInitial(backend, sampling, policies, batch, rows, stops);
       for (uint32_t lane = 0; lane < policies.size(); ++lane)
         check(rows[lane], lane, 0, "initial");
     }
   }
 }
 
-// A verify block as a tree: each row's penalties count the draft tokens of its
-// path, its ancestors' but its anchor's, and not those of the rows before it on
-// other branches; a thinking cutoff gives each row of its depth on its end
-// tokens by depth, but where a token on the row's path up to the cut ended
-// thinking, which leaves that row's subtree its own selections, and an end
-// that waits for its mask starts on each path at the path's own first row
-// whose mask admits it. Lane 0's tree:
-// rows 1 and 2 follow the anchor, rows 3 and 4 row 1, row 5 row 2, rows 6
-// and 7 row 5; its rows repeat tokens across branches, and row 2 holds the
-// close of thinking. Lane 1 is the same tree, sampled.
+// Rows of a tree count and cut by their own paths. Rows 1 and 2 follow the anchor, 3 and 4 row 1, 5 row 2, 6 and 7
+// row 5; tokens repeat across branches, and row 2 holds the close of thinking.
 void treeSelections(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003;
   const uint32_t close = vocabulary - 3, alsoEnds = vocabulary - 5;
@@ -2926,22 +2492,16 @@ void treeSelections(MetalBackend &backend) {
                                        SamplingPolicy{32, 0.8F, 0.95F, false, false, penalties}};
   for (uint32_t row = 0; row < batch.rows; ++row)
     fillRow(batch.row(row), vocabulary, random);
-  // Rows 3 and 5 hold the token of row 1, on two branches; row 6 that of
-  // row 5 below it.
+  // Rows 3 and 5 hold the token of row 1, on two branches; row 6 that of row 5 below it.
   for (uint32_t lane = 0; lane < 2; ++lane) {
     uint32_t *inputs = batch.inputTokens() + lane * kRows;
     const std::vector<uint32_t> best = referenceBest(batch.row(lane * kRows), vocabulary, 8);
     const std::array<uint32_t, kRows> tokens{7, best[0], close, best[1], best[2], best[0], best[0], best[3]};
     std::copy(tokens.begin(), tokens.end(), inputs);
   }
-  for (uint32_t uniform = 0; uniform < 2 * kUniforms; ++uniform)
-    batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
   const std::vector<float> original(batch.logits(), batch.logits() + uint64_t{batch.rows} * vocabulary);
   batch.poison();
-  CommandGraph verify;
-  sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(2)),
-                     kStopTokens, {table, tableRows});
-  static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+  runVerify(backend, sampling, policies, batch, kStopTokens, {table, tableRows});
   for (uint32_t lane = 0; lane < 2; ++lane) {
     const uint32_t *inputs = batch.inputTokens() + lane * kRows;
     const std::span<uint32_t> words = tableRow(table, vocabulary, tableRows[lane]);
@@ -2957,16 +2517,12 @@ void treeSelections(MetalBackend &backend) {
       }
   }
 
-  // The cut at depth 2: rows 3, 4 (below row 1) and 5 (below row 2, whose
-  // token closes thinking) take end[0]; rows 6 and 7 at depth 3 end[1] but for
-  // the closed branch, whose rows 5-7 keep their own selections.
+  // Rows 3 and 4 take end[0] at depth 2; row 2's subtree, whose thinking ended, keeps its own selections.
   for (SamplingPolicy &policy : policies)
     policy.thinkingCutoff = ThinkingCutoff{2, end, alsoEnds};
   std::copy(original.begin(), original.end(), batch.logits());
   batch.poison();
-  CommandGraph cut;
-  sampling.addVerify(cut, policies, batch.buffers, layOut(batch.buffers, blocks(2)), kStopTokens, {table, tableRows});
-  static_cast<void>(backend.submitCommandAsync(cut.dispatches()).wait());
+  runVerify(backend, sampling, policies, batch, kStopTokens, {table, tableRows});
   const std::vector<uint32_t> selected(batch.outputTokens(), batch.outputTokens() + batch.rows);
   for (uint32_t lane = 0; lane < 2; ++lane)
     for (const uint32_t row : {3U, 4U})
@@ -2983,12 +2539,8 @@ void treeSelections(MetalBackend &backend) {
       require(selected[lane * kRows + row] == batch.outputTokens()[lane * kRows + row],
               "a row above the cut's depth or below a closed path took the end");
 
-  // Where a constrained lane's end waits for its mask, each path cuts at its
-  // first row from the cut's depth whose mask admits the end's first token:
-  // with the cut at depth 1 and row 1's mask refusing that token, the path
-  // through row 1 cuts at rows 3 and 4, and the one through row 2, which here
-  // holds no close, at row 2 itself, whose child row 5 takes end[1] and whose
-  // grandchildren rows 6 and 7, past the end, their own selections.
+  // Each path cuts at its own first row whose mask admits the end: below row 1 at rows 3 and 4, and at row 2 itself,
+  // which here holds no close.
   uint32_t *masks = batch.masks();
   const uint32_t words = batch.maskWords();
   std::fill_n(masks, uint64_t{2} * kMaskRows * words, ~0U);
@@ -3000,10 +2552,7 @@ void treeSelections(MetalBackend &backend) {
   const auto select = [&] {
     std::copy(original.begin(), original.end(), batch.logits());
     batch.poison();
-    CommandGraph graph;
-    sampling.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(2)), kStopTokens,
-                       {table, tableRows});
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    runVerify(backend, sampling, policies, batch, kStopTokens, {table, tableRows});
     return std::vector<uint32_t>(batch.outputTokens(), batch.outputTokens() + batch.rows);
   };
   for (SamplingPolicy &policy : policies)
@@ -3012,7 +2561,7 @@ void treeSelections(MetalBackend &backend) {
   for (SamplingPolicy &policy : policies)
     policy.thinkingCutoff = ThinkingCutoff{1, end, alsoEnds, true};
   const std::vector<uint32_t> waited = select();
-  // The end token each of the eight rows takes; -1 for its own selection.
+  // -1 for the row's own selection.
   constexpr std::array<int, 8> takes{-1, -1, 0, 0, 0, 1, -1, -1};
   for (uint32_t lane = 0; lane < 2; ++lane)
     for (uint32_t row = 0; row < takes.size(); ++row)
@@ -3020,568 +2569,22 @@ void treeSelections(MetalBackend &backend) {
               "tree row " + std::to_string(row) + "'s waiting end did not start on its own path");
 }
 
-// A sampled verify row's draft children (metal/abi/Sampling.h): its next
-// position's candidates, the draft's probabilities of them, and the
-// candidate indices it drew, in order.
-struct Children final {
-  std::array<uint32_t, kCandidates> ids{};
-  std::array<double, kCandidates> q{};
-  std::vector<uint32_t> draws;
-};
-
-// The recursion after the children before: the target's probabilities of
-// the candidates and its mass outside them, and the draft's probabilities.
-struct Residual final {
-  std::array<double, kCandidates> p{};
-  double outside = 0.0;
-  std::array<double, kCandidates> q{};
-};
-
-Residual startOf(const std::vector<double> &p, const Children &children) {
-  Residual r;
-  double inside = 0.0;
-  for (uint32_t i = 0; i < kCandidates; ++i) {
-    r.p[i] = children.ids[i] < p.size() ? p[children.ids[i]] : 0.0;
-    inside += r.p[i];
-  }
-  r.outside = std::max(1.0 - inside, 0.0);
-  r.q = children.q;
-  return r;
-}
-
-// After child `index` is rejected: the target's residual max(p - q, 0),
-// renormalized, and the draft without the child, renormalized by the sum of
-// what is left of it. False where nothing is
-// left of the residual, which an exact recursion never reaches.
-bool reject(Residual &r, uint32_t index) {
-  double residual = r.outside;
-  for (uint32_t i = 0; i < kCandidates; ++i)
-    residual += std::max(r.p[i] - r.q[i], 0.0);
-  if (!(residual > 0.0))
-    return false;
-  for (uint32_t i = 0; i < kCandidates; ++i)
-    r.p[i] = std::max(r.p[i] - r.q[i], 0.0) / residual;
-  r.outside /= residual;
-  r.q[index] = 0.0;
-  const double rest = std::accumulate(r.q.begin(), r.q.end(), 0.0);
-  for (uint32_t i = 0; rest > 0.0 && i < kCandidates; ++i)
-    r.q[i] /= rest;
-  return true;
-}
-
-// The distribution a row with `children` draws selects from, by enumeration
-// of the draft's draws without replacement and of each test's outcome, the
-// last residual where every test rejects: the candidates' residual, and
-// past them the target's own probabilities outside them.
-std::vector<double> selectionDistribution(const std::vector<double> &p, const Children &children,
-                                          uint32_t draws) {
-  std::vector<double> out(p.size(), 0.0);
-  double outsideMass = 0.0;
-  std::vector<bool> candidate(p.size(), false);
-  for (const uint32_t id : children.ids)
-    if (id < p.size())
-      candidate[id] = true;
-  for (uint32_t token = 0; token < p.size(); ++token)
-    outsideMass += candidate[token] ? 0.0 : p[token];
-  std::function<void(const Residual &, uint32_t, double)> step = [&](const Residual &r, uint32_t left,
-                                                                     double weight) {
-    double draft = 0.0;
-    for (const double value : r.q)
-      draft += value;
-    if (!left || !(draft > 0.0)) {
-      for (uint32_t i = 0; i < kCandidates; ++i)
-        if (children.ids[i] < p.size())
-          out[children.ids[i]] += weight * r.p[i];
-      for (uint32_t token = 0; token < p.size() && outsideMass > 0.0; ++token)
-        if (!candidate[token])
-          out[token] += weight * r.outside * p[token] / outsideMass;
-      return;
-    }
-    for (uint32_t i = 0; i < kCandidates; ++i) {
-      if (!(r.q[i] > 0.0))
-        continue;
-      const double accept = std::min(1.0, r.p[i] / r.q[i]);
-      out[children.ids[i]] += weight * r.q[i] * accept;
-      Residual next = r;
-      if (accept < 1.0 && reject(next, i))
-        step(next, left - 1, weight * r.q[i] * (1.0 - accept));
-    }
-  };
-  step(startOf(p, children), draws, 1.0);
-  return out;
-}
-
-// The recursion selects from the target's distribution whatever the draft:
-// over 300 random targets and drafts, of one to four children, some
-// candidates outside the target's support and some of its mass outside the
-// candidates, the enumerated selection is the target's to 1e-12.
-void recursiveRejectionSampling() {
-  Random random(0x72727321);
-  const auto dirichlet = [&](std::span<double> out, uint32_t zeros) {
-    double total = 0.0;
-    for (double &value : out) {
-      value = -std::log(0.5 * (random.unit() + 1.0) + 1e-9);
-      total += value;
-    }
-    for (uint32_t i = 0; i < zeros; ++i)
-      out[random.next() % out.size()] = 0.0;
-    total = std::accumulate(out.begin(), out.end(), 0.0);
-    for (double &value : out)
-      value /= total;
-  };
-  double worst = 0.0;
-  for (uint32_t trial = 0; trial < 300; ++trial) {
-    std::vector<double> p(24);
-    dirichlet(p, trial % 5);
-    Children children;
-    std::vector<uint32_t> tokens(p.size());
-    std::iota(tokens.begin(), tokens.end(), 0U);
-    std::shuffle(tokens.begin(), tokens.end(), std::mt19937(trial));
-    std::copy_n(tokens.begin(), kCandidates, children.ids.begin());
-    dirichlet(children.q, trial % 7);
-    const std::vector<double> selected = selectionDistribution(p, children, 1 + trial % 4);
-    for (uint32_t token = 0; token < p.size(); ++token)
-      worst = std::max(worst, std::fabs(selected[token] - p[token]));
-  }
-  require(worst < 1e-12, "the recursion's selections are off the target's by " + std::to_string(worst));
-}
-
-// The selection of a row that tests `children` with uniforms `tests`, then
-// draws the last residual with `uniform`: a candidate by the residual's
-// weights in index order, or past them a token outside them by the target's
-// probabilities in token order; a row without children draws from its whole
-// distribution in token order. Close where a comparison lay within 1e-5 of
-// its threshold, which float sums may decide either way.
-struct Selection final {
-  uint32_t token = 0;
-  bool close = false;
-};
-
-Selection referenceSelection(const std::vector<double> &p, const Children &children, std::span<const float> tests,
-                             double uniform) {
-  Selection result;
-  // A row without children draws from its whole distribution in token order.
-  if (children.draws.empty()) {
-    double cumulative = 0.0;
-    for (uint32_t token = 0; token < p.size(); ++token) {
-      if (!(p[token] > 0.0))
-        continue;
-      result.close = result.close || std::fabs(uniform - cumulative) < 1e-5 ||
-                     std::fabs(uniform - cumulative - p[token]) < 1e-5;
-      cumulative += p[token];
-      result.token = token;
-      if (uniform < cumulative)
-        break;
-    }
-    return result;
-  }
-  Residual r = startOf(p, children);
-  for (uint32_t child = 0; child < children.draws.size(); ++child) {
-    const uint32_t index = children.draws[child];
-    const double left = tests[child] * r.q[index];
-    result.close = result.close || std::fabs(left - r.p[index]) < 1e-5;
-    if (left < r.p[index]) {
-      result.token = children.ids[index];
-      return result;
-    }
-    if (!reject(r, index))
-      break;
-  }
-  const double inside = std::accumulate(r.p.begin(), r.p.end(), 0.0);
-  const double point = uniform * (inside + r.outside);
-  double cumulative = 0.0;
-  for (uint32_t i = 0; i < kCandidates; ++i) {
-    if (!(r.p[i] > 0.0))
-      continue;
-    result.close = result.close || std::fabs(point - cumulative) < 1e-5 ||
-                   std::fabs(point - cumulative - r.p[i]) < 1e-5;
-    cumulative += r.p[i];
-    if (point < cumulative) {
-      result.token = children.ids[i];
-      return result;
-    }
-  }
-  std::vector<double> outside = p;
-  for (const uint32_t id : children.ids)
-    if (id < outside.size())
-      outside[id] = 0.0;
-  const double total = std::accumulate(outside.begin(), outside.end(), 0.0);
-  const double target = (point - inside) / r.outside * total;
-  cumulative = 0.0;
-  for (uint32_t token = 0; token < outside.size(); ++token) {
-    if (!(outside[token] > 0.0))
-      continue;
-    result.close = result.close || std::fabs(target - cumulative) < 1e-5 * total ||
-                   std::fabs(target - cumulative - outside[token]) < 1e-5 * total;
-    cumulative += outside[token];
-    if (target < cumulative || token + 1 == outside.size()) {
-      result.token = token;
-      return result;
-    }
-  }
-  return result;
-}
-
-// The draft's draws without replacement from q, Gumbel-top-k of its log q.
-std::vector<uint32_t> drawChildren(const std::array<double, kCandidates> &q, uint32_t count, std::mt19937_64 &rng) {
-  std::uniform_real_distribution<double> unit(0.0, 1.0);
-  std::vector<std::pair<double, uint32_t>> keys;
-  for (uint32_t i = 0; i < kCandidates; ++i)
-    if (q[i] > 0.0)
-      keys.emplace_back(std::log(q[i]) - std::log(-std::log(unit(rng) + 1e-300)), i);
-  std::sort(keys.begin(), keys.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-  std::vector<uint32_t> draws;
-  for (uint32_t i = 0; i < count && i < keys.size(); ++i)
-    draws.push_back(keys[i].second);
-  return draws;
-}
-
-// Writes a lane's tree row `row`'s children for its selection: its source
-// (the row itself), its draws and its next position's probabilities, and
-// the lane's candidates at the position after the row's depth.
-void setChildren(const Batch &batch, uint32_t lane, uint32_t row, uint32_t depth, const Children &children) {
-  static_cast<uint32_t *>(batch.buffers.verifySources.contents())[lane * kRows + row] = row;
-  std::copy(children.ids.begin(), children.ids.end(),
-            static_cast<uint32_t *>(batch.buffers.candidates.contents()) + (lane * kPositions + depth) * kCandidates);
-  auto *draws = static_cast<uint8_t *>(batch.buffers.treeDraws.contents()) + (lane * kBlock + row) * kChildren;
-  std::fill_n(draws, kChildren, uint8_t{0xff});
-  std::copy(children.draws.begin(), children.draws.end(), draws);
-  auto *next = static_cast<float *>(batch.buffers.treeNext.contents()) + (lane * kBlock + row) * kCandidates;
-  for (uint32_t i = 0; i < kCandidates; ++i)
-    next[i] = static_cast<float>(children.q[i]);
-}
-
-// A sampled verify row that tests the children its draft drew selects as the
-// recursion does with its uniforms: for each lane's chain of rows, with
-// production and other policies, of zero to four children each, their
-// candidates a row's likeliest tokens among others, one of a lane's first row
-// each round past the vocabulary (0xffffffff, as the draft's top 16 lists for
-// a row of fewer comparable logits, never drawn), row by row against the
-// reference, but where a comparison lies within float rounding of its
-// threshold or the policy's cut is ambiguous.
-void childTests(MetalBackend &backend) {
-  constexpr uint32_t vocabulary = 1003;
-  Sampling sampling(vocabulary);
-  const Batch batch = makeBatch(backend, vocabulary, kLanes);
-  const MetalBuffer table = penaltyTable(backend, vocabulary);
-  const std::array<uint32_t, kLanes> tableRows{};
-  const std::vector<SamplingPolicy> policies =
-      tiled(std::array{SamplingPolicy{20, 1.0F, 0.95F}, SamplingPolicy{20, 0.7F, 0.8F}, SamplingPolicy{0, 1.0F, 1.0F},
-                       SamplingPolicy{40, 1.3F, 0.9F}, SamplingPolicy{20, 0.9F, 0.9F}, SamplingPolicy{0, 0.8F, 0.95F},
-                       SamplingPolicy{30, 1.1F, 1.0F}, SamplingPolicy{40, 1.0F, 0.85F}},
-            kLanes);
-  Random random(0x63686c64);
-  std::mt19937_64 rng(0x63686c64);
-  // A lane of more than eight rows branches at its anchor: its rows from the
-  // ninth hang off row 0 beside row 1, then as a chain, so that rows past the
-  // eighth at depths the draft proposes draw children too (each with its
-  // depth's candidates, which a lane holds once a depth).
-  std::array<uint32_t, kRows> depths{};
-  for (uint32_t row = 0; row < kRows; ++row) depths[row] = row < 8 ? row : row - 7;
-  for (uint32_t lane = 0; lane < kLanes && kRows > 8; ++lane) {
-    auto *tree = static_cast<TreeRow *>(batch.buffers.treeRows.contents()) + lane * kRows;
-    for (uint32_t row = 8; row < kRows; ++row) {
-      const uint32_t parent = row == 8 ? 0 : row - 1;
-      tree[row] = {tree[parent].ancestors | 1U << row, static_cast<uint16_t>(parent),
-                   static_cast<uint16_t>(depths[row])};
-    }
-  }
-  const auto drawsChildren = [&](uint32_t row) { return row + 1 < kRows && depths[row] < kPositions; };
-  uint32_t checked = 0, drawn = 0;
-  for (uint32_t round = 0; round < 24; ++round) {
-    for (uint32_t row = 0; row < batch.rows; ++row)
-      fillRow(batch.row(row), vocabulary, random);
-    for (uint32_t uniform = 0; uniform < kLanes * kUniforms; ++uniform)
-      batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
-    std::vector<std::vector<Children>> rows(kLanes, std::vector<Children>(kRows));
-    for (uint32_t lane = 0; lane < kLanes; ++lane)
-      for (uint32_t row = 0; row < kRows; ++row) {
-        if (!drawsChildren(row))
-          continue;
-        Children &children = rows[lane][row];
-        if (depths[row] != row) {
-          // Its depth's row's logits too, whose likeliest tokens are among
-          // the candidates, so that its tests' outcomes follow their
-          // uniforms (of other tokens' it would reject every child).
-          std::copy_n(batch.row(lane * kRows + depths[row]), vocabulary, batch.row(lane * kRows + row));
-          children.ids = rows[lane][depths[row]].ids;
-        } else {
-          // The row's likeliest tokens and others, all distinct.
-          std::vector<uint32_t> ids = referenceBest(batch.row(lane * kRows + row), vocabulary, 6);
-          while (ids.size() < kCandidates) {
-            const uint32_t id = random.next() % vocabulary;
-            if (std::find(ids.begin(), ids.end(), id) == ids.end())
-              ids.push_back(id);
-          }
-          std::shuffle(ids.begin(), ids.end(), rng);
-          std::copy(ids.begin(), ids.end(), children.ids.begin());
-        }
-        const bool outside = row == 0 && lane == round % kLanes;
-        if (outside)
-          children.ids[kCandidates - 1] = 0xffffffffU;
-        double total = 0.0;
-        for (uint32_t i = 0; i < kCandidates; ++i) {
-          double &value = children.q[i];
-          value = random.next() % 4 && !(outside && i == kCandidates - 1) ? std::pow(0.5 * (random.unit() + 1.0), 3.0)
-                                                                          : 0.0;
-          total += value;
-        }
-        for (double &value : children.q)
-          value /= total;
-        children.draws = drawChildren(children.q, (round + row + lane) % (kChildren + 1), rng);
-        setChildren(batch, lane, row, depths[row], children);
-      }
-    batch.poison();
-    CommandGraph graph;
-    sampling.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(kLanes)), kStopTokens,
-                       {table, tableRows});
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    for (uint32_t lane = 0; lane < kLanes; ++lane)
-      for (uint32_t row = 0; row < kRows; ++row) {
-        if (!drawsChildren(row))
-          continue;
-        const Distribution target = referenceDistribution(batch.row(lane * kRows + row), vocabulary, policies[lane]);
-        ++drawn;
-        if (target.ambiguousMass > 0.0)
-          continue;
-        const float *tests = batch.uniforms() + lane * kUniforms + kBlock + row * kChildren;
-        const Selection reference =
-            referenceSelection(target.probabilities, rows[lane][row], std::span(tests, kChildren),
-                               batch.uniforms()[lane * kUniforms + row]);
-        if (reference.close)
-          continue;
-        ++checked;
-        require(batch.outputTokens()[lane * kRows + row] == reference.token,
-                "round " + std::to_string(round) + " lane " + std::to_string(lane) + " row " + std::to_string(row) +
-                    ": selected " + std::to_string(batch.outputTokens()[lane * kRows + row]) + ", not " +
-                    std::to_string(reference.token));
-      }
-  }
-  require(checked * 10 >= drawn * 9, "most rows were too close to check");
-}
-
-// A sampled verify row whose draft holds all but 1.5e-8 of its q_T on its
-// first child, which fp32 holds as 1, tests its second child, once it rejects
-// the first, against the rest of the draft renormalized, a fifteenth of which
-// the second holds. The target holds 0.5 on the first child, 0.01 on the
-// second and 0.49 outside the candidates. Over random uniforms, row by row
-// against the recursion in double, but where a comparison lies within float
-// rounding of its threshold.
-void dominantChild(MetalBackend &backend) {
-  constexpr uint32_t vocabulary = 1003;
-  Sampling sampling(vocabulary);
-  const Batch batch = makeBatch(backend, vocabulary, kLanes);
-  const MetalBuffer table = penaltyTable(backend, vocabulary);
-  const std::array<uint32_t, kLanes> tableRows{};
-  const SamplingPolicy policy{0, 1.0F, 1.0F};
-  const std::vector<SamplingPolicy> policies(kLanes, policy);
-  std::vector<float> logits(vocabulary, -1.0e4F);
-  logits[500] = std::log(0.5F);
-  logits[503] = std::log(0.01F);
-  for (uint32_t i = 0; i < 49; ++i)
-    logits[600 + i] = std::log(0.01F);
-  const Distribution target = referenceDistribution(logits.data(), vocabulary, policy);
-  Children children;
-  for (uint32_t i = 0; i < kCandidates; ++i) {
-    children.ids[i] = i == 0 ? 500U : i == 1 ? 503U : 100U + 3U * i;
-    children.q[i] = i == 0 ? 1.0 : 1.0e-9;
-  }
-  children.draws = {0, 1};
-  Random random(0x646f6d69);
-  uint32_t checked = 0, seconds = 0;
-  for (uint32_t round = 0; round < 8; ++round) {
-    for (uint32_t uniform = 0; uniform < kLanes * kUniforms; ++uniform)
-      batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
-    for (uint32_t lane = 0; lane < kLanes; ++lane)
-      for (uint32_t row = 0; row < kPositions; ++row) {
-        std::copy(logits.begin(), logits.end(), batch.row(lane * kRows + row));
-        setChildren(batch, lane, row, row, children);
-      }
-    batch.poison();
-    CommandGraph graph;
-    sampling.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(kLanes)), kStopTokens,
-                       {table, tableRows});
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    for (uint32_t lane = 0; lane < kLanes; ++lane)
-      for (uint32_t row = 0; row < kPositions; ++row) {
-        const float *tests = batch.uniforms() + lane * kUniforms + kBlock + row * kChildren;
-        const Selection reference = referenceSelection(target.probabilities, children, std::span(tests, kChildren),
-                                                       batch.uniforms()[lane * kUniforms + row]);
-        if (reference.close)
-          continue;
-        ++checked;
-        seconds += reference.token == 503 ? 1 : 0;
-        require(batch.outputTokens()[lane * kRows + row] == reference.token,
-                "round " + std::to_string(round) + " lane " + std::to_string(lane) + " row " + std::to_string(row) +
-                    ": selected " + std::to_string(batch.outputTokens()[lane * kRows + row]) + ", not " +
-                    std::to_string(reference.token));
-      }
-  }
-  require(checked >= 200 && seconds > 0, "too few rows checked the second child's test");
-}
-
-// A sampled verify row whose target keeps only candidates, all as likely,
-// rejects a drawn child the target does not keep, its draft weighing the kept
-// candidates as the target does. Nothing of the target lies outside the
-// candidates, so the row selects a kept one, whatever float rounding leaves
-// of one less their probabilities: a draw past them would find no token, the
-// vocabulary's first range holding none of them. For two to fifteen kept
-// candidates, one count a row.
-void keptCandidatesAlone(MetalBackend &backend) {
-  constexpr uint32_t vocabulary = 1003;
-  Sampling sampling(vocabulary);
-  const Batch batch = makeBatch(backend, vocabulary, kLanes);
-  const MetalBuffer table = penaltyTable(backend, vocabulary);
-  const std::array<uint32_t, kLanes> tableRows{};
-  const std::vector<SamplingPolicy> policies(kLanes, SamplingPolicy{0, 1.0F, 1.0F});
-  Random random(0x6b657074);
-  for (uint32_t uniform = 0; uniform < kLanes * kUniforms; ++uniform)
-    batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
-  std::vector<uint32_t> counts(batch.rows, 0);
-  for (uint32_t lane = 0; lane < kLanes; ++lane)
-    for (uint32_t row = 0; row < kPositions; ++row) {
-      const uint32_t count = 2 + (lane * kPositions + row) % (kCandidates - 2);
-      counts[lane * kRows + row] = count;
-      float *logits = batch.row(lane * kRows + row);
-      std::fill(logits, logits + vocabulary, -1.0e4F);
-      Children children;
-      for (uint32_t i = 0; i < kCandidates; ++i) {
-        children.ids[i] = i < count ? 500 + 7 * i : 100 + 3 * i;
-        children.q[i] = i < count ? 1.0 / count : 1.0e-12;
-        if (i < count)
-          logits[children.ids[i]] = 0.0F;
-      }
-      children.draws = {kCandidates - 1};
-      setChildren(batch, lane, row, row, children);
-    }
-  batch.poison();
-  CommandGraph graph;
-  sampling.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(kLanes)), kStopTokens,
-                     {table, tableRows});
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  for (uint32_t lane = 0; lane < kLanes; ++lane)
-    for (uint32_t row = 0; row < kPositions; ++row) {
-      const uint32_t at = lane * kRows + row, token = batch.outputTokens()[at];
-      require(token >= 500 && token < 500 + 7 * counts[at] && (token - 500) % 7 == 0,
-              std::to_string(counts[at]) + " kept candidates: row " + std::to_string(at) + " selected " +
-                  std::to_string(token));
-    }
-}
-
-// A sampled verify row whose draft drew its lane's excluded token
-// (SamplingPolicy::excludedToken) as a child, with nine tenths of the draft's
-// mass, rejects it: the exclusion leaves the child no probability. On a row
-// of excludedTokens' logits, where the target without the exclusion holds
-// about 0.993 on that token and so accepts it at the test's uniform of 0.5,
-// the row then draws its best token.
-void excludedChild(MetalBackend &backend, uint32_t vocabulary) {
-  Sampling sampling(vocabulary);
-  const Batch batch = makeBatch(backend, vocabulary, 1);
-  const uint32_t excluded = vocabulary - 7, best = 5;
-  float *logits = batch.row(0);
-  for (uint32_t token = 0; token < vocabulary; ++token)
-    logits[token] = -4.0F + float(token % 7) * 0.01F;
-  logits[best] = 8.0F;
-  logits[excluded] = 12.0F;
-  Children children;
-  for (uint32_t i = 0; i < kCandidates; ++i) {
-    children.ids[i] = i == 0 ? excluded : 100 + 3 * i;
-    children.q[i] = i == 0 ? 0.9 : 0.1 / (kCandidates - 1);
-  }
-  children.draws = {0};
-  setChildren(batch, 0, 0, 0, children);
-  std::fill(batch.uniforms(), batch.uniforms() + kUniforms, 0.5F);
-  SamplingPolicy policy{32, 0.8F};
-  policy.excludedToken = excluded;
-  batch.poison();
-  CommandGraph graph;
-  sampling.addVerify(graph, {&policy, 1}, batch.buffers, layOut(batch.buffers, blocks(1)), kStopTokens, {});
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  require(batch.outputTokens()[0] == best,
-          "a row whose draft drew its excluded token selected " + std::to_string(batch.outputTokens()[0]));
-}
-
-// The targets and drafts of the trees the Monte Carlo checks draw: an
-// anchor's logits and its distribution under a policy, and those of each of
-// its candidates as a child; the rows below a child, alike. The anchor's
-// candidates are six of its likeliest tokens and ten others. Its draft favors
-// the less likely of the six, so that a draw is often rejected and the row's
-// later tests and residuals decide; or, peaked, holds nearly all on the
-// second likeliest, the rest a fifteenth each once the target rejects it. The
-// next position's candidates, which every child shares, each child's draft
-// weighs otherwise.
-struct TreeTargets final {
-  std::vector<float> anchor, leaf;
-  Distribution root;
-  Children first;
-  std::vector<std::vector<float>> childLogits;
-  std::vector<Distribution> childTargets;
-  std::vector<Children> second;
-};
-
-TreeTargets treeTargets(uint32_t vocabulary, const SamplingPolicy &policy, bool peaked, Random &random) {
-  TreeTargets t;
-  t.anchor.resize(vocabulary);
-  t.leaf.resize(vocabulary);
-  fillRow(t.anchor.data(), vocabulary, random);
-  fillRow(t.leaf.data(), vocabulary, random);
-  t.root = referenceDistribution(t.anchor.data(), vocabulary, policy);
-  require(t.root.ambiguousMass == 0.0, "the test's anchor is ambiguous");
-  std::vector<uint32_t> ids = referenceBest(t.anchor.data(), vocabulary, 6);
-  while (ids.size() < kCandidates) {
-    const uint32_t id = random.next() % vocabulary;
-    if (std::find(ids.begin(), ids.end(), id) == ids.end())
-      ids.push_back(id);
-  }
-  std::copy(ids.begin(), ids.end(), t.first.ids.begin());
-  for (uint32_t i = 0; i < kCandidates; ++i)
-    t.first.q[i] = peaked ? (i == 1 ? 1.0 - 1.5e-8 : 1.0e-9) : i < 6 ? 1.0 + i : 0.2;
-  const double firstTotal = std::accumulate(t.first.q.begin(), t.first.q.end(), 0.0);
-  for (double &value : t.first.q)
-    value /= firstTotal;
-  t.childLogits.assign(kCandidates, std::vector<float>(vocabulary));
-  for (uint32_t i = 0; i < kCandidates; ++i) {
-    fillRow(t.childLogits[i].data(), vocabulary, random);
-    t.childTargets.push_back(referenceDistribution(t.childLogits[i].data(), vocabulary, policy));
-    require(t.childTargets.back().ambiguousMass == 0.0, "the test's child is ambiguous");
-  }
-  std::vector<uint32_t> next = referenceBest(t.childLogits[0].data(), vocabulary, 5);
-  while (next.size() < kCandidates) {
-    const uint32_t id = random.next() % vocabulary;
-    if (std::find(next.begin(), next.end(), id) == next.end())
-      next.push_back(id);
-  }
-  t.second.resize(kCandidates);
-  for (uint32_t i = 0; i < kCandidates; ++i) {
-    std::copy(next.begin(), next.end(), t.second[i].ids.begin());
-    double total = 0.0;
-    for (uint32_t j = 0; j < kCandidates; ++j)
-      total += t.second[i].q[j] = peaked ? (j == 1 ? 1.0 - 1.5e-8 : 1.0e-9) : j < 5 ? 1.0 + (j + i) % 5 : 0.2;
-    for (double &value : t.second[i].q)
-      value /= total;
-  }
-  return t;
-}
-
-// Whether `counts` follow `probabilities`: their chi-square over the outcomes
-// expected 5 times or more (the others pooled) lies within five standard
-// deviations of its degrees of freedom, which `text` gives. No outcome the
-// distribution never gives may be counted.
-bool followsDistribution(const std::vector<uint32_t> &counts, const std::vector<double> &probabilities,
-                         const std::string &label, std::string &text) {
+// A chi-square within five standard deviations over the outcomes expected five times or more, the others pooled.
+void requireDistribution(const std::vector<uint32_t> &counts, const std::vector<double> &probabilities,
+                         const std::string &label) {
   const double total = std::accumulate(counts.begin(), counts.end(), 0.0);
   double chi = 0.0, pooledSeen = 0.0, pooledExpected = 0.0;
   uint32_t bins = 0;
-  for (uint32_t token = 0; token < counts.size(); ++token) {
-    const double want = probabilities[token] * total;
-    require(probabilities[token] > 0.0 || counts[token] == 0,
-            label + ": selected token " + std::to_string(token) + ", which the target never selects");
+  for (uint32_t outcome = 0; outcome < counts.size(); ++outcome) {
+    const double want = probabilities[outcome] * total;
+    require(probabilities[outcome] > 0.0 || counts[outcome] == 0,
+            label + ": drew outcome " + std::to_string(outcome) + ", which the target never draws");
     if (want < 5.0) {
-      pooledSeen += counts[token];
+      pooledSeen += counts[outcome];
       pooledExpected += want;
       continue;
     }
-    chi += (counts[token] - want) * (counts[token] - want) / want;
+    chi += (counts[outcome] - want) * (counts[outcome] - want) / want;
     ++bins;
   }
   if (pooledExpected >= 5.0) {
@@ -3589,299 +2592,98 @@ bool followsDistribution(const std::vector<uint32_t> &counts, const std::vector<
     ++bins;
   }
   const double freedom = bins - 1.0;
-  text = "chi-square " + std::to_string(chi) + " over " + std::to_string(freedom) + " degrees of freedom";
-  return bins >= 2 && chi < freedom + 5.0 * std::sqrt(2.0 * freedom);
+  require(bins >= 2 && chi < freedom + 5.0 * std::sqrt(2.0 * freedom),
+          label + ": chi-square " + std::to_string(chi) + " over " + std::to_string(freedom) + " degrees of freedom");
 }
 
-// The recursion over trees selects from the target, Monte Carlo: a lane's
-// anchor tests three children its draft drew without replacement, the first
-// two of them verify rows that test two each of their own. Over 6000 such
-// trees, their draws and uniforms fresh, the anchor's selection follows the
-// target's distribution at the anchor, and a verified child's selection,
-// where acceptance walked to it, the target's at that child: each a
-// chi-square over the outcomes expected 5 times or more (the others pooled)
-// within five standard deviations of its degrees of freedom, for at least
-// `walked` children walked 300 times or more. Under `policy`; the drafts
-// favor less likely tokens, or, `peaked`, hold all but 1.5e-8 of their mass
-// on one candidate, which fp32 holds as 1.
-void childTestsOnTrees(MetalBackend &backend, const SamplingPolicy &policy, bool peaked, uint32_t walked) {
-  constexpr uint32_t vocabulary = 1003, kRuns = 1500, kTreeRows = 7;
+// Of one row, draws over seeds and positions follow its distribution, and so do pairs of neighbours, which are
+// independent.
+void drawsFollowTheTarget(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 1003, kRuns = 200, kDraws = kRuns * kLanes * kRows;
   Sampling sampling(vocabulary);
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
-  const MetalBuffer table = penaltyTable(backend, vocabulary);
-  const std::array<uint32_t, kLanes> tableRows{};
-  const std::vector<SamplingPolicy> policies(kLanes, policy);
-  const std::string variant = "temperature " + std::to_string(policy.temperature) + (peaked ? ", peaked: " : ": ");
-  Random random(0x74726565);
-  std::mt19937_64 rng(0x74726565);
-  const TreeTargets t = treeTargets(vocabulary, policy, peaked, random);
-  const std::vector<float> &anchor = t.anchor, &leaf = t.leaf;
-  const Distribution &root = t.root;
-  const Children &first = t.first;
-  const std::vector<std::vector<float>> &childLogits = t.childLogits;
-  const std::vector<Distribution> &childTargets = t.childTargets;
-  const std::vector<Children> &second = t.second;
-  std::vector<uint32_t> anchorCounts(vocabulary, 0);
-  std::vector<std::vector<uint32_t>> childCounts(kCandidates, std::vector<uint32_t>(vocabulary, 0));
-  // Each lane's rows: its tree's, from its block's first row, whose rows past
-  // them are of no lane.
-  std::vector<LaneRows> laneRows = blocks(kLanes);
-  for (LaneRows &rows : laneRows) rows.rows = kTreeRows;
-  std::array<uint32_t, kLanes> limits;
-  limits.fill(kRows);
-  const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, kLanes);
-  // Preorder: the anchor, the first child and its two, the second and its two.
-  constexpr std::array<uint32_t, kTreeRows> parents{0, 0, 1, 1, 0, 4, 4};
-  for (uint32_t run = 0; run < kRuns; ++run) {
-    std::vector<std::array<uint32_t, 2>> verified(kLanes);
-    for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      Children top = first;
-      top.draws = drawChildren(first.q, 3, rng);
-      setChildren(batch, lane, 0, 0, top);
-      std::copy(anchor.begin(), anchor.end(), batch.row(lane * kRows));
-      auto *tree = static_cast<TreeRow *>(batch.buffers.treeRows.contents()) + lane * kRows;
-      uint32_t *inputs = batch.inputTokens() + lane * kRows;
-      std::array<uint32_t, kRows> ancestors{}, depths{};
-      for (uint32_t row = 0; row < kRows; ++row) {
-        const uint32_t parent = row < kTreeRows ? parents[row] : row - 1;
-        ancestors[row] = (row ? ancestors[parent] : 0U) | (1U << row);
-        depths[row] = row ? depths[parent] + 1 : 0;
-        tree[row] = {ancestors[row], static_cast<uint16_t>(row ? parent : SPLASH_TREE_ROOT),
-                     static_cast<uint16_t>(depths[row])};
-      }
-      inputs[0] = 1;
-      for (uint32_t branch = 0; branch < 2; ++branch) {
-        const uint32_t index = top.draws[branch], at = branch ? 4 : 1;
-        verified[lane][branch] = index;
-        inputs[at] = first.ids[index];
-        std::copy(childLogits[index].begin(), childLogits[index].end(), batch.row(lane * kRows + at));
-        Children grand = second[index];
-        grand.draws = drawChildren(grand.q, 2, rng);
-        setChildren(batch, lane, at, 1, grand);
-        for (uint32_t grandchild = 0; grandchild < 2; ++grandchild) {
-          inputs[at + 1 + grandchild] = grand.ids[grand.draws[grandchild]];
-          std::copy(leaf.begin(), leaf.end(), batch.row(lane * kRows + at + 1 + grandchild));
-        }
-      }
+  Random random(0x64726177);
+  for (const auto &[shape, policy] : {std::pair{Shape::Flat, SamplingPolicy{0, 1.0F}},
+                                      std::pair{Shape::Graded, SamplingPolicy{0, 1.5F, 0.9F}},
+                                      std::pair{Shape::Peaked, SamplingPolicy{20, 1.0F, 0.95F}},
+                                      std::pair{Shape::Peaked, SamplingPolicy{0, 2.0F, 1.0F, false, false, {}, 0.1F}}}) {
+    std::vector<float> row(vocabulary);
+    fillShaped(row.data(), vocabulary, shape, random);
+    const Distribution target = referenceDistribution(row.data(), vocabulary, policy);
+    require(target.ambiguousMass == 0.0, "the test's row is ambiguous");
+    for (uint32_t index = 0; index < batch.rows; ++index)
+      std::copy(row.begin(), row.end(), batch.row(index));
+    std::vector<uint32_t> draws;
+    for (uint32_t run = 0; run < kRuns; ++run) {
+      std::vector<SamplingPolicy> policies(kLanes, policy);
+      for (uint32_t lane = 0; lane < kLanes; ++lane)
+        policies[lane].noise = samplingNoise(run * kLanes + lane, 100);
+      batch.poison();
+      runVerify(backend, sampling, policies, batch, kStopTokens);
+      draws.insert(draws.end(), batch.outputTokens(), batch.outputTokens() + batch.rows);
     }
-    for (uint32_t uniform = 0; uniform < kLanes * kUniforms; ++uniform)
-      batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
-    batch.poison();
-    CommandGraph graph;
-    const StepRows step = layOut(batch.buffers, laneRows);
-    sampling.addVerify(graph, policies, batch.buffers, step, kStopTokens, {table, tableRows});
-    sampling.addAcceptance(graph, acceptance, step, limits, kStopTokens);
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    const auto *retained = static_cast<const uint32_t *>(acceptance.retainedCounts.contents());
-    for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      const uint32_t *kept = static_cast<const uint32_t *>(acceptance.outputTokens.contents()) + lane * kRows;
-      ++anchorCounts[kept[0]];
-      for (uint32_t branch = 0; branch < 2 && retained[lane] >= 2; ++branch)
-        if (kept[0] == first.ids[verified[lane][branch]])
-          ++childCounts[verified[lane][branch]][kept[1]];
+    const std::string label = "draws at temperature " + std::to_string(policy.temperature);
+    std::vector<uint32_t> counts(vocabulary);
+    for (const uint32_t token : draws) {
+      require(token < vocabulary, label + ": a row drew no token");
+      ++counts[token];
+    }
+    requireDistribution(counts, target.probabilities, label);
+    // The pairs of the eight likeliest tokens, the others as one.
+    constexpr uint32_t kClasses = 9;
+    std::array<double, kClasses> classes{};
+    const auto classOf = [&](uint32_t token) {
+      const auto end = target.order.begin() + std::min<size_t>(kClasses - 1, target.order.size());
+      return static_cast<uint32_t>(std::min<ptrdiff_t>(std::find(target.order.begin(), end, token) - target.order.begin(),
+                                                       kClasses - 1));
+    };
+    for (uint32_t token = 0; token < vocabulary; ++token)
+      classes[classOf(token)] += target.probabilities[token];
+    std::vector<double> pairs;
+    for (const double first : classes)
+      for (const double second : classes)
+        pairs.push_back(first * second);
+    for (const auto &[apart, name] : {std::pair{1U, "positions"}, std::pair{kRows, "seeds"}}) {
+      std::vector<uint32_t> seen(pairs.size());
+      // Each draw is in one pair.
+      for (uint32_t draw = 0; draw + apart < kDraws; ++draw)
+        if (draw / apart % 2 == 0)
+          ++seen[classOf(draws[draw]) * kClasses + classOf(draws[draw + apart])];
+      requireDistribution(seen, pairs, label + ", pairs of " + name);
     }
   }
-  const auto chiSquare = [](const std::vector<uint32_t> &counts, const std::vector<double> &probabilities,
-                            const std::string &label) {
-    std::string text;
-    require(followsDistribution(counts, probabilities, label, text), label + ": " + text);
-  };
-  chiSquare(anchorCounts, root.probabilities, variant + "the anchor's selections");
-  uint32_t children = 0;
-  for (uint32_t i = 0; i < kCandidates; ++i) {
-    if (std::accumulate(childCounts[i].begin(), childCounts[i].end(), 0U) < 300)
-      continue;
-    chiSquare(childCounts[i], childTargets[i].probabilities, variant + "child " + std::to_string(i) + "'s selections");
-    ++children;
-  }
-  require(children >= walked, variant + "too few children were walked to check their selections");
 }
 
-// Selections under a floor on the verify rows (VerifyRowsParams) are the
-// target's, Monte Carlo. A lane's anchor draws three children, the first two
-// of them rows of its tree, each of which draws two of its own that have no
-// row, and draft_verify_rows lays each tree out in a step of three rows a
-// lane at a floor between the children's estimates: a child is verified in
-// some trees and in others left out, its token the lane's last. With each
-// child estimated as the selector estimates it, by the draft's probability
-// of the draw that made it and no more than the child drawn before it, the
-// anchor's selections follow the target's distribution at the anchor and a
-// verified child's, where acceptance walked to it, the target's at that
-// child (chi-squares as childTestsOnTrees', for two children or more walked
-// 300 times). With each child estimated by the probability of its own first
-// draw instead (`ownDraws`), which no selector does, the same floor verifies
-// a row for its own draws, and the children's selections must not follow
-// their targets: the check tells such a rule. The anchor's draft here favors
-// the likelier of its six likeliest candidates, so that the children over
-// the floor are those the target selects most.
-void childTestsUnderAFloor(MetalBackend &backend, const SamplingPolicy &policy, bool ownDraws) {
-  constexpr uint32_t vocabulary = 1003, kRuns = 1500, kTreeRows = 3;
-  constexpr float kFloor = 0.15F;
-  Sampling sampling(vocabulary);
-  const Batch batch = makeBatch(backend, vocabulary, kLanes);
-  const MetalBuffer table = penaltyTable(backend, vocabulary);
-  const std::array<uint32_t, kLanes> tableRows{};
-  const std::vector<SamplingPolicy> policies(kLanes, policy);
-  const std::string variant = ownDraws ? "a floor on estimates of a row's own draws: " : "a floor: ";
-  Random random(0x666c6f72);
-  std::mt19937_64 rng(0x666c6f72);
-  TreeTargets t = treeTargets(vocabulary, policy, false, random);
-  std::reverse(t.first.q.begin(), t.first.q.begin() + 6);
-  // The lanes' trees, which draft_verify_rows lays out as the batch's rows.
-  DraftSelectorBuffers trees{};
-  trees.treeTokens = allocate(backend, uint64_t{kLanes} * kBlock * sizeof(uint32_t));
-  trees.trees = allocate(backend, uint64_t{kLanes} * kBlock * sizeof(TreeRow));
-  trees.treeScores = allocate(backend, uint64_t{kLanes} * kBlock * 2 * sizeof(float));
-  trees.treeSizes = allocate(backend, uint64_t{kLanes} * sizeof(uint32_t));
-  trees.inputTokens = batch.buffers.inputTokens;
-  trees.treeRows = batch.buffers.treeRows;
-  trees.laneRows = batch.buffers.laneRows;
-  trees.verifySources = batch.buffers.verifySources;
-  auto *tokens = static_cast<uint32_t *>(trees.treeTokens.contents());
-  auto *rows = static_cast<TreeRow *>(trees.trees.contents());
-  auto *scores = static_cast<float *>(trees.treeScores.contents());
-  const StepRows step{kLanes, kLanes * kTreeRows, kNarrowLaneRows};
-  std::array<uint32_t, kLanes> limits{};
-  limits.fill(step.laneCap);
-  const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, kLanes);
-  const auto *laneRows = static_cast<const LaneRows *>(batch.buffers.laneRows.contents());
-  const auto *sources = static_cast<const uint32_t *>(batch.buffers.verifySources.contents());
-  std::vector<uint32_t> anchorCounts(vocabulary, 0);
-  std::vector<std::vector<uint32_t>> childCounts(kCandidates, std::vector<uint32_t>(vocabulary, 0));
-  uint32_t verified = 0;
-  for (uint32_t run = 0; run < kRuns; ++run) {
-    std::vector<std::array<uint32_t, 2>> drawn(kLanes);
-    for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      Children top = t.first;
-      top.draws = drawChildren(t.first.q, 3, rng);
-      setChildren(batch, lane, 0, 0, top);
-      static_cast<uint32_t *>(trees.treeSizes.contents())[lane] = kTreeRows;
-      tokens[lane * kBlock] = 1;
-      rows[lane * kBlock] = {1, SPLASH_TREE_ROOT, 0};
-      float estimate = 1.0F;
-      for (uint32_t branch = 0; branch < 2; ++branch) {
-        const uint32_t index = top.draws[branch], row = 1 + branch;
-        drawn[lane][branch] = index;
-        Children grand = t.second[index];
-        grand.draws = drawChildren(grand.q, 2, rng);
-        setChildren(batch, lane, row, 1, grand);
-        tokens[lane * kBlock + row] = t.first.ids[index];
-        rows[lane * kBlock + row] = {1U | 1U << row, 0, 1};
-        estimate = std::min(estimate, static_cast<float>(ownDraws ? grand.q[grand.draws[0]] : t.first.q[index]));
-        scores[2 * (lane * kBlock + row) + 1] = estimate;
-      }
-    }
-    CommandGraph layout;
-    DraftSelector::addVerifyRows(layout, trees, step, kFloor);
-    static_cast<void>(backend.submitCommandAsync(layout.dispatches()).wait());
-    // Each row's logits: its tree row's, the anchor's or a drawn child's.
-    for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      verified += laneRows[lane].rows - 1;
-      for (uint32_t at = 0; at < laneRows[lane].rows; ++at) {
-        const uint32_t source = sources[laneRows[lane].first + at];
-        const std::vector<float> &logits = source ? t.childLogits[drawn[lane][source - 1]] : t.anchor;
-        std::copy(logits.begin(), logits.end(), batch.row(laneRows[lane].first + at));
-      }
-    }
-    for (uint32_t uniform = 0; uniform < kLanes * kUniforms; ++uniform)
-      batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
-    batch.poison();
-    CommandGraph graph;
-    sampling.addVerify(graph, policies, batch.buffers, step, kStopTokens, {table, tableRows});
-    sampling.addAcceptance(graph, acceptance, step, limits, kStopTokens);
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    const auto *retained = static_cast<const uint32_t *>(acceptance.retainedCounts.contents());
-    for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      const uint32_t *kept = static_cast<const uint32_t *>(acceptance.outputTokens.contents()) + laneRows[lane].first;
-      ++anchorCounts[kept[0]];
-      for (uint32_t branch = 0; branch + 1 < laneRows[lane].rows && retained[lane] >= 2; ++branch)
-        if (kept[0] == t.first.ids[drawn[lane][branch]])
-          ++childCounts[drawn[lane][branch]][kept[1]];
-    }
-  }
-  // The floor left a child out of some trees and verified it in others.
-  const uint32_t drawnChildren = 2 * kRuns * kLanes;
-  require(verified > drawnChildren / 5 && verified < drawnChildren * 4 / 5,
-          variant + std::to_string(verified) + " of " + std::to_string(drawnChildren) +
-              " children were verified, too many or too few for the floor to matter");
-  std::string text;
-  require(followsDistribution(anchorCounts, t.root.probabilities, variant + "the anchor's selections", text),
-          variant + "the anchor's selections: " + text);
-  uint32_t children = 0;
-  std::string failed;
-  for (uint32_t i = 0; i < kCandidates; ++i) {
-    if (std::accumulate(childCounts[i].begin(), childCounts[i].end(), 0U) < 300)
-      continue;
-    ++children;
-    if (!followsDistribution(childCounts[i], t.childTargets[i].probabilities, variant + "child " + std::to_string(i),
-                             text))
-      failed += " child " + std::to_string(i) + "'s selections: " + text + ";";
-  }
-  require(children >= 2, variant + "too few children were walked to check their selections");
-  if (ownDraws)
-    require(!failed.empty(), variant + "every child's selections followed its target, so the check cannot tell "
-                                       "a floor that verifies a row for its own draws");
-  else
-    require(failed.empty(), variant + failed);
-}
-
-// The selector's own trees select from the target, Monte Carlo, end to end
-// on the device, where childTestsOnTrees' and childTestsUnderAFloor's draws
-// are the host's: each run, draft_select_tree grows every lane's tree from
-// the draft's candidates with fresh noise (DraftTreeLane::noise) and records
-// of each row the children it drew, in the order drawn, and the q_T its keys
-// drew them from (draws, next), draft_verify_rows lays the trees out, the
-// verify rows test those records and acceptance walks the rows. A lane's
-// anchor draws three children at the policy's temperature from the
-// candidates of treeTargets' anchor, its draft favoring the less likely of
-// its six likeliest; each child row it takes draws three of its own a
-// position deeper, over edges of its own predecessor; and the tree takes
-// three rows (depth 2): the first child drawn, then the second or a
-// grandchild. A selector that records its draws in another order than it
-// drew them, or keeps in `next` another q than its keys drew from, moves the
-// anchor's selections off the target's distribution. Over 1500 runs of four
-// lanes (6000 trees), the anchor's selections follow the target's
-// distribution at the anchor, and a child's, where acceptance walked to it
-// 300 times or more (two children at least), the target's at that child, by
-// followsDistribution's chi-square: the policy's top 20 at temperature 0.7
-// and top_p 0.95 leave each check here 8 degrees of freedom (the anchor and
-// four children walked 443 to 902 times), at which a correct sampler fails
-// one with probability 4.7e-4 (the chi-square tail past nu + 5 sqrt(2 nu)),
-// all five below 2.4e-3; the seeds are fixed, so a passing run repeats.
-void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &policy) {
-  constexpr uint32_t vocabulary = 1003, kRuns = 1500, kTreeRows = 3, kProposals = SPLASH_DRAFT_PROPOSAL_TOKENS;
-  constexpr uint32_t kRank = SPLASH_DRAFT_SELECTOR_RANK;
+// Speculative cycles, end to end on the device, retain what a sequential decode of the same noise draws, and those
+// tokens follow the target. The draft favors unlikely tokens, so that cycles stop at the anchor and past it.
+void cyclesFollowTheTarget(MetalBackend &backend, const SamplingPolicy &policy, float floor) {
+  constexpr uint32_t vocabulary = 1003, kRuns = 400, kTreeRows = 3, kRank = SPLASH_DRAFT_SELECTOR_RANK;
   Sampling sampling(vocabulary);
   const DraftSelector selector(vocabulary);
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
-  const MetalBuffer table = penaltyTable(backend, vocabulary);
-  const std::array<uint32_t, kLanes> tableRows{};
-  const std::vector<SamplingPolicy> policies(kLanes, policy);
-  Random random(0x73656c64);
-  const TreeTargets t = treeTargets(vocabulary, policy, false, random);
-  // The draft's rows: at position 0 the anchor's candidates at their draft
-  // probabilities, at position 1 the children's shared ones at the first
-  // child's, every other token far below. bf16 edge factors of 0.1 at most,
-  // so that a child's next probabilities follow its own predecessor.
+  Random random(0x63796373);
+  // One row after each token the anchor may select and one below them all.
+  std::vector<float> anchor(vocabulary), leaf(vocabulary);
+  fillRow(anchor.data(), vocabulary, random);
+  fillRow(leaf.data(), vocabulary, random);
+  const Distribution root = referenceDistribution(anchor.data(), vocabulary, policy);
+  std::map<uint32_t, std::pair<std::vector<float>, Distribution>> after;
+  for (const uint32_t token : root.order) {
+    std::vector<float> logits(vocabulary);
+    fillRow(logits.data(), vocabulary, random);
+    Distribution target = referenceDistribution(logits.data(), vocabulary, policy);
+    require(root.ambiguousMass == 0.0 && target.ambiguousMass == 0.0, "the test's targets are ambiguous");
+    after.emplace(token, std::pair{std::move(logits), std::move(target)});
+  }
+  // Six likely tokens and noise at each of two positions.
   const auto workspace = DraftSelector::workspace(kLanes * kPositions);
-  const auto bfloat = [&](uint64_t count) {
-    MetalBuffer buffer = allocate(backend, count * sizeof(uint16_t));
-    auto *values = static_cast<uint16_t *>(buffer.contents());
-    for (uint64_t i = 0; i < count; ++i) {
-      const float value = 0.1F * random.unit();
-      uint32_t bits = 0;
-      std::memcpy(&bits, &value, sizeof(bits));
-      values[i] = static_cast<uint16_t>(bits >> 16);
-    }
-    return buffer;
-  };
   DraftSelectorBuffers trees{};
-  trees.logits = allocate(backend, uint64_t{kLanes} * kProposals * vocabulary * sizeof(float));
+  trees.logits = allocate(backend, uint64_t{kLanes} * kPositions * vocabulary * sizeof(float));
   trees.partialIds = allocate(backend, workspace.partialIdsBytes);
   trees.partialValues = allocate(backend, workspace.partialValuesBytes);
-  trees.candidates = batch.buffers.candidates;
+  trees.candidates = allocate(backend, workspace.candidatesBytes);
   trees.unary = allocate(backend, workspace.unaryBytes);
-  trees.selectorHidden = bfloat(uint64_t{kLanes} * kProposals * kRank);
+  trees.selectorHidden = allocate(backend, uint64_t{kLanes} * kPositions * kRank * 2);
   trees.chainTokens = allocate(backend, uint64_t{kLanes} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t));
   trees.chainRates =
       allocate(backend, uint64_t{kLanes} * SPLASH_TREE_CHAIN_TOKENS * SPLASH_TREE_AGREEMENTS * sizeof(float));
@@ -3889,90 +2691,99 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
   trees.trees = allocate(backend, uint64_t{kLanes} * kBlock * sizeof(TreeRow));
   trees.treeScores = allocate(backend, uint64_t{kLanes} * kBlock * 2 * sizeof(float));
   trees.treeSizes = allocate(backend, uint64_t{kLanes} * sizeof(uint32_t));
-  trees.treeDraws = batch.buffers.treeDraws;
-  trees.treeNext = batch.buffers.treeNext;
   trees.treeCaps = allocate(backend, uint64_t{kLanes} * kBlock * sizeof(float));
   trees.inputTokens = batch.buffers.inputTokens;
   trees.treeRows = batch.buffers.treeRows;
   trees.laneRows = batch.buffers.laneRows;
-  trees.verifySources = batch.buffers.verifySources;
-  const DraftCodebooks codebooks{bfloat(uint64_t{vocabulary} * kRank), bfloat(uint64_t{vocabulary} * kRank)};
+  const DraftCodebooks codebooks{allocate(backend, uint64_t{vocabulary} * kRank * 2),
+                                 allocate(backend, uint64_t{vocabulary} * kRank * 2)};
   auto *draft = static_cast<float *>(trees.logits.contents());
-  std::fill_n(draft, uint64_t{kLanes} * kProposals * vocabulary, -30.0F);
-  for (uint32_t lane = 0; lane < kLanes; ++lane)
-    for (uint32_t i = 0; i < kCandidates; ++i) {
-      draft[uint64_t{lane} * kProposals * vocabulary + t.first.ids[i]] = std::log(float(t.first.q[i]));
-      draft[(uint64_t{lane} * kProposals + 1) * vocabulary + t.second[0].ids[i]] = std::log(float(t.second[0].q[i]));
-    }
+  const std::vector<uint32_t> likely = referenceBest(anchor.data(), vocabulary, 6),
+                              next = referenceBest(after.begin()->second.first.data(), vocabulary, 6);
+  for (uint32_t row = 0; row < kLanes * kPositions; ++row) {
+    float *logits = draft + uint64_t{row} * vocabulary;
+    for (uint32_t token = 0; token < vocabulary; ++token)
+      logits[token] = -8.0F + 0.5F * float((token * 7919 + row % kPositions) % 101) / 101.0F;
+    for (uint32_t i = 0; i < 6; ++i)
+      logits[(row % kPositions ? next : likely)[i]] = std::log(1.0F + float(i));
+  }
   const StepRows step{kLanes, kLanes * kTreeRows, kNarrowLaneRows};
-  std::array<uint32_t, kLanes> limits{};
-  limits.fill(step.laneCap);
+  std::array<uint32_t, kLanes> limits;
+  limits.fill(2);
   const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, kLanes);
   const auto *laneRows = static_cast<const LaneRows *>(batch.buffers.laneRows.contents());
-  const auto *sources = static_cast<const uint32_t *>(batch.buffers.verifySources.contents());
-  const auto *tokens = static_cast<const uint32_t *>(trees.treeTokens.contents());
-  const auto *rows = static_cast<const TreeRow *>(trees.trees.contents());
-  // A candidate's index in treeTargets' order, whose child targets it takes.
-  const auto indexOf = [&](uint32_t token) {
-    return static_cast<uint32_t>(std::find(t.first.ids.begin(), t.first.ids.end(), token) - t.first.ids.begin());
-  };
-  std::vector<uint32_t> anchorCounts(vocabulary, 0);
-  std::vector<std::vector<uint32_t>> childCounts(kCandidates, std::vector<uint32_t>(vocabulary, 0));
+  const auto *tree = static_cast<const TreeRow *>(batch.buffers.treeRows.contents());
+  std::vector<uint32_t> firsts(vocabulary);
+  std::map<uint32_t, std::vector<uint32_t>> seconds;
+  uint32_t walked = 0;
   for (uint32_t run = 0; run < kRuns; ++run) {
+    std::vector<SamplingPolicy> policies(kLanes, policy);
     std::vector<DraftTreeLane> lanes;
-    for (uint32_t lane = 0; lane < kLanes; ++lane)
-      lanes.push_back({7, 2, 0, 3, DraftCalibration{}, policy.temperature,
-                       uint64_t{random.next()} << 32 | random.next()});
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+      policies[lane].noise = samplingNoise(run * kLanes + lane, 17);
+      lanes.push_back({7, kPositions, 0, 3, DraftCalibration{}, policy.temperature, policies[lane].noise});
+    }
     CommandGraph layout;
     selector.add(layout, trees, codebooks, DraftLogits::of({}, vocabulary, vocabulary, kLanes), lanes,
                  SPLASH_DRAFT_SAMPLING_MOST_SHARDS);
-    DraftSelector::addVerifyRows(layout, trees, step);
+    DraftSelector::addVerifyRows(layout, trees, step, floor);
     static_cast<void>(backend.submitCommandAsync(layout.dispatches()).wait());
-    // Each row's logits: its tree row's, the anchor's, a child's or a
-    // grandchild's.
+    // A token its target never selects leads nowhere.
+    for (uint32_t lane = 0; lane < kLanes; ++lane)
+      for (uint32_t row = laneRows[lane].first; row < laneRows[lane].first + laneRows[lane].rows; ++row) {
+        const auto found = tree[row].depth == 1 ? after.find(batch.inputTokens()[row]) : after.end();
+        const std::vector<float> &logits = tree[row].depth == 0  ? anchor
+                                           : found != after.end() ? found->second.first
+                                                                  : leaf;
+        std::copy(logits.begin(), logits.end(), batch.row(row));
+      }
+    batch.poison();
+    CommandGraph cycle;
+    sampling.addVerify(cycle, policies, batch.buffers, step, kStopTokens, {});
+    sampling.addAcceptance(cycle, acceptance, step, limits, kStopTokens);
+    static_cast<void>(backend.submitCommandAsync(cycle.dispatches()).wait());
+    std::vector<std::vector<uint32_t>> kept;
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      require(laneRows[lane].rows == kTreeRows, "a lane's tree did not take three rows");
-      for (uint32_t at = 0; at < laneRows[lane].rows; ++at) {
-        const uint32_t row = lane * kBlock + sources[laneRows[lane].first + at];
-        const std::vector<float> &logits = rows[row].depth == 0   ? t.anchor
-                                           : rows[row].depth == 1 ? t.childLogits[indexOf(tokens[row])]
-                                                                  : t.leaf;
-        std::copy(logits.begin(), logits.end(), batch.row(laneRows[lane].first + at));
+      const uint32_t *first = batch.outputTokens() + laneRows[lane].first;
+      kept.emplace_back(first, first + static_cast<const uint32_t *>(acceptance.retainedCounts.contents())[lane]);
+      walked += kept.back().size() - 1;
+    }
+    // The sequential decode, its rows laid over the cycle's.
+    std::vector<uint32_t> drawn(kLanes);
+    for (uint32_t position = 0; position < 2; ++position) {
+      for (uint32_t lane = 0; lane < kLanes; ++lane) {
+        const std::vector<float> &logits = position ? after.at(drawn[lane]).first : anchor;
+        std::copy(logits.begin(), logits.end(), batch.row(lane));
+      }
+      batch.poison();
+      runInitial(backend, sampling, policies, batch, initialRows(kLanes, 0, 1), kStopTokens);
+      for (uint32_t lane = 0; lane < kLanes; ++lane) {
+        const uint32_t token = batch.outputTokens()[lane];
+        require(kept[lane].size() <= position || kept[lane][position] == token,
+                "a cycle retained another token than a sequential decode draws");
+        if (position)
+          ++seconds.try_emplace(drawn[lane], vocabulary).first->second[token];
+        else
+          ++firsts[token];
+        drawn[lane] = token;
+        policies[lane].noise = samplingNoise(run * kLanes + lane, 18);
       }
     }
-    for (uint32_t uniform = 0; uniform < kLanes * kUniforms; ++uniform)
-      batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
-    batch.poison();
-    CommandGraph graph;
-    sampling.addVerify(graph, policies, batch.buffers, step, kStopTokens, {table, tableRows});
-    sampling.addAcceptance(graph, acceptance, step, limits, kStopTokens);
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    const auto *retained = static_cast<const uint32_t *>(acceptance.retainedCounts.contents());
-    for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      const uint32_t *kept = static_cast<const uint32_t *>(acceptance.outputTokens.contents()) + laneRows[lane].first;
-      ++anchorCounts[kept[0]];
-      if (retained[lane] >= 2)
-        ++childCounts[indexOf(kept[0])][kept[1]];
+  }
+  require(walked > kRuns * kLanes / 10 && walked < kRuns * kLanes * 9 / 10,
+          std::to_string(walked) + " of " + std::to_string(kRuns * kLanes) + " cycles retained a second token");
+  requireDistribution(firsts, root.probabilities, "the requests' first tokens");
+  uint32_t followed = 0;
+  for (const auto &[token, counts] : seconds)
+    if (std::accumulate(counts.begin(), counts.end(), 0U) >= 300) {
+      requireDistribution(counts, after.at(token).second.probabilities,
+                          "the requests' tokens after token " + std::to_string(token));
+      ++followed;
     }
-  }
-  const std::string variant = "the selector's draws at temperature " + std::to_string(policy.temperature) + ": ";
-  std::string text;
-  require(followsDistribution(anchorCounts, t.root.probabilities, variant + "the anchor's selections", text),
-          variant + "the anchor's selections: " + text);
-  uint32_t children = 0;
-  for (uint32_t i = 0; i < kCandidates; ++i) {
-    if (std::accumulate(childCounts[i].begin(), childCounts[i].end(), 0U) < 300)
-      continue;
-    const std::string label = variant + "child " + std::to_string(i) + "'s selections";
-    require(followsDistribution(childCounts[i], t.childTargets[i].probabilities, label, text), label + ": " + text);
-    ++children;
-  }
-  require(children >= 2, variant + "too few children were walked to check their selections");
+  require(followed >= 3, "too few first tokens were drawn to check those after them");
 }
 
-// The host words: prompt bits only when repetition reads them, counts of
-// every selected token (the generated history and the pending anchor), and
-// no token outside the vocabulary or history without a prompt.
+// Prompt bits only when repetition reads them, counts of every selected token, and no token outside the vocabulary.
 void penaltyWords() {
   std::vector<uint32_t> words(8, 0xDEADBEEFU);
   // A prompt of 1, 3, 3, 7, then the generated 3, 5, 5, 0.
@@ -4013,16 +2824,8 @@ void penaltyWords() {
   require(words == before, "a refused token changed the penalty words");
 }
 
-// A request's lifetime as the model runtime keeps its words: activation loads
-// the prompt, every selection counts the step's tokens (the first token after
-// the prompt, a constrained request's first token, verify commits whose last
-// token is the new anchor, cut at a stop token), and a terminal anchor is
-// emitted without a step of its own. A resume rebuilds the words from the
-// history the engine passes (the prompt, then the emitted outputs) and the
-// pending anchor, and continues from them. Wherever a request can be
-// suspended (during the prompt, at its end with and without a pending
-// anchor, mid-generation, and again during the replay) the rebuild must
-// equal the words counted step by step.
+// Wherever a request is suspended, the words a resume rebuilds from its history and pending anchor equal those counted
+// step by step.
 void penaltyLifecycle() {
   constexpr uint32_t vocabulary = 97;
   constexpr uint32_t kStop = 96;
@@ -4033,8 +2836,7 @@ void penaltyLifecycle() {
         std::vector<uint32_t> prompt(40);
         for (uint32_t &token : prompt)
           token = random.next() % (vocabulary - 1);
-        // The runtime's state: its slot's words, emitted count and anchor;
-        // the engine's history, which resume passes as the new prompt.
+        // The runtime's words, emitted count and anchor; the engine's history, which resume passes as the new prompt.
         std::vector<uint32_t> words(vocabulary);
         std::vector<uint32_t> history = prompt;
         uint32_t generated = 0;
@@ -4101,8 +2903,6 @@ int main(int argc, char **argv) {
     penaltyLifecycle();
     stage = "policies that keep one token";
     onlyTheMostLikelyIsGreedy();
-    stage = "recursive rejection sampling";
-    recursiveRejectionSampling();
     MetalBackend backend(argv[1]);
     stage = "invalid penalties";
     invalidPenalties(backend);
@@ -4127,30 +2927,22 @@ int main(int argc, char **argv) {
     speculativeWholeVocabulary(backend);
     stage = "extreme searches";
     extremeSearches(backend);
-    stage = "unconstrained rows ignore masks";
-    unconstrainedRowsIgnoreMasks(backend);
+    stage = "ranked rows";
+    rankedRows(backend);
     stage = "packed lanes of mixed row counts";
     packedLanes(backend);
     stage = "the end of strict thinking";
     strictThinkingEnds(backend);
     stage = "tree selections";
     treeSelections(backend);
-    stage = "child tests";
-    childTests(backend);
-    stage = "kept candidates alone";
-    keptCandidatesAlone(backend);
-    stage = "a dominant child";
-    dominantChild(backend);
-    stage = "child tests on trees";
-    childTestsOnTrees(backend, SamplingPolicy{20, 1.0F, 0.95F}, false, 2);
-    stage = "child tests on trees of peaked drafts at temperature 0.3";
-    childTestsOnTrees(backend, SamplingPolicy{20, 0.3F, 0.95F}, true, 1);
-    stage = "child tests under a floor";
-    childTestsUnderAFloor(backend, SamplingPolicy{20, 1.0F, 0.95F}, false);
-    stage = "child tests under a floor on estimates of a row's own draws";
-    childTestsUnderAFloor(backend, SamplingPolicy{20, 1.0F, 0.95F}, true);
-    stage = "child tests of the selector's own draws";
-    childTestsOfTheSelectorsDraws(backend, SamplingPolicy{20, 0.7F, 0.95F});
+    stage = "draws from the target";
+    drawsFollowTheTarget(backend);
+    for (const auto &[policy, floor] : {std::pair{SamplingPolicy{20, 1.0F, 0.95F}, 0.0F},
+                                        std::pair{SamplingPolicy{20, 0.7F, 0.95F}, 0.0F},
+                                        std::pair{SamplingPolicy{0, 1.3F, 1.0F, false, false, {}, 0.02F}, 0.2F}}) {
+      stage = "speculative cycles at temperature " + std::to_string(policy.temperature);
+      cyclesFollowTheTarget(backend, policy, floor);
+    }
     for (const uint32_t vocabulary : {1003U, 248320U}) {
       uint32_t changedSelections = 0;
       for (const uint32_t lanes : checkedLanes(kLanes)) {
@@ -4173,8 +2965,6 @@ int main(int argc, char **argv) {
       excludedStopTokens(backend, vocabulary);
       stage = "excluded tokens, vocabulary " + std::to_string(vocabulary);
       excludedTokens(backend, vocabulary);
-      stage = "an excluded child, vocabulary " + std::to_string(vocabulary);
-      excludedChild(backend, vocabulary);
       stage = "excluded tokens after headers, vocabulary " + std::to_string(vocabulary);
       excludedAfterHeaders(backend, vocabulary);
       stage = "thinking cutoffs, vocabulary " + std::to_string(vocabulary);

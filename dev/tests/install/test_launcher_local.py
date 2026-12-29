@@ -37,9 +37,7 @@ class LocalServeTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ))
         os.environ.pop("SPLASH_PORT", None)
         os.environ["HF_HUB_CACHE"] = str(self.root / "cache")
-        # The preparation the launcher runs records whose each pin is in its
-        # home's Application Support (paths.PIN_OWNERS): the test's, not the
-        # account's.
+        # Pin records go to the home's Application Support: the test's.
         os.environ["HOME"] = str(self.root / "home")
         keep_stop_signals(self)
         self.enterContext(mock.patch.object(launcher, "RUNTIME_DIR", self.root / "run"))
@@ -51,9 +49,7 @@ class LocalServeTests(unittest.TestCase):
 
     @staticmethod
     def prepared_towers():
-        """The preparation helper as the launcher runs it, but for the
-        engine's vision-check, which refuses the fixtures' towers
-        (installer_fixtures.prepared_towers)."""
+        """The engine's vision-check refuses the fixtures' towers."""
         run = launcher._run_held
         helper = (
             "import runpy; from unittest import mock; from install import upstream; "
@@ -76,8 +72,7 @@ class LocalServeTests(unittest.TestCase):
 
     def serve(self, target, *options):
         with (
-            # Hosted macOS runners expose a virtual GPU. Runtime/device
-            # checks have their own tests; keep local preparation real.
+            # Hosted runners expose a virtual GPU; local preparation is real.
             mock.patch.object(launcher, "_ensure_runtime") as setup,
             mock.patch.object(
                 launcher,
@@ -244,8 +239,7 @@ class LocalServeTests(unittest.TestCase):
             setup.assert_not_called()
 
     def test_failed_local_preparation_does_not_start_the_server(self):
-        """The line said names the files refused, absolute and resolved, and
-        the record holds the reason alone, as the app names the files."""
+        """The line names the files refused, the record the reason alone."""
         target = self.root / "missing.gguf"
         with mock.patch("sys.stderr", io.StringIO()) as error:
             result, execute = self.serve(self.root / "absent" / ".." / target.name)
@@ -298,9 +292,6 @@ class LocalPreparationCommandTests(unittest.TestCase):
         )
 
     def test_helper_reports_refusals_and_interruptions_without_a_traceback(self):
-        """A refusal reaches the launcher as a serve record failure, which it
-        reports and records as its own: the reason alone, as the app names the
-        files."""
         for failure, status, refusal in (
             (
                 local.ModelError("bad model"),
