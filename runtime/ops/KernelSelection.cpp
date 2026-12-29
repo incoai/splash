@@ -269,7 +269,7 @@ static bool int8AtAnyRows(const KernelCalibration &calibration, Int8Activations 
   if (!formats.matrixInt8Plane) {
     if (!calibration.projection.int8Pair4) return false;
     if (w.rows <= kMatrixGroupRows &&
-        (w.rows > GGUF_FRAGMENT_ROWS || uint64_t{w.matrix.outputSize} * w.matrix.inputSize < (1ull << 26)))
+        (w.rows > GGUF_FRAGMENT_ROWS || uint64_t{w.matrix.outputSize} * w.matrix.inputSize < (1ull << 24)))
       return false;
   }
   return true;
