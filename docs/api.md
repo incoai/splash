@@ -318,6 +318,11 @@ also return `metrics`: `request_latency` (with `ttft_ms`), `speculation` (the
 draft's counts and `cycles`) and `cache` (with `deduplicated_tokens`, whose KV was
 swapped for a cached copy).
 
+A reply that a `stop` string ends is complete at the match, before the engine has
+finished its step, unless a [grammar](#tool-calls) holds the output to a format. Its
+times are then the server's own, up to the match, and it has no draft counts and 0
+`deduplicated_tokens`; the request log has the engine's figures.
+
 ### Going on from a reply
 
 A next request that sends the reply back as it came starts right after it: a Chat
