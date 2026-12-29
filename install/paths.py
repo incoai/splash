@@ -23,6 +23,8 @@ _NAMED = data_directory(os.environ.get("SPLASH_DATA_DIR"))
 _SUPPORT = Path.home() / "Library/Application Support/Splash"
 # A source checkout keeps the thinking key in Application Support, its models in its tree.
 DATA = _NAMED or _SUPPORT
+# Encrypts hidden reasoning and the persistent cache.
+THINKING_KEY = DATA / "thinking.key"
 MODELS = DATA / "models" if PACKAGED or _NAMED else ROOT / "install/models"
 # Locks and serve records, never moved by SPLASH_DATA_DIR: every server must see them all.
 RUNTIME = _SUPPORT / "runtime" if PACKAGED else ROOT / "build/runtime"

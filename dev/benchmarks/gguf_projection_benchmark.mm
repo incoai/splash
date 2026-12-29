@@ -4,7 +4,8 @@
 //                             [prefill=R[,R...]|rows=R[,R...]]
 // One segment per format and width, up to three, fused, each a multiple of 64 columns. The default times the decode
 // tiles at 1, 2 and 8 to 64 rows; rows= a decode step's tiles at those counts (to 512); prefill= the prefill tiles at
-// chunks of R rows (past 32), the int8 one also on the codes a gate left (int8 codes).
+// chunks of R rows (past 32), the int8 one also on the codes a gate left (int8 codes); it runs by segment where it takes
+// only some on this GPU.
 // mix and low are a hyper-connection's up and down projections with their epilogues, and each tile with the step's own
 // dispatch (+apart).
 // Printed are the medians and quartiles of `rounds` (20) commands in ms a projection, in ABBA order; * marks the step's
@@ -294,6 +295,12 @@ int main(int argc, char **argv) {
         ring.back().rotation.signs = signs;
         ring.back().destination = destination;
       }
+      const auto takesInt8 = [&](const QuantizedSegment &s) {
+        return int8PrefillTakes(KernelCalibration::of(backend.capabilities()), s);
+      };
+      const auto taken = std::ranges::count_if(ring.front().blocks().segments, takesInt8);
+      const bool bySegment = taken && taken < std::ssize(images);
+      for (Projection &p : ring) p.int8BySegment = bySegment;
       // The head runs a decode step's plans at a chunk's rows too.
       const Linear linear(backend.capabilities(), Int8Activations::On,
                           prefill && !logits ? StepKind::Prefill : StepKind::Decode),
@@ -308,9 +315,9 @@ int main(int argc, char **argv) {
         if (!logits)
           cases.push_back({"R" + std::to_string(rows), "prefill", Linear::plan(w, config, destination),
                            config == policy, {}});
-        if (!logits && quads && std::all_of(images.begin(), images.end(), [](const Image &i) {
+        if (!logits && quads && (bySegment || std::all_of(images.begin(), images.end(), [](const Image &i) {
               return quant_prefill_int8_inputs(i.format) != 0;
-            })) {
+            }))) {
           const LinearConfig int8{.tile = LinearTile::GgufPrefillInt8};
           cases.push_back({"R" + std::to_string(rows), "prefill int8", Linear::plan(w, int8, destination),
                            int8 == policy, {}});

@@ -15,20 +15,14 @@
 
 using namespace splash;
 using namespace splash::engine;
+using namespace splash::test;
 
 namespace {
 
-using splash::test::Executor;
-using splash::test::hostMemory;
-using splash::test::LoopFixture;
-using splash::test::PoolShape;
-using splash::test::releaseAnswer;
-using splash::test::request;
-using splash::test::require;
-using splash::test::runUntilIdle;
+constexpr std::string_view testArea = "memory";
 
 // The reporter logs a change in what requests wait for, never a retry or the depth of a queue.
-void testMemoryStatusReporterLogsTransitionsOnly() {
+TEST(MemoryStatusReporterLogsTransitionsOnly) {
   ResourceWaitSnapshot wait{.memory = 2, .concurrency = 1, .heldBehindRefusal = 4,
                             .restoring = 1, .suspended = 1,
                             .oldestWaitMilliseconds = 1250.0, .draining = true};
@@ -67,7 +61,7 @@ void controlPassAfter(LoopFixture &fixture, double elapsed) {
 
 // A store that came back at its floor grows to its cap through the control pass's growth into free room, a unit each
 // kRegrowQuietSeconds, while the host admits it.
-void testRestoreBringsTheFloorThenGrowthTheRest() {
+TEST(RestoreBringsTheFloorThenGrowthTheRest) {
   LoopFixture fixture({}, {}, {}, metal::kResidencyKeepAliveSeconds,
                       test::LoopOptions{.memory = test::FakeMemory::Config{}});
   constexpr uint64_t unit = 1ULL << 30;
@@ -82,7 +76,7 @@ void testRestoreBringsTheFloorThenGrowthTheRest() {
 
 // Critical pressure takes the margin once a settle second, here a store unit; once it is over, the store takes the free
 // room back, a unit each kRegrowQuietSeconds.
-void testStoreRetakesFreeRoomAfterCriticalPressure() {
+TEST(StoreRetakesFreeRoomAfterCriticalPressure) {
   LoopFixture fixture({}, {}, {}, metal::kResidencyKeepAliveSeconds,
                       test::LoopOptions{.memory = test::FakeMemory::Config{
                                             .script = {{1'000.0, 8ULL << 30, MemoryPressure::Critical},
@@ -100,7 +94,7 @@ void testStoreRetakesFreeRoomAfterCriticalPressure() {
 
 // Host readings that show a release only 0.5-1 s late cause no second release: the control pass gives back one unit,
 // and the passes that still read the shortfall take nothing more, nor take the unit back.
-void testLaggingHostReadingsCauseNoSecondRelease() {
+TEST(LaggingHostReadingsCauseNoSecondRelease) {
   constexpr uint64_t kGiB = 1ULL << 30;
   for (const double lag : {500.0, 1000.0}) {
     test::LoopFixture fixture({}, {}, {}, metal::kResidencyKeepAliveSeconds,
@@ -132,13 +126,3 @@ void testLaggingHostReadingsCauseNoSecondRelease() {
 }
 
 } // namespace
-
-std::span<const test::TestCase> memoryTests() {
-  static constexpr test::TestCase kTests[] = {
-      {"testMemoryStatusReporterLogsTransitionsOnly", testMemoryStatusReporterLogsTransitionsOnly},
-      {"testRestoreBringsTheFloorThenGrowthTheRest", testRestoreBringsTheFloorThenGrowthTheRest},
-      {"testStoreRetakesFreeRoomAfterCriticalPressure", testStoreRetakesFreeRoomAfterCriticalPressure},
-      {"testLaggingHostReadingsCauseNoSecondRelease", testLaggingHostReadingsCauseNoSecondRelease},
-  };
-  return kTests;
-}

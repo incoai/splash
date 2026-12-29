@@ -37,13 +37,14 @@
 #include <vector>
 
 using namespace splash;
+using namespace splash::test;
 
 namespace {
 
-using test::require;
+constexpr std::string_view testArea = "sim";
 
-constexpr uint64_t kSlotBytes = 1'382'400;  // a Flash-Next expert as the store streams it
-constexpr uint32_t kTokensPerCommand = 8;   // DFlash2 commits 7.93-7.98 tokens a lane command (TimingProfile.cpp)
+constexpr uint64_t kSlotBytes = 1'382'400; // a Flash-Next expert as the store streams it
+constexpr uint32_t kTokensPerCommand = 8;  // DFlash2 commits 7.93-7.98 tokens a lane command (TimingProfile.cpp)
 
 // --- The machine ----------------------------------------------------------------------------------------------
 
@@ -59,8 +60,8 @@ struct Machine final {
   // The governor's limit, the reserves it leaves untracked, and what the runtime holds beside the KV, the states and
   // the store.
   uint64_t limitBytes = 0, untrackedBytes = 0, fixedBytes = 0;
-  // The Mac's memory, what other applications held at the run's first sample
-  // (physical less allocated less spare), and the host reserves.
+  // The Mac's memory, what other applications held at the run's first sample (physical less allocated less spare), and
+  // the host reserves.
   uint64_t hostBytes = 0, otherBytes = 0, hostReserveBytes = 0, hostSpareReserveBytes = 0;
   uint64_t pageBytes = 0, indexPageBytes = 0;
   uint32_t extentPages = 256;
@@ -93,7 +94,7 @@ const Machine kStudio18G{
     .store = {.unitBytes = 954 * kSlotBytes, .floor = 7, .cap = 7, .whole = 26},
     .spill = {.fullPageBytes = 423'936,
               .indexPageBytes = 24'576,
-              .slotBytes = 100,  // the test tier's slots (TestKvTier::slotBytes), as its quota counts them
+              .slotBytes = 100, // the test tier's slots (TestKvTier::slotBytes), as its quota counts them
               .residentTokens = 147'449,
               .densePages = 64,
               .windowPages = 64,
@@ -101,8 +102,8 @@ const Machine kStudio18G{
     .commandRows = 8192,
 };
 
-// Preserve the historical conversion and release schedules, including
-// their decode gap bounds, with lighter lanes and a reclaimable chunk.
+// Preserve the historical conversion and release schedules, including their decode gap bounds, with lighter lanes and a
+// reclaimable chunk.
 const Machine kStudio18GLegacy = [] {
   Machine machine = kStudio18G;
   machine.name = "studio-18g-legacy";
@@ -218,22 +219,21 @@ struct Serving final {
             .indexPageBytes = machine.indexPageBytes};
   }
   static test::LoopOptions options(const Machine &machine, std::vector<test::HostEvent> script) {
-    test::LoopOptions result{
-        .memory = test::FakeMemory::Config{.hostBytes = machine.hostBytes,
-                                           .otherBytes = machine.otherBytes,
-                                           .script = std::move(script)},
-        .limits = {.limitBytes = machine.limitBytes,
-                   .hostReserveBytes = machine.hostReserveBytes,
-                   .hostSpareReserveBytes = machine.hostSpareReserveBytes,
-                   .untrackedReserveBytes = machine.untrackedBytes},
-        .timing = machine.profile,
-        .shape = [rows = machine.commandRows, profile = machine.profile](test::Executor &model) {
-          model.groupRows = rows;
-          model.passes = profile->layers;
-          model.streamedExperts = test::streamsExperts(*profile);
-        }};
-    // A quota past any churn's KV; 64 transfers of a page each in flight land
-    // at the profile's SSD rate together (TestKvTier's slots are 100 bytes).
+    test::LoopOptions result{.memory = test::FakeMemory::Config{.hostBytes = machine.hostBytes,
+                                                                .otherBytes = machine.otherBytes,
+                                                                .script = std::move(script)},
+                             .limits = {.limitBytes = machine.limitBytes,
+                                        .hostReserveBytes = machine.hostReserveBytes,
+                                        .hostSpareReserveBytes = machine.hostSpareReserveBytes,
+                                        .untrackedReserveBytes = machine.untrackedBytes},
+                             .timing = machine.profile,
+                             .shape = [rows = machine.commandRows, profile = machine.profile](test::Executor &model) {
+                               model.groupRows = rows;
+                               model.passes = profile->layers;
+                               model.streamedExperts = test::streamsExperts(*profile);
+                             }};
+    // A quota past any churn's KV; 64 transfers of a page each in flight land at the profile's SSD rate together
+    // (TestKvTier's slots are 100 bytes).
     result.tier = test::TierOptions{.capacity = 4'000'000,
                                     .transferLimit = 64,
                                     .bytesPerMillisecond = 100.0 * machine.profile->weightBytesPerMillisecond /
@@ -293,15 +293,16 @@ struct Serving final {
            std::optional<double> until = std::nullopt) {
     const double since = fixture.monotonic;
     fixture.run(
+        "the loop did not move",
         [&] {
           drain();
           if (observe)
             observe();
           return done() || (until && fixture.monotonic >= *until) || stalled(since);
         },
-        "the loop did not move", std::numeric_limits<uint32_t>::max());
-    require(done(), at(machine) + std::string(what) + " at " + std::to_string(fixture.monotonic / 1000.0) + " s" +
-                        holders());
+        std::numeric_limits<uint32_t>::max());
+    require(done(),
+            at(machine) + std::string(what) + " at " + std::to_string(fixture.monotonic / 1000.0) + " s" + holders());
   }
   // What FakeMemory holds by holder, and the requests' phases, for a failure's message.
   [[nodiscard]] std::string holders() const {
@@ -333,8 +334,8 @@ struct Serving final {
   protocol::peer::EventReader reader;
 };
 
-// Three closed-loop workers sending `prompts`, arriving in `order` 0.6 s
-// apart, until `endMilliseconds`; each step observed.
+// Three closed-loop workers sending `prompts`, arriving in `order` 0.6 s apart, until `endMilliseconds`; each step
+// observed.
 struct Churn final {
   Churn(Serving &serving, std::array<uint32_t, 3> order, const ChurnPrompts &prompts)
       : serving(serving), prompts(prompts) {
@@ -400,8 +401,8 @@ double decodeCommand(const test::TimingProfile &profile, uint32_t decoders, doub
 
 // --- Scenarios -----------------------------------------------------------------------------------------------
 
-// What one churn through the host episode found: its checks' failures, and
-// its requests and longest decode gap against the run's bound.
+// What one churn through the host episode found: its checks' failures, and its requests and longest decode gap against
+// the run's bound.
 struct ChurnEpisode final {
   std::string failures;
   size_t finished = 0;
@@ -412,8 +413,8 @@ struct ChurnEpisode final {
 
 constexpr double kWarningStart = 300'000.0, kWarningEnd = 420'000.0, kRelease = 600'000.0, kChurnEnd = 900'000.0;
 
-// Other applications leave the host a store chunk short of its spare
-// reserve: warned from 300 to 420 s, given back at 600 s.
+// Other applications leave the host a store chunk short of its spare reserve: warned from 300 to 420 s, given back at
+// 600 s.
 std::vector<test::HostEvent> hostEpisode(const Machine &machine) {
   const uint64_t started = machine.fixedBytes + uint64_t{machine.store.cap} * machine.store.unitBytes;
   const uint64_t episodeOther = machine.hostBytes - started - machine.hostSpareReserveBytes + machine.store.unitBytes;
@@ -430,7 +431,7 @@ ChurnEpisode churnThroughAHostEpisode(const ChurnPrompts &prompts) {
   Churn churn(serving, {2, 0, 1}, prompts);
   uint64_t last = serving.experts->state().currentBytes;
   int direction = 0;
-  std::map<int, uint32_t> turnsByLevel;  // per level of the host: 1 warning, 2 short, 3 the minute after
+  std::map<int, uint32_t> turnsByLevel; // per level of the host: 1 warning, 2 short, 3 the minute after
   bool episodeShrank = false;
   double oldestClaim = 0.0, oldestWait = 0.0;
   churn.run(kChurnEnd, [&] {
@@ -454,9 +455,9 @@ ChurnEpisode churnThroughAHostEpisode(const ChurnPrompts &prompts) {
   const engine::EngineSnapshot counts = serving.fixture.loop.statusSnapshot();
   ChurnEpisode result{.finished = churn.finished.size(),
                       .longestGap = serving.fixture.loop.metricsSnapshot().decodeGap.maximumMilliseconds,
-                      .gapLimit = counts.scheduler.decodeGapTargetMilliseconds +
-                                  decodeCommand(*machine.profile, 3,
-                                                double(machine.store.floor) / machine.store.whole, 3),
+                      .gapLimit =
+                          counts.scheduler.decodeGapTargetMilliseconds +
+                          decodeCommand(*machine.profile, 3, double(machine.store.floor) / machine.store.whole, 3),
                       .longestWait = oldestWait};
   const auto check = [&](bool held, const std::string &failure) {
     if (!held)
@@ -481,8 +482,8 @@ std::string describe(const ChurnPrompts &prompts) {
          ", outputs of " + std::to_string(prompts.output);
 }
 
-// The churn through the host episode in each of `workloads` keeps the store, turning it at most once a host level,
-// with bounded gaps and waits; a failure names every workload that broke a check.
+// The churn through the host episode in each of `workloads` keeps the store, turning it at most once a host level, with
+// bounded gaps and waits; a failure names every workload that broke a check.
 void churnsKeepTheirBounds(std::span<const ChurnPrompts> workloads) {
   const Machine &machine = kStudio18GLegacy;
   std::string failures;
@@ -509,14 +510,14 @@ void churnsKeepTheirBounds(std::span<const ChurnPrompts> workloads) {
 
 // A 15-minute churn through a host episode short of critical pressure turns the store at most once a host level, with
 // bounded gaps and waits, in a workload where a lane converts to Spill owing its copies.
-void testChurnKeepsTheStoreThroughAHostEpisode() {
+TEST(ChurnKeepsTheStoreThroughAHostEpisode) {
   constexpr ChurnPrompts kWorkload{.first = 56'043};
   churnsKeepTheirBounds(std::span(&kWorkload, 1));
 }
 
 // The same churn in its own workload, which converts no lane, and in workloads where a lane converts to Spill: the
 // prefill's next unit waits for a decoder whose memory lands (Scheduler::waitsUntil), or its gap would break the bound.
-void testChurnKeepsItsBoundsWhereLanesConvert() {
+TEST(ChurnKeepsItsBoundsWhereLanesConvert) {
   constexpr std::array<ChurnPrompts, 12> kWorkloads{{{},
                                                      {.step = 11'200, .output = 1504},
                                                      {.step = 11'600, .output = 1504},
@@ -534,7 +535,7 @@ void testChurnKeepsItsBoundsWhereLanesConvert() {
 
 // With full states and no reclaimable expert chunk a decoder can yield during this churn. Its gap includes suspension
 // and replay, so it is recorded apart from the bound for uninterrupted decoding.
-void testSpillChurnResumesSuspendedLanes() {
+TEST(SpillChurnResumesSuspendedLanes) {
   Machine machine = kStudio18G;
   machine.name = "studio-18g-640m";
   machine.limitBytes -= 640ULL << 20;
@@ -551,14 +552,13 @@ void testSpillChurnResumesSuspendedLanes() {
   require(decoderYielded, at(machine) + "no decoder yielded during the churn");
   require(std::ranges::all_of(churn.rounds, [](uint32_t round) { return round >= 3; }),
           at(machine) + "a worker did not finish two rounds in 15 minutes");
-  // A lane may still be suspended at the cutoff. Stop arrivals and
-  // drain all three workers, including the last partially emitted replies.
-  serving.run([&] { return serving.ended.size() == serving.requestedOutput.size(); }, {},
-              "the churn did not drain", 2 * kChurnEnd);
+  // A lane may still be suspended at the cutoff. Stop arrivals and drain all three workers, including the last
+  // partially emitted replies.
+  serving.run([&] { return serving.ended.size() == serving.requestedOutput.size(); }, {}, "the churn did not drain",
+              2 * kChurnEnd);
   serving.checkCompleted();
   const engine::EngineSnapshot counts = serving.fixture.loop.statusSnapshot();
-  require(counts.resourceResumptions == counts.resourceSuspensions,
-          at(machine) + "a suspended request did not resume");
+  require(counts.resourceResumptions == counts.resourceSuspensions, at(machine) + "a suspended request did not resume");
   note(at(machine) + std::to_string(counts.completed) + " requests, " + std::to_string(counts.resourceResumptions) +
        " resumptions, " + std::to_string(counts.resourceReplayTokens) + " replayed tokens, longest decode gap " +
        std::to_string(serving.fixture.loop.metricsSnapshot().decodeGap.maximumMilliseconds) + " ms");
@@ -604,7 +604,7 @@ struct TimedHarness final {
 // A 64K prompt beside two decoders: every unit holds the floor's rows within a tenth of their time, a decoder's gap
 // holds one unit and a decode command, and the prompt slows by its units' fixed parts alone.
 constexpr double kLongPromptSlowdown = 1.06;
-void testLongPromptBesideTwoDecoders() {
+TEST(LongPromptBesideTwoDecoders) {
   const test::TimingProfile &profile = test::kDense27B;
   // The prompt's prefill time, its decode share taken out.
   const auto prefillOf = [&](bool decoders) {
@@ -612,11 +612,11 @@ void testLongPromptBesideTwoDecoders() {
     if (decoders) {
       served.submit(1, prompt(1, 1024), 60'000);
       served.submit(2, prompt(2, 1024), 60'000);
-      served.harness.runUntil([&] { return served.ttft(1) && served.ttft(2); }, "the decoders did not start");
+      served.harness.runUntil("the decoders did not start", [&] { return served.ttft(1) && served.ttft(2); });
     }
     const size_t first = served.harness.commands().size();
     served.submit(3, prompt(3, 65'536), kTokensPerCommand);
-    served.harness.runUntil([&] { return served.ttft(3).has_value(); }, "the long prompt did not prefill");
+    served.harness.runUntil("the long prompt did not prefill", [&] { return served.ttft(3).has_value(); });
     const double gap = served.harness.engine.snapshot().scheduler.decodeGapTargetMilliseconds;
     const test::TimedWork priced(profile);
     double decode = 0.0, longest = 0.0;
@@ -635,8 +635,7 @@ void testLongPromptBesideTwoDecoders() {
       left -= command.rows.front();
       require(!decoders || (command.rows.front() == engine::Scheduler::kFloorRows && command.wallMilliseconds <= most),
               "unit " + std::to_string(units) + " of the long prompt, of " + std::to_string(command.rows.front()) +
-                  " rows, took " + std::to_string(command.wallMilliseconds) + " ms, more than " +
-                  std::to_string(most));
+                  " rows, took " + std::to_string(command.wallMilliseconds) + " ms, more than " + std::to_string(most));
     }
     if (decoders)
       for (const uint64_t decoder : {1u, 2u})
@@ -647,8 +646,8 @@ void testLongPromptBesideTwoDecoders() {
   };
   const double alone = prefillOf(false), opposed = prefillOf(true);
   require(opposed <= kLongPromptSlowdown * alone, "the long prompt's prefill beside two decoders took " +
-                                                       std::to_string(opposed) + " ms of its own against " +
-                                                       std::to_string(alone) + " ms alone");
+                                                      std::to_string(opposed) + " ms of its own against " +
+                                                      std::to_string(alone) + " ms alone");
   note("the 27B's 64K prompt prefilled in " + std::to_string(opposed) + " ms of its own beside two decoders, " +
        std::to_string(alone) + " ms alone");
 }
@@ -662,9 +661,22 @@ constexpr std::array kLoadMix{LoadRole::Agent, LoadRole::Chat, LoadRole::Cold, L
 // speed.py's traffic: clients that send its 16 coding prompts in turn, each as its last one ends, every prompt new to
 // the cache. Their first requests, which all start together, count apart (Burst).
 constexpr std::array kShortMix{LoadRole::Short};
-constexpr std::array<std::pair<uint32_t, uint32_t>, 16> kShortPrompts{
-    {{203, 482}, {168, 279}, {86, 261},  {141, 389}, {252, 462}, {168, 505}, {326, 511}, {333, 452},
-     {208, 341}, {104, 503}, {321, 400}, {154, 370}, {260, 445}, {215, 447}, {166, 430}, {322, 496}}};
+constexpr std::array<std::pair<uint32_t, uint32_t>, 16> kShortPrompts{{{203, 482},
+                                                                       {168, 279},
+                                                                       {86, 261},
+                                                                       {141, 389},
+                                                                       {252, 462},
+                                                                       {168, 505},
+                                                                       {326, 511},
+                                                                       {333, 452},
+                                                                       {208, 341},
+                                                                       {104, 503},
+                                                                       {321, 400},
+                                                                       {154, 370},
+                                                                       {260, 445},
+                                                                       {215, 447},
+                                                                       {166, 430},
+                                                                       {322, 496}}};
 
 // A Mac of the load scenario on its fakes: its profile, the rows a command in passes holds, the tokens a lane's decode
 // command committed there, an agent's and a chat's mean reply, the server's lanes and its clients' traffic.
@@ -781,29 +793,29 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, uint32_t held, uint32
   const std::vector<uint32_t> guide = prompt(parts, 1280);
   std::map<uint64_t, std::pair<LoadRole, double>> sends;
   const auto send = [&](Client &client) {
-    std::vector<uint32_t> tokens = client.turn ? client.conversation
+    std::vector<uint32_t> tokens = client.turn                      ? client.conversation
                                    : client.role == LoadRole::Agent ? guide
                                                                     : std::vector<uint32_t>{};
     const uint64_t id = sends.size() + 1;
     const auto &[shortPrompt, shortReply] = kShortPrompts[(seed + id - 1) % kShortPrompts.size()];
-    const uint32_t fresh = client.role == LoadRole::Short   ? shortPrompt
-                           : client.role == LoadRole::Cold  ? 16'400
-                           : client.role == LoadRole::Chat  ? (client.turn ? 286 : 290)
-                                                            : (client.turn ? 1005 : 44);
+    const uint32_t fresh = client.role == LoadRole::Short  ? shortPrompt
+                           : client.role == LoadRole::Cold ? 16'400
+                           : client.role == LoadRole::Chat ? (client.turn ? 286 : 290)
+                                                           : (client.turn ? 1005 : 44);
     const std::vector<uint32_t> part = prompt(++parts, fresh);
     tokens.insert(tokens.end(), part.begin(), part.end());
     sends[id] = {client.role == LoadRole::Short && id <= clients ? LoadRole::Burst : client.role, client.sendAt};
     client.sent = tokens;
-    engine::EngineRequest request = harness.request(id, std::move(tokens));
-    request.maxNewTokens = client.role == LoadRole::Short  ? shortReply
-                           : client.role == LoadRole::Cold ? 256
-                           : client.role == LoadRole::Chat ? mac.chatReply
-                                                           : mac.agentReply;
-    request.deadlineMilliseconds = harness.now() + 3'600'000.0;
-    harness.engine.submit(std::move(request));
+    harness.engine.submit(request(id, std::move(tokens),
+                                  {.output = client.role == LoadRole::Short  ? shortReply
+                                             : client.role == LoadRole::Cold ? 256
+                                             : client.role == LoadRole::Chat ? mac.chatReply
+                                                                             : mac.agentReply,
+                                   .deadline = harness.now() + 3'600'000.0}));
     client.waiting = id;
   };
   harness.runUntil(
+      "the load did not move",
       [&] {
         for (Client &client : all) {
           if (client.waiting && harness.events.usage.contains(*client.waiting)) {
@@ -822,7 +834,7 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, uint32_t held, uint32
         }
         return harness.now() >= end && std::ranges::none_of(all, [](const Client &c) { return c.waiting.has_value(); });
       },
-      "the load did not move", std::numeric_limits<uint32_t>::max());
+      std::numeric_limits<uint32_t>::max());
   const engine::EngineSnapshot snapshot = harness.engine.snapshot();
   LoadLevel result{
       .captureCuts = snapshot.captureCuts, .scheduler = snapshot.scheduler, .longestGap = harness.longestDecodeGap()};
@@ -883,9 +895,8 @@ std::string numbers(const LoadLevel &level, double milliseconds) {
     result += std::string(roles[role]) + " " + std::to_string(of.size()) + " TTFT " + spread(of, 1000.0) + " s; ";
   }
   return result + "all TTFT " + spread(all, 1000.0) + " s; per token " + spread(level.perToken, 1.0) +
-         " ms; gaps p99 " + std::to_string(quantile(level.gaps, 0.99)) + " max " +
-         std::to_string(level.longestGap) + " ms; " +
-         std::to_string(1000.0 * double(level.outputTokens) / milliseconds) + " tok/s, " +
+         " ms; gaps p99 " + std::to_string(quantile(level.gaps, 0.99)) + " max " + std::to_string(level.longestGap) +
+         " ms; " + std::to_string(1000.0 * double(level.outputTokens) / milliseconds) + " tok/s, " +
          std::to_string(1000.0 * double(level.outputTokens) / level.milliseconds) + " to the last token; prefill " +
          std::to_string(level.prefillRows) + " rows in " + std::to_string(level.prefillMilliseconds / 1000.0) +
          " s, the cold prompts' " + std::to_string(100.0 * double(level.coldRows) / double(level.prefillRows)) +
@@ -899,7 +910,7 @@ std::string numbers(const LoadLevel &level, double milliseconds) {
 // Mac:clients[:lanes] with commas between them, and SPLASH_SIM_LOAD_SEED seeds the clients' waits.
 constexpr uint32_t kHeldLanes = 54;
 constexpr double kMeanWaits = 2.25, kChatMilliseconds = 6'000.0;
-void testALoadMixBoundsItsUnits() {
+TEST(ALoadMixBoundsItsUnits) {
   const char *seeded = std::getenv("SPLASH_SIM_LOAD_SEED");
   const uint32_t seed = seeded ? static_cast<uint32_t>(std::stoul(seeded)) : 0;
   struct Level final {
@@ -927,16 +938,16 @@ void testALoadMixBoundsItsUnits() {
   }
   for (const auto &[mac, clients, held, milliseconds, chatMilliseconds] : levels) {
     const LoadLevel level = replayLoad(*mac, clients, held, seed, milliseconds);
-    const std::string name = std::string(mac->name) + " at " + std::to_string(clients) + " clients, " +
-                             std::to_string(held) + " lanes";
+    const std::string name =
+        std::string(mac->name) + " at " + std::to_string(clients) + " clients, " + std::to_string(held) + " lanes";
     std::string units;
     for (const engine::SchedulerSnapshot::Units &of : level.scheduler.units)
       units += std::to_string(of.milliseconds.count) + " of " +
                std::to_string(of.milliseconds.count ? of.rows / of.milliseconds.count : 0) + " rows, p99 " +
                std::to_string(of.milliseconds.p99Milliseconds) + " ms, max " +
                std::to_string(of.milliseconds.maximumMilliseconds) + "; ";
-    note(name + ": " + numbers(level, milliseconds) + "; units uncontended, cut, at the floor, rests and passes: " +
-         units);
+    note(name + ": " + numbers(level, milliseconds) +
+         "; units uncontended, cut, at the floor, rests and passes: " + units);
     const auto of = [&](engine::UnitCause cause) {
       return level.scheduler.units[static_cast<size_t>(cause)].milliseconds;
     };
@@ -998,7 +1009,7 @@ Attended attendedTraffic(const test::TimingProfile &profile, bool starved, doubl
     harness.engine.submit(std::move(request));
   };
   submit(1, 100'000, engine::RequestPriority::Foreground);
-  harness.runUntil([&] { return served.ttft(1).has_value(); }, "the Foreground lane did not start");
+  harness.runUntil("the Foreground lane did not start", [&] { return served.ttft(1).has_value(); });
   const double from = harness.now();
   const size_t decoded = harness.events.outputs[1].size();
   if (starved) {
@@ -1006,28 +1017,26 @@ Attended attendedTraffic(const test::TimingProfile &profile, bool starved, doubl
     submit(3, 100'000, engine::RequestPriority::Background);
   }
   Attended result;
-  // A discarded pass and a replay of rows already seen earn no progress.
-  // Observe the committed prompt position and emitted tokens on each tick.
+  // A discarded pass and a replay of rows already seen earn no progress. Observe the committed prompt position and
+  // emitted tokens on each tick.
   result.normal = result.background = {from};
   std::array<uint32_t, 2> rows{};
   std::array<size_t, 2> tokens{};
   const auto until = [&](double end) {
-    harness.runUntil(
-        [&] {
-          if (starved)
-            for (uint64_t id : {2u, 3u}) {
-              const auto &reported = harness.events.progress[id];
-              const uint32_t processed = reported.empty() ? 0 : reported.back();
-              const size_t generated = harness.events.outputs[id].size();
-              if (processed > rows[id - 2] || generated > tokens[id - 2]) {
-                (id == 2 ? result.normal : result.background).push_back(harness.now());
-                rows[id - 2] = std::max(rows[id - 2], processed);
-                tokens[id - 2] = generated;
-              }
-            }
-          return harness.now() >= end;
-        },
-        "the traffic did not move");
+    harness.runUntil("the traffic did not move", [&] {
+      if (starved)
+        for (uint64_t id : {2u, 3u}) {
+          const auto &reported = harness.events.progress[id];
+          const uint32_t processed = reported.empty() ? 0 : reported.back();
+          const size_t generated = harness.events.outputs[id].size();
+          if (processed > rows[id - 2] || generated > tokens[id - 2]) {
+            (id == 2 ? result.normal : result.background).push_back(harness.now());
+            rows[id - 2] = std::max(rows[id - 2], processed);
+            tokens[id - 2] = generated;
+          }
+        }
+      return harness.now() >= end;
+    });
   };
   uint64_t next = 10;
   for (double arrival = from; arrival < from + span; arrival += 8'000.0) {
@@ -1065,7 +1074,7 @@ double longestWait(const std::vector<double> &progress) {
   return longest;
 }
 
-void testStarvedRequestsProgressBesideAttendedTraffic() {
+TEST(StarvedRequestsProgressBesideAttendedTraffic) {
   for (const test::TimingProfile *profile :
        {&test::kDense27B, &test::kFlint, &test::kStudio36FlashNextQ2, &test::kM6FlashNextQ2, &test::k35BStudio18G}) {
     const Attended alone = attendedTraffic(*profile, false), beside = attendedTraffic(*profile, true);
@@ -1074,9 +1083,9 @@ void testStarvedRequestsProgressBesideAttendedTraffic() {
     require(normal <= 10'000.0 + step && background <= 20'000.0 + step,
             std::string(profile->name) + ": Normal " + std::to_string(beside.normal.size() - 2) + " advances in " +
                 std::to_string(beside.normalDispatches) + " dispatches, Background " +
-                std::to_string(beside.background.size() - 2) + " in " +
-                std::to_string(beside.backgroundDispatches) + "; the Normal request waited " + std::to_string(normal) +
-                " ms for progress and the Background one " + std::to_string(background) +
+                std::to_string(beside.background.size() - 2) + " in " + std::to_string(beside.backgroundDispatches) +
+                "; the Normal request waited " + std::to_string(normal) + " ms for progress and the Background one " +
+                std::to_string(background) +
                 " ms beside steady Foreground traffic, past 10 and 20 s and two commands of " +
                 std::to_string(beside.longestCommand) + " ms");
     note(std::string(profile->name) + ": beside steady Foreground traffic a Normal request made progress " +
@@ -1090,7 +1099,7 @@ void testStarvedRequestsProgressBesideAttendedTraffic() {
 
 // Three Normal decoders leave a promoted Background prompt one lane: another Normal start waits through its passes, but
 // a real memory refusal still takes it.
-void testLanePressureWhileAPromotedCommandRuns() {
+TEST(LanePressureWhileAPromotedCommandRuns) {
   enum class Cause { Lane, Memory, Cancel };
   for (const Cause cause : {Cause::Lane, Cause::Memory, Cause::Cancel}) {
     TimedHarness served(test::kM6FlashNextQ2);
@@ -1098,27 +1107,23 @@ void testLanePressureWhileAPromotedCommandRuns() {
     const uint64_t decoders = cause == Cause::Memory ? 2 : 3;
     for (uint64_t id = 1; id <= decoders; ++id)
       served.submit(id, prompt(id, 40), 100'000);
-    h.runUntil([&] { return served.ttft(decoders).has_value(); }, "the decoders did not start");
+    h.runUntil("the decoders did not start", [&] { return served.ttft(decoders).has_value(); });
     h.model.prefillAnchor = true;
-    engine::EngineRequest lower = h.request(4, prompt(4, 2048));
-    lower.priority = engine::RequestPriority::Background;
-    lower.deadlineMilliseconds = h.now() + 120'000.0;
-    lower.maxNewTokens = 1;
-    h.engine.submit(std::move(lower));
-    h.runUntil(
-        [&] {
-          const auto &command = h.commands().back();
-          return command.kind == WorkKind::Prefill && command.lanes == std::vector<uint64_t>{4};
-        },
-        "the Background prompt did not start");
+    h.engine.submit(
+        request(4, prompt(4, 2048),
+                {.output = 1, .deadline = h.now() + 120'000.0, .priority = engine::RequestPriority::Background}));
+    h.runUntil("the Background prompt did not start", [&] {
+      const auto &command = h.commands().back();
+      return command.kind == WorkKind::Prefill && command.lanes == std::vector<uint64_t>{4};
+    });
     require(h.engine.snapshot().activeRequests.back().scheduledPriority == engine::RequestPriority::Normal,
             "the Background prompt did not run at Normal");
     if (cause == Cause::Memory)
-      h.model.beginGrowthBlocked = [&] { return h.model.lastBeginId == 5 && h.model.requests.at(4).resident; };
+      h.model.refuseBeside(5, 4);
     if (cause == Cause::Cancel)
       h.engine.cancel(4, h.now());
     served.submit(5, prompt(5, 24), 1);
-    h.runUntil([&] { return served.ttft(5).has_value(); }, "the new prompt did not finish");
+    h.runUntil("the new prompt did not finish", [&] { return served.ttft(5).has_value(); });
     const engine::EngineSnapshot counts = h.engine.snapshot();
     require(counts.prioritySuspensions == (cause == Cause::Memory) && counts.cancelled == (cause == Cause::Cancel) &&
                 h.events.tokenTimes.contains(4) == (cause == Cause::Lane),
@@ -1132,27 +1137,25 @@ void testLanePressureWhileAPromotedCommandRuns() {
 
 // Three decoders leave one lane for a long prompt. Foreground turns that arrive during its passes each answer, and the
 // long prompt finishes once they stop.
-void testInterruptedPrefillRecoversWithAllLanesBusy() {
+TEST(InterruptedPrefillRecoversWithAllLanesBusy) {
   TimedHarness served(test::kM6FlashNextQ2);
   auto &h = served.harness;
   h.model.decodeTokens = 1;
   for (uint64_t id : {1, 2, 3})
     served.submit(id, prompt(id, 40), 100'000);
-  h.runUntil([&] { return served.ttft(1) && served.ttft(2) && served.ttft(3); }, "the decoders did not start");
+  h.runUntil("the decoders did not start", [&] { return served.ttft(1) && served.ttft(2) && served.ttft(3); });
   served.submit(4, prompt(4, 16'384), 1);
   for (uint64_t id : {5, 6, 7}) {
-    h.runUntil([&] {
+    h.runUntil("the long prompt did not resume its passes", [&] {
       const auto &command = h.commands().back();
       return command.kind == WorkKind::Prefill && command.pass && command.lanes.front() == 4;
-    }, "the long prompt did not resume its passes");
-    auto turn = h.request(id, prompt(id, 24));
-    turn.priority = engine::RequestPriority::Foreground;
-    turn.deadlineMilliseconds = h.now() + 120'000.0;
-    h.engine.submit(std::move(turn));
-    h.runUntil([&] { return h.events.usage.contains(id); }, "a Foreground request stalled");
+    });
+    h.engine.submit(request(id, prompt(id, 24),
+                            {.deadline = h.now() + 120'000.0, .priority = engine::RequestPriority::Foreground}));
+    h.runUntil("a Foreground request stalled", [&] { return h.events.usage.contains(id); });
     require(h.events.outputs.at(id).size() == 1, "a Foreground reply was lost or repeated");
   }
-  h.runUntil([&] { return h.events.usage.contains(4); }, "the interrupted prompt did not finish");
+  h.runUntil("the interrupted prompt did not finish", [&] { return h.events.usage.contains(4); });
   const auto counts = h.engine.snapshot();
   require(counts.prioritySuspensions && counts.scheduler.abandonedPassCommands && !counts.resourceSuspensions,
           "lane pressure did not interrupt the prefill");
@@ -1168,35 +1171,33 @@ void testInterruptedPrefillRecoversWithAllLanesBusy() {
 
 // A suspended decoder loses all checkpoints, ages to Foreground, then rebuilds 64K tokens. A new Foreground start may
 // wait for one command of old rows but not for a second.
-void testPromotionDoesNotProtectAnEntireReplay() {
+TEST(PromotionDoesNotProtectAnEntireReplay) {
   using Priority = engine::RequestPriority;
   TimedHarness served(test::kM6FlashNextQ2);
   auto &h = served.harness;
   const auto submit = [&](uint64_t id, uint32_t rows, Priority priority) {
-    auto request = h.request(id, prompt(id, rows));
-    request.priority = priority;
-    request.maxNewTokens = 100'000;
-    request.deadlineMilliseconds = h.now() + 3'600'000.0;
-    h.engine.submit(std::move(request));
+    h.engine.submit(
+        request(id, prompt(id, rows), {.output = 100'000, .deadline = h.now() + 3'600'000.0, .priority = priority}));
   };
   submit(1, 65'536, Priority::Background);
-  h.runUntil([&] { return h.events.outputs[1].size() >= kTokensPerCommand; }, "the long lane did not decode");
+  h.runUntil("the long lane did not decode", [&] { return h.events.outputs[1].size() >= kTokensPerCommand; });
   for (uint64_t id : {2, 3, 4})
     submit(id, 24, id == 2 ? Priority::Normal : Priority::Foreground);
-  h.runUntil([&] { return !h.events.outputs[2].empty() && !h.events.outputs[3].empty() && !h.events.outputs[4].empty(); },
-             "the other lanes did not fill");
+  h.runUntil("the other lanes did not fill", [&] {
+    return !h.events.outputs[2].empty() && !h.events.outputs[3].empty() && !h.events.outputs[4].empty();
+  });
   submit(5, 24, Priority::Foreground);
-  h.runUntil([&] { return !h.model.requests.at(1).resident && !h.engine.commandInFlight(); },
-             "the long lane did not suspend");
+  h.runUntil("the long lane did not suspend",
+             [&] { return !h.model.requests.at(1).resident && !h.engine.commandInFlight(); });
   require(test::takeStates(h.cache, {.cls = engine::ClaimClass::InService, .reach = engine::ReclaimClass::InUse}),
           "no checkpoints to reclaim");
   const double afterPromotion = h.now() + 22'000.0;
-  h.runUntil([&] { return h.now() >= afterPromotion; }, "the waiting lane did not age");
+  h.runUntil("the waiting lane did not age", [&] { return h.now() >= afterPromotion; });
   h.engine.cancel(5, h.now());
   const auto replay = [](const test::EngineHarness::Command &c) {
     return c.kind == WorkKind::Prefill && !c.pass && std::ranges::count(c.lanes, uint64_t{1});
   };
-  h.runUntil([&] { return replay(h.commands().back()); }, "the long lane did not replay");
+  h.runUntil("the long lane did not replay", [&] { return replay(h.commands().back()); });
   const auto snapshot = h.engine.snapshot();
   const auto lane = std::ranges::find_if(snapshot.activeRequests, [](const auto &r) { return r.id == 1; });
   require(lane != snapshot.activeRequests.end() && !lane->promptProcessed &&
@@ -1204,7 +1205,7 @@ void testPromotionDoesNotProtectAnEntireReplay() {
           "the lane did not start a promoted replay from zero");
   const auto first = h.commands().size() - 1;
   submit(6, 24, Priority::Foreground);
-  h.runUntil([&] { return !h.events.outputs[6].empty(); }, "the new Foreground prompt did not answer");
+  h.runUntil("the new Foreground prompt did not answer", [&] { return !h.events.outputs[6].empty(); });
   require(std::ranges::count_if(std::span(h.commands()).subspan(first), replay) == 1,
           "the new Foreground prompt waited for another group of old rows");
   for (uint64_t id : {1, 2, 3, 4, 6})
@@ -1212,13 +1213,12 @@ void testPromotionDoesNotProtectAnEntireReplay() {
   h.runUntilIdle();
 }
 
-// Three simultaneous requests with the 35B's state write-behind. By
-// default the first 60K prefill takes a store chunk as the 40K decodes.
+// Three simultaneous requests with the 35B's state write-behind. By default the first 60K prefill takes a store chunk
+// as the 40K decodes.
 std::vector<std::vector<uint32_t>> burst(Serving &serving, const std::function<void()> &observe,
                                          std::array<uint32_t, 3> sizes = {40'000, 60'000, 60'000},
                                          uint32_t output = 512) {
-  serving.fixture.executor.keptTier = std::make_shared<test::OffloadControl>();
-  serving.fixture.executor.keptTier->ready = true;
+  serving.fixture.executor.keptTier = OffloadControl::landing();
   std::vector<std::vector<uint32_t>> prompts;
   for (const uint32_t tokens : sizes) {
     const uint64_t id = prompts.size() + 1;
@@ -1231,8 +1231,7 @@ std::vector<std::vector<uint32_t>> burst(Serving &serving, const std::function<v
 }
 
 // The block each prompt's resume point sits on, none without one. A probe leaves the LRU as it is.
-std::vector<std::optional<uint64_t>> resumeBlocks(Serving &serving,
-                                                  const std::vector<std::vector<uint32_t>> &prompts) {
+std::vector<std::optional<uint64_t>> resumeBlocks(Serving &serving, const std::vector<std::vector<uint32_t>> &prompts) {
   std::vector<std::optional<uint64_t>> result;
   for (const std::vector<uint32_t> &tokens : prompts) {
     const engine::CacheProbe probe = serving.fixture.cache.probe(tokens, {});
@@ -1244,7 +1243,7 @@ std::vector<std::optional<uint64_t>> resumeBlocks(Serving &serving,
 
 // A second lane's state no longer fits beside a 60K prompt: the others wait in turn, then the first prompt, displaced
 // by both, comes again.
-void testLongBurstQueuesThenRestoresTheOldestPrompt() {
+TEST(LongBurstQueuesThenRestoresTheOldestPrompt) {
   const Machine &machine = k35BStudio18G;
   Serving serving(machine);
   std::set<uint64_t> waited;
@@ -1260,8 +1259,8 @@ void testLongBurstQueuesThenRestoresTheOldestPrompt() {
   };
   const auto prompts = burst(serving, observe, {60'000, 60'000, 60'000}, 2'000);
   require(waited.size() == 2, at(machine) + "expected two requests to wait beside a decoder");
-  // Only the final page needs recomputing. Check the rows the executor
-  // actually processed against the cache probe before the resend.
+  // Only the final page needs recomputing. Check the rows the executor actually processed against the cache probe
+  // before the resend.
   const auto &oldest = prompts.front();
   const uint32_t cached = serving.fixture.cache.probe(oldest, {}).cachedTokens();
   test::Executor &model = serving.fixture.executor;
@@ -1273,19 +1272,19 @@ void testLongBurstQueuesThenRestoresTheOldestPrompt() {
   require(model.diskReads > reads && oldest.size() - cached <= engine::KvCache::pageTokens &&
               model.prefillRows - rows == oldest.size() - cached,
           at(machine) + "the oldest prompt did not resume from its disk state at the cached boundary");
-  note(at(machine) + "three 60K prompts finished 2,000 tokens each, the first restored " +
-       std::to_string(cached) + " tokens on resend");
+  note(at(machine) + "three 60K prompts finished 2,000 tokens each, the first restored " + std::to_string(cached) +
+       " tokens on resend");
 }
 
 // After a burst that took a store chunk, the chunk comes back between a quiet period and a minute, from cache that
 // frees now: no demotion starts for it, and the newest conversation's resume point stays in RAM.
-void testRegrowthAfterABurstTakesOnlyCacheThatFreesNow() {
+TEST(RegrowthAfterABurstTakesOnlyCacheThatFreesNow) {
   const Machine &machine = k35BStudio18G;
   Serving serving(machine);
   std::vector<std::pair<double, uint32_t>> moves;
   const auto observe = [&] {
-    if (const uint32_t units = serving.experts->units(); moves.empty() ? units != machine.store.cap
-                                                                        : units != moves.back().second)
+    if (const uint32_t units = serving.experts->units();
+        moves.empty() ? units != machine.store.cap : units != moves.back().second)
       moves.emplace_back(serving.now(), units);
   };
   const std::vector<std::vector<uint32_t>> prompts = burst(serving, observe);
@@ -1315,7 +1314,7 @@ void testRegrowthAfterABurstTakesOnlyCacheThatFreesNow() {
 
 // Critical pressure after the same burst: each settled second takes about the margin, cache that frees now before the
 // store's chunk above its floor, and the newest resume point stays in RAM while older cache covers it.
-void testCriticalTakesTheMarginASecondAndKeepsTheResumePoint() {
+TEST(CriticalTakesTheMarginASecondAndKeepsTheResumePoint) {
   const Machine &machine = k35BStudio18G;
   constexpr double critical = 44'000.0, normal = 50'000.0;
   std::vector<test::HostEvent> script;
@@ -1332,8 +1331,8 @@ void testCriticalTakesTheMarginASecondAndKeepsTheResumePoint() {
   require(serving.now() < critical && serving.experts->units() == machine.store.floor + 1 && newest &&
               serving.fixture.cache.stateResident(*newest),
           at(machine) + "the burst did not leave a store chunk above the floor and a resume point in RAM");
-  // What each critical pass took, of the cache, the states and the store,
-  // and whether the newest resume point stayed in RAM.
+  // What each critical pass took, of the cache, the states and the store, and whether the newest resume point stayed in
+  // RAM.
   struct Pass final {
     double at = 0.0;
     uint64_t bytes = 0;
@@ -1343,17 +1342,23 @@ void testCriticalTakesTheMarginASecondAndKeepsTheResumePoint() {
   std::vector<Pass> passes;
   uint64_t last = held();
   uint32_t lowest = serving.experts->units();
-  serving.run([&] { return serving.now() >= normal + 5'000.0; }, [&] {
-    lowest = std::min(lowest, serving.experts->units());
-    if (const uint64_t now = held(); now < last) {
-      passes.push_back(
-          {serving.now(), last - now, serving.experts->units(), serving.fixture.cache.stateResident(*newest)});
-      last = now;
-    }
-  }, "the critical episode did not pass");
-  require(passes.size() >= 2 && std::ranges::all_of(passes, [&](const Pass &pass) {
-            return pass.at >= critical && pass.at < normal && pass.bytes < 2 * engine::kHostMarginBytes;
-          }) && passes[0].bytes >= engine::kHostMarginBytes &&
+  serving.run([&] { return serving.now() >= normal + 5'000.0; },
+              [&] {
+                lowest = std::min(lowest, serving.experts->units());
+                if (const uint64_t now = held(); now < last) {
+                  passes.push_back({serving.now(), last - now, serving.experts->units(),
+                                    serving.fixture.cache.stateResident(*newest)});
+                  last = now;
+                }
+              },
+              "the critical episode did not pass");
+  require(passes.size() >= 2 &&
+              std::ranges::all_of(passes,
+                                  [&](const Pass &pass) {
+                                    return pass.at >= critical && pass.at < normal &&
+                                           pass.bytes < 2 * engine::kHostMarginBytes;
+                                  }) &&
+              passes[0].bytes >= engine::kHostMarginBytes &&
               passes[1].at - passes[0].at >= engine::kHostSettleMilliseconds,
           at(machine) + "a critical pass took more or less than about the margin, or two ran within a settled second");
   require(passes[0].units == machine.store.floor + 1 && lowest == machine.store.floor,
@@ -1369,16 +1374,15 @@ void testCriticalTakesTheMarginASecondAndKeepsTheResumePoint() {
 
 // A younger short prompt starts beside a prefill that leads an older, longer prompt refused memory, whose claim holds
 // no room while the scheduler does not want it.
-void testAResendStartsBesideARefusedLongerPrompt() {
+TEST(AResendStartsBesideARefusedLongerPrompt) {
   test::LandingUnit landing{1ULL << 30};
   TimedHarness served(test::kDense27B, test::FakeMemory::Config{});
   test::EngineHarness &harness = served.harness;
   engine::MemoryLedger &ledger = harness.governor->ledger();
   harness.model.laneFootprintBytes = 64 << 10;
   const auto waiting = [&](uint64_t id) {
-    return std::ranges::any_of(ledger.claims(), [&](const auto &entry) {
-      return entry.second.spec.requestId == id && entry.second.waiting;
-    });
+    return std::ranges::any_of(
+        ledger.claims(), [&](const auto &entry) { return entry.second.spec.requestId == id && entry.second.waiting; });
   };
   const auto phase = [&](uint64_t id) {
     for (const engine::ActiveRequestSnapshot &active : harness.engine.snapshot().activeRequests)
@@ -1386,8 +1390,8 @@ void testAResendStartsBesideARefusedLongerPrompt() {
         return active.phase;
     return engine::Phase::Completed;
   };
-  // P (30K) finds no free lane at its first attempt, so R (45K), which
-  // arrived after it, is tried alone and refused memory that lands later.
+  // P (30K) finds no free lane at its first attempt, so R (45K), which arrived after it, is tried alone and refused
+  // memory that lands later.
   harness.model.maximumLanes = 0;
   served.submit(1, prompt(1, 30'000), kTokensPerCommand);
   static_cast<void>(harness.tick());
@@ -1400,16 +1404,14 @@ void testAResendStartsBesideARefusedLongerPrompt() {
           "the longer prompt was not refused memory that lands later");
   harness.memory->release("limit", harness.memory->held("limit"));
   landing.landed = true;
-  harness.runUntil([&] { return harness.model.requests.contains(1); }, "P did not start at its retry");
+  harness.runUntil("P did not start at its retry", [&] { return harness.model.requests.contains(1); });
   // S (1.5K) arrives while P prefills.
   served.submit(3, prompt(3, 1536), kTokensPerCommand);
   bool heldRoom = false;
-  harness.runUntil(
-      [&] {
-        heldRoom = heldRoom || (waiting(2) && phase(2) != engine::Phase::WaitingResources);
-        return test::idle(harness.engine);
-      },
-      "the prompts did not finish");
+  harness.runUntil("the prompts did not finish", [&] {
+    heldRoom = heldRoom || (waiting(2) && phase(2) != engine::Phase::WaitingResources);
+    return test::idle(harness.engine);
+  });
   const auto first = [&](uint64_t id) { return harness.events.tokenTimes.at(id).front(); };
   require(first(3) < first(1),
           "the younger short prompt waited for P's prefill behind the refused one: its first token at " +
@@ -1424,7 +1426,7 @@ void testAResendStartsBesideARefusedLongerPrompt() {
 
 // Eight closed-loop workers resend cached conversations while a cold prompt waits: behind commands that serve later
 // arrivals only until those took overdueAfter() from it, and then behind at most one of each other lane's.
-void testAColdPromptStartsOnceOverdueAmidCachedResends() {
+TEST(AColdPromptStartsOnceOverdueAmidCachedResends) {
   constexpr uint32_t kWorkers = 8, kOutput = 64, kOtherLanes = model::ExecutionLimits::defaultLanes - 1;
   constexpr uint32_t kColdRows = 38'133, kCommandRows = model::ExecutionLimits::prefillTokenBudget;
   const test::TimedWork work35B(test::k35BStudio18G);
@@ -1452,8 +1454,7 @@ void testAColdPromptStartsOnceOverdueAmidCachedResends() {
   const auto work = [&](const std::function<bool()> &until, std::string_view what) {
     const auto ended = [&](uint32_t worker) { return harness.events.usage.contains(inFlight[worker]); };
     while (!until()) {
-      harness.runUntil(
-          [&] { return until() || std::ranges::any_of(std::views::iota(0u, kWorkers), ended); }, what);
+      harness.runUntil(what, [&] { return until() || std::ranges::any_of(std::views::iota(0u, kWorkers), ended); });
       for (uint32_t worker = 0; worker < kWorkers; ++worker)
         if (ended(worker))
           send(worker);
@@ -1507,7 +1508,7 @@ void testAColdPromptStartsOnceOverdueAmidCachedResends() {
 
 // Two cold prompts beside two clients' short prompts: to their first tokens the units they led overdue take together at
 // most the long-prompt share and a unit, and the older answers first.
-void testTwoColdPromptsShareTheLongPromptShare() {
+TEST(TwoColdPromptsShareTheLongPromptShare) {
   TimedHarness served(test::k48G27B);
   test::EngineHarness &harness = served.harness;
   served.submit(1, prompt(1, 16'400), 1);
@@ -1515,16 +1516,14 @@ void testTwoColdPromptsShareTheLongPromptShare() {
   std::array<uint64_t, 2> clients{100, 200};
   for (const uint64_t id : clients)
     served.submit(id, prompt(id, 1500), 43);
-  harness.runUntil(
-      [&] {
-        for (uint64_t &id : clients)
-          if (harness.events.usage.contains(id)) {
-            ++id;
-            served.submit(id, prompt(id, 1500), 43);
-          }
-        return served.ttft(1) && served.ttft(2);
-      },
-      "the cold prompts did not answer");
+  harness.runUntil("the cold prompts did not answer", [&] {
+    for (uint64_t &id : clients)
+      if (harness.events.usage.contains(id)) {
+        ++id;
+        served.submit(id, prompt(id, 1500), 43);
+      }
+    return served.ttft(1) && served.ttft(2);
+  });
   // The prefill time and its longest command, the time of the commands a cold prompt led while long and a client's
   // prompt waited, and the time /status counts as taken from the long-prompt share.
   double prefill = 0.0, longest = 0.0, ahead = 0.0, taken = 0.0;
@@ -1562,7 +1561,7 @@ void testTwoColdPromptsShareTheLongPromptShare() {
 
 // Random conversation trees that memory holds only in part, with a spell of critical pressure: no rule or invariant
 // breaks, and each request ends as it does at twice the limit. SPLASH_SIM_RELEASE_SEEDS sets the seeds.
-void testRandomSchedulesWithReleasesEndAsWithoutThem() {
+TEST(RandomSchedulesWithReleasesEndAsWithoutThem) {
   Machine tight = kStudio18GLegacy;
   tight.name = "studio-17g";
   tight.limitBytes -= 1ULL << 30;
@@ -1614,9 +1613,8 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
     schedule.push_back(std::move(turn));
     std::ranges::sort(schedule, {}, &Arrival::at);
     const double critical = double(pick(60, 180)) * 1'000.0;
-    const std::vector<test::HostEvent> script{
-        {critical, tight.otherBytes, engine::MemoryPressure::Critical},
-        {critical + 3'000.0, tight.otherBytes, engine::MemoryPressure::Normal}};
+    const std::vector<test::HostEvent> script{{critical, tight.otherBytes, engine::MemoryPressure::Critical},
+                                              {critical + 3'000.0, tight.otherBytes, engine::MemoryPressure::Normal}};
     const auto run = [&](const Machine &machine) {
       Serving serving(machine, &machine == &tight ? script : std::vector<test::HostEvent>{});
       size_t next = 0, yields = 0;
@@ -1654,8 +1652,8 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
         const size_t ended = serving.ended.size();
         serving.run([&] { return serving.ended.size() != ended || serving.now() >= arrival; }, observe,
                     "the schedule did not move", 1'800'000.0);
-        require(serving.now() < 1'800'000.0, at(machine) + "seed " + std::to_string(seed) +
-                                                  ": the requests did not end within 30 minutes");
+        require(serving.now() < 1'800'000.0,
+                at(machine) + "seed " + std::to_string(seed) + ": the requests did not end within 30 minutes");
       }
       require(serving.errors.empty(), at(machine) + "seed " + std::to_string(seed) + ": a request failed: " +
                                           (serving.errors.empty() ? std::string() : serving.errors.front()));
@@ -1680,31 +1678,6 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
 
 } // namespace
 
-std::span<const test::TestCase> simTests() {
-  static constexpr test::TestCase kTests[] = {
-      {"testLongPromptBesideTwoDecoders", testLongPromptBesideTwoDecoders},
-      {"testALoadMixBoundsItsUnits", testALoadMixBoundsItsUnits},
-      {"testStarvedRequestsProgressBesideAttendedTraffic", testStarvedRequestsProgressBesideAttendedTraffic},
-      {"testLanePressureWhileAPromotedCommandRuns", testLanePressureWhileAPromotedCommandRuns},
-      {"testInterruptedPrefillRecoversWithAllLanesBusy", testInterruptedPrefillRecoversWithAllLanesBusy},
-      {"testPromotionDoesNotProtectAnEntireReplay", testPromotionDoesNotProtectAnEntireReplay},
-      {"testChurnKeepsTheStoreThroughAHostEpisode", testChurnKeepsTheStoreThroughAHostEpisode},
-      {"testChurnKeepsItsBoundsWhereLanesConvert", testChurnKeepsItsBoundsWhereLanesConvert},
-      {"testSpillChurnResumesSuspendedLanes", testSpillChurnResumesSuspendedLanes},
-      {"testLongBurstQueuesThenRestoresTheOldestPrompt", testLongBurstQueuesThenRestoresTheOldestPrompt},
-      {"testRegrowthAfterABurstTakesOnlyCacheThatFreesNow", testRegrowthAfterABurstTakesOnlyCacheThatFreesNow},
-      {"testCriticalTakesTheMarginASecondAndKeepsTheResumePoint",
-       testCriticalTakesTheMarginASecondAndKeepsTheResumePoint},
-      {"testAResendStartsBesideARefusedLongerPrompt", testAResendStartsBesideARefusedLongerPrompt},
-      {"testAColdPromptStartsOnceOverdueAmidCachedResends",
-       testAColdPromptStartsOnceOverdueAmidCachedResends},
-      {"testTwoColdPromptsShareTheLongPromptShare", testTwoColdPromptsShareTheLongPromptShare},
-      {"testRandomSchedulesWithReleasesEndAsWithoutThem", testRandomSchedulesWithReleasesEndAsWithoutThem},
-  };
-  return kTests;
-}
-
 int main(int argc, char **argv) {
-  const test::TestGroup groups[] = {{"sim", simTests()}};
-  return test::runTests("engine-sim", groups, argc, argv, [] { test::metalStatistics() = {}; });
+  return test::runTests("engine-sim", argc, argv, [] { test::metalStatistics() = {}; });
 }
