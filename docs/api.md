@@ -687,6 +687,9 @@ started.
 | `active_requests` | Each request the engine holds: `id`, `phase` (`queued`, `waiting_resources`, `waiting_prefix`, `prefill`, `decode` or `waiting_mask`), `priority`, `prompt_tokens` and `prompt_processed`, `generated_tokens` of `max_new_tokens`, `kv_mode` (`resident` or `spill`, where KV can go to the SSD) and `age_ms`. |
 | `maximum_context_tokens`, `capabilities.max_context_tokens` | The context limit, as planned and as served now. |
 | `admission.stalled_wait_ms` | How far a waiting request is into the 30 s it may wait for memory while nothing ahead of it works. |
+| `architecture.family`, `gguf_architecture` | The served text target's family and canonical GGUF architecture name, even for safetensors (for example, `Qwen4-35B-A3B` and `qwen4exp`) |
+| `architecture.layers`, `hidden_size`, `attention_heads`, `kv_heads` | Layer applications per token (including loop passes), hidden width, query heads and key/value heads per attention layer |
+| `architecture.experts`, `experts_per_token` | Routed experts per MoE layer and how many each token selects, excluding shared experts. Both are zero on dense targets and independent of streaming |
 
 **Speed**
 
