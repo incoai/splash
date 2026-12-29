@@ -5,8 +5,8 @@ from itertools import product
 from types import SimpleNamespace
 from unittest import mock
 
-from dev.tests.server_fixtures import FakeRuntime, Harness, Plan
-from dev.tests.tool_output import argument_grammar, project
+from dev.tests.server_fixtures import FakeRuntime, Harness, Plan, function_tool
+from dev.tests.tool_output import argument_grammar, read_output
 from server import errors as api_errors
 from server import server as api
 from server import tool_schema
@@ -25,8 +25,7 @@ def request_body(**fields):
 
 
 def thinking(kind, display):
-    """Messages thinking of a kind, its enabled form with the budget Messages
-    requires."""
+    """Messages thinking of a kind, its enabled form with a budget."""
     budget = {"budget_tokens": 1024} if kind == "enabled" else {}
     return {"type": kind, **budget, "display": display}
 
@@ -98,17 +97,11 @@ class ProtocolRecoveryTests(unittest.TestCase):
                     {"role": "user", "content": "continue"},
                 ]
                 continuation = request_body(messages=history)
-                count_status, _, count_payload = harness.request(
-                    "POST", "/v1/messages/count_tokens", continuation
-                )
-                self.assertEqual(count_status, 200, count_payload)
+                harness.post("/v1/messages/count_tokens", continuation)
                 self.assertEqual(
                     harness.tokenizer.templates[-1][0][1]["reasoning_content"], hidden
                 )
-                next_status, _, next_payload = harness.request(
-                    "POST", "/v1/messages", continuation
-                )
-                self.assertEqual(next_status, 200, next_payload)
+                harness.post("/v1/messages", continuation)
                 self.assertEqual(
                     harness.tokenizer.templates[-1][0][1]["reasoning_content"], hidden
                 )
@@ -133,9 +126,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
         # Only Messages hides reasoning, through its thinking.display.
         harness = self.harness(FakeRuntime(Plan([[1], [26], [27]])))
         body = request_body(thinking_display="omitted")
-        status, _, payload = harness.request("POST", "/v1/chat/completions", body)
-        self.assertEqual(status, 200, payload)
-        message = json.loads(payload)["choices"][0]["message"]
+        message = harness.post("/v1/chat/completions", body)["choices"][0]["message"]
         self.assertEqual(message["reasoning_content"], "because ")
 
     def test_omitted_tool_roundtrip_and_summarized_compatibility(self):
@@ -206,8 +197,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
                 with self.subTest(
                     signature=signature[:16], visible=bool(visible), path=path
                 ):
-                    status, _, payload = harness.request("POST", path, body)
-                    self.assertEqual(status, 200, payload)
+                    harness.post(path, body)
                     history = harness.tokenizer.templates[-1][0]
                     self.assertEqual(history[1]["content"], "hello")
                     self.assertEqual(
@@ -262,10 +252,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
                     },
                 ]
             )
-        status, _, payload = harness.request(
-            "POST", "/v1/messages", request_body(messages=messages, tools=tools)
-        )
-        self.assertEqual(status, 200, payload)
+        harness.post("/v1/messages", request_body(messages=messages, tools=tools))
         rendered_history = harness.tokenizer.templates[-1][0]
         reasoning = [
             message["reasoning_content"]
@@ -298,9 +285,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
                         {"role": "user", "content": "continue"},
                     ]
                 )
-                status, _, payload = harness.request("POST", path, body)
-                self.assertEqual(status, 400, payload)
-                error = json.loads(payload)["error"]
+                error = harness.post(path, body, status=400)["error"]
                 self.assertEqual(error["type"], "invalid_request_error")
         self.assertFalse(harness.backend.runtime.requests)
 
@@ -405,8 +390,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
         ]
         response = events[-1]["response"]
         self.assertEqual(response["output"][0]["arguments"], '{"city":"Par')
-        status, _, raw = harness.request(
-            "POST",
+        harness.post(
             "/v1/responses",
             {
                 "model": "test-model",
@@ -414,7 +398,6 @@ class ProtocolRecoveryTests(unittest.TestCase):
                 "previous_response_id": response["id"],
             },
         )
-        self.assertEqual(status, 200, raw)
         history = harness.tokenizer.templates[-1][0]
         self.assertNotIn("tool_calls", history[1])
         self.assertIn("Incomplete tool call", history[1]["content"])
@@ -426,8 +409,7 @@ class ProtocolRecoveryTests(unittest.TestCase):
     def test_mixed_string_unions_are_written_as_text_and_read_by_their_types(
         self,
     ):
-        # A value that may be a string is raw text in a strict tool's grammar,
-        # and converts to the first of its types the text reads as.
+        # A value that may be a string converts to the first of its types it reads as.
         for union, written in (
             (
                 {
@@ -453,18 +435,13 @@ class ProtocolRecoveryTests(unittest.TestCase):
             grammar = argument_grammar(schema)
             self.assertNotIn("%json", grammar)
             _, policy = tool_schema.normalize_tools(
-                [
-                    {
-                        "type": "function",
-                        "function": {"name": "echo", "parameters": schema},
-                    }
-                ],
+                [function_tool("echo", parameters=schema)],
                 "auto",
                 True,
             )
             for text, value in written.items():
                 with self.subTest(union=union, text=text):
-                    _, calls, _ = project(
+                    _, calls, _ = read_output(
                         "<tool_call>\n<function=echo>\n<parameter=value>\n"
                         + text
                         + "\n</parameter>\n</function>\n</tool_call>",
@@ -476,10 +453,9 @@ class ProtocolRecoveryTests(unittest.TestCase):
 
     def test_overflow_has_actual_counts_in_both_apis_for_text_and_image_precheck(self):
         harness = self.harness(FakeRuntime(), max_context=2)
-        status, _, raw = harness.request("POST", "/v1/messages", request_body())
-        self.assertEqual(status, 400)
+        raw = harness.post("/v1/messages", request_body(), status=400)
         self.assertEqual(
-            json.loads(raw)["error"]["message"],
+            raw["error"]["message"],
             "prompt is too long: 2 tokens > 1 maximum input tokens",
         )
         with mock.patch.object(
@@ -495,14 +471,12 @@ class ProtocolRecoveryTests(unittest.TestCase):
             harness.app.chat_format.image_pad
         )
         image = SimpleNamespace(tokens=100)
-        with self.assertRaises(api_errors.ContextLengthError) as caught:
+        with self.assertRaisesRegex(api_errors.ContextLengthError, "100 tokens >"):
             harness.app._expand_image_pads([pad], [image], [0])
-        self.assertEqual(caught.exception.input_tokens, 100)
-        status, _, raw = harness.request("POST", "/v1/chat/completions", request_body())
-        self.assertEqual(status, 400)
+        raw = harness.post("/v1/chat/completions", request_body(), status=400)
         # The OpenAI shape names both counts too, as the Anthropic one does.
         self.assertEqual(
-            json.loads(raw)["error"]["message"],
+            raw["error"]["message"],
             "prompt exceeds the context window: 2 tokens > 1 maximum input tokens",
         )
 

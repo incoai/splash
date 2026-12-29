@@ -1,23 +1,4 @@
-"""Update a weight file a repository's new commit changed from the copy an
-earlier commit left in the Hub cache, fetching only the tensors that changed.
-
-A repository update can change a few tensors of a file of tens of GB, as
-Unsloth's update of the MTP layer of its Qwen4-35B-A3B GGUFs rewrote 1.7 GB
-of a 40.5 GB file in place. The Hub lists one SHA-256 per file, and neither a
-download over HTTPS nor one through Xet takes anything from a copy on disk:
-hf_xet reuses only the chunks of its own chunk cache, off by default, and an
-upload can store unchanged bytes as new Xet data, as that update stored
-40.27 GB of the file anew. So the file's own layout says what may stay: a
-GGUF's or a safetensors file's header names each tensor's type, shape and
-bytes. A tensor the earlier copy holds with the same name, type, shape and
-bytes is taken from it where a window of its bytes the Hub serves matches the
-copy's (a tensor that changed differs throughout); every other byte comes from
-the Hub by range: the header, padding, and tensors new or changed. The file
-built becomes the new commit's blob only once its SHA-256 is the one the Hub
-lists, so a change no window saw costs the whole download, as before, never a
-wrong file. On APFS the file starts as a clone of the copy, so it takes disk
-space only for the bytes that moved or changed.
-"""
+"""Update a weight file from an earlier commit's cached copy, fetching what changed."""
 
 from __future__ import annotations
 
@@ -30,29 +11,18 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import hub, models
 
-# The bytes of a tensor compared with the Hub's before the earlier copy's are
-# taken; a tensor no larger is fetched whole.
+# The bytes compared of a tensor; one no larger is fetched whole.
 WINDOW = 64 << 10
-# The bytes of one range request for what changed.
+# Bytes per range request.
 PIECE = 16 << 20
-# The range requests in flight at once.
+# Range requests in flight at once.
 WORKERS = 8
-# The suffixes of the files whose layout names their tensors' bytes.
 FORMATS = (".gguf", ".safetensors")
 
 
 def update(repo, name, reserve=0) -> bool:
-    """Bring name, a file of repo (a Hub listing) whose blob the Hub cache
-    lacks, from the copy of name another commit's cached snapshot holds
-    (cached_copy), fetching only what changed: return whether its blob is
-    there now. reserve is the bytes of the downloads that follow, which the
-    room check counts too (hub._require_room). It is not tried for a file
-    outside LFS, whose blob ID is not its SHA-256, for one of no format with
-    tensors, nor where most of the file changed; and it gives way, with the
-    reason on the console, to the whole download of the file on any failure:
-    a Hub, network or disk failure, or a file whose SHA-256 is not the Hub's.
-    Ctrl+C stops the wait for it at once (hub._interruptible); its partial
-    file then goes as a killed download's does (hub._remove_partial_files)."""
+    """Build name's blob from a cached copy and return whether it is there now;
+    reserve is the bytes of later downloads."""
     size, digest = repo.sizes.get(name, (None, None))
     blobs = hub.folder(repo.name) / "blobs"
     if not models.is_hex_digest(digest, 64) or (blobs / digest).exists():
@@ -75,9 +45,7 @@ def update(repo, name, reserve=0) -> bool:
 
 
 def cached_copy(repo, name):
-    """(commit, file) of the newest snapshot of repo's repository but its own
-    commit's that holds name (hub.cached_snapshots), the file its blob;
-    None where none does."""
+    """(commit, file) of the newest other snapshot of repo that holds name, or None."""
     for commit in hub.cached_snapshots(repo.name):
         path = hub.snapshot(repo.name, commit) / name
         if commit != repo.revision and path.is_file():
@@ -86,19 +54,14 @@ def cached_copy(repo, name):
 
 
 def layout(name, stream, size):
-    """Each tensor of the file name, one of FORMATS, of size bytes, whose
-    start stream reads, -> (its kind, its start, its end): its type and
-    shape, and the bytes from its start to the next tensor's, a GGUF's
-    padding among them, or to the end of the file. A header that does not
-    read is a ModelError."""
+    """Each tensor -> (its type and shape, its start, its end past its padding)."""
     if name.endswith(".gguf"):
         return _gguf_layout(stream, size)
     return _safetensors_layout(stream, size)
 
 
 def _gguf_layout(stream, size):
-    """layout of a GGUF: its tensors' offsets count from its data section,
-    which starts at its header's end rounded up to general.alignment."""
+    """layout of a GGUF, whose offsets count from its aligned data section."""
     from . import gguf
 
     header = gguf.Metadata(stream, tensors=True)
@@ -117,9 +80,7 @@ def _gguf_layout(stream, size):
 
 
 def _safetensors_layout(stream, size):
-    """layout of a safetensors file: its header's length (8 bytes,
-    little-endian), then the header, a JSON object whose data offsets count
-    from the header's end."""
+    """layout of a safetensors file, whose offsets count from the header's end."""
     length = int.from_bytes(stream.read(8), "little")
     if not 2 <= length <= min(100_000_000, size - 8):
         raise models.ModelError("invalid safetensors header")
@@ -142,7 +103,6 @@ def _safetensors_layout(stream, size):
 
 
 def _update(repo, name, size, digest, copy, commit, blobs, reserve):
-    """update's work, on a thread of its own (hub._interruptible)."""
     from filelock import FileLock, Timeout
 
     with repo.open(name) as stream:
@@ -173,15 +133,13 @@ def _update(repo, name, size, digest, copy, commit, blobs, reserve):
     locks.mkdir(parents=True, exist_ok=True)
     partial = blobs / f"{digest}.{secrets.token_hex(4)}.incomplete"
     try:
-        # As huggingface_hub takes it for a blob it writes, so no other
-        # download writes the blob meanwhile, and no sweep removes this
-        # partial file while it is written (hub._remove_partial_files).
+        # huggingface_hub's lock for a blob it writes; it also keeps a sweep from
+        # removing this partial file.
         with FileLock(locks / f"{digest}.lock", mode=0o664, blocking=False):
             cloned = _clone(copy, partial)
             in_place = sum(end - start for start, end, at in kept if at == start)
             hub._require_room(blobs, (size - in_place if cloned else size) + reserve)
-            # The progress of the bytes that changed alone: they have no blob
-            # of their own whose partial file it could measure (None).
+            # None: the changed bytes have no partial file of their own to measure.
             fetched = [(changed, None)]
             with hub._download_progress(repo.name, blobs, fetched, fetched) as counted:
                 network = counted(name=hub.NETWORK_BAR)
@@ -199,12 +157,8 @@ def _update(repo, name, size, digest, copy, commit, blobs, reserve):
 
 
 def _unchanged(new, old, size, read, read_copy):
-    """The tensors of new whose bytes old's file holds, (start, end, start in
-    old's file) each: those of the same name, kind and size there, larger
-    than WINDOW, whose middle WINDOW bytes read (the Hub's) and read_copy
-    (the copy's) give alike. None once the bytes that must be fetched pass
-    half the file, the largest tensors compared first: a whole download
-    then costs about as much."""
+    """The tensors old's file holds unchanged, as (start, end, start in old's file),
+    judged by their middle bytes; None once over half the file must be fetched."""
     spans = []
     for name, (kind, start, end) in new.items():
         if name in old:
@@ -239,10 +193,8 @@ def _unchanged(new, old, size, read, read_copy):
 
 
 def _build(path, copy, size, kept, cloned, read, received):
-    """Write the file of size bytes at path: kept's tensors from copy, unless
-    path is its clone (cloned) and holds a tensor at its place already, and
-    every other byte as read gives it, PIECE at a time, received counting
-    them."""
+    """Write the file at path: kept's tensors from copy, or in place where path is its
+    clone, the rest from read."""
     with path.open("r+b" if cloned else "xb") as out, copy.open("rb") as source:
         out.truncate(size)
         for start, end, at in kept:
@@ -279,8 +231,7 @@ def _build(path, copy, size, kept, cloned, read, received):
 
 
 def _gaps(kept, size):
-    """The byte ranges, (start, end), of a file of size bytes that no span of
-    kept covers."""
+    """The byte ranges (start, end) of the file that no span of kept covers."""
     position = 0
     for start, end, _ in sorted(kept):
         if position < start:
@@ -291,9 +242,7 @@ def _gaps(kept, size):
 
 
 def _clone(copy, path) -> bool:
-    """Make path a clone of copy (APFS's clonefile), which shares copy's disk
-    blocks until either is written; False, and nothing made, on a volume
-    that cannot clone, as exFAT and other volumes than copy's."""
+    """Make path an APFS clone of copy; False on a volume that cannot clone."""
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.clonefile(os.fsencode(copy), os.fsencode(path), 0) == 0:
         return True

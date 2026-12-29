@@ -1,14 +1,16 @@
 #include "TestChecks.hpp"
 #include "TestKvPool.hpp"
+#include "TestRegistry.hpp"
 
 #include <cstdlib>
-#include <iostream>
 #include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace {
+
+constexpr std::string_view testArea = "kv-pool";
 
 using splash::engine::KvPool;
 using splash::kv::PageCopy;
@@ -43,7 +45,7 @@ uint64_t reclaimEvery(KvPool &pool, bool keepRunway) {
 
 // The runway is allocated through the pool, so its counts cover all the storage holds; a refused
 // runway fails with its cause.
-void testRunwayIsAllocatedThroughThePool() {
+TEST(RunwayIsAllocatedThroughThePool) {
     TestKvStorage storage(16, 100, 4);
     KvPool pool(storage, 6);
     auto status = pool.snapshot();
@@ -72,7 +74,7 @@ void testRunwayIsAllocatedThroughThePool() {
 
 // A runway hold holds the runway's pages (extents active) until it ends; one over a released extent
 // holds none.
-void testRunwayHoldHoldsTheRunway() {
+TEST(RunwayHoldHoldsTheRunway) {
     TestKvStorage storage(16, 100, 4);
     KvPool pool(storage, 6);
     {
@@ -96,7 +98,7 @@ void testRunwayHoldHoldsTheRunway() {
 
 // Page ids that run out before the budget does refuse as the budget would, take no page and allocate nothing: an
 // acquisition, a move to another form and a runway.
-void testRunningOutOfPageIdsIsTheBudgetsRefusal() {
+TEST(RunningOutOfPageIdsIsTheBudgetsRefusal) {
     TestKvStorage storage(8, 100, 4);
     KvPool pool(storage, 8);
     const splash::engine::KvPageAcquisition acquired = pool.acquirePages(9);
@@ -115,7 +117,7 @@ void testRunningOutOfPageIdsIsTheBudgetsRefusal() {
 }
 
 // A refused extent denies the acquisition but keeps the extents it allocated for the retry.
-void testFailedGrowthKeepsItsExtentsForTheRetry() {
+TEST(FailedGrowthKeepsItsExtentsForTheRetry) {
     TestKvStorage storage(16, 100, 4);
     storage.growthAllowed = [](uint32_t extent) { return extent != 2; };
     KvPool pool(storage, 0);
@@ -144,7 +146,7 @@ void testFailedGrowthKeepsItsExtentsForTheRetry() {
             "a reclaim pass did not return the extents the retry left");
 }
 
-void testPressureReusesFreePagesAndDeniesGrowth() {
+TEST(PressureReusesFreePagesAndDeniesGrowth) {
     TestKvStorage storage(8, 100, 4);
     KvPool pool(storage, 4);
     auto active = pool.acquirePages(2);
@@ -171,7 +173,7 @@ void testPressureReusesFreePagesAndDeniesGrowth() {
 
 // One pass releases every empty extent but the runway, however many there
 // are; a pass without the runway releases that one too.
-void testPassReleasesEveryEmptyExtent() {
+TEST(PassReleasesEveryEmptyExtent) {
     constexpr uint32_t extents = 200;
     TestKvStorage storage(4 * extents, 100, 4);
     KvPool pool(storage, 4 * extents);
@@ -195,7 +197,7 @@ void testPassReleasesEveryEmptyExtent() {
 
 // An acquisition leaves the free pages higher-ranked waiting claims hold; with growth refused it
 // gets none of them.
-void testAcquireLeavesHeldPages() {
+TEST(AcquireLeavesHeldPages) {
     TestKvStorage storage(12, 100, 4);
     KvPool pool(storage, 4);
     auto first = pool.acquirePages(1);
@@ -219,7 +221,7 @@ void testAcquireLeavesHeldPages() {
 }
 
 // A new page joins an extent a request's page keeps active before a fuller cache-only one.
-void testNewPagesFillActiveExtentsFirst() {
+TEST(NewPagesFillActiveExtentsFirst) {
     TestKvStorage storage(12, 100, 4);
     KvPool pool(storage, 12);
     auto all = pool.acquirePages(8);
@@ -244,7 +246,7 @@ void testNewPagesFillActiveExtentsFirst() {
 
 // A release the storage refuses, as PageStorage refuses one while a command
 // is in flight, leaves the pool's record of the extent as it was.
-void testRefusedReleaseChangesNothing() {
+TEST(RefusedReleaseChangesNothing) {
     TestKvStorage storage(8, 100, 4);
     KvPool pool(storage, 8);
     storage.commandInFlight = [] { return true; };
@@ -261,7 +263,7 @@ void testRefusedReleaseChangesNothing() {
             "the extents a refused release kept were not released afterwards");
 }
 
-void testPrefixAndActiveReferencesHoldTheExtent() {
+TEST(PrefixAndActiveReferencesHoldTheExtent) {
     TestKvStorage storage(8, 100, 4);
     KvPool pool(storage, 4);
     auto active = pool.acquirePages(1);
@@ -278,7 +280,7 @@ void testPrefixAndActiveReferencesHoldTheExtent() {
 
 // The cache owns a page once, for the one block on it: a second claim or a
 // second release is a broken invariant, refused before anything changes.
-void testCacheOwnsAPageOnce() {
+TEST(CacheOwnsAPageOnce) {
     TestKvStorage storage(4, 100, 4);
     KvPool pool(storage, 4);
     auto active = pool.acquirePages(1);
@@ -298,7 +300,7 @@ void testCacheOwnsAPageOnce() {
 
 // A page is cleared only while its requester holds it alone: a second
 // request or the cache may already read it.
-void testOnlyAPageItsRequesterHoldsAloneIsCleared() {
+TEST(OnlyAPageItsRequesterHoldsAloneIsCleared) {
     TestKvStorage storage(4, 100, 4);
     KvPool pool(storage, 4);
     auto acquired = pool.acquirePages(2);
@@ -329,7 +331,7 @@ void testOnlyAPageItsRequesterHoldsAloneIsCleared() {
 // pages a request holds counts once, with the bytes of its form, and one
 // whose pages only the cache holds not at all, however much of the pool the
 // cache fills.
-void testSnapshotCountsTheExtentsOfPagesRequestsHold() {
+TEST(SnapshotCountsTheExtentsOfPagesRequestsHold) {
     TestKvStorage storage(16, 100, 4, 10);
     KvPool pool(storage, 0);
     // Extents 0 and 1 hold pages only the cache holds.
@@ -378,7 +380,7 @@ KvPool held(TestKvStorage &storage, const std::vector<uint32_t> &released) {
 
 // The free pages of the extents in use cover the extent with the fewest
 // pages: its pages move to them, content and references, and it is empty.
-void testCompactionEmptiesTheExtentWithTheFewestPages() {
+TEST(CompactionEmptiesTheExtentWithTheFewestPages) {
     TestKvStorage storage(12, 100, 4);
     // Extent 0 keeps page 3, extent 1 pages 4 to 6, extent 2 pages 8 and 9.
     KvPool pool = held(storage, {0, 1, 2, 7, 10, 11});
@@ -409,7 +411,7 @@ void testCompactionEmptiesTheExtentWithTheFewestPages() {
 }
 
 // Pages go to the fullest extents first and on to the next when one is full.
-void testCompactionFillsTheFullestExtentsFirst() {
+TEST(CompactionFillsTheFullestExtentsFirst) {
     TestKvStorage storage(16, 100, 4);
     // Extents 0 and 1 keep three pages each, extents 2 and 3 two each.
     KvPool pool = held(storage, {3, 7, 10, 11, 14, 15});
@@ -425,7 +427,7 @@ void testCompactionFillsTheFullestExtentsFirst() {
 
 // Free pages count only in extents that hold pages: an empty extent is
 // released as it is, never filled to release another.
-void testCompactionNeedsFreePagesInExtentsInUse() {
+TEST(CompactionNeedsFreePagesInExtentsInUse) {
     TestKvStorage storage(12, 100, 4);
     // Extent 0 keeps one page, extent 1 none, extent 2 all four.
     KvPool pool = held(storage, {1, 2, 3, 4, 5, 6, 7});
@@ -442,7 +444,7 @@ void testCompactionNeedsFreePagesInExtentsInUse() {
 
 // An extent with a page that must stay where it is is not emptied; the
 // extent with the next fewest pages is.
-void testCompactionLeavesFixedPagesInPlace() {
+TEST(CompactionLeavesFixedPagesInPlace) {
     TestKvStorage storage(16, 100, 4);
     KvPool pool = held(storage, {3, 7, 10, 11, 14, 15});
     const std::vector<uint32_t> everywhere{0, 4, 9, 13};
@@ -457,7 +459,7 @@ void testCompactionLeavesFixedPagesInPlace() {
 
 // A storage that cannot copy now, while a command is in flight, throws
 // before anything moved.
-void testCompactionMovesNothingWhenTheStorageRefuses() {
+TEST(CompactionMovesNothingWhenTheStorageRefuses) {
     TestKvStorage storage(12, 100, 4);
     KvPool pool = held(storage, {0, 1, 2, 7, 10, 11});
     storage.commandInFlight = [] { return true; };
@@ -476,7 +478,7 @@ void testCompactionMovesNothingWhenTheStorageRefuses() {
 
 // Activity follows references that move with their pages; the extent left behind turns inactive and
 // is released.
-void testActivityFollowsMovedReferences() {
+TEST(ActivityFollowsMovedReferences) {
     {
         TestKvStorage storage(12, 100, 4);
         // Extent 0 keeps request page 2 and cached page 3, extent 1 cached
@@ -511,7 +513,7 @@ void testActivityFollowsMovedReferences() {
 }
 
 // Pages of a form come only from extents of their form, the fullest first.
-void testEachFormFillsItsOwnExtents() {
+TEST(EachFormFillsItsOwnExtents) {
     TestKvStorage storage(24, 100, 4, 10);
     KvPool pool(storage, 0);
     auto index = pool.acquirePages(8, PageForm::Index);
@@ -542,7 +544,7 @@ void testEachFormFillsItsOwnExtents() {
 
 // An extent released and allocated again holds pages of the form it is
 // allocated for this time.
-void testAnExtentTakesTheFormOfEachAllocation() {
+TEST(AnExtentTakesTheFormOfEachAllocation) {
     TestKvStorage storage(8, 100, 4, 10);
     KvPool pool(storage, 0);
     auto index = pool.acquirePages(1, PageForm::Index);
@@ -558,7 +560,7 @@ void testAnExtentTakesTheFormOfEachAllocation() {
 
 // A page moves to the other form with its content and references, the
 // cache's too, and the page it leaves is free; it moves back the same way.
-void testPagesMoveToTheOtherFormAndBack() {
+TEST(PagesMoveToTheOtherFormAndBack) {
     TestKvStorage storage(16, 100, 4, 10);
     for (uint32_t page = 0; page < storage.pageCount(); ++page)
         storage.content[page] = 100 + page;
@@ -592,7 +594,7 @@ void testPagesMoveToTheOtherFormAndBack() {
 }
 
 // A move is all or nothing: an unmovable page, a refused extent or a refused copy moves none.
-void testRefusedMovesMoveNothing() {
+TEST(RefusedMovesMoveNothing) {
     TestKvStorage storage(16, 100, 4, 10);
     KvPool pool(storage, 4);
     auto held = pool.acquirePages(6);
@@ -631,7 +633,7 @@ void testRefusedMovesMoveNothing() {
 
 // Each form keeps one empty runway extent: fillRunway() allocates it once, and a reclaim that keeps
 // the runway keeps one per form.
-void testEachFormKeepsARunway() {
+TEST(EachFormKeepsARunway) {
     TestKvStorage storage(32, 100, 4, 10);
     KvPool pool(storage, 4);
     const auto allocations = [&] { return pool.snapshot().extentAllocations; };
@@ -679,7 +681,7 @@ void testEachFormKeepsARunway() {
 
 // At the memory wall the Index runway takes a spill without an allocation,
 // and the Full pages the spill frees serve the next acquisition.
-void testSpillAtTheWallGoesThroughTheIndexRunway() {
+TEST(SpillAtTheWallGoesThroughTheIndexRunway) {
     TestKvStorage storage(16, 100, 4, 10);
     storage.budgetPages = 9;
     KvPool pool(storage, 8);
@@ -695,7 +697,7 @@ void testSpillAtTheWallGoesThroughTheIndexRunway() {
 }
 
 // Compaction moves pages only into extents of their own form.
-void testCompactionStaysWithinAForm() {
+TEST(CompactionStaysWithinAForm) {
     TestKvStorage storage(16, 100, 4, 10);
     for (uint32_t page = 0; page < storage.pageCount(); ++page)
         storage.content[page] = 100 + page;
@@ -715,7 +717,7 @@ void testCompactionStaysWithinAForm() {
 }
 
 // A compaction empties an extent of the form asked for; for either form, Full before Index.
-void testCompactionEmptiesAnExtentOfTheFormAskedFor() {
+TEST(CompactionEmptiesAnExtentOfTheFormAskedFor) {
     // Full extents 0 and 1 keep two pages each; Index extent 2 keeps page 8,
     // Index extent 3 pages 12 to 14.
     const auto spread = [](TestKvStorage &storage) {
@@ -751,39 +753,4 @@ void testCompactionEmptiesAnExtentOfTheFormAskedFor() {
 
 }  // namespace
 
-int main() {
-    try {
-        testRunwayIsAllocatedThroughThePool();
-        testRunwayHoldHoldsTheRunway();
-        testRunningOutOfPageIdsIsTheBudgetsRefusal();
-        testFailedGrowthKeepsItsExtentsForTheRetry();
-        testPressureReusesFreePagesAndDeniesGrowth();
-        testPassReleasesEveryEmptyExtent();
-        testAcquireLeavesHeldPages();
-        testNewPagesFillActiveExtentsFirst();
-        testRefusedReleaseChangesNothing();
-        testPrefixAndActiveReferencesHoldTheExtent();
-        testCacheOwnsAPageOnce();
-        testOnlyAPageItsRequesterHoldsAloneIsCleared();
-        testCompactionEmptiesTheExtentWithTheFewestPages();
-        testCompactionFillsTheFullestExtentsFirst();
-        testCompactionNeedsFreePagesInExtentsInUse();
-        testCompactionLeavesFixedPagesInPlace();
-        testCompactionMovesNothingWhenTheStorageRefuses();
-        testSnapshotCountsTheExtentsOfPagesRequestsHold();
-        testActivityFollowsMovedReferences();
-        testEachFormFillsItsOwnExtents();
-        testAnExtentTakesTheFormOfEachAllocation();
-        testPagesMoveToTheOtherFormAndBack();
-        testRefusedMovesMoveNothing();
-        testEachFormKeepsARunway();
-        testSpillAtTheWallGoesThroughTheIndexRunway();
-        testCompactionStaysWithinAForm();
-        testCompactionEmptiesAnExtentOfTheFormAskedFor();
-        std::cout << "elastic KV pool tests passed\n";
-        return EXIT_SUCCESS;
-    } catch (const std::exception &error) {
-        std::cerr << "elastic KV pool test failed: " << error.what() << '\n';
-        return EXIT_FAILURE;
-    }
-}
+int main(int argc, char **argv) { return splash::test::runTests("kv-pool", argc, argv); }

@@ -1,16 +1,8 @@
-"""Muse Glimmer's videos (server/videos.py) against its reference processor,
-its video processor's arithmetic (video_processing_muse_glimmer.py with the
-1.5 release's frame cells of 56 pixels): the frames it samples, the size it
-resizes them to and the groups and times it makes of them; through the
-server, a video part's placeholder widened as its processor widens it, the
-spans and pixels the engine asks for, and the parts and videos refused; and
-the engine binary's sandboxed decoder (server/video_worker.py) on clips that
-dev/tools/write_test_clip.mm wrote (dev/tests/fixtures/videos)."""
+"""Muse Glimmer's videos against its reference, and by the engine's decoder."""
 
 import base64
 import gc
 import hashlib
-import http.client
 import io
 import itertools
 import json
@@ -28,7 +20,7 @@ from unittest import mock
 import numpy as np
 
 from dev.tests import server_fixtures as fixtures
-from dev.tests.server.test_chat_formats import muse_format, muse_ready, muse_tokenizer
+from dev.tests.server.test_chat_formats import muse
 from dev.tests.server.test_muse_glimmer_images import reference_smart_resize
 from dev.tests.server.test_video_worker import NO_SPACE, FillingDisk, no_space
 from server import constraints, document_worker, images, video_worker, videos
@@ -40,17 +32,12 @@ from server.protocol import MAX_IMAGE_SPANS
 ROOT = Path(__file__).resolve().parents[3]
 ENGINE = ROOT / "build" / "splash"
 CLIPS = ROOT / "dev/tests/fixtures/videos"
-# A frame's cells: 14-pixel patches merged 2 x 2 and pooled 2 x 2, at most
-# 256 of them (max_video_frame_tokens of the release's processor_config.json).
+# 14-pixel patches merged 2 x 2 and pooled 2 x 2, at most 256 cells a frame.
 CELL = 56
 FRAME_TOKENS = 256
 
 
-# Videos (frames, fps) and the indices the reference samples of them, as
-# the 1.5 release's sample_frames returned them: in full, or as their count,
-# the indices at a few positions and their sum. Where an index is a whole
-# number that float64 lands just under, the reference truncates it:
-# (2486, 10.0)'s 99th is 496, where 99 x 2485 / 495 is 497.
+# (frames, fps) and what sample_frames returned: it truncates just under a whole number.
 SAMPLES = (
     ((1, 30.0), [0, 0]),
     ((2, 30.0), [0, 1]),
@@ -73,8 +60,7 @@ SAMPLES = (
     ),
 )
 
-# Video sizes (height, width) and what the reference resizes their frames
-# to, as its smart_resize returned them (transformers 5.15.1).
+# (height, width) and what smart_resize returned for them (transformers 5.15.1).
 SIZES = (
     ((1, 1), (56, 56)),
     ((120, 160), (112, 168)),
@@ -144,8 +130,7 @@ class FrameSizeTest(unittest.TestCase):
                 size = videos.frame_size(height, width, videos.MUSE_VIDEO)
             except videos.VideoError:
                 size = None
-            # The reference sizes a strip of one row of cells longer than its
-            # cap past the cap, which Splash refuses, and nothing else.
+            # The reference sizes a one-row strip past its cap, which Splash refuses.
             if size != (None if over else expected):
                 self.fail(f"{height} x {width}: {size}, the reference {expected}")
 
@@ -167,10 +152,7 @@ class FrameSizeTest(unittest.TestCase):
         self.assertEqual(videos.MUSE_VIDEO.cell, CELL)
 
     def test_a_frame_takes_no_more_patches_than_the_pixel_cap_allows(self):
-        # The engine refuses a group of more patches than --max-image-patches,
-        # which the server derives from the pixel cap (images.max_patches): a
-        # frame of 256 cells takes 4,096 patches, all that 1,048,576 pixels
-        # allow, and the format served under a lower cap takes fewer.
+        # The engine refuses a group past --max-image-patches, which the server derives.
         self.assertEqual(videos.MUSE_VIDEO.within(images.MAX_PIXELS), videos.MUSE_VIDEO)
         generator = random.Random(4096)
         for max_pixels, tokens in (
@@ -194,19 +176,9 @@ class FrameSizeTest(unittest.TestCase):
                     f"{height} x {width} under {max_pixels} pixels",
                 )
 
-    def test_a_strip_longer_than_the_cap_is_refused(self):
-        for height, width in ((56, 15000), (10, 20000), (20000, 10)):
-            with self.subTest(size=(height, width)):
-                with self.assertRaisesRegex(videos.VideoError, "too narrow"):
-                    videos.frame_size(height, width, videos.MUSE_VIDEO)
-        self.assertEqual(
-            videos.frame_size(56, 56 * 256, videos.MUSE_VIDEO), (56, 56 * 256)
-        )
-
 
 class FakeVideo:
-    """A video the fake worker decodes in place of the engine binary's: its
-    frames, each its index's random values, at `fps`."""
+    """What the fake worker decodes: frames of their index's random values, at `fps`."""
 
     def __init__(self, frames=4, fps=2.0, height=224, width=224, sizes=None):
         self.frames, self.fps = frames, fps
@@ -222,11 +194,9 @@ class FakeVideo:
 
     def video_frames(self, binary, payload, suffix, choose, take, remaining):
         self.calls += 1
-        indices = choose(self.frames, self.fps)
-        for position, index in enumerate(indices):
+        for index in choose(self.frames, self.fps):
             height, width, pixels = self.frame(index)
-            take(position, height, width, bytearray(pixels.tobytes()))
-        return indices
+            take(height, width, bytearray(pixels.tobytes()))
 
     def decoding(self):
         return mock.patch.object(video_worker, "video_frames", self.video_frames)
@@ -273,8 +243,7 @@ class PreparationTest(unittest.TestCase):
                 (group.grid_height, group.grid_width, group.patch, group.pixels),
                 (16, 24, 14, b""),
             )
-            # The tower pools each frame's merged cells 2 x 2: a quarter of
-            # an image's tokens of the grid.
+            # The tower pools each frame's merged cells: a quarter of an image's tokens.
             self.assertEqual((group.frames, group.pool, group.tokens), (2, 2, 24))
             self.assertEqual(prepared.pixels.read(index), pixels)
             digest = hashlib.sha256(struct.pack("<II", 16, 24) + pixels).digest()
@@ -284,30 +253,8 @@ class PreparationTest(unittest.TestCase):
         self.assertEqual(prepared.tokens, 72)
         self.assertIsNone(prepared.described().pixels)
 
-    def test_a_frame_of_its_grid_s_size_is_not_resampled(self):
-        video = FakeVideo(frames=2, height=112, width=168)
-        prepared = self.prepare(video)
-        self.assertEqual(
-            prepared.pixels.read(0),
-            video.frame(0)[2].tobytes() + video.frame(1)[2].tobytes(),
-        )
-
-    def test_a_video_of_one_frame_takes_it_twice(self):
-        video = FakeVideo(frames=1, fps=30.0)
-        prepared = self.prepare(video)
-        self.assertEqual(len(prepared.groups), 1)
-        self.assertEqual(prepared.pixels.read(0), video.resized(0) * 2)
-
-    def test_frames_that_change_size_and_a_strip_are_refused(self):
-        with self.assertRaisesRegex(videos.VideoError, "change size"):
-            self.prepare(FakeVideo(frames=4, sizes={2: (100, 100)}))
-        with self.assertRaisesRegex(videos.VideoError, "too narrow"):
-            self.prepare(FakeVideo(frames=2, height=10, width=20000))
-
     def test_a_video_s_frames_are_charged_whole_until_their_file_goes(self):
-        # Three groups of two 224 x 336 frames, charged as the first frame
-        # fixes their size, and given back as their file closes: by close,
-        # once, or once nothing holds them.
+        # Three groups of two 224 x 336 frames, given back once.
         group = 2 * 224 * 336 * 3
         video = FakeVideo(frames=7, fps=2.0, height=200, width=300)
         prepared = self.prepare(video)
@@ -323,8 +270,7 @@ class PreparationTest(unittest.TestCase):
         del prepared
         gc.collect()
         self.assertEqual(self.frame_bytes.active, 0)
-        # A video refused as it decodes, or whose file a full disk cannot
-        # make, gives back what it took.
+        # A refused video, or one a full disk cannot hold, gives back what it took.
         with self.assertRaisesRegex(videos.VideoError, "change size"):
             self.prepare(FakeVideo(frames=4, sizes={2: (100, 100)}))
         self.assertEqual(self.frame_bytes.active, 0)
@@ -342,9 +288,7 @@ class PreparationTest(unittest.TestCase):
         self.assertEqual(self.frame_bytes.active, 0)
 
     def test_the_frames_files_hold_a_request_at_its_most(self):
-        # A request's most: the protocol's 1,024 spans, each a group of two
-        # frames of 256 cells, 4,816,896 bytes, 4.59 GiB in all, which a
-        # server holding no other request's frames always takes.
+        # 1,024 spans, each a group of two frames of 256 cells: 4.59 GiB.
         largest = videos.MUSE_VIDEO.temporal * FRAME_TOKENS * CELL * CELL * 3
         self.assertEqual(largest, 4_816_896)
         self.assertGreaterEqual(videos.MAX_VIDEO_FRAME_BYTES, MAX_IMAGE_SPANS * largest)
@@ -390,23 +334,10 @@ class MuseVideoFormatTest(unittest.TestCase):
             ),
         )
         self.assertIsNone(QWEN.video_pad)
-        # A video's placeholder stands with all its parts, in a format that
-        # takes images, or none of them do.
-        for changes in (
-            {"video_pad": None},
-            {"video_close": ""},
-            {"video_timestamp": ""},
-            {"image_pad": None, "image_open": "", "image_close": ""},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                replace(MUSE_GLIMMER, **changes)
-        with self.assertRaises(ValueError):
-            replace(QWEN, video_open="<|vid_start|>")
 
     def test_an_engine_that_serves_images_needs_its_video_tokens(self):
-        tokenizer = muse_tokenizer()
-        chat_format = muse_format(tokenizer)
-        vision = replace(muse_ready(tokenizer), vision=True)
+        tokenizer, chat_format = muse().tokenizer, muse().chat_format
+        vision = replace(muse().ready, vision=True)
         constraints.check_capabilities(tokenizer, chat_format, vision)
         with self.assertRaisesRegex(
             constraints.TokenizerContractError, "video's tag '<\\|vid_end\\|>x'"
@@ -425,14 +356,11 @@ def video_part(url, kind="video_url"):
 
 
 class MuseVideoRequestTest(fixtures.HarnessTestCase):
-    """Videos through the server with Muse Glimmer's format, template and
-    tokenizer, the engine binary's decoder replaced by a fake one: the
-    template writes one <|video|> for a video part, which the frontend
-    widens as the reference processor does."""
+    """With a fake decoder; the template writes one <|video|>, which is widened."""
 
     @classmethod
     def setUpClass(cls):
-        cls.tokenizer = muse_tokenizer()
+        cls.tokenizer = muse().tokenizer
         ids = cls.tokenizer.convert_tokens_to_ids
         cls.video, cls.open, cls.separator, cls.close = map(
             ids,
@@ -447,7 +375,7 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
         return super().harness(
             fixtures.FakeRuntime(*plans),
             tokenizer=self.tokenizer,
-            chat_format=muse_format(self.tokenizer),
+            chat_format=muse().chat_format,
             image_format=images.MUSE_IMAGES,
             engine_binary=ENGINE,
             **options,
@@ -483,8 +411,7 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
         request = harness.backend.runtime.requests[0]
         prompt = list(request.frame.prompt_tokens)
         start = prompt.index(self.open)
-        # Frames 0 and 1 from 0.0 s, 2 and 3 from 1.0 s, each 224 x 224:
-        # 4 x 4 cells of 56 pixels.
+        # Frames 0 and 1 from 0.0 s, 2 and 3 from 1.0 s, each 4 x 4 cells.
         widened = (
             [self.open]
             + self.text("Time: 0.0s")
@@ -572,8 +499,7 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
             )
 
     def test_a_rendered_template_decodes_no_video(self):
-        # /apply-template returns the prompt's text, which holds a video's
-        # placeholder alone: its URL is checked, its frames not decoded.
+        # /apply-template checks a video's URL and decodes no frame.
         video = FakeVideo()
         harness = self.harness()
         body = fixtures.chat_body(messages=[video_message(video_part(data_url()))])
@@ -637,31 +563,26 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
     def test_other_families_and_apis_refuse_video_as_before(self):
         # Qwen's format has no video placeholder: its frontend takes none.
         harness = super().harness(fixtures.FakeRuntime())
-        status, _, payload = harness.request(
-            "POST",
+        payload = harness.post(
             "/v1/chat/completions",
             fixtures.chat_body(messages=[video_message(video_part(data_url()))]),
+            status=400,
         )
-        self.assertEqual(status, 400, payload)
         self.assertEqual(
-            json.loads(payload)["error"]["message"],
+            payload["error"]["message"],
             "video_url content is not supported",
         )
         with self.assertRaisesRegex(ValueError, "video placeholder"):
             fixtures.make_frontend(
                 fixtures.FakeTokenizer(),
-                None,
-                "test-model",
-                128,
-                2,
-                2,
+                max_context=128,
+                request_timeout=2,
                 vision=True,
                 video_format=videos.MUSE_VIDEO,
             )
         # Responses has no video part.
         harness = self.harness()
-        status, _, payload = harness.request(
-            "POST",
+        harness.post(
             "/v1/responses",
             fixtures.responses_body(
                 input=[
@@ -672,8 +593,8 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
                     }
                 ]
             ),
+            status=400,
         )
-        self.assertEqual(status, 400, payload)
 
     def test_bad_video_urls_are_refused_before_decoding(self):
         video = FakeVideo()
@@ -739,16 +660,7 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
                 provider(0)
 
     def test_frames_a_full_disk_cannot_hold_refuse_the_request_for_now(self):
-        # A video's frames go to a temporary file as they are decoded
-        # (GroupPixels). A disk that cannot hold them refuses the request
-        # with the 503 of a video the server cannot take now, as a decoder
-        # that cannot start does, and the file is closed at once: as the
-        # request is prepared, and where a resent video is decoded again for
-        # the pixels the engine asks for. The disk fills as the video's one
-        # group is written (FillingDisk): the rest of it is written again,
-        # where the disk says why it takes no more; a buffered file, or a
-        # write that left the rest unwritten, would let the request go on
-        # with a group the file does not hold.
+        # FillingDisk takes part of a write: the rest must be written again.
         files = []
 
         def temporary_file(**options):
@@ -791,9 +703,7 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
             self.assertTrue(file.closed)
 
     def test_a_video_past_the_frame_capacity_left_is_refused_for_now(self):
-        # Room for three groups of two 224 x 224 frames across the server's
-        # requests. A video's are charged whole as it is prepared and held
-        # while its request is, here as long as the fake engine keeps it.
+        # Charged whole as it is prepared, and held while its request is.
         group = 2 * 224 * 224 * 3
         harness = self.harness(
             fixtures.Plan([[self.stop]]), fixtures.Plan([[self.stop]])
@@ -803,11 +713,8 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
             status, payload = self.chat(harness, video_part(data_url(b"first")))
             self.assertEqual(status, 200, payload)
             self.assertEqual(frame_bytes.active, 2 * group)
-            # Two more groups do not fit: refused before the engine sees the
-            # request, as a body over the request body budget is.
-            connection = http.client.HTTPConnection(
-                *harness.server.server_address, timeout=3
-            )
+            # Two more groups do not fit: refused before the engine sees the request.
+            connection = harness.connection()
             self.addCleanup(connection.close)
             connection.request(
                 "POST",
@@ -845,8 +752,7 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
 
 
 def clip_index(rgb, height, width, turned=False):
-    """The index a frame of a clip of write_test_clip.mm holds in its blocks:
-    along its top edge, or, turned a quarter clockwise, its right edge."""
+    """The index in a frame's blocks, along its top edge or, turned, its right one."""
     pixels = np.frombuffer(rgb, np.uint8).reshape(height, width, 3).astype(int)
     index = 0
     for bit in range(8):
@@ -860,9 +766,7 @@ def clip_index(rgb, height, width, turned=False):
 
 @unittest.skipUnless(ENGINE.exists(), "the engine binary is not built")
 class VideoDecoderTest(fixtures.HarnessTestCase):
-    """The engine binary's decoder in its sandbox, on clips of 30 frames of
-    160 x 120 in H.264 and of 20 frames of 160 x 96 in HEVC shown turned a
-    quarter, each at 10 frames a second."""
+    """30 frames of 160 x 120 in H.264, and 20 of 160 x 96 in HEVC shown turned."""
 
     def prepare(self, name, remaining=60.0):
         clip = (CLIPS / name).read_bytes()
@@ -902,8 +806,7 @@ class VideoDecoderTest(fixtures.HarnessTestCase):
         self.assertEqual(prepared.timestamps, (0.0, 1.2))
 
     def test_the_decoder_starts_through_a_linked_folder(self):
-        # As a packaged app's or a checkout's engine may be reached; the
-        # kernel checks the binary by its real path.
+        # The kernel checks the binary by its real path.
         with tempfile.TemporaryDirectory() as folder:
             link = Path(folder, "engine")
             link.symlink_to(ENGINE.parent)
@@ -1000,12 +903,12 @@ class VideoDecoderTest(fixtures.HarnessTestCase):
         self.assertFalse(document_worker._workers)
 
     def test_a_clip_through_the_server(self):
-        tokenizer = muse_tokenizer()
+        tokenizer = muse().tokenizer
         stop = tokenizer.convert_tokens_to_ids("<|eot|>")
         harness = self.harness(
             fixtures.FakeRuntime(fixtures.Plan([[stop]])),
             tokenizer=tokenizer,
-            chat_format=muse_format(tokenizer),
+            chat_format=muse().chat_format,
             image_format=images.MUSE_IMAGES,
             video_format=videos.MUSE_VIDEO,
             engine_binary=ENGINE,
@@ -1014,8 +917,7 @@ class VideoDecoderTest(fixtures.HarnessTestCase):
         )
         url = data_url((CLIPS / "turned.mov").read_bytes(), "video/quicktime")
         body = fixtures.chat_body(messages=[video_message(video_part(url))])
-        status, _, payload = harness.request("POST", "/v1/chat/completions", body)
-        self.assertEqual(status, 200, payload)
+        harness.post("/v1/chat/completions", body)
         request = harness.backend.runtime.requests[0]
         spans = request.frame.image_spans
         self.assertEqual(

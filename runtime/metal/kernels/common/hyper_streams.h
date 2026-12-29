@@ -6,15 +6,19 @@
 
 using namespace metal;
 
-// The per-row kernels over a row's hyper-connected streams
-// (shared/hyper_connection.metal, shared/ngram_embedding.metal): a
-// threadgroup of kRowThreads threads per row, of rows of up to kStreams
-// streams.
+// A threadgroup of kRowThreads threads per row, of up to kStreams streams.
 constant constexpr uint kRowThreads = HYPER_CONNECTION_ROW_THREADS;
 constant constexpr uint kSimdgroups = kRowThreads / 32;
 constant constexpr uint kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS;
 
-// The sums of `values` (one per stream) over the threadgroup, in every thread.
+// Makes a kernel over bf16 residual streams and, as ..._f32, over fp32 ones.
+#define HYPER_STREAM_KERNELS(Kernels, name) Kernels(name, bfloat, ) Kernels(name, float, _f32)
+#define HYPER_STREAM_INSTANCE(name, Stream, suffix) \
+  template [[host_name(#name #suffix)]] kernel decltype(name<Stream>) name<Stream>;
+
+template <class T> inline T hyper_combined(T x, T branch, float weight) { return x + branch * weight; }
+
+// Every thread gets the sums over the threadgroup, one per stream.
 inline void reduce_streams(thread float (&values)[kStreams], uint streams, threadgroup float *scratch,
                            uint lane, uint sg) {
   for (uint s = 0; s < streams; ++s) {

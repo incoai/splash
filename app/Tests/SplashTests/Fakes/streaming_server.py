@@ -1,6 +1,5 @@
-# A server that streams one reply in three parts, apart in time, on the port it prints, and
-# ends (SplashTests); with --endless, the parts go round until the client goes, and with
-# --title TITLE, it then answers the request for a title, which streams nothing, with TITLE.
+# Streams one reply in three parts, forever with --endless; --title TITLE then answers a
+# second, unstreamed request.
 import itertools
 import json
 import runpy

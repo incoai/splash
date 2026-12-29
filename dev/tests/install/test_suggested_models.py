@@ -1,6 +1,4 @@
-"""install/suggested-models.tsv, the models the desktop app offers and shell
-completion completes: its rows' format, and README.md's Models table, which
-must list only its IDs."""
+"""install/suggested-models.tsv, and README.md's Models table, of its IDs alone."""
 
 import collections
 import json
@@ -22,8 +20,7 @@ def suggested_rows():
 
 
 def readme_table():
-    """The rows of the table under README.md's ## Models, header and rule
-    left out, each split into its cells."""
+    """The rows of the table under README.md's ## Models, split into cells."""
     section = (REPO / "README.md").read_text().split("\n## Models\n", 1)[1]
     lines = [
         line
@@ -71,13 +68,7 @@ class SuggestedModelsTests(unittest.TestCase):
         self.assertEqual([model for model in models if model not in suggested], [])
 
     def test_the_app_suggests_qwen4_as_a_gguf_on_every_mac(self):
-        # mlx-community/Qwen4-35B-A3B-4bit, every linear layer 4-bit affine,
-        # ran out of tokens with its thinking open in 72 of 108 runs where
-        # unsloth's UD-Q4_K_M did in 49, and looped verbatim 7 times against
-        # none (#1050). The app offers, per name, the variant meant for the
-        # most memory a Mac has, the first listed among equals (Catalog.swift):
-        # on every Mac that is a GGUF, while the MLX row keeps an installed
-        # copy named and described as Qwen4-35B-A3B.
+        # It leaves its thinking open more often; its row names an installed copy.
         qwen4 = [row for row in suggested_rows() if row[1] == "Qwen4-35B-A3B"]
         self.assertTrue(qwen4)
         for memory in sorted({int(row[2]) for row in qwen4}):
@@ -88,8 +79,7 @@ class SuggestedModelsTests(unittest.TestCase):
                 self.assertIsNotNone(serve_options.split_model_id(offered)[1])
 
     def test_the_unsupported_model_error_names_each_model_the_readme_lists(self):
-        # A user who read a model's name in the README finds it in the
-        # engine's refusal of a model it does not serve.
+        # A model's name in the README is found in the engine's refusal.
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "config.json"
             config.write_text(json.dumps({"hidden_size": 5120}))
@@ -97,10 +87,10 @@ class SuggestedModelsTests(unittest.TestCase):
                 upstream.check_model("mlx-affine", "none", config)
         supported = str(refused.exception).partition("; supported: ")[2]
         self.assertTrue(supported, refused.exception)
-        # Each name the refusal or a README row gives, such as a family and
-        # its fine-tune in "Qwen3.5-122B-A10B (including Ornith-1.5-122B)".
+        # Each name such a text gives, a family's and its fine-tune's.
         name = re.compile(r"[^,() ][^,()]*[^,() ]")
         names = set(name.findall(supported))
+        names |= {each.replace(" ", "-") for each in names}
         listed = [
             each
             for row in readme_table()

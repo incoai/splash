@@ -2,10 +2,8 @@
 
 #include "metal/abi/KernelABI.h"
 
-// One simdgroup per row and group of the context window: lane l holds the
-// group's values 2l and 2l + 1, which share one byte of codes. The code of x
-// is round((x - minimum) / scale) with the scale and minimum as stored, so
-// loading reads back minimum + code * scale.
+// Lane l holds the group's values 2l and 2l + 1, which share one byte of codes:
+// round((x - minimum) / scale), read back as minimum + code * scale.
 struct DraftContextGroup {
   uint row;
   uint group;
@@ -25,7 +23,6 @@ inline bool draft_context_group(constant DraftContextWindowParams &params,
   return result.row < params.rows;
 }
 
-// Stores one row and group of the context rows in the slot of its position.
 inline void draft_context_store(device const bfloat *context, device uchar *window,
                                 constant DraftContextWindowParams &params,
                                 DraftContextGroup at, uint lane) {

@@ -25,7 +25,6 @@ namespace splash {
   return true;
 }
 
-// The sum, or the largest value where it overflows.
 [[nodiscard]] constexpr uint64_t saturatingAdd(uint64_t left,
                                                uint64_t right) noexcept {
   return left <= std::numeric_limits<uint64_t>::max() - right
@@ -33,13 +32,12 @@ namespace splash {
              : std::numeric_limits<uint64_t>::max();
 }
 
-// The difference, or 0 where `right` exceeds `left`.
 [[nodiscard]] constexpr uint64_t saturatingSubtract(uint64_t left,
                                                     uint64_t right) noexcept {
   return left > right ? left - right : 0;
 }
 
-// The sum, or an Error "<what> overflows".
+// Throws an Error "<what> overflows".
 template <class Error = std::overflow_error>
 [[nodiscard]] uint64_t checkedAdd(uint64_t left, uint64_t right,
                                   std::string_view what) {
@@ -49,7 +47,7 @@ template <class Error = std::overflow_error>
   return result;
 }
 
-// The product, or an Error "<what> overflows".
+// Throws an Error "<what> overflows".
 template <class Error = std::overflow_error>
 [[nodiscard]] uint64_t checkedMultiply(uint64_t left, uint64_t right,
                                        std::string_view what) {
@@ -62,14 +60,14 @@ template <class Error = std::overflow_error>
 // The Apple Silicon VM page: arenas, state cells and slot files align to it.
 inline constexpr uint64_t kHostPageBytes = 16 * 1024;
 
-// The alignment of the SSD cache's reads beside its worker
-// (model::SlotFile::readAt, kv::SlotFormat), APFS's block: uncached reads
-// of whole aligned blocks run at the drive's rate of small reads. They pass
-// through the buffer cache, which only reads that start and end on host
-// pages skip (model::ExpertStore), but do not stay in it.
+// APFS's block: aligned uncached reads shorter than a host page still pass through the buffer cache.
 inline constexpr uint64_t kSlotReadAlignmentBytes = 4 * 1024;
 
-// bytes rounded up to a whole number of host pages.
+template <class T> [[nodiscard]] constexpr uint64_t bytesFor(uint64_t elements) noexcept {
+  return elements * sizeof(T);
+}
+
+// Rounds up to a whole number of host pages.
 [[nodiscard]] constexpr uint64_t alignUp(uint64_t bytes) noexcept {
   return (bytes + kHostPageBytes - 1) & ~(kHostPageBytes - 1);
 }

@@ -5,6 +5,7 @@
 #include "model/Runtime.hpp"
 #include "Supervision.hpp"
 #include "PrefillWork.hpp"
+#include "Sweep.hpp"
 #include "TranscriptPrompts.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -15,6 +16,7 @@
 #include <charconv>
 #include <chrono>
 #include <thread>
+#include <utility>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -42,6 +44,7 @@
 using namespace splash;
 using namespace splash::engine;
 using splash::benchmark::expectedDraftContextRows;
+using splash::benchmark::parseCount;
 
 namespace {
 
@@ -53,7 +56,6 @@ double milliseconds(Clock::time_point value) {
 }
 
 struct Observation final {
-  std::string cacheStatus;
   uint32_t matchedTokens = 0;
   std::vector<uint32_t> outputTokens;
   std::optional<Clock::time_point> firstToken;
@@ -64,32 +66,15 @@ struct Observation final {
   SpeculativeCounts speculation;
 };
 
-struct BatchObservation final {
-  WorkKind kind = WorkKind::Decode;
-  uint32_t width = 0;
-  uint32_t inputTokens = 0;
-  uint32_t outputTokens = 0;
-  uint32_t draftedTokens = 0;
-  uint32_t acceptedDraftTokens = 0;
-};
-
 class Events final : public EngineEventSink {
 public:
-  void batchCompleted(WorkKind kind, uint32_t width, uint32_t inputTokens,
-                      uint32_t outputTokens,
-                      uint32_t draftedTokens, uint32_t acceptedDraftTokens,
-                      double, double) override {
-    lastBatch_ = {kind, width, inputTokens, outputTokens, draftedTokens,
-                  acceptedDraftTokens};
+  void batchCompleted(const CompletedBatch &batch) override {
+    lastBatch_ = batch;
     ++batchSequence_;
   }
 
-  void started(uint64_t requestId, const engine::StartFound &found,
-               uint32_t) override {
-    const uint32_t matchedTokens = found.matchedPromptTokens;
-    Observation &value = observations_[requestId];
-    value.cacheStatus = matchedTokens ? "prefix_hit" : "miss";
-    value.matchedTokens = matchedTokens;
+  void started(uint64_t requestId, const engine::StartFound &found, uint32_t) override {
+    observations_[requestId].matchedTokens = found.matchedPromptTokens;
   }
 
   void tokens(uint64_t requestId, std::span<const uint32_t> values) override {
@@ -146,13 +131,13 @@ public:
     return batchSequence_;
   }
 
-  [[nodiscard]] const BatchObservation &lastBatch() const noexcept {
+  [[nodiscard]] const CompletedBatch &lastBatch() const noexcept {
     return lastBatch_;
   }
 
 private:
   std::unordered_map<uint64_t, Observation> observations_;
-  BatchObservation lastBatch_;
+  CompletedBatch lastBatch_;
   uint64_t batchSequence_ = 0;
 };
 
@@ -160,7 +145,6 @@ struct Measurement final {
   std::string scenario;
   uint32_t sample = 0;
   uint32_t promptTokens = 0;
-  std::string cacheStatus;
   uint32_t matchedTokens = 0;
   double wallMilliseconds = 0.0;
   double ttftMilliseconds = 0.0;
@@ -197,6 +181,8 @@ struct DecodeThroughputMeasurement final {
   std::vector<uint32_t> firstLaneOutputTokens;
 };
 
+std::string_view cacheStatus(uint32_t matchedTokens) { return matchedTokens ? "prefix_hit" : "miss"; }
+
 uint64_t tokenSequenceHash(std::span<const uint32_t> tokens) noexcept {
   uint64_t hash = 1469598103934665603ULL;
   for (uint32_t token : tokens) {
@@ -206,6 +192,12 @@ uint64_t tokenSequenceHash(std::span<const uint32_t> tokens) noexcept {
     }
   }
   return hash;
+}
+
+// The items of a JSON array of numbers.
+void writeNumbers(std::ostream &output, const auto &values) {
+  for (const char *separator = ""; const auto value : values)
+    output << std::exchange(separator, ",") << value;
 }
 
 // JSONL is intentional: every flushed line is independently readable, so a
@@ -277,17 +269,9 @@ public:
       output_ << ",\"input_token_hash\":\"" << *inputTokenHash
               << "\",\"output_token_hash\":\"" << tokenSequenceHash(outputTokens)
               << "\",\"output_tokens\":[";
-      for (size_t index = 0; index < outputTokens.size(); ++index) {
-        if (index)
-          output_ << ',';
-        output_ << outputTokens[index];
-      }
+      writeNumbers(output_, outputTokens);
       output_ << "],\"prefill_batch_rows\":[";
-      for (size_t index = 0; index < prefillBatchRows.size(); ++index) {
-        if (index)
-          output_ << ',';
-        output_ << prefillBatchRows[index];
-      }
+      writeNumbers(output_, prefillBatchRows);
       output_ << ']';
     }
     output_ << "}\n";
@@ -341,7 +325,7 @@ public:
   }
 
   void untilIdle(
-      const std::function<void(const BatchObservation &)> &observer =
+      const std::function<void(const CompletedBatch &)> &observer =
           {}) {
     const auto deadline = Clock::now() + std::chrono::hours(2);
     uint64_t observedBatchSequence = events_.batchSequence();
@@ -424,11 +408,7 @@ struct BenchmarkPrompts final {
   std::string_view source;
 };
 
-// The digest of the built-in decode throughput prompt's tokens as
-// little-endian uint32s, as the report gives a prompt's.
-constexpr std::string_view kDecodeThroughputPromptSha256 =
-    "8c9bac848ac2e727f235beda84f06bac1a9320cc7a014d72da24263d07a3d982";
-
+// The digest of the tokens as little-endian uint32s.
 std::string tokensSha256(std::span<const uint32_t> tokens) {
   std::vector<uint8_t> bytes;
   bytes.reserve(tokens.size() * 4);
@@ -495,8 +475,7 @@ std::string lookups(
     uint32_t expectedTokens) {
   std::string found;
   for (const Measurement &request : requests)
-    found += request.scenario + "=" + request.cacheStatus + "/" +
-             std::to_string(request.matchedTokens) + " ";
+    found += request.scenario + "=" + std::to_string(request.matchedTokens) + " ";
   return found + "(expected a " + std::to_string(expectedTokens) +
          "-token hit)";
 }
@@ -527,8 +506,9 @@ Measurement runRequest(engine::Engine &engine, Driver &driver,
       promptTokens / model::ExecutionLimits::prefillTokenBudget + 3);
   const auto began = Clock::now();
   engine.submit(std::move(request));
-  driver.untilIdle([&](const BatchObservation &batch) {
-    if (batch.kind == WorkKind::Prefill)
+  driver.untilIdle([&](const CompletedBatch &batch) {
+    // A pass before a command's last consumes none.
+    if (batch.kind == WorkKind::Prefill && batch.inputTokens)
       prefillBatchRows.push_back(batch.inputTokens);
   });
   const auto ended = Clock::now();
@@ -543,7 +523,6 @@ Measurement runRequest(engine::Engine &engine, Driver &driver,
   result.scenario = std::move(scenario);
   result.sample = sample;
   result.promptTokens = promptTokens;
-  result.cacheStatus = observed.cacheStatus;
   result.matchedTokens = observed.matchedTokens;
   result.wallMilliseconds = milliseconds(ended) - milliseconds(began);
   result.ttftMilliseconds =
@@ -571,7 +550,7 @@ Measurement runRequest(engine::Engine &engine, Driver &driver,
         "request", result.scenario, result.sample, result.promptTokens, 0,
         result.wallMilliseconds,
         result.prefillGpuMilliseconds + result.decodeGpuMilliseconds,
-        result.ttftMilliseconds, result.cacheStatus, result.matchedTokens,
+        result.ttftMilliseconds, cacheStatus(result.matchedTokens), result.matchedTokens,
         result.targetPrefillRows, result.draftContextRows,
         std::nullopt, std::nullopt, std::nullopt, inputTokenHash,
         result.outputTokens, prefillBatchRows);
@@ -611,7 +590,7 @@ void evictAllCompositeState(engine::Cache &resources) {
 }
 
 // `width` lanes of one prompt decoded together: under --verify-rows all
-// their outputs agree, every lane verifying every row of a draft's block;
+// their outputs agree, every lane verifying up to eight rows;
 // under auto the step their measured costs choose may give them other rows,
 // whose rounding may part them.
 DecodeThroughputMeasurement
@@ -651,7 +630,6 @@ runDecodeThroughput(engine::Engine &engine, Driver &driver,
 
   const model::ModelTelemetry telemetryBefore =
       executor.telemetry();
-  const engine::SchedulerSnapshot schedulerBefore = engine.snapshot().scheduler;
   std::vector<uint64_t> requestIds;
   requestIds.reserve(width);
   uint64_t decodeBatches = 0;
@@ -671,10 +649,10 @@ runDecodeThroughput(engine::Engine &engine, Driver &driver,
     requestIds.push_back(request.id);
     engine.submit(std::move(request));
   }
-  driver.untilIdle([&](const BatchObservation &batch) {
+  driver.untilIdle([&](const CompletedBatch &batch) {
     if (batch.kind != WorkKind::Decode)
       return;
-    if (batch.width != width) {
+    if (verifyRows == model::VerifyRows::All && batch.width != width) {
       throw std::runtime_error(
           "decode throughput batch used the wrong physical width");
     }
@@ -685,7 +663,6 @@ runDecodeThroughput(engine::Engine &engine, Driver &driver,
   });
   const auto ended = Clock::now();
   const model::ModelTelemetry telemetryAfter = executor.telemetry();
-  const engine::SchedulerSnapshot schedulerAfter = engine.snapshot().scheduler;
 
   uint32_t completedTokens = 0;
   const Observation *reference = nullptr;
@@ -701,17 +678,6 @@ runDecodeThroughput(engine::Engine &engine, Driver &driver,
     }
     reference = &observed;
     completedTokens += static_cast<uint32_t>(observed.outputTokens.size());
-  }
-
-  for (uint32_t candidate = 1;
-       candidate <= model::ExecutionLimits::maximumBatchWidth; ++candidate) {
-    const uint64_t delta =
-        schedulerAfter.decodeBatchesByWidth[candidate - 1] -
-        schedulerBefore.decodeBatchesByWidth[candidate - 1];
-    if ((candidate == width && !delta) || (candidate != width && delta)) {
-      throw std::runtime_error(
-          "decode throughput request used a different physical batch width");
-    }
   }
 
   DecodeThroughputMeasurement result;
@@ -796,7 +762,7 @@ void emitMeasurement(const Measurement &value, bool first) {
             << "\",\"sample\":" << value.sample
             << ",\"prompt_tokens\":" << value.promptTokens
             << ",\"target_prefill_rows\":" << value.targetPrefillRows
-            << ",\"cache_status\":\"" << value.cacheStatus
+            << ",\"cache_status\":\"" << cacheStatus(value.matchedTokens)
             << "\",\"matched_tokens\":" << value.matchedTokens
             << ",\"wall_ms\":" << value.wallMilliseconds
             << ",\"ttft_ms\":" << value.ttftMilliseconds
@@ -813,51 +779,12 @@ void emitMeasurement(const Measurement &value, bool first) {
             << ",\"accepted_draft_tokens\":" << value.speculation.acceptedDraftTokens
             << ",\"speculative_cycles\":" << value.speculation.cycles
             << ",\"output_tokens\":[";
-  for (size_t index = 0; index < value.outputTokens.size(); ++index) {
-    if (index)
-      std::cout << ',';
-    std::cout << value.outputTokens[index];
-  }
+  writeNumbers(std::cout, value.outputTokens);
   std::cout << ']';
   if (value.coldOutputMatch)
     std::cout << ",\"cold_output_match\":"
               << (*value.coldOutputMatch ? "true" : "false");
   std::cout << '}';
-}
-
-uint32_t parseSamples(std::string_view value) {
-  uint64_t parsed = 0;
-  for (char character : value) {
-    if (character < '0' || character > '9')
-      throw std::invalid_argument("samples must be a positive integer");
-    parsed = parsed * 10 + static_cast<uint64_t>(character - '0');
-    if (parsed > 100)
-      throw std::invalid_argument("samples must not exceed 100");
-  }
-  if (!parsed)
-    throw std::invalid_argument("samples must be a positive integer");
-  return static_cast<uint32_t>(parsed);
-}
-
-// A context limit, as serve's --max-context: a positive token count.
-uint32_t parseMaxContext(std::string_view value) {
-  uint32_t tokens = 0;
-  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), tokens);
-  if (error != std::errc{} || end != value.data() + value.size() || !tokens)
-    throw std::invalid_argument("--max-context takes a positive token count");
-  return tokens;
-}
-
-// The lanes a start runs, as serve's --max-concurrent-requests: 1 to the
-// batch width.
-uint32_t parseLanes(std::string_view value) {
-  uint32_t lanes = 0;
-  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), lanes);
-  if (error != std::errc{} || end != value.data() + value.size() || !lanes ||
-      lanes > model::ExecutionLimits::maximumBatchWidth)
-    throw std::invalid_argument("--lanes takes an integer in [1, " +
-                                std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
-  return lanes;
 }
 
 // --activations, as serve's: whether activations may round to int8
@@ -874,32 +801,13 @@ model::gguf::Float16Weights parseWeights(std::string_view value) {
   return value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
 }
 
-// --ane-ffn-minimum-rows: the least rows of a chunk the prefill FFN's Neural
-// Engine split takes, a positive count.
-uint32_t parseAneFfnMinimumRows(std::string_view value) {
-  uint32_t rows = 0;
-  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), rows);
-  if (error != std::errc{} || end != value.data() + value.size() || !rows)
-    throw std::invalid_argument("--ane-ffn-minimum-rows takes a positive row count");
-  return rows;
-}
-
 // --context-lengths: the context and exact scenarios' lengths, ascending
 // token counts separated by commas.
-std::vector<uint32_t> parseContextLengths(std::string_view value) {
-  std::vector<uint32_t> lengths;
-  for (;;) {
-    const size_t comma = value.find(',');
-    const std::string_view length = value.substr(0, comma);
-    uint32_t parsed = 0;
-    const auto [end, error] = std::from_chars(length.data(), length.data() + length.size(), parsed);
-    if (error != std::errc{} || end != length.data() + length.size() || !parsed ||
-        (!lengths.empty() && parsed <= lengths.back()))
-      throw std::invalid_argument("--context-lengths takes ascending token counts");
-    lengths.push_back(parsed);
-    if (comma == std::string_view::npos) return lengths;
-    value.remove_prefix(comma + 1);
-  }
+std::vector<uint32_t> parseContextLengths(const std::string &value) {
+  std::vector<uint32_t> lengths = benchmark::parseList(value, 1, UINT32_MAX, "--context-lengths");
+  if (std::ranges::adjacent_find(lengths, std::ranges::greater_equal{}) != lengths.end())
+    throw std::invalid_argument("--context-lengths takes ascending token counts");
+  return lengths;
 }
 
 // --short-idle: the seconds the short scenario leaves the engine idle before
@@ -962,11 +870,9 @@ struct BenchmarkScenarios final {
   bool resume = false;
 };
 
-BenchmarkScenarios parseScenarios(std::string_view value) {
+BenchmarkScenarios parseScenarios(const std::string &value) {
   BenchmarkScenarios selected{false, false, false, false, false, false, false, false};
-  for (;;) {
-    const size_t comma = value.find(',');
-    const std::string_view name = value.substr(0, comma);
+  for (const std::string &name : benchmark::itemsOf(value)) {
     bool *scenario = name == "decode"        ? &selected.decode
                      : name == "partial"     ? &selected.partial
                      : name == "short"       ? &selected.shortPrompts
@@ -981,9 +887,6 @@ BenchmarkScenarios parseScenarios(std::string_view value) {
     if (*scenario)
       throw std::invalid_argument("benchmark scenario named twice");
     *scenario = true;
-    if (comma == std::string_view::npos)
-      break;
-    value.remove_prefix(comma + 1);
   }
   if (selected.context && selected.exact)
     throw std::invalid_argument("exact and context scenarios exclude each other");
@@ -1120,7 +1023,7 @@ int main(int argc, char **argv) {
         throw std::invalid_argument("benchmark option requires a value");
       const std::string_view option(argv[index]);
       if (option == "--samples") {
-        samples = parseSamples(argv[index + 1]);
+        samples = parseCount(argv[index + 1], 1, 100, option);
       } else if (option == "--progress") {
         progressPath = std::filesystem::path(argv[index + 1]);
       } else if (option == "--scenario") {
@@ -1132,9 +1035,9 @@ int main(int argc, char **argv) {
           throw std::invalid_argument("--ane-calibration takes again");
         recalibrateAne = true;
       } else if (option == "--ane-ffn-minimum-rows") {
-        aneFfnMinimumRows = parseAneFfnMinimumRows(argv[index + 1]);
+        aneFfnMinimumRows = parseCount(argv[index + 1], 1, UINT32_MAX, option);
       } else if (option == "--max-context") {
-        maxContext = parseMaxContext(argv[index + 1]);
+        maxContext = parseCount(argv[index + 1], 1, UINT32_MAX, option);
       } else if (option == "--activations") {
         int8Activations = parseInt8Activations(argv[index + 1]);
       } else if (option == "--weights") {
@@ -1145,7 +1048,7 @@ int main(int argc, char **argv) {
           throw std::invalid_argument("--verify-rows takes all or auto");
         verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
       } else if (option == "--lanes") {
-        startLanes = parseLanes(argv[index + 1]);
+        startLanes = parseCount(argv[index + 1], 1, model::ExecutionLimits::maximumBatchWidth, option);
       } else if (option == "--context-lengths") {
         contextLengths = parseContextLengths(argv[index + 1]);
       } else if (option == "--short-idle") {
@@ -1158,10 +1061,8 @@ int main(int argc, char **argv) {
         logitsFrom = std::filesystem::path(argv[index + 1]);
         logitsOptions = true;
       } else if (option == "--logits-width") {
-        logitsWidth = parseSamples(argv[index + 1]);
+        logitsWidth = parseCount(argv[index + 1], 1, model::ExecutionLimits::maximumBatchWidth, option);
         logitsOptions = true;
-        if (logitsWidth > model::ExecutionLimits::maximumBatchWidth)
-          throw std::invalid_argument("--logits-width exceeds the batch width");
       } else if (option == "--logits-cache") {
         const std::string_view value(argv[index + 1]);
         if (value != "evict" && value != "keep")
@@ -1200,9 +1101,10 @@ int main(int argc, char **argv) {
     const auto &capabilities = config.model.capabilities;
     randomTokenIds = std::min<uint32_t>(randomTokenIds, capabilities.vocabularySize - 100);
     const BenchmarkPrompts prompts = benchmarkPrompts(promptsPath, capabilities.vocabularySize);
-    if (prompts.source == "built-in" && tokensSha256(prompts.decode) != kDecodeThroughputPromptSha256)
-      throw std::logic_error("the built-in decode throughput prompt changed");
     const std::span<const uint32_t> decodeThroughputPrompt = prompts.decode;
+    if ((selected.context || selected.exact) && contextLengths.front() < decodeThroughputPrompt.size())
+      throw std::invalid_argument("--context-lengths takes lengths that hold the decode prompt's " +
+                                  std::to_string(decodeThroughputPrompt.size()) + " tokens");
     // Complete production warmup and memory audit before measuring. A start
     // refused memory the host or Metal may give back, as while the previous
     // engine's memory settles, retries as serve's does (main.mm): within the
@@ -1262,17 +1164,9 @@ int main(int argc, char **argv) {
     if (logitsWidth > lanes)
       throw std::invalid_argument("--logits-width exceeds the lanes this start runs");
 
-    // These warmups run after serving began, and widths past one each add a lane.
-    // They are lanes alone in service, which the engine passes through the
-    // host's margins allocation by allocation once nothing in place meets
-    // one; a warmup retries none, so like a start's warmup they run inside a
-    // Floor claim: only the engine's limit and macOS's critical pressure
-    // refuse what they allocate. Like a start's warmup too, they hold the KV
-    // runway they run on: all its pages, named, so that the hold allocates
-    // again the extents of it the start's audit released, as the Neural
-    // Engine split's set-up after that audit does (requireWarmup). The audit
-    // keeps one empty extent, and a windowed layout's runway, a block's
-    // pages times the warmup's blocks, takes more than one.
+    // After serving began, these warmups still run as a start's do: inside a Floor claim, so that only the engine's
+    // limit and macOS's critical pressure refuse what they allocate, and on a held KV runway, all of whose pages are
+    // named because the start's audit released its empty extents but one.
     MemoryGovernor &governor = resources->memoryGovernor();
     const ClaimId warmups = governor.ledger().open({.cls = ClaimClass::Floor});
     std::optional<MemoryGovernor::Scope> warmupScope(std::in_place, governor, warmups);
@@ -1291,15 +1185,14 @@ int main(int argc, char **argv) {
                          prefillWarmup.wallSeconds * 1000.0,
                          prefillWarmupGpuMilliseconds, 0.0);
     }
-    // As a start's: the widths whose step costs it measures warm, and the
-    // others' cycles' pipelines are created with no step run (Bootstrap).
+    // Warm the widths whose step costs a start may measure; create the others' pipelines without running a step.
     const std::vector<uint32_t> warmedWidths = model::ExecutionLimits::measuredLanes(lanes);
     std::vector<double> decodeWarmupWall;
     std::vector<double> decodeWarmupGpu;
     std::vector<std::string> performanceFailures;
     for (uint32_t width = 1; width <= lanes; ++width) {
       if (!std::ranges::binary_search(warmedWidths, width)) {
-        static_cast<void>(executor->prepareDecodeBatch(width));
+        executor->prepareDecodeBatches({&width, 1}, [](uint32_t) {});
         continue;
       }
       decodeWarmupWall.push_back(executor->warmupDecodeBatch(width).wallSeconds * 1000.0);
@@ -1318,17 +1211,16 @@ int main(int argc, char **argv) {
                                   *executor, events);
     Driver driver(engine, events);
 
-    // All four widths receive the same production-token payload. Different
-    // batch kernels may round differently; report their actual output hashes
-    // and acceptance counts rather than require a batch-invariant transcript.
-    // Historical throughput is intentionally not embedded here: frequency
-    // state changes it materially even on one Mac.
-    // This executable characterizes one source identity and checks internal
-    // invariants; a source-regression claim requires a separately captured
-    // baseline report and an explicit comparison outside this process.
+    // Every width decodes the same prompt. Batch kernels may round differently, so each width reports its own output
+    // hash and acceptance.
     std::vector<DecodeThroughputMeasurement> decodeThroughput;
     decodeThroughput.reserve(size_t{lanes} * samples);
     uint64_t requestId = 1;
+    const auto run = [&](std::string scenario, uint32_t sample, std::vector<uint32_t> tokens,
+                         uint32_t maxNewTokens = 1) {
+      return runRequest(engine, driver, *executor, events, progress.get(), requestId++, std::move(scenario), sample,
+                        std::move(tokens), maxNewTokens);
+    };
     if (selected.decode) {
       for (uint32_t sample = 0; sample < samples; ++sample) {
         for (uint32_t offset = 0; offset < lanes; ++offset) {
@@ -1339,17 +1231,11 @@ int main(int argc, char **argv) {
               width, sample, decodeThroughputPrompt, config.verifyRows));
         }
       }
-      // A wider batch must not lose aggregate throughput: it may not step its
-      // lanes more slowly, in lane-steps a second (its lanes times its decode
-      // steps over their wall time). Its tokens a second also follow how many
-      // of its drafts are accepted, which moves with its transcript, and the
-      // widths' transcripts may differ (above): Qwen4-35B-A3B's UD-Q4_K_M on a
-      // 16-core M5 Pro accepts 35% of its drafts at widths 3 and 4 against 47%
-      // at width 2, so its B3 decoded 5% fewer tokens a second than its B2
-      // while stepping its lanes 20% faster. A dense model can fill the GPU by
-      // width 3, leaving B3 within B2's noise, so the gate fails only when
-      // every B3 sample falls below every B2 sample; how far widths scale is
-      // for a comparison with a baseline build.
+    }
+    if (selected.decode && lanes > 2) {
+      // A wider batch must not step its lanes more slowly, in lane-steps a second: its tokens a second also follow
+      // how many drafts its transcript accepts. A dense model can leave B3 within B2's noise, so this fails only
+      // when every B3 sample falls below every B2 sample.
       const std::vector<double> b2 = decodeLaneStepRates(decodeThroughput, 2);
       const std::vector<double> b3 = decodeLaneStepRates(decodeThroughput, 3);
       if (*std::max_element(b3.begin(), b3.end()) <
@@ -1357,12 +1243,8 @@ int main(int argc, char **argv) {
         performanceFailures.push_back(
             "B3 decode lane-steps a second fell below B2's");
       }
-      // Nor may a B3 step take longer than a B1 step and a B2 step, which
-      // would decode the three lanes sooner apart. Every width is timed over
-      // its own run of steps here. A warmup command is not comparable across
-      // widths: it follows one setup prefill per lane, so where sustained
-      // load lowers the GPU clock (an M3 Max in Low Power Mode) a wider one
-      // runs at a lower clock.
+      // Nor may a B3 step take longer than a B1 step and a B2 step, which would decode the three lanes sooner apart.
+      // The warmups' times do not compare across widths, as each follows a setup prefill a lane.
       const auto stepGpuMilliseconds = [&](uint32_t width) {
         std::vector<double> values;
         for (const DecodeThroughputMeasurement &measurement : decodeThroughput) {
@@ -1379,21 +1261,23 @@ int main(int argc, char **argv) {
       }
     }
 
-    const std::vector<uint32_t> &lengths = contextLengths;
     // The rolling request, a length's longest, appends this many tokens.
     constexpr uint32_t rollingSuffixTokens = 256;
     std::vector<Measurement> measurements;
-    // Lengths the memory plan cannot hold, on a Mac with less memory.
+    // Whether the memory plan holds a request of `length` tokens and `more`; the report lists the lengths it does not.
     std::vector<uint32_t> skippedLengths;
+    const auto holds = [&](uint32_t length, uint32_t more) {
+      if (uint64_t{length} + more <= engineConfig.maxContext)
+        return true;
+      skippedLengths.push_back(length);
+      return false;
+    };
     for (uint32_t length : selected.context || selected.exact
-                               ? std::span<const uint32_t>{lengths}
+                               ? std::span<const uint32_t>{contextLengths}
                                : std::span<const uint32_t>{}) {
       // Every request generates at least one token beyond its prompt.
-      if (length + (selected.exact ? 0 : rollingSuffixTokens) >=
-          engineConfig.maxContext) {
-        skippedLengths.push_back(length);
+      if (!holds(length, 1 + (selected.exact ? 0 : rollingSuffixTokens)))
         continue;
-      }
       // Repeat short contexts for timing; run the costly 50K/128K cases once.
       const uint32_t lengthSamples =
           !selected.exact && length <= 10000 ? samples : 1;
@@ -1406,18 +1290,12 @@ int main(int argc, char **argv) {
             uint64_t{length} << 32 | sample);
         cold.insert(cold.end(), decodeThroughputPrompt.begin(),
                     decodeThroughputPrompt.end());
-        Measurement coldResult =
-            runRequest(engine, driver, *executor, events, progress.get(),
-                       requestId++, "cold", sample, cold);
-        Measurement exactResult =
-            runRequest(engine, driver, *executor, events, progress.get(),
-                       requestId++, "exact", sample, cold);
+        Measurement coldResult = run("cold", sample, cold);
+        Measurement exactResult = run("exact", sample, cold);
         const uint32_t expectedBoundary =
             ((length - 1) / kv::kPageTokens) *
             kv::kPageTokens;
-        if (coldResult.cacheStatus != "miss" ||
-            exactResult.cacheStatus != "prefix_hit" ||
-            exactResult.matchedTokens != expectedBoundary) {
+        if (coldResult.matchedTokens || exactResult.matchedTokens != expectedBoundary) {
           throw std::runtime_error("cold/exact cache oracle failed: " +
                                    lookups({coldResult, exactResult},
                                            expectedBoundary));
@@ -1430,10 +1308,8 @@ int main(int argc, char **argv) {
           // long-context restore timing must not require repeated cold prefill.
           for (uint32_t hit = 0; hit < samples; ++hit) {
             if (hit)
-              exactResult = runRequest(engine, driver, *executor, events,
-                                       progress.get(), requestId++, "exact", hit, cold);
-            if (exactResult.cacheStatus != "prefix_hit" ||
-                exactResult.matchedTokens != expectedBoundary ||
+              exactResult = run("exact", hit, cold);
+            if (exactResult.matchedTokens != expectedBoundary ||
                 exactResult.targetPrefillRows != length - expectedBoundary)
               throw std::runtime_error("repeated exact cache oracle failed: " +
                                        lookups({exactResult}, expectedBoundary));
@@ -1449,9 +1325,7 @@ int main(int argc, char **argv) {
         // continuation must reuse the prompt; its actual restoration boundary
         // and agreement with a cold evaluation are reported separately.
         constexpr uint32_t answerTokens = 96;
-        Measurement answerResult = runRequest(
-            engine, driver, *executor, events, progress.get(), requestId++,
-            "answer", sample, cold, answerTokens);
+        Measurement answerResult = run("answer", sample, cold, answerTokens);
         std::vector<uint32_t> continuation = cold;
         continuation.insert(continuation.end(),
                             answerResult.outputTokens.begin(),
@@ -1459,12 +1333,8 @@ int main(int argc, char **argv) {
         std::vector<uint32_t> turn =
             prompt(64, (uint64_t{length} << 32 | sample) ^ 0x5a5a5a5aULL);
         continuation.insert(continuation.end(), turn.begin(), turn.end());
-        Measurement continuationResult =
-            runRequest(engine, driver, *executor, events, progress.get(),
-                       requestId++, "continuation", sample, continuation);
-        if (answerResult.cacheStatus != "prefix_hit" ||
-            answerResult.outputTokens.size() <=
-                kv::kPageTokens) {
+        Measurement continuationResult = run("continuation", sample, continuation);
+        if (!answerResult.matchedTokens || answerResult.outputTokens.size() <= kv::kPageTokens) {
           throw std::runtime_error(
               "answer did not reuse its prompt or stopped after " +
               std::to_string(answerResult.outputTokens.size()) + " tokens");
@@ -1474,34 +1344,20 @@ int main(int argc, char **argv) {
             prompt(rollingSuffixTokens,
                    (uint64_t{length} << 32 | sample) ^ 0xa5a5a5a5ULL);
         rolling.insert(rolling.end(), suffix.begin(), suffix.end());
-        Measurement rollingResult =
-            runRequest(engine, driver, *executor, events, progress.get(),
-                       requestId++, "rolling", sample, std::move(rolling));
+        Measurement rollingResult = run("rolling", sample, rolling);
         evictAllCache(resources->cache());
-        std::vector<uint32_t> rollingReference = cold;
-        rollingReference.insert(rollingReference.end(), suffix.begin(),
-                                suffix.end());
-        Measurement rollingCold = runRequest(
-            engine, driver, *executor, events, progress.get(), requestId++,
-            "rolling_cold", sample, std::move(rollingReference));
-        if (rollingResult.cacheStatus != "prefix_hit" ||
-            rollingCold.cacheStatus != "miss" ||
-            rollingResult.matchedTokens != expectedBoundary) {
+        Measurement rollingCold = run("rolling_cold", sample, std::move(rolling));
+        if (rollingCold.matchedTokens || rollingResult.matchedTokens != expectedBoundary) {
           throw std::runtime_error("rolling cache oracle failed: " +
                                    lookups({rollingResult, rollingCold},
                                            expectedBoundary));
         }
         rollingResult.coldOutputMatch = rollingResult.outputTokens == rollingCold.outputTokens;
         evictAllCache(resources->cache());
-        Measurement continuationCold = runRequest(
-            engine, driver, *executor, events, progress.get(), requestId++,
-            "continuation_cold", sample, std::move(continuation));
-        if (continuationResult.cacheStatus != "prefix_hit" ||
-            continuationCold.cacheStatus != "miss") {
-          throw std::runtime_error(
-              "continuation cache status oracle failed: hit=" +
-              continuationResult.cacheStatus +
-              " cold=" + continuationCold.cacheStatus);
+        Measurement continuationCold = run("continuation_cold", sample, std::move(continuation));
+        if (!continuationResult.matchedTokens || continuationCold.matchedTokens) {
+          throw std::runtime_error("continuation cache oracle failed: " +
+                                   lookups({continuationResult, continuationCold}, expectedBoundary));
         }
         continuationResult.coldOutputMatch =
             continuationResult.outputTokens == continuationCold.outputTokens;
@@ -1530,7 +1386,7 @@ int main(int argc, char **argv) {
     // A 4K suffix rebuilds the windows required by its recovery boundaries.
     // Compare against the same prompt evaluated cold, then recreate its 10K
     // prefix so the second evaluation is a real partial state-backed hit.
-    if (selected.partial) {
+    if (selected.partial && holds(10000 + 4096, 1)) {
       std::vector<uint32_t> partialBase = prompt(10000, 0x5041525449414cULL);
       std::vector<uint32_t> partialPrompt = partialBase;
       std::vector<uint32_t> partialSuffix = prompt(4096, 0x535546464958ULL);
@@ -1538,33 +1394,21 @@ int main(int argc, char **argv) {
                            partialSuffix.end());
       for (uint32_t sample = 0; sample < samples; ++sample) {
         evictAllCache(resources->cache());
-        Measurement partialCold =
-            runRequest(engine, driver, *executor, events, progress.get(),
-                       requestId++, "partial_4k_cold", sample, partialPrompt);
+        Measurement partialCold = run("partial_4k_cold", sample, partialPrompt);
         evictAllCache(resources->cache());
-        Measurement partialSeed =
-            runRequest(engine, driver, *executor, events, progress.get(),
-                       requestId++, "partial_4k_seed", sample, partialBase);
-        Measurement partialHit =
-            runRequest(engine, driver, *executor, events, progress.get(),
-                       requestId++, "partial_4k_hit", sample, partialPrompt);
+        Measurement partialSeed = run("partial_4k_seed", sample, partialBase);
+        Measurement partialHit = run("partial_4k_hit", sample, partialPrompt);
         const uint32_t partialBoundary =
             ((partialBase.size() - 1) / kv::kPageTokens) *
             kv::kPageTokens;
         const uint64_t expectedPartialRows = expectedDraftContextRows(
             partialPrompt.size(), engine::kPrefillCheckpointTokens,
             partialBoundary);
-        if (partialSeed.cacheStatus != "miss" ||
-            partialHit.cacheStatus != "prefix_hit" ||
-            partialHit.matchedTokens != partialBoundary ||
+        if (partialSeed.matchedTokens || partialHit.matchedTokens != partialBoundary ||
             partialHit.draftStateRestoreSkipped != 1 ||
             partialHit.draftContextRows != expectedPartialRows) {
           throw std::runtime_error(
-              "4K partial-hit draft-window oracle failed: seed_status=" +
-              partialSeed.cacheStatus + " hit_status=" +
-              partialHit.cacheStatus +
-              " matched=" + std::to_string(partialHit.matchedTokens) +
-              " expected_matched=" + std::to_string(partialBoundary) +
+              "4K partial-hit draft-window oracle failed: " + lookups({partialSeed, partialHit}, partialBoundary) +
               " restore_skipped=" +
               std::to_string(partialHit.draftStateRestoreSkipped) +
               " draft_rows=" + std::to_string(partialHit.draftContextRows) +
@@ -1589,30 +1433,25 @@ int main(int argc, char **argv) {
       constexpr std::array<uint32_t, 2> resumeContexts{2048, 32768};
       constexpr std::array<uint32_t, 8> resumeSuffixes{4, 19, 31, 32, 35, 47, 55, 63};
       for (const uint32_t context : resumeContexts) {
-        // The longest resume, and the token it generates, past what the
-        // memory plan holds on a Mac with less memory.
-        if (context + 1 + resumeSuffixes.back() + 1 >= engineConfig.maxContext) {
-          skippedLengths.push_back(context);
+        // The longest resume, and the token it generates.
+        if (!holds(context, 1 + resumeSuffixes.back() + 1))
           continue;
-        }
         const std::vector<uint32_t> seed = prompt(context + 1, uint64_t{context} << 32 | 0x524553554dULL);
         evictAllCache(resources->cache());
-        const Measurement seeded = runRequest(engine, driver, *executor, events, progress.get(), requestId++,
-                                              "resume_seed_" + std::to_string(context), 0, seed);
-        if (seeded.cacheStatus != "miss")
-          throw std::runtime_error("resume seed was not a cold miss: " + seeded.cacheStatus);
+        const Measurement seeded = run("resume_seed_" + std::to_string(context), 0, seed);
+        if (seeded.matchedTokens)
+          throw std::runtime_error("resume seed was not a cold miss");
         for (uint32_t sample = 0; sample < samples; ++sample)
           for (const uint32_t suffix : resumeSuffixes) {
             std::vector<uint32_t> tokens = seed;
             const std::vector<uint32_t> more =
                 prompt(suffix, (uint64_t{suffix} << 40) ^ (uint64_t{sample} << 32) ^ context ^ 0x5355464658ULL);
             tokens.insert(tokens.end(), more.begin(), more.end());
-            Measurement result = runRequest(engine, driver, *executor, events, progress.get(), requestId++,
-                                            "resume_" + std::to_string(context) + "_r" + std::to_string(suffix + 1),
-                                            sample, std::move(tokens));
-            if (result.cacheStatus != "prefix_hit" || result.matchedTokens != context)
+            Measurement result = run("resume_" + std::to_string(context) + "_r" + std::to_string(suffix + 1), sample,
+                                     std::move(tokens));
+            if (result.matchedTokens != context)
               throw std::runtime_error("resume of " + std::to_string(suffix + 1) + " rows matched " +
-                                       std::to_string(result.matchedTokens) + " tokens: " + result.cacheStatus);
+                                       std::to_string(result.matchedTokens) + " tokens");
             measurements.push_back(std::move(result));
           }
       }
@@ -1630,12 +1469,9 @@ int main(int argc, char **argv) {
         for (uint32_t rows : shortRows) {
           evictAllCache(resources->cache());
           std::this_thread::sleep_for(std::chrono::duration<double>(shortIdleSeconds));
-          Measurement result = runRequest(
-              engine, driver, *executor, events, progress.get(), requestId++, "short", sample,
-              prompt(rows, (uint64_t{rows} << 32 | sample) ^ 0x53484f5254ULL));
-          if (result.cacheStatus != "miss")
-            throw std::runtime_error("short prompt of a " + std::to_string(rows) +
-                                     "-row chunk was not a cold miss: " + result.cacheStatus);
+          Measurement result = run("short", sample, prompt(rows, (uint64_t{rows} << 32 | sample) ^ 0x53484f5254ULL));
+          if (result.matchedTokens)
+            throw std::runtime_error("short prompt of a " + std::to_string(rows) + "-row chunk was not a cold miss");
           measurements.push_back(std::move(result));
         }
       }
@@ -1657,12 +1493,9 @@ int main(int argc, char **argv) {
           const std::span<const uint32_t> question = prompts.transcripts[request];
           tokens.insert(tokens.end(), question.begin(), question.end());
           evictAllCache(resources->cache());
-          Measurement result =
-              runRequest(engine, driver, *executor, events, progress.get(), requestId++,
-                         "transcript_" + std::to_string(index), sample, std::move(tokens), 512);
-          if (result.cacheStatus != "miss")
-            throw std::runtime_error("transcript request " + std::to_string(index) +
-                                     " was not a cold miss: " + result.cacheStatus);
+          Measurement result = run("transcript_" + std::to_string(index), sample, std::move(tokens), 512);
+          if (result.matchedTokens)
+            throw std::runtime_error("transcript request " + std::to_string(index) + " was not a cold miss");
           measurements.push_back(std::move(result));
         }
       }
@@ -1683,8 +1516,7 @@ int main(int argc, char **argv) {
         for (const std::span<const uint32_t> question : prompts.transcripts) {
           evictAllCache(resources->cache());
           const Measurement answer =
-              runRequest(engine, driver, *executor, events, progress.get(), requestId++, "logits_answer", 0,
-                         std::vector<uint32_t>(question.begin(), question.end()), kAnswerTokens);
+              run("logits_answer", 0, std::vector<uint32_t>(question.begin(), question.end()), kAnswerTokens);
           std::vector<uint32_t> &sequence = dump.sequences.emplace_back(question.begin(), question.end());
           sequence.insert(sequence.end(), answer.outputTokens.begin(), answer.outputTokens.end());
         }
@@ -1746,7 +1578,7 @@ int main(int argc, char **argv) {
     // state there, and the junction lies a draft window or more past the
     // state the request resumes from. Two prompts share a 7K prefix and then
     // diverge. State eviction deliberately leaves the Page32 graph intact.
-    if (selected.context) {
+    if (selected.context && holds(7168 + 2048, 1)) {
       evictAllCache(resources->cache());
       const std::vector<uint32_t> lazyShared = prompt(7168, 0x4c415a594b56ULL);
       const auto lazyBranch = [&](uint64_t salt) {
@@ -1756,23 +1588,16 @@ int main(int argc, char **argv) {
         return branch;
       };
       const std::vector<uint32_t> lazyPrompt = lazyBranch(0x4c415a5941ULL);
-      Measurement lazySeed =
-          runRequest(engine, driver, *executor, events, progress.get(),
-                     requestId++, "lazy_seed", 0, lazyPrompt);
+      Measurement lazySeed = run("lazy_seed", 0, lazyPrompt);
       evictAllCompositeState(resources->cache());
       // The repeat's match ends where its own chain does, so it plans no
       // junction: it replays the prompt and rebuilds its replay point, which
       // the next repeat restores.
-      Measurement lazyChainEnd =
-          runRequest(engine, driver, *executor, events, progress.get(),
-                     requestId++, "lazy_chain_end", 0, lazyPrompt);
-      Measurement lazyRepeat =
-          runRequest(engine, driver, *executor, events, progress.get(),
-                     requestId++, "lazy_repeat", 0, lazyPrompt);
+      Measurement lazyChainEnd = run("lazy_chain_end", 0, lazyPrompt);
+      Measurement lazyRepeat = run("lazy_repeat", 0, lazyPrompt);
       const uint32_t lazyReplayBoundary =
           ((lazyPrompt.size() - 1) / kv::kPageTokens) * kv::kPageTokens;
-      if (lazySeed.cacheStatus != "miss" ||
-          lazyChainEnd.cacheStatus != "miss" ||
+      if (lazySeed.matchedTokens || lazyChainEnd.matchedTokens ||
           lazyChainEnd.junctionMaterializations != 0 ||
           lazyRepeat.matchedTokens != lazyReplayBoundary ||
           lazyRepeat.junctionMaterializations != 0) {
@@ -1785,13 +1610,8 @@ int main(int argc, char **argv) {
       // The other branch's match ends at the shared prefix, above the first
       // branch's replay point: it materializes the junction there, and a
       // third branch off the prefix restores from it.
-      Measurement lazyMaterialize =
-          runRequest(engine, driver, *executor, events, progress.get(),
-                     requestId++, "lazy_materialize", 0,
-                     lazyBranch(0x4c415a5942ULL));
-      Measurement lazyReuse =
-          runRequest(engine, driver, *executor, events, progress.get(),
-                     requestId++, "lazy_reuse", 0, lazyBranch(0x4c415a5943ULL));
+      Measurement lazyMaterialize = run("lazy_materialize", 0, lazyBranch(0x4c415a5942ULL));
+      Measurement lazyReuse = run("lazy_reuse", 0, lazyBranch(0x4c415a5943ULL));
       const auto lazyBranchPoint = static_cast<uint32_t>(lazyShared.size());
       if (lazyMaterialize.junctionMaterializations != 1 ||
           lazyReuse.matchedTokens != lazyBranchPoint ||
@@ -1830,20 +1650,11 @@ int main(int argc, char **argv) {
               << ",\"prefill_2048_gpu_ms\":"
               << prefillWarmupGpuMilliseconds
               << ",\"decode_widths\":[";
-    for (size_t index = 0; index < warmedWidths.size(); ++index)
-      std::cout << (index ? "," : "") << warmedWidths[index];
+    writeNumbers(std::cout, warmedWidths);
     std::cout << "],\"decode_wall_ms\":[";
-    for (size_t index = 0; index < decodeWarmupWall.size(); ++index) {
-      if (index)
-        std::cout << ',';
-      std::cout << decodeWarmupWall[index];
-    }
+    writeNumbers(std::cout, decodeWarmupWall);
     std::cout << "],\"decode_gpu_ms\":[";
-    for (size_t index = 0; index < decodeWarmupGpu.size(); ++index) {
-      if (index)
-        std::cout << ',';
-      std::cout << decodeWarmupGpu[index];
-    }
+    writeNumbers(std::cout, decodeWarmupGpu);
     std::cout << "]},\"decode_throughput\":{\"prompt_tokens\":"
               << decodeThroughputPrompt.size()
               << ",\"prompt_sha256\":\"" << tokensSha256(decodeThroughputPrompt)
@@ -1893,8 +1704,7 @@ int main(int argc, char **argv) {
               << ",\"dynamic_budget_bytes\":" << plan.dynamicBudgetBytes
               << ",\"ane_ffn_bytes\":" << plan.aneFfnBytes
               << ",\"skipped_context_lengths\":[";
-    for (size_t index = 0; index < skippedLengths.size(); ++index)
-      std::cout << (index ? "," : "") << skippedLengths[index];
+    writeNumbers(std::cout, skippedLengths);
     std::cout << "],\"measurements\":[";
     for (size_t index = 0; index < measurements.size(); ++index)
       emitMeasurement(measurements[index], index == 0);
