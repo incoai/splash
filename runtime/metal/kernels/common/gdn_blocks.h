@@ -43,9 +43,9 @@ template <class T> inline float4 gdn_four(thread T &tensor, ushort element) {
 }
 
 constant constexpr auto kGdnOuter =
-    matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
 constant constexpr auto kGdnOuterFirst =
-    matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
 constant constexpr auto kGdnUpdate =
     matmul2d_descriptor(16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
 constant constexpr auto kGdnUpdateFirst =
@@ -129,9 +129,9 @@ inline void gdn_scan_blocks(GdnConvRows rows, device const bfloat *conv_weights,
   matmul2d<kGdnOuterFirst, execution_simdgroup> outer_first;
   matmul2d<kGdnUpdate, execution_simdgroup> update;
   matmul2d<kGdnUpdateFirst, execution_simdgroup> update_first;
-  // steps: the keys, then the queries, of key columns 16h on; columns: the keys of columns 32g on.
-  const auto steps = [&](device bfloat *block, ushort h) {
-    return tensor(block + first_column + 16 * h, extents<int, 16, 2 * Block>(), array<int, 2>{1, int(HeadDim)});
+  // steps: the keys, then the queries, of key columns 32g on; columns: the keys of columns 32g on.
+  const auto steps = [&](device bfloat *block, ushort g) {
+    return tensor(block + first_column + 32 * g, extents<int, 32, 2 * Block>(), array<int, 2>{1, int(HeadDim)});
   };
   const auto columns = [&](device bfloat *block, ushort g) {
     return tensor(block + first_column + 32 * g, extents<int, 32, Block>(), array<int, 2>{1, int(HeadDim)});
@@ -193,18 +193,15 @@ inline void gdn_scan_blocks(GdnConvRows rows, device const bfloat *conv_weights,
     auto sums = outer.template get_destination_cooperative_tensor<decltype(high), decltype(steps(block, 0)), float>();
     each([&](ushort g, thread auto &s) __attribute__((always_inline)) {
 #pragma clang loop unroll(full)
-      for (ushort h = 0; h < 2; ++h) {
-#pragma clang loop unroll(full)
-        for (ushort r = 0; r < 2; ++r) {
-          const GdnHalfParts parts(gdn_four(s, 8 * h + 4 * r));
-          gdn_put(high, 4 * r, parts.high);
-          gdn_put(low, 4 * r, parts.low);
-        }
-        auto right = steps(block, 2 * g + h);
-        if (g == 0 && h == 0) outer_first.run(low, right, sums);
-        else outer.run(low, right, sums);
-        outer.run(high, right, sums);
+      for (ushort i = 0; i < 4; ++i) {
+        const GdnHalfParts parts(gdn_four(s, 4 * i));
+        gdn_put(high, 4 * i, parts.high);
+        gdn_put(low, 4 * i, parts.low);
       }
+      auto right = steps(block, g);
+      if (g == 0) outer_first.run(low, right, sums);
+      else outer.run(low, right, sums);
+      outer.run(high, right, sums);
     });
     // R = V - A M, then [U | O1] = R [C | Y]. A row's residuals share a scale, which loses only the last bits of small
     // ones beside a large one. A value that is not finite spoils its row's outputs from the block's first token on.
@@ -255,8 +252,8 @@ inline void gdn_scan_blocks(GdnConvRows rows, device const bfloat *conv_weights,
       auto rows_high = solution_rows(solutions->parts[0][0]), rows_low = solution_rows(solutions->parts[1][0]);
       auto solved =
           update.template get_destination_cooperative_tensor<decltype(residual_high), decltype(rows_high), float>();
-      update_first.run(residual_low, rows_low, solved);
-      update.run(residual_low, rows_high, solved);
+      // The product of the two low halves is below the sums' last bit.
+      update_first.run(residual_low, rows_high, solved);
       update.run(residual_high, rows_low, solved);
       update.run(residual_high, rows_high, solved);
       // The queries' decays are read only here: held across the products they cost the halved scan 7%.

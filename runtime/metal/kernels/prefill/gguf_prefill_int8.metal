@@ -158,24 +158,20 @@ kernel void gguf_prefill_int8_quantize_tiles_impl(device const bfloat4 *input [[
     finite[r] = int8_activation_finite(largest);
   }
   float4 unit = scale;
-  if (!wide) {
 #pragma unroll
-    for (ushort step = 1; step < GGUF_PREFILL_INT8_TERMS; step *= 2) unit = max(unit, simd_shuffle_xor(unit, step));
-  }
+  for (ushort step = 1; step < GGUF_PREFILL_INT8_TERMS; step *= 2) unit = max(unit, simd_shuffle_xor(unit, step));
   if (!live) return;
+  unit = max(unit, 0x1p-120f);
 #pragma unroll
   for (uint w = 0; w < 8; ++w) codes[gguf_int8_tiles_codes(groups, row0, group * 32 + 4 * w) / 16] = words[w];
   const ulong at = gguf_int8_tiles_scale(groups, row0, group) / 4;
   scales[at] = int8_activation_values(wide && group % 2 ? sum : scale, finite);
-  if (!wide) {
-    unit = max(unit, 0x1p-120f);
-    reinterpret_cast<device half4 *>(scales + gguf_prefill_int8_scale_bytes(p.input_size, p.storage_rows) / 16)[at] =
-        half4(int8_activation_values(sum, finite) / unit);
-    if (group % GGUF_PREFILL_INT8_TERMS == 0)  // zeros past the chunk's rows, as all else
-      scales[gguf_int8_tiles_units_offset(p.input_size, p.storage_rows) / 16 +
-             gguf_int8_tiles_scale(gguf_int8_tiles_units(p.input_size), row0, group / GGUF_PREFILL_INT8_TERMS) / 4] =
-          select(float4(0.0f), unit, rows);
-  }
+  reinterpret_cast<device half4 *>(scales + gguf_prefill_int8_scale_bytes(p.input_size, p.storage_rows) / 16)[at] =
+      half4(int8_activation_values(sum, finite) / unit);
+  if (group % GGUF_PREFILL_INT8_TERMS == 0)  // zeros past the chunk's rows, as all else
+    scales[gguf_int8_tiles_units_offset(p.input_size, p.storage_rows) / 16 +
+           gguf_int8_tiles_scale(gguf_int8_tiles_units(p.input_size), row0, group / GGUF_PREFILL_INT8_TERMS) / 4] =
+        select(float4(0.0f), unit, rows);
 }
 template [[host_name("gguf_prefill_int8_quantize_tiles")]] kernel decltype(gguf_prefill_int8_quantize_tiles_impl<false>)
     gguf_prefill_int8_quantize_tiles_impl<false>;
