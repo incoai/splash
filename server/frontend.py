@@ -68,11 +68,15 @@ MIN_SAMPLING_TEMPERATURE = 0.01
 COMPLETION_DEFAULT_MAX_TOKENS = 16
 
 
+def _inside_reasoning(text, chat_format):
+    return text.rfind(chat_format.think_open) > text.rfind(chat_format.think_close)
+
+
 def _generation_prompt(probed, rendered, tokens, chat_format):
     """Whether the generation prompt opens the reasoning, and how many of the prompt's last tokens it is, zero if its
     tokens are not the prompt's last. `probed` holds the text and tokens found at startup, which must end the prompt."""
     text, ids = probed
-    thinking = text.rfind(chat_format.think_open) > text.rfind(chat_format.think_close)
+    thinking = _inside_reasoning(text, chat_format)
     if (
         not (text or chat_format.opens_own_message)
         or not rendered.endswith(text)
@@ -109,6 +113,7 @@ class Prompt:
     sent_effort: str | None
     # The effort set in chat_template_kwargs, which outranks the others; None if unset or the template reads none.
     template_effort: str | None
+    continuation: str | None
     response_format: dict | None
 
     @property
@@ -164,6 +169,7 @@ class RenderedPrompt:
     image_urls: list[str]
     image_positions: list[int]
     thinking: bool
+    answering: bool
     # Counted before images are expanded, which leaves it unchanged as they come earlier.
     generation_prompt_tokens: int
     head_tokens: int
@@ -731,9 +737,6 @@ class Frontend:
 
     def _prepare_prompt(self, body, responses_tools, *, deadline, without_slot):
         self.check_model(body)
-        # Refuse it rather than write the reply anew.
-        if body.get("continue_final_message"):
-            raise APIError(400, "continue_final_message is not supported")
         sent_effort = body.get("reasoning_effort")
         if sent_effort is not None:
             sent_effort = named_effort(sent_effort)
@@ -822,6 +825,48 @@ class Frontend:
         response_schema, response_validator = normalize_response_format(
             body.get("response_format")
         )
+        continuing = body.get("continue_final_message", False)
+        if not isinstance(continuing, bool):
+            raise APIError(400, "continue_final_message must be a boolean")
+        continuation = None
+        if continuing:
+            if body.get("add_generation_prompt", False) is not False:
+                raise APIError(
+                    400, "continue_final_message requires add_generation_prompt false"
+                )
+            final = messages[-1]
+            continuation = "content" if final.get("content") else "reasoning_content"
+            if (
+                final["role"] != "assistant"
+                or final.get("tool_calls")
+                or not isinstance(final.get(continuation), str)
+                or not final[continuation]
+            ):
+                raise APIError(
+                    400,
+                    "continue_final_message requires final assistant text without tool calls",
+                )
+            # A budget with opening tokens starts closed in the engine.
+            # A resumed block has already spent its opening in the prompt.
+            if (
+                self.chat_format.think_header_ids
+                and self._thinking_token_budget(body) == 0
+            ):
+                raise APIError(
+                    400, "continue_final_message cannot resume constrained output"
+                )
+            if (
+                continuation == "reasoning_content"
+                and self.chat_format.budget_start_ids
+                and (
+                    self._thinking_token_budget(body) is not None
+                    or self._strict_thinking(tool_policy)
+                )
+            ):
+                raise APIError(
+                    400,
+                    "this model cannot resume reasoning with a thinking budget or strict thinking",
+                )
         # Render PDFs only after every check: a render can hold the only PDF worker for a long time.
         messages = render_files(messages, deadline=deadline, without_slot=without_slot)
         if self.chat_format.call_syntax.arguments != "object":
@@ -842,6 +887,7 @@ class Frontend:
             if template_effort in REASONING_EFFORTS
             and self.chat_templates.select(tools).reads_effort
             else None,
+            continuation=continuation,
             response_format=body.get("response_format")
             if response_schema is not None
             else None,
@@ -932,6 +978,19 @@ class Frontend:
                 source = chat_template.declaring_source
         if self.chat_format.results_by_call:
             messages = results_by_call(messages)
+        field = prompt.continuation
+        if field:
+            if prompt.constrained:
+                raise APIError(
+                    400, "continue_final_message cannot resume constrained output"
+                )
+            add_generation_prompt = False
+            # Render a unique placeholder in the final field. This locates
+            # its opening even for repeated text and templates that trim
+            # whitespace. The prefix itself is quoted exactly once below.
+            marker = secrets.token_hex(16)
+            prefix = messages[-1][field]
+            messages = [*messages[:-1], {**messages[-1], field: marker}]
         options = template_options(
             reasoning_effort=prompt.reasoning_effort,
             preserve_thinking=prompt.preserve_thinking,
@@ -942,6 +1001,12 @@ class Frontend:
         if prompt.response_format is not None and chat_template.reads_response_format:
             options["response_format"] = prompt.response_format
         options |= prompt.template_kwargs
+        if field == "reasoning_content":
+            # History may retain reasoning even when a new reply cannot open it.
+            if self.chat_format.prompt_switches_reasoning and not _inside_reasoning(
+                chat_template.generation_prompt(options)[0], self.chat_format
+            ):
+                raise APIError(400, "cannot resume reasoning when it is disabled")
         with self.latencies.measure("images"):
             images = self._prepare_images(
                 messages, deadline, check_context=check_context
@@ -957,6 +1022,18 @@ class Frontend:
         remaining_request_time(deadline)
         try:
             rendered, alias = self._apply_chat_template(messages, source, options)
+            if field:
+                rendered, found, tail = rendered.partition(marker)
+                inside = _inside_reasoning(rendered, self.chat_format)
+                if (
+                    not found
+                    or marker in tail
+                    or inside != (field == "reasoning_content")
+                ):
+                    raise APIError(
+                        400, "chat template cannot continue this assistant message"
+                    )
+                rendered += self.prompt_tokenizer.quote(prefix)
             with self.latencies.measure("tokenization"):
                 tokens = self.prompt_tokenizer.encode(rendered, cache_salt)
         except APIError:
@@ -1002,7 +1079,7 @@ class Frontend:
             if len(video_positions) != len(video_urls):
                 raise APIError(400, "video count does not match the rendered template")
         remaining_request_time(deadline)
-        thinking, generation_prompt_tokens = False, 0
+        thinking, generation_prompt_tokens = field == "reasoning_content", 0
         if add_generation_prompt:
             thinking, generation_prompt_tokens = _generation_prompt(
                 chat_template.generation_prompt(options),
@@ -1013,7 +1090,7 @@ class Frontend:
         head_tokens = _head_tokens(messages, tools, tokens, self.turn_openings)
         turn = (
             self.prompt_tokenizer.open_turn(marked, tokens, cache_salt)
-            if add_generation_prompt
+            if add_generation_prompt or field
             else None
         )
         return RenderedPrompt(
@@ -1029,6 +1106,7 @@ class Frontend:
             # Must match `videos`, which is empty without decode_videos.
             video_urls=video_urls if decode_videos else [],
             video_positions=video_positions if decode_videos else [],
+            answering=field == "content",
             turn=turn,
         )
 
@@ -1151,10 +1229,7 @@ class Frontend:
             thinking
             and constraint is None
             and not options.ignore_eos
-            and (
-                self.strict_thinking == "on"
-                or (self.strict_thinking == "auto" and offers_calls(tool_policy))
-            )
+            and self._strict_thinking(tool_policy)
         ):
             flags |= wire.RequestFlag.STRICT_THINKING
         return self._generation_job(
@@ -1164,6 +1239,7 @@ class Frontend:
             deadline,
             flags,
             thinking=thinking,
+            answering=rendered.answering,
             reasoning=ReasoningRequest(
                 prompt.sent_effort,
                 prompt.reasoning_effort,
@@ -1283,6 +1359,11 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             self._thinking_token_budget(body),
+        )
+
+    def _strict_thinking(self, tool_policy):
+        return self.strict_thinking == "on" or (
+            self.strict_thinking == "auto" and offers_calls(tool_policy)
         )
 
     def _thinking_token_budget(self, body):

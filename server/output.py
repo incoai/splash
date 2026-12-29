@@ -226,6 +226,7 @@ class OutputReader:
         thinking=False,
         structured=False,
         streaming=False,
+        answering=False,
     ):
         self.format = chat_format
         syntax = self.syntax = chat_format.call_syntax
@@ -238,12 +239,14 @@ class OutputReader:
         self.length = 0
         self.pending = ""
         if chat_format.text_frames and not thinking:
-            self.pending = chat_format.prompt_opens
+            self.pending = (
+                chat_format.text_frames[0] if answering else chat_format.prompt_opens
+            )
         # "opening" while the output may yet start with think_open, which opens its reasoning.
         self.state = (
             "opening"
             if chat_format.think_start_ids
-            and not (thinking or chat_format.reasoning_returns)
+            and not (thinking or answering or chat_format.reasoning_returns)
             else "text"
         )
         self.reasoning = thinking

@@ -162,6 +162,7 @@ class Job:
     priority: wire.RequestPriority = wire.RequestPriority.NORMAL
     stop_sequences: tuple[str, ...] = ()
     thinking: bool = False
+    answering: bool = False
     # None for a request without a chat template, as is chat_format.
     reasoning: ReasoningRequest | None = None
     chat_format: ChatFormat | None = None

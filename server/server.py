@@ -787,6 +787,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 job.tool_policy,
                 job.public_id,
                 job.thinking,
+                answering=job.answering,
                 structured=job.response_validator is not None,
                 streaming=streaming,
             )

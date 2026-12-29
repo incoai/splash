@@ -77,8 +77,22 @@ history without it, Qwen3.8 and Qwen4 often stop reasoning. A history tool call
 whose `arguments` are not a JSON object is kept as text, or with Mistral 5 as a
 call. Message content may also
 hold Responses' `input_text`, `output_text` and `input_image` parts and a
-`refusal`, which is text. `n` other than 1, `logprobs: true`, `top_logprobs` and
-`continue_final_message: true` return 400.
+`refusal`, which is text. `n` other than 1, `logprobs: true` and `top_logprobs` return 400.
+
+To resume a cut-off reply, end the conversation with an assistant message
+and set `continue_final_message: true`. Omit `add_generation_prompt` or set
+it to `false`. The prompt ends at the last character of the assistant's
+`content`, including trailing whitespace. With empty or absent content,
+Splash continues the assistant's `reasoning_content` inside its open thinking
+block. Only newly generated text comes back. The same option applies to
+Chat token counts and `/apply-template`. The final message needs nonempty
+text and no tool calls. A template that drops the requested field or a
+grammar that requires a complete response cannot resume it. If the effective
+reasoning settings turn thinking off, including a server override of `none`
+on Qwen4, you can resume an answer but not a reasoning block. On models
+that open their own reasoning blocks, resuming inside a block requires
+uncapped thinking and no strict thinking. You can still resume an answer
+with a thinking budget.
 
 ### Text completions
 

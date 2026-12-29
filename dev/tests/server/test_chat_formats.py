@@ -395,6 +395,11 @@ class QwenReadingTests(unittest.TestCase):
 class FlintReadingTests(ReadingCase):
     """An output that starts with <think> reasons to </think>."""
 
+    def test_continued_answer_does_not_reopen_reasoning(self):
+        reader = Reader(None, chat_format=FLINT, answering=True, streaming=True)
+        reasoning, content, _, _ = reader.read(chunks("<think>literal", 1))
+        self.assertEqual((reasoning, content), ("", "<think>literal"))
+
     def test_reasoning_is_the_think_block_the_output_starts_with(self):
         call = flint_call("weather", {"city": "Paris"})
         for text, reasoning, content in (
@@ -699,6 +704,11 @@ class TextFrameTests(ReadingCase):
 
 class MuseReadingTests(ReadingCase):
     """Messages by their recipients, the first begun by the generation prompt."""
+
+    def test_continuation_begins_inside_the_answer_frame(self):
+        reader = Reader(None, chat_format=MUSE_GLIMMER, begun=False, answering=True)
+        reasoning, content, calls, _ = reader.read(chunks("more text", 1))
+        self.assertEqual((reasoning, content, calls), ("", "more text", []))
 
     def test_reasoning_and_text_are_read_by_their_recipients(self):
         # A blank line sets two messages' texts apart, whatever comes between.
@@ -2073,6 +2083,33 @@ class FlintPromptTests(unittest.TestCase):
 
 class InklingPromptTests(unittest.TestCase):
     """No generation prompt, and the effort in a system message."""
+
+    def test_continuation_cannot_bypass_a_thinking_budget(self):
+        body = fixtures.chat_body(continue_final_message=True)
+        final = {"role": "assistant", "content": "", "reasoning_content": "still"}
+        body["messages"].append(final)
+        app = inkling2().frontend(default_thinking_token_budget=3)
+        for extra in ({}, {"thinking_token_budget": 0}):
+            for operation in (app.prepare, app.apply_template, app.count_tokens):
+                with self.assertRaisesRegex(APIError, "cannot resume reasoning"):
+                    operation({**body, **extra}, deadline=fixtures.FOREVER)
+        with self.assertRaisesRegex(APIError, "cannot resume reasoning"):
+            inkling2().frontend(strict_thinking="on").prepare(
+                body, deadline=fixtures.FOREVER
+            )
+        uncapped = app.prepare(
+            {**body, "thinking_token_budget": -1, "reasoning_effort": "none"},
+            deadline=fixtures.FOREVER,
+        )
+        self.assertTrue(uncapped.thinking)
+        self.assertIsNone(uncapped.thinking_token_budget)
+        final["content"] = "answer"
+        answer = app.prepare(
+            {**body, "thinking_token_budget": 0}, deadline=fixtures.FOREVER
+        )
+        self.assertTrue(answer.answering)
+        self.assertFalse(answer.thinking)
+        self.assertEqual(answer.thinking_token_budget, 0)
 
     def test_the_request_s_effort_is_told_to_the_model(self):
         frontend = inkling2().frontend()

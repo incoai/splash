@@ -39,6 +39,7 @@ class Reader(output.OutputReader):
         chat_format=None,
         thinking=False,
         begun=True,
+        answering=False,
     ):
         chat_format = chat_format or next(
             each
@@ -46,7 +47,7 @@ class Reader(output.OutputReader):
             if each.call_syntax is syntax
         )
         super().__init__(
-            chat_format, policy, request_id, thinking, structured, streaming
+            chat_format, policy, request_id, thinking, structured, streaming, answering
         )
         if begun and chat_format.text_frames and not thinking:
             self.pending = chat_format.text_frames[0]

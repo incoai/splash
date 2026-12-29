@@ -198,7 +198,10 @@ class RequestContractTests(HarnessTestCase):
             ({"priority": "urgent"}, "priority must be"),
             ({"n": 2}, "n, logprobs and top_logprobs"),
             ({"top_logprobs": 3}, "n, logprobs and top_logprobs"),
-            ({"continue_final_message": True}, "continue_final_message is not"),
+            (
+                {"continue_final_message": True},
+                "continue_final_message requires final assistant text",
+            ),
         )
         # The valid request shows that the PDF otherwise reaches the renderer.
         for fields, message in (*invalid, ({}, rendering)):
