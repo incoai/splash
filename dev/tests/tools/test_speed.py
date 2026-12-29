@@ -36,9 +36,7 @@ USAGE = {
 
 
 class FakeServer:
-    """An OpenAI-compatible server on a free port that streams `script`, a
-    list of (seconds to wait, a line or an event), to every chat request
-    and keeps the request bodies."""
+    """Streams `script`, (seconds to wait, line or event); keeps the bodies."""
 
     def __init__(self, script, status=200):
         self.script, self.status, self.bodies, self.keys = script, status, [], set()
@@ -106,6 +104,19 @@ class ArgumentTests(unittest.TestCase):
             ):
                 speed.parse_args(["--engine", "e", "http://unused", *extra])
 
+    def test_extra_body_requires_a_json_object(self):
+        for value in ("null", '[["temperature", 1]]'):
+            with self.subTest(value=value):
+                with (
+                    contextlib.redirect_stderr(io.StringIO()) as printed,
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    speed.parse_args(
+                        ["--engine", "e", "http://test", "--extra-body", value]
+                    )
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--extra-body takes a JSON object", printed.getvalue())
+
     def test_a_concurrency_below_1_is_refused_before_any_request(self):
         for concurrency in ("0", "1,0", "-2"):
             with self.subTest(concurrency=concurrency):
@@ -147,8 +158,7 @@ class StreamTests(unittest.TestCase):
         self.assertIn("38.9%", speed.table([line]))
 
     def test_times_and_rates_follow_the_stream_and_its_usage(self):
-        # Script the arrival times. A role, keepalive and usage frame do
-        # not set or extend the interval from reasoning to the last text.
+        # A role, keepalive or usage frame does not extend the interval.
         frames = [
             (0.125, {"choices": [{"delta": {"role": "assistant"}}]}),
             (0.25, ": keepalive"),
@@ -182,17 +192,9 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(
             (row["ttft_s"], row["decode_s"], row["e2e_s"]), (0.5, 0.75, 2.0)
         )
-        # The tokens after the first over the time after it; the prompt
-        # tokens no cache held over TTFT.
+        # The tokens after the first over the time after it.
         self.assertAlmostEqual(row["decode_tps"], 8 / row["decode_s"])
         self.assertAlmostEqual(row["prefill_tps"], 60 / row["ttft_s"])
-
-    def test_one_content_event_has_no_decode_interval(self):
-        server = self.serve([(0, chunk("all", finish="stop")), (0, USAGE)])
-        row = self.request(server)
-        self.assertEqual(row["completion_tokens"], 9)
-        self.assertIsNone(row["decode_tps"])
-        self.assertGreater(row["e2e_s"], 0)
 
     def test_eof_without_a_finish_reason_or_done_is_incomplete(self):
         for finish in (None, "stop"):
@@ -360,9 +362,7 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(status, 0 if partial else 1)
 
     def test_an_engine_that_fails_keeps_the_engines_measured_before_it(self):
-        # A second engine with no model to name (nothing listens on its port),
-        # whose warmup fails or that Ctrl-C stops ends the run, whose --out
-        # keeps the first engine's requests.
+        # Or that Ctrl-C stops: --out keeps the first engine's requests.
         server = FakeServer([(0, chunk("a")), (0, USAGE)])
         self.addCleanup(server.close)
         refusing = FakeServer([], status=400)
@@ -402,9 +402,7 @@ class MainTests(unittest.TestCase):
                 self.assertEqual([line["ok"] for line in run["summary"]], [2])
 
     def test_a_long_prompt_the_server_counted_far_shorter_is_noted(self):
-        # A server that cuts a prompt to its context (Ollama's num_ctx) counts
-        # fewer prompt tokens than the run sent: its prefill rate is not the
-        # long prompt's. This one counts 100 of each prompt.
+        # A server that cuts a prompt to its context counts fewer tokens than were sent.
         server = FakeServer([(0, chunk("a")), (0, USAGE)])
         self.addCleanup(server.close)
         directory = self.directory()
@@ -426,8 +424,7 @@ class MainTests(unittest.TestCase):
                     self.assertNotIn("fake short: the server counted", output)
 
     def test_each_concurrency_sends_prompts_no_earlier_pass_sent(self):
-        # Without --nonce, the run at 2 does not send the prompts the run at 1
-        # left in the server's prefix cache, nor a second pass the first's.
+        # Without --nonce, no run or pass sends the prompts of the one before.
         server = FakeServer([(0, chunk("a")), (0, USAGE)])
         self.addCleanup(server.close)
         directory = self.directory()

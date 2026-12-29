@@ -60,14 +60,14 @@ The model is bf16. The source rounds to bf16 every bf16 projection's output,
 the hidden rows between applications, every weighted norm's output, q, k, v
 and the relative states after their clips and norms, each convolution's and
 the MoE's output, the expert activations, and in its eager attention the
-scores, the biased scores and the probabilities; it computes in fp32 the block
-mixes, the message gates (but the input and output of their down projection),
-the convolutions' sums, the residual sums, the router, the softmax with its
-sink, the experts' weighted sum, and the softcap of the logits. This reference
-is fp32 throughout, or with --rows bf16 rounds to bf16 (to nearest, ties to
-even) exactly at those points (application() lists each with its source line),
-so that the engine's rounding can be told from the source's own. Weights are
-used as the GGUF holds them, in either mode.
+scores, the biased scores, the probabilities and the context, before and after
+its gate; it computes in fp32 the block mixes, the message gates (but the input
+and output of their down projection), the convolutions' sums, the residual
+sums, the router, the softmax with its sink, the experts' weighted sum, and the
+softcap of the logits. This reference is fp32 throughout, or with --rows bf16
+rounds to bf16 (to nearest, ties to even) exactly at those points, so that the
+engine's rounding can be told from the source's own. Weights are used as the
+GGUF holds them, in either mode.
 
 The geometry comes from the GGUF's ``inkling2_loop.*`` keys, so a small
 synthetic GGUF runs as the real one does.
@@ -142,19 +142,15 @@ from dev.tools.reference_common import (  # noqa: E402
 ARCHITECTURE = "inkling2_loop"
 # Inkling2LoopL2Clip's guard in the norm it divides by.
 CLIP_EPSILON = 1e-6
-# The block mixes' unweighted norm keeps Inkling2LoopUnweightedRMSNorm's
-# default eps, not the config's (llama.cpp's mix uses 1e-6 as well).
+# Inkling2LoopUnweightedRMSNorm's default eps, not the config's.
 MIX_EPSILON = 1e-6
 # The router's guard in the routing weights' normalization.
 ROUTING_EPSILON = 1e-20
-# Query rows per attention block, which bounds its scores to heads x
-# ATTENTION_ROWS x keys values.
+# Query rows per attention block, which bounds the memory of its scores.
 ATTENTION_ROWS = 128
 # Output head rows dequantized at once.
 HEAD_ROWS = 16384
-# The order of a loop layer's messages and message gates, as the converter
-# stacks loop_msg_query and as Inkling2LoopMessageAttentionResidual's
-# messages unbind.
+# The order in which the converter stacks loop_msg_query.
 MESSAGES = ("q", "k", "v", "ffn")
 
 
@@ -235,7 +231,7 @@ class InklingModel:
 
         layers, head_dim = key("block_count"), key("attention.key_length")
         heads, kv_heads = key("attention.head_count"), key("attention.head_count_kv")
-        # What the forward pass implements, which every Inkling-2 loop has.
+        # What the forward pass implements.
         lengths = ("value_length", "key_length_swa", "value_length_swa")
         if any(key(f"attention.{name}", head_dim) != head_dim for name in lengths):
             raise ValueError("Inkling-2's layers have one head dimension")
@@ -287,8 +283,7 @@ class InklingModel:
 
     def tensor(self, name: str, rows=None) -> np.ndarray:
         """A tensor's fp32 values, row-major in the reverse of the GGUF's
-        dimensions, or those of the given indices of its outermost one: the
-        token table's rows, or a routed expert's matrix."""
+        dimensions, or those at the given indices of its outermost one."""
         tensor = self.tensors.get(name)
         if tensor is None:
             raise ValueError(f"{self.path} lacks {name}")
@@ -303,8 +298,7 @@ class InklingModel:
 
     def expert(self, layer: int, name: str, expert: int) -> np.ndarray:
         """A routed expert's matrix [out, in], times the expert's entry of the
-        tensor's .scale where it has one (the UD files' NVFP4 experts carry
-        a per-expert F32 scale; llama.cpp multiplies the product by it)."""
+        tensor's .scale where it has one."""
         matrix = self.tensor(f"blk.{layer}.{name}.weight", expert)
         scale = f"blk.{layer}.{name}.scale"
         if scale in self.tensors:
@@ -318,21 +312,19 @@ def exact(x: np.ndarray) -> np.ndarray:
 
 
 def bf16(x: np.ndarray) -> np.ndarray:
-    """x rounded to the nearest bfloat16, ties to even, as torch's
-    .to(torch.bfloat16) rounds, kept in fp32."""
+    """x rounded to the nearest bfloat16, ties to even, kept in fp32."""
     bits = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
     bits = bits + np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))
     return (bits & np.uint32(0xFFFF0000)).view(np.float32)
 
 
-# --rows: fp32 throughout, or the bf16 model's rows, rounded where the source
-# rounds (see application()).
+# --rows: fp32 throughout, or rounded where the bf16 source rounds.
 ROUNDINGS = {"fp32": exact, "bf16": bf16}
 
 
 def l2_clip(x: np.ndarray, threshold: float) -> np.ndarray:
     """Each vector of the last axis scaled down to an L2 norm of threshold
-    when longer; shorter ones unchanged."""
+    when longer."""
     norm = np.linalg.norm(x, axis=-1, keepdims=True)
     return x * np.minimum(1.0, threshold / (norm + CLIP_EPSILON))
 
@@ -345,8 +337,7 @@ def log_scale(positions: np.ndarray, floor: int, alpha: float) -> np.ndarray:
 
 
 def block_mix(states: list, current: np.ndarray, queries: np.ndarray) -> np.ndarray:
-    """Each row's mix of its block states and current row, [count, queries,
-    hidden], for queries [queries, hidden]: the softmax over the states of
+    """Each row's mix [count, queries, hidden]: the softmax over its states of
     query . norm(state) / sqrt(hidden), weighting the normed states."""
     normed = unweighted_norm(np.stack([*states, current], axis=1), MIX_EPSILON)
     scores = normed @ (queries.T / np.sqrt(np.float32(current.shape[-1])))
@@ -357,27 +348,15 @@ def block_mix(states: list, current: np.ndarray, queries: np.ndarray) -> np.ndar
 
 def message_gate(x, message, down, forget, gain, eps, rounding=exact):
     """(1 - tanh(forget(g))) x + tanh(gain(g)) message, g = down(concat(
-    norm(x), norm(message))). down is a bf16 module in the source: its input
-    and output are rounded (modeling 92); forget and gain are fp32."""
+    norm(x), norm(message))); down alone is bf16 in the source (modeling 92)."""
     gate = np.concatenate([unweighted_norm(x, eps), unweighted_norm(message, eps)], -1)
     gate = rounding(rounding(gate) @ down.T)
     return (1 - np.tanh(gate @ forget.T)) * x + np.tanh(gate @ gain.T) * message
 
 
 def short_convolution(x, taps, history, dynamic=None):
-    """A causal convolution of each channel of x [count, channels] over the
-    row and the taps - 1 before it (history [taps - 1, channels], oldest
-    first, then x's own rows), plus the row, and the history the next rows
-    read.
-
-    taps [channels, taps] is in the GGUF's order, its last column weighting
-    the row itself: ggml_ssm_conv's order, which a static convolution's
-    conv1d weight already has and into which the converter flips a dynamic
-    one's static_weight (indexed by backward distance). dynamic [count,
-    groups, taps], by backward distance, adds per-row taps shared by each
-    group of channels (a KV head). The sum over sqrt(taps + 1), or
-    sqrt(2 taps + 1) with dynamic taps, as Inkling2LoopShortConvolution and
-    Inkling2LoopDynamicShortConvolution scale it."""
+    """A causal convolution of x plus x itself, and the history the next rows read.
+    taps end with the row's own, as ggml_ssm_conv's; dynamic goes by distance."""
     count, channels = x.shape
     width = taps.shape[1]
     window = np.concatenate([history, x])
@@ -395,18 +374,8 @@ def short_convolution(x, taps, history, dynamic=None):
 def attend(
     queries, keys, values, relative, table, sinks, rows, columns, window, rounding=exact
 ):
-    """The context [count, heads, dim] of queries [count, heads, dim] at
-    positions rows over keys and values [keys, kv heads, dim] at positions
-    columns (ascending): query head h reads KV head h // (heads / kv heads).
-    Scores are q.k / sqrt(dim) plus the relative bias relative [count,
-    heads, relative length] . table[distance] ([extent, relative length]),
-    zero from the extent on. A sink logit per row and head, sinks [count,
-    heads], joins the softmax and adds no value. A sliding layer (window)
-    attends the window keys ending at the row's own; a full one (None),
-    every key up to it. rounding is eager_attention_forward's in a bf16
-    model: q.k, its scaling, the bias table and the biased scores, the
-    probabilities and the context are bf16 (modeling 126-139, 267); the
-    softmax with the sink is fp32."""
+    """The context of queries at positions rows over keys at positions columns; the
+    sinks join the softmax and add no value (modeling 126-139, 267)."""
     count, heads, dim = queries.shape
     kv_heads = keys.shape[1]
     group, extent = heads // kv_heads, table.shape[0]
@@ -423,8 +392,7 @@ def attend(
         visible = distance >= 0
         if window is not None:
             visible &= distance < window
-        # Bias by distance, with a zero past the table for every distance from
-        # the extent on.
+        # Zero past the table, for every distance from the extent on.
         biases = rounding(relative[start:stop] @ table.T)
         biases = np.concatenate([biases, np.zeros((block, heads, 1), np.float32)], -1)
         index = np.broadcast_to(
@@ -439,7 +407,7 @@ def attend(
         scores = rounding(scores + bias)
         scores = np.where(visible[:, None], scores, -np.inf)
         sink = sinks[start:stop, :, None]
-        # The sink takes part in the maximum: it may exceed every score.
+        # The sink may exceed every score.
         peak = np.maximum(scores.max(axis=-1, keepdims=True), sink)
         weights = np.exp(scores - peak)
         total = weights.sum(axis=-1, keepdims=True) + np.exp(sink - peak)
@@ -453,8 +421,7 @@ def attend(
 
 def route(x, router, bias, used, scale):
     """Each row's sigmoid scores [count, experts], its experts by descending
-    score + bias, and their weights score / (sum + 1e-20) * scale: the bias
-    only chooses."""
+    score + bias, and their weights, which leave the bias out."""
     scores = sigmoid(x @ router.T)
     chosen = np.argsort(-(scores + bias), axis=-1, kind="stable")[:, :used]
     weights = np.take_along_axis(scores, chosen, axis=-1)
@@ -463,10 +430,8 @@ def route(x, router, bias, used, scale):
 
 
 def expert(x, gate_up, down, gate_softcap, up_softcap, rounding=exact):
-    """One expert's output for rows x: gate and up are the halves of
-    gate_up's output, activated as softcap(gate) * sigmoid(gate) *
-    softcap(up). In a bf16 model both projections' outputs and the
-    activation are bf16 (modeling 771, 802-803)."""
+    """One expert's output for rows x: gate and up are the halves of gate_up's
+    output (modeling 771, 802-803)."""
     gate, up = np.split(rounding(x @ gate_up.T), 2, axis=-1)
     act = softcap(gate, gate_softcap) * sigmoid(gate) * softcap(up, up_softcap)
     return rounding(rounding(act) @ down.T)
@@ -474,8 +439,7 @@ def expert(x, gate_up, down, gate_softcap, up_softcap, rounding=exact):
 
 def moe(model: InklingModel, layer: int, x: np.ndarray, rounding=exact):
     """Layer's MoE output for the normed rows x, the router's scores, each
-    row's experts and their weights. The router and the weighted sum are fp32;
-    the sum is rounded as the experts' output (modeling 790-807, 1163-1172)."""
+    row's experts and their weights (modeling 790-807, 1163-1172)."""
     layout = model.layout
     scores, chosen, weights = route(
         x,
@@ -500,9 +464,7 @@ def moe(model: InklingModel, layer: int, x: np.ndarray, rounding=exact):
 
 class Cache:
     """What a later chunk of a sequence reads from its earlier ones, per
-    application: the positions, keys and values its rows may attend (a
-    sliding application keeps the last window - 1) and the last taps - 1
-    inputs of each of its four short convolutions."""
+    application."""
 
     def __init__(self, layout: InklingLayout):
         applications = len(layout.schedule())
@@ -524,8 +486,8 @@ class Cache:
         return y
 
     def extend(self, application, positions, keys, values, sliding):
-        """The application's keys and values with these rows', keeping what a
-        later row can still attend."""
+        """The keys and values with these rows', keeping what a later row can
+        still attend."""
         if self.keys[application] is not None:
             positions = np.concatenate([self.positions[application], positions])
             keys = np.concatenate([self.keys[application], keys])
@@ -562,21 +524,8 @@ class Trace:
 def application(
     model, cache, index, layer, hidden, stack, messages, positions, note, rounding
 ):
-    """One application of layer to the rows hidden with the block states
-    stack (and, in a later pass, messages [count, 4, hidden]): its output
-    rows, the stack after it, its residual rows after attention, and its
-    router's scores, experts and weights.
-
-    rounding is applied where a bf16 model rounds, each at a .to(dtype) of
-    modeling_inkling2_loop.py or the output of one of its bf16 Linear
-    modules: the normed attention and FFN inputs (892, 908, 970-972,
-    1042-1044), the q, k, v, relative, sink, gate, output and dynamic taps
-    projections (473, 263, 523, 619, 541, 543, 430), q and relative after
-    their clip (202, 235) and log scale (220), k after its clip (187), v after
-    its norm (76), every convolution's output (393, 455), the gated context
-    (542), the MoE's output (807) and the layer's output (910); the block
-    mixes, the message gates (but their down projection), the residual sum
-    (905) and the router stay fp32."""
+    """The output rows, the stack after them, the residual rows after attention and the
+    router's values. rounding: at each bf16 output of modeling_inkling2_loop.py."""
     layout = model.layout
     eps, count = layout.norm_eps, hidden.shape[0]
     sliding = layout.sliding[layer]
@@ -585,8 +534,7 @@ def application(
     def weight(name):
         return model.weight(layer, name)
 
-    # The attention's inputs: q, k and v share one mix on a sliding layer and
-    # have one each on a full one; layer 0 has no stack to mix.
+    # q, k and v share one mix on a sliding layer; layer 0 has no stack to mix.
     inputs = [hidden] * 3
     if model.has(layer, "attn_res_query"):
         queries = weight("attn_res_query").reshape(-1, layout.hidden)
@@ -705,9 +653,8 @@ def application(
 
 
 def head(model: InklingModel, x: np.ndarray, rounding=exact) -> np.ndarray:
-    """Softcapped logits over the real vocabulary for the final rows x; a
-    bf16 model rounds the normed rows and the head's output, then caps in
-    fp32 (modeling 1443, 1534-1535)."""
+    """Softcapped logits over the real vocabulary for the final rows x, the cap
+    in fp32 (modeling 1443, 1534-1535)."""
     layout = model.layout
     normed = rms_norm(x, model.tensor("output_norm.weight"), layout.norm_eps)
     normed = rounding(normed)
@@ -720,8 +667,7 @@ def head(model: InklingModel, x: np.ndarray, rounding=exact) -> np.ndarray:
 
 @dataclass
 class Forward:
-    """What one forward pass over a token sequence dumps (see the module's
-    description of OUT_DIR)."""
+    """What one forward pass dumps (see the module's OUT_DIR)."""
 
     logits: np.ndarray
     residual_norms: np.ndarray
@@ -743,11 +689,8 @@ def forward(
     logit_rows=None,
     rounding=exact,
 ) -> Forward:
-    """The forward pass over tokens, after the earlier chunks cache holds,
-    keeping the residual rows of residual_applications, the routes of
-    router_applications and trace's intermediates, with the logits of
-    logit_rows (every row by default), its rows rounded by rounding (exact or
-    bf16)."""
+    """The forward pass over tokens, after the earlier chunks cache holds, with
+    the logits of logit_rows, every row by default."""
     layout, count = model.layout, len(tokens)
     schedule = layout.schedule()
     cache = cache or Cache(layout)
@@ -798,8 +741,7 @@ def forward(
         return hidden, stack
 
     rows = model.tensor("token_embd.weight", tokens)
-    # The table's row is the weight as read; its norm's output is rounded
-    # (modeling 745, 1246).
+    # The norm's output is rounded, not the table's row (modeling 745, 1246).
     hidden = rms_norm(rows, model.tensor("token_embd_norm.weight"), layout.norm_eps)
     hidden = rounding(hidden)
     stack, index = [], 0
@@ -809,9 +751,7 @@ def forward(
     prelude = hidden, stack
     for loop_pass in range(layout.passes):
         if loop_pass:
-            # The previous pass's bank: its block states after the loop's
-            # first (that one is the prelude's output, the same every pass)
-            # and its output; then the pass restarts from the prelude.
+            # The previous pass's block states after the prelude's, and its output.
             bank = stack[len(prelude[1]) + 1 :], hidden
             hidden, stack = prelude
         for layer in range(layout.loop_start, layout.loop_end):
@@ -860,8 +800,7 @@ def write_reference(
         router_applications = sorted({0, len(schedule) // 2, len(schedule) - 1})
     trace = Trace(trace_applications, trace_rows)
     prefixes = record_prefixes(len(tokens), records)
-    # The logits kept: every row, or the records' prefixes, the last row and
-    # the rows asked for (a 9,000-token prompt's logits are 7 GB).
+    # Every row's logits would take gigabytes on a long prompt.
     kept = {n - 1 for n in prefixes} | {len(tokens) - 1} | set(logit_rows)
     record_logits_only = record_logits_only or bool(logit_rows)
     logit_rows = np.arange(len(tokens))

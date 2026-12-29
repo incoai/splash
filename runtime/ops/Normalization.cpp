@@ -7,14 +7,12 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
-#include <vector>
 
 namespace splash::ops {
 
 namespace {
 
-// The suffix of the kernels compiled for a norm's epsilon
-// (SPLASH_RMS_EPSILONS, metal/abi/ExecutionGeometry.h).
+// The kernels are compiled for each of SPLASH_RMS_EPSILONS (metal/abi/ExecutionGeometry.h).
 std::string_view epsilonSuffix(double epsilon) {
 #define SPLASH_RMS_EPSILON_SUFFIX(compiled, type, suffix)                                                            \
   if (epsilon == (compiled)) return #suffix;
@@ -39,25 +37,17 @@ void Normalization::requireLayer(const LayerNormWeights &weights, uint32_t width
 
 void Normalization::addLayer(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                              const LayerNormWeights &weights, const metal::MetalBuffer &output, uint32_t width,
-                             uint32_t rows, float epsilon, FloatOutput outputElement) {
+                             uint32_t rows, float epsilon, FloatOutput outputElement, FloatOutput inputElement) {
   // The weights are requireLayer's, which their owner checks once.
-  requireBytes(input, uint64_t{rows} * width * 4, "norm input");
+  requireBytes(input, uint64_t{rows} * width * elementBytes(inputElement), "norm input");
   requireBytes(output, uint64_t{rows} * width * elementBytes(outputElement), "norm output");
-  graph.add(outputElement == FloatOutput::Float32 ? "norm_layer_f32" : "norm_layer",
+  const bool bf16Rows = inputElement == FloatOutput::BFloat16;
+  if (bf16Rows && outputElement == FloatOutput::Float32)
+    throw std::invalid_argument("a layer norm writes fp32 rows of fp32 rows alone");
+  graph.add(bf16Rows                                 ? "norm_layer_bf16_input"
+            : outputElement == FloatOutput::Float32 ? "norm_layer_f32"
+                                                    : "norm_layer",
             {input, weights.weight, weights.bias, output}, LayerNormParams{width, epsilon}, {rows, 1, 1});
-}
-
-RmsNormEpilogueParams RmsNormEpilogue::params(uint32_t rows, uint32_t width, uint32_t tiles) const {
-  if (!rows || rows > RMS_NORM_EPILOGUE_MAXIMUM_ROWS || !width || width % 4 || !tiles)
-    throw std::invalid_argument("invalid RMS norm epilogue");
-  // The epilogue's kernels take the weights' type as a parameter and compute
-  // one epsilon.
-  requireDefaultEpsilon(weights, "RMS norm epilogue's norm");
-  requireBytes(weights.buffer, weights.bytes(width), "RMS norm epilogue weights");
-  requireBytes(output, uint64_t{rows} * width * sizeof(uint16_t), "RMS norm epilogue output");
-  requireBytes(partials, partialsBytes(tiles, rows), "RMS norm epilogue partials");
-  requireBytes(counter, kCounterBytes, "RMS norm epilogue counter");
-  return {rows, width, tiles, weights.float32 ? 1u : 0u};
 }
 
 PreparedInput Normalization::addRms(metal::CommandGraph &graph, NormRows input, const NormWeights &weight,
@@ -69,8 +59,6 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph, NormRows input, 
   const bool floatInput = input.element == FloatOutput::Float32;
   if (output.element == FloatOutput::Float32 && (!floatInput || layout != LinearInput::Plain))
     throw std::invalid_argument("a norm writes fp32 rows of fp32 rows alone, without a table");
-  // A norm of fp32 rows names them: into bf16 rows (_f32_input), the
-  // projections' input, or into fp32 rows (_f32_rows).
   const std::string rowsSuffix =
       !floatInput ? "" : output.element == FloatOutput::Float32 ? "_f32_rows" : "_f32_input";
   if (layout != LinearInput::Plain) {
@@ -80,8 +68,7 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph, NormRows input, 
               {rows, 1, 1});
     return {std::move(output.buffer), layout};
   }
-  // The staged kernel is compiled for bf16 rows and SPLASH_RMS_EPSILON alone:
-  // another norm runs norm_rms at any size.
+  // The staged kernel is compiled for bf16 rows and SPLASH_RMS_EPSILON alone.
   if (!floatInput && weight.epsilon == SPLASH_RMS_EPSILON && rows <= SPLASH_STAGED_NORM_ROWS &&
       width <= SPLASH_STAGED_NORM_WIDTH && width % 4 == 0)
     graph.add(normKernel("norm_rms_staged", weight, width), {std::move(input.buffer), weight.buffer, output.buffer},
@@ -98,8 +85,6 @@ void Normalization::addRmsResidual(metal::CommandGraph &graph, metal::MetalBuffe
   const uint64_t rowBytes = values * sizeof(uint16_t), streamBytes = values * sizeof(float);
   requireBytes(rows, rowBytes, "norm rows");
   requireBytes(stream, streamBytes, "norm stream");
-  // The kernel rewrites the stream's rows: the rows it normalizes hold none
-  // of their bytes, at whatever offset of their allocation they start.
   if (rows.overlaps(stream, rowBytes, streamBytes))
     throw std::invalid_argument("a norm's stream holds bytes of the rows it normalizes");
   graph.add(normKernel("norm_rms_residual", weight, width), {std::move(rows), weight.buffer, std::move(stream)},
@@ -121,12 +106,10 @@ PreparedInput Normalization::addRmsResidualRms(metal::CommandGraph &graph, metal
   if (rows.overlaps(stream, rowBytes, streamBytes) || output.overlaps(stream, rowBytes, streamBytes) ||
       rows.overlaps(output, rowBytes))
     throw std::invalid_argument("a norm's stream, rows and output share bytes");
-  // Named for both norms: the post norm's epsilon, then the next norm's
-  // kernel name as addRms gives it (its table, epsilon and weights' type).
   const std::string name = normKernel("norm_rms_residual" + std::string(epsilonSuffix(post.epsilon)) + "_rms" +
                                           (layout == LinearInput::Plain ? "" : tableSuffix(layout) + std::string("_decode")),
                                       next, width);
-  std::vector<metal::MetalBuffer> buffers{std::move(rows), post.buffer, std::move(stream), next.buffer, output};
+  metal::BufferList buffers{std::move(rows), post.buffer, std::move(stream), next.buffer, output};
   if (layout != LinearInput::Plain) {
     requireTableScratch(scratch, layout, width, rowCount);
     buffers.push_back(scratch.input);

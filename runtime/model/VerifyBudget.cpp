@@ -14,8 +14,7 @@ constexpr uint32_t kIterations = 16;
 
 using Parameters = std::array<double, kParameters>;
 
-// x with h x = g for a positive definite h, by Gaussian elimination with
-// partial pivoting: the Newton step of the acceptance fit.
+// x with h x = g for a positive definite h, by Gaussian elimination with partial pivoting.
 Parameters solve(std::array<Parameters, kParameters> h, Parameters g) noexcept {
   for (size_t column = 0; column < kParameters; ++column) {
     size_t pivot = column;
@@ -58,8 +57,6 @@ Parameters parametersOf(const VerifyBudget::Acceptance &acceptance) {
   return parameters;
 }
 
-// Whether a label's cap bounds its chance at logit z: then the chance is the
-// cap's, whatever the parameters.
 bool capped(const VerifyBudget::Label &label, double z) { return label.cap < 1.0F && z > logit(label.cap); }
 
 // The negative log posterior, up to a constant.
@@ -90,9 +87,7 @@ std::vector<VerifyBudget::Label> VerifyBudget::treeLabels(std::span<const uint32
                                                          std::span<const uint32_t> selections) {
   if (rows.empty() || tokens.size() != rows.size() || scores.size() != 2 * rows.size() || caps.size() != rows.size())
     throw std::invalid_argument("invalid verify budget tree");
-  // Each row's place on the walk's path, the index of its selection (and its
-  // depth); none for a row off it. A row under the path's row at place i is a
-  // proposal at position i.
+  // Each row's index on the walk's path, which is also its children's proposal position.
   constexpr uint32_t kOff = UINT32_MAX;
   std::vector<uint32_t> place(rows.size(), kOff);
   place[0] = 0;
@@ -109,7 +104,7 @@ std::vector<VerifyBudget::Label> VerifyBudget::treeLabels(std::span<const uint32
       place[row] = at + 1;
     if (const float probability = scores[2 * row], cap = caps[row];
         probability >= 0.0F && probability <= 1.0F && cap >= 0.0F && cap <= 1.0F)
-      labels.push_back({at, static_cast<float>(logit(probability)), accepted, cap});
+      labels.push_back({std::min(at, kPositions - 1), static_cast<float>(logit(probability)), accepted, cap});
   }
   return labels;
 }
@@ -177,7 +172,7 @@ VerifyBudget::Acceptance VerifyBudget::fit(std::span<const Label> labels, const 
       hessian[i][i] += priorPrecision(i);
     }
     const Parameters step = solve(hessian, gradient);
-    // Damped: the Newton step, halved until the objective does not grow.
+    // The Newton step, halved until the objective does not grow.
     Parameters next{};
     double value = current, scale = 1.0;
     bool moved = false;
@@ -207,7 +202,7 @@ std::vector<float> VerifyBudget::laneChances(std::span<const float> tree, std::s
                                              uint32_t depth) {
   std::vector<float> chances(tree.size() + chain.size());
   std::merge(tree.begin(), tree.end(), chain.begin(), chain.end(), chances.begin(), std::greater<>());
-  chances.resize(std::min<size_t>({chances.size(), depth, kBlockRows - 1}));
+  chances.resize(std::min<size_t>({chances.size(), depth, SPLASH_TARGET_VERIFY_ROWS - 1}));
   return chances;
 }
 

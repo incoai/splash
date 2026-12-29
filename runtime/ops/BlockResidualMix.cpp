@@ -15,8 +15,6 @@ namespace {
 // A threadgroup a row (metal/abi/BlockResidualMix.h).
 constexpr metal::DispatchSize kThreads{BLOCK_RESIDUAL_MIX_THREADS, 1, 1};
 
-// States and queries the kernels hold, of rows they divide into quads, and
-// buffers that hold them.
 void requireStates(const BlockResidualStates &states, const metal::MetalBuffer &queries, BlockResidualShape shape,
                    uint32_t rows) {
   if (!rows || shape.stack + 1 > BLOCK_RESIDUAL_MIX_MAXIMUM_STATES || !shape.queries ||
@@ -33,7 +31,7 @@ void requireStates(const BlockResidualStates &states, const metal::MetalBuffer &
   requireBytes(queries, uint64_t{shape.queries} * shape.hidden * sizeof(float), "block residual mix queries");
 }
 
-// The scores' scale, hidden^-1/2, as the source scales its dot products.
+// hidden^-1/2.
 BlockResidualMixParams mixParams(const BlockResidualStates &states, BlockResidualShape shape, uint32_t rows) {
   return {.rows = rows,
           .hidden = shape.hidden,
@@ -44,15 +42,12 @@ BlockResidualMixParams mixParams(const BlockResidualStates &states, BlockResidua
           .scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(shape.hidden)))};
 }
 
-// Without stack states the kernel reads no stack, which binds the current
-// rows.
+// Without stack states the kernel reads none; the slot still needs a buffer.
 metal::MetalBuffer stackBinding(const BlockResidualStates &states, BlockResidualShape shape) {
   return shape.stack ? states.stack : states.current;
 }
 
-// Adds `kernel` of `bindings`, or, of current rows that are a convolution's
-// (BlockResidualStates::convolution), its _convolved form, the convolution's
-// bindings after them.
+// Current rows that are a convolution's take the kernel's _convolved form.
 void addRows(metal::CommandGraph &graph, std::string kernel, metal::BufferList bindings,
              const BlockResidualStates &states, BlockResidualShape shape, uint32_t rows) {
   const BlockResidualMixParams mix = mixParams(states, shape, rows);
@@ -127,8 +122,7 @@ PreparedInput BlockResidualMix::addMixNorm(metal::CommandGraph &graph, const Blo
     addRows(graph, "block_residual_mix_norm", std::move(bindings), states, shape, rows);
     return {};
   }
-  // Unused norm and output slots bind the first query's, which they never
-  // read or write.
+  // Unused norm and output slots bind the first query's.
   const auto slot = [&](uint32_t q) { return q < shape.queries ? q : 0; };
   for (uint32_t q = 0; q < BLOCK_RESIDUAL_MIX_MAXIMUM_QUERIES; ++q) bindings.push_back(norms[slot(q)].buffer);
   for (uint32_t q = 0; q < BLOCK_RESIDUAL_MIX_MAXIMUM_QUERIES; ++q) bindings.push_back(outputs[slot(q)]);

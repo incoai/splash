@@ -2,22 +2,16 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// SiLU and the logistic sigmoid of every kernel, e^-x taken as
-// fast::exp2(-x * log2(e)). A gated product multiplies splash_silu(gate)
-// into its other factor, so silu(g) * up evaluates g / (1 + e^-g) * up.
-inline float splash_silu(float x) {
+// Every kernel takes e^-x as fast::exp2(-x * log2(e)).
+template <class T> inline T splash_silu(T x) {
   return x / (1.0f + fast::exp2(-1.44269504089f * x));
 }
-inline float2 splash_silu(float2 x) {
-  return x / (1.0f + fast::exp2(-1.44269504089f * x));
-}
-inline float splash_sigmoid(float x) {
+template <class T> inline T splash_sigmoid(T x) {
   return 1.0f / (1.0f + fast::exp2(-1.44269504089f * x));
 }
 
-// GELU, x Phi(x), with the normal CDF Phi taken through tanh
-// (gelu_pytorch_tanh) or through erf. erf is Abramowitz & Stegun 7.1.26,
-// whose error of 1.5e-7 lies far below bf16 rounding.
+// GELU with the normal CDF through tanh (gelu_pytorch_tanh) or erf. erf is Abramowitz & Stegun 7.1.26, whose error
+// lies far below bf16 rounding.
 inline float splash_gelu_tanh(float x) {
   return 0.5f * x *
       (1.0f + precise::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));

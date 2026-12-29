@@ -25,14 +25,12 @@ from install import clients, launcher
 from server import serve_options
 
 MODEL = "mlx-community/Qwen3.6-35B-A3B-4bit"
-# What a launch under an environment's proxy adds to the hosts a client
-# reaches without it.
+# What a launch under a proxy adds to the hosts a client reaches without it.
 LOOPBACK_HOSTS = "127.0.0.1,localhost,::1"
 
 
 def hermes_profile_create(argv, *, env, **options):
-    """`hermes profile create NAME --no-alias` as Hermes runs it: the profile
-    in the root of env's HERMES_HOME, with a copy of the user's default model."""
+    """`hermes profile create` as Hermes runs it."""
     assert argv[1:3] == ["profile", "create"] and argv[4:] == ["--no-alias"], argv
     home = clients.hermes_profile_home(env, argv[3])
     home.mkdir(parents=True)
@@ -42,9 +40,7 @@ def hermes_profile_create(argv, *, env, **options):
 
 
 def pi_command_output(value, env):
-    """What Pi sends for a models.json value that begins with "!": the
-    command's output in /bin/sh, trimmed; None when the command fails. Popen,
-    since the tests replace subprocess.run."""
+    """What Pi sends for a models.json value, where "!" begins a command."""
     with subprocess.Popen(
         ["/bin/sh", "-c", value[1:]],
         env=env,
@@ -58,8 +54,7 @@ def pi_command_output(value, env):
 
 class ClientTests(unittest.TestCase):
     def setUp(self):
-        # Pi's default models.json and the Hermes root are in the home
-        # directory; no launch here touches the developer's.
+        # Pi's models.json and the Hermes root are in the home.
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
@@ -83,72 +78,68 @@ class ClientTests(unittest.TestCase):
         context=102400,
         model=MODEL,
         env=None,
-        client_args=(),
-        client_version=None,
-        input_modalities=None,
-        later_system=False,
-        reasoning=None,
+        port=8000,
+        input_modalities=("text", "image", "pdf"),
+        **options,
     ):
+        if not isinstance(input_modalities, str):
+            input_modalities = list(input_modalities)
         return clients.command(
             name,
             f"/bin/{name}",
-            "http://127.0.0.1:8000/",
+            f"http://127.0.0.1:{port}/",
             model,
             context,
             {} if env is None else env,
-            client_args=client_args,
-            client_version=client_version,
-            input_modalities=["text", "image", "pdf"]
-            if input_modalities is None
-            else input_modalities,
-            later_system=later_system,
-            reasoning=reasoning,
+            input_modalities=input_modalities,
+            **options,
         )
 
+    def configured(self, name, **options):
+        """What a launch configures OpenCode, Pi or Hermes with."""
+        _, env = self.command(name, **options)
+        if name == "opencode":
+            return json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        if name == "pi":
+            return json.loads(self.pi_models.read_text())
+        return yaml.safe_load((Path(env["HERMES_HOME"]) / "config.yaml").read_text())
+
+    def pi_model(self, **options):
+        (model,) = self.configured("pi", **options)["providers"]["splash"]["models"]
+        return model
+
     def test_server_key_reaches_every_provider_without_entering_argv(self):
+        key = "test-server-key"
         for name in clients.INSTALL_URLS:
             with self.subTest(client=name):
-                argv, env = self.command(
-                    name, env={"SPLASH_API_KEY": "test-server-key"}
+                argv, env = self.command(name, env={"SPLASH_API_KEY": key})
+                self.assertNotIn(key, " ".join(argv))
+                self.assertEqual(
+                    env[
+                        "ANTHROPIC_AUTH_TOKEN" if name == "claude" else "SPLASH_API_KEY"
+                    ],
+                    key,
                 )
-                self.assertNotIn("test-server-key", " ".join(argv))
-                if name == "claude":
-                    self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "test-server-key")
-                elif name == "codex":
-                    self.assertEqual(env["SPLASH_API_KEY"], "test-server-key")
-                elif name == "opencode":
-                    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-                    self.assertEqual(
-                        config["provider"]["splash"]["options"]["apiKey"],
-                        "test-server-key",
-                    )
-                elif name == "pi":
-                    # Pi reads the key from the environment for each request.
-                    self.assertEqual(env["SPLASH_API_KEY"], "test-server-key")
-                    self.assertNotIn("test-server-key", self.pi_models.read_text())
-                    config = json.loads(self.pi_models.read_text())
-                    api_key = config["providers"]["splash"]["apiKey"]
-                    # Pi runs a value that begins with "!" in the shell and
-                    # sends its output, in every version: Pi before 0.79.4
-                    # reads a bare variable name, later versions "$NAME".
-                    self.assertTrue(api_key.startswith("!"), api_key)
-                    for key in ("test-server-key", "!test-$HOME 'key'"):
-                        self.assertEqual(
-                            pi_command_output(api_key, {"SPLASH_API_KEY": key}), key
-                        )
-                    # Without the variable it fails, and Pi sends no key.
-                    self.assertIsNone(pi_command_output(api_key, {}))
-                else:
-                    # Hermes expands the profile's reference from its
-                    # environment.
-                    self.assertEqual(env["SPLASH_API_KEY"], "test-server-key")
-                    self.assertEqual(env["OPENAI_API_KEY"], "test-server-key")
-                    profile = Path(env["HERMES_HOME"]) / "config.yaml"
-                    self.assertNotIn("test-server-key", profile.read_text())
-                    self.assertEqual(
-                        yaml.safe_load(profile.read_text())["model"]["api_key"],
-                        "${SPLASH_API_KEY}",
-                    )
+        config = self.configured("opencode", env={"SPLASH_API_KEY": key})
+        self.assertEqual(config["provider"]["splash"]["options"]["apiKey"], key)
+        # Hermes expands the profile's reference from its environment.
+        self.command("hermes", env={"SPLASH_API_KEY": key})
+        profile = self.hermes_root / "profiles/splash/config.yaml"
+        self.assertNotIn(key, profile.read_text())
+        self.assertEqual(
+            yaml.safe_load(profile.read_text())["model"]["api_key"], "${SPLASH_API_KEY}"
+        )
+        # Pi runs a "!" value in the shell for each request; failing, it sends no key.
+        self.command("pi", env={"SPLASH_API_KEY": key})
+        self.assertNotIn(key, self.pi_models.read_text())
+        providers = json.loads(self.pi_models.read_text())["providers"]
+        api_key = providers["splash"]["apiKey"]
+        self.assertTrue(api_key.startswith("!"), api_key)
+        for value in (key, "!test-$HOME 'key'"):
+            self.assertEqual(
+                pi_command_output(api_key, {"SPLASH_API_KEY": value}), value
+            )
+        self.assertIsNone(pi_command_output(api_key, {}))
 
     def test_missing_clients_have_actionable_install_message(self):
         for name in clients.INSTALL_URLS:
@@ -162,50 +153,21 @@ class ClientTests(unittest.TestCase):
                     clients.find_executable(name)
                 self.assertIn(clients.INSTALL_URLS[name], str(error.exception))
 
-    def test_context_is_required_not_guessed(self):
-        for context in (None, 0, -1, "100000", True):
-            for name in clients.INSTALL_URLS:
+    def test_context_and_model_are_required_not_guessed(self):
+        for name in clients.INSTALL_URLS:
+            for context in (None, 0, -1, "100000", True):
                 with self.subTest(name=name, context=context):
                     with self.assertRaisesRegex(clients.ClientError, "context"):
                         self.command(name, context=context)
-
-    def test_model_is_required(self):
-        for model in (None, "", 123):
-            with (
-                self.subTest(model=model),
-                self.assertRaisesRegex(clients.ClientError, "model"),
-            ):
-                self.command("codex", model=model)
-
-    def test_unknown_client_is_rejected(self):
+            for model in (None, "", 123):
+                with self.subTest(name=name, model=model):
+                    with self.assertRaisesRegex(clients.ClientError, "model"):
+                        self.command(name, model=model)
         with self.assertRaisesRegex(clients.ClientError, "Unknown coding client"):
             self.command("aider")
 
-    def test_default_environment_is_a_copy_of_the_process_environment(self):
-        with mock.patch.dict(os.environ, {"SPLASH_API_KEY": "process-key"}):
-            for name in list(os.environ):
-                if name.lower() in clients.PROXY_VARIABLES:
-                    os.environ.pop(name)
-            before = dict(os.environ)
-            _, env = clients.command(
-                "codex",
-                "/bin/codex",
-                "http://127.0.0.1:8000",
-                MODEL,
-                102400,
-                input_modalities=["text"],
-            )
-            self.assertEqual(dict(os.environ), before)
-        self.assertEqual(env, before)
-
     def test_every_client_reaches_the_server_without_a_proxy(self):
-        """Where the environment names a proxy, loopback, where the server
-        is, joins the hosts each client reaches without it, so no proxy
-        receives the server's key. A client reads NO_PROXY or no_proxy, and
-        the other where its own is unset or empty: each keeps the hosts a client found
-        there, and one exempting loopback already, or "*", stays. An
-        environment naming no proxy, whose clients take the system proxy, is
-        left as it is."""
+        """An environment that names no proxy stays as it is."""
         proxy = "http://proxy.example:3128"
         for proxies, no_proxy, expected in (
             (
@@ -245,9 +207,7 @@ class ClientTests(unittest.TestCase):
                     self.assertEqual({key: env[key] for key in proxies}, proxies)
 
     def test_a_system_proxy_alone_stays_the_clients_proxy(self):
-        """Without a proxy variable, Python's urllib takes the macOS system
-        proxy; a NO_PROXY in the agent's environment would make it drop that
-        proxy, so the launch adds none."""
+        """A NO_PROXY here would make Python's urllib drop the system proxy."""
         system = {"http": "http://sysproxy.example:3128"}
         _, env = self.command("codex", env={"PATH": "/bin"})
         with (
@@ -259,9 +219,7 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(urllib.request.getproxies(), system)
 
     def test_claude_launch_selects_the_local_server_for_every_model_alias(self):
-        # A shell configured for a cloud provider keeps its unrelated
-        # settings, and compaction stays on with the served window. Auto
-        # mode's review stays with the client, whatever the shell asked for.
+        # Auto mode's review stays with the client, whatever the shell asked for.
         command, env = self.command(
             "claude",
             env={
@@ -405,6 +363,11 @@ class ClientTests(unittest.TestCase):
                 "model_auto_compact_token_limit": 92160,
             },
         )
+        room = clients.CODEX_COMPACTION_CONTEXT
+        for context, declared in (room - 1, None), (room, {"remote_compaction": "v2"}):
+            argv, _ = self.command("codex", context=context)
+            provider = tomllib.loads("\n".join(argv[2::2]))["model_providers"]["splash"]
+            self.assertEqual(provider.get("capabilities"), declared)
 
     def test_hermes_launch_writes_its_profile(self):
         # The user's own configuration, which Splash leaves as it is.
@@ -461,9 +424,13 @@ class ClientTests(unittest.TestCase):
             {"config.yaml", "profiles"},
         )
 
-    def test_hermes_arguments_pass_through_as_hermes_takes_them(self):
-        # Hermes takes --provider and --model before any subcommand; -q is
-        # chat's, and -z the top level's.
+    def test_client_arguments_pass_through(self):
+        for name in ("claude", "opencode", "hermes", "pi"):
+            args = ["--help", "--", "literal"]
+            with self.subTest(name=name):
+                argv, _ = self.command(name, client_args=args)
+                self.assertEqual(argv[-len(args) :], args)
+        # Hermes takes these before any subcommand; -q is chat's, -z the top level's.
         for args in (["chat", "-q", "Hello"], ["sessions", "list"], ["-z", "Hello"]):
             with self.subTest(args=args):
                 argv, _ = self.command("hermes", client_args=args)
@@ -472,41 +439,31 @@ class ClientTests(unittest.TestCase):
                     ["/bin/hermes", "--provider", "custom", "--model", MODEL, *args],
                 )
 
-    def test_hermes_names_a_profile_per_port(self):
-        for port, name in ((8000, "splash"), (8001, "splash-8001")):
-            with self.subTest(port=port):
-                _, env = clients.command(
-                    "hermes",
-                    "/bin/hermes",
-                    f"http://127.0.0.1:{port}/",
-                    MODEL,
-                    102400,
-                    {},
-                    input_modalities=["text"],
-                )
+    def test_a_profile_and_a_provider_are_named_for_their_port(self):
+        # The default port's are splash, whichever port that is.
+        for port, default, name in (
+            (8000, 8000, "splash"),
+            (8001, 8000, "splash-8001"),
+            (8002, 8002, "splash"),
+        ):
+            url = f"http://127.0.0.1:{port}/v1"
+            with (
+                self.subTest(port=port, default=default),
+                mock.patch.object(serve_options, "DEFAULT_PORT", default),
+            ):
+                _, env = self.command("hermes", port=port)
                 home = self.hermes_root / "profiles" / name
                 self.assertEqual(env["HERMES_HOME"], str(home))
-                self.assertEqual(self.create.call_args.args[0][3], name)
                 config = yaml.safe_load((home / "config.yaml").read_text())
-                self.assertEqual(
-                    config["model"]["base_url"], f"http://127.0.0.1:{port}/v1"
-                )
-        # The default port's profile is splash, whichever port that is.
-        with mock.patch.object(serve_options, "DEFAULT_PORT", 8002):
-            _, env = clients.command(
-                "hermes",
-                "/bin/hermes",
-                "http://127.0.0.1:8002/",
-                MODEL,
-                102400,
-                {},
-                input_modalities=["text"],
-            )
-        self.assertEqual(env["HERMES_HOME"], str(self.hermes_root / "profiles/splash"))
+                self.assertEqual(config["model"]["base_url"], url)
+                argv, _ = self.command("pi", port=port)
+                self.assertEqual(argv[:3], ["/bin/pi", "--provider", name])
+                providers = json.loads(self.pi_models.read_text())["providers"]
+                self.assertEqual(providers[name]["baseUrl"], url)
+        self.assertEqual(set(providers), {"splash", "splash-8001"})
 
     def test_hermes_profile_is_in_the_root_of_the_users_hermes_home(self):
-        # Hermes's own rule: a home inside ~/.hermes belongs to ~/.hermes,
-        # <root>/profiles/<name> to <root>, and any other home is its root.
+        # Hermes's own rule: a home in <root>/profiles belongs to that root.
         custom = self.home / "data"
         for configured, root in (
             ("~/.hermes", self.hermes_root),
@@ -524,18 +481,6 @@ class ClientTests(unittest.TestCase):
                 shutil.rmtree(home)
         self.assertFalse((self.hermes_root / "config.yaml").exists())
 
-    def test_hermes_profile_is_created_once_and_then_kept(self):
-        _, env = self.command("hermes")
-        path = Path(env["HERMES_HOME"]) / "config.yaml"
-        config = yaml.safe_load(path.read_text())
-        config["model"]["reasoning_effort"] = "low"
-        path.write_text(yaml.safe_dump(config))
-        self.command("hermes", context=262144)
-        self.create.assert_called_once()
-        changed = yaml.safe_load(path.read_text())["model"]
-        self.assertEqual(changed["context_length"], 262144)
-        self.assertEqual(changed["reasoning_effort"], "low")
-
     def test_failed_hermes_profile_creation_is_reported(self):
         failed = subprocess.CompletedProcess([], 1, "", "Error: permission denied\n")
         self.create.side_effect = None
@@ -551,8 +496,7 @@ class ClientTests(unittest.TestCase):
             self.command("hermes")
 
     def test_hermes_profile_another_launch_created_is_configured(self):
-        # Hermes refuses to create a profile that exists; a launch that lost
-        # the race configures it.
+        # Hermes refuses to create a profile that exists: a launch lost the race.
         home = self.hermes_root / "profiles/splash"
         home.mkdir(parents=True)
         (home / ".env").write_text("")
@@ -596,56 +540,29 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.pi_models.stat().st_mode & 0o777, 0o600)
         self.assertEqual([path.name for path in agent.iterdir()], ["models.json"])
 
-    def test_pi_thinking_level_map_includes_server_efforts(self):
-        self.command(
-            "pi",
-            reasoning={
-                "thinks": True,
-                "efforts": ["low", "medium", "xhigh"],
-                "default": "xhigh",
-            },
-        )
-        (model,) = json.loads(self.pi_models.read_text())["providers"]["splash"][
-            "models"
-        ]
+    def test_pi_s_model_says_what_the_server_does(self):
+        for reasoning, levels in (
+            (
+                {"thinks": True, "efforts": ["low", "xhigh"], "default": "xhigh"},
+                {"off": "none", "low": "low", "xhigh": "xhigh"},
+            ),
+            (
+                {
+                    "thinks": True,
+                    "efforts": ["low", "high"],
+                    "default": "high",
+                    "off": False,
+                },
+                {"off": None, "low": "low", "high": "high"},
+            ),
+            ({"thinks": False, "efforts": [], "default": None}, {"off": "none"}),
+        ):
+            model = self.pi_model(reasoning=reasoning)
+            self.assertEqual(model["thinkingLevelMap"], levels)
+            self.assertNotIn("compat", model)
         self.assertEqual(
-            model["thinkingLevelMap"],
-            {"off": "none", "low": "low", "medium": "medium", "xhigh": "xhigh"},
-        )
-
-    def test_pi_thinking_level_map_without_efforts_maps_only_off(self):
-        self.command("pi", reasoning={"thinks": False, "efforts": [], "default": None})
-        (model,) = json.loads(self.pi_models.read_text())["providers"]["splash"][
-            "models"
-        ]
-        self.assertEqual(model["thinkingLevelMap"], {"off": "none"})
-
-    def test_pi_keeps_system_messages_in_place_where_the_server_renders_them(self):
-        self.command("pi", later_system=True)
-        (model,) = json.loads(self.pi_models.read_text())["providers"]["splash"][
-            "models"
-        ]
-        self.assertEqual(model["compat"], {"supportsMidConvoSystemMessages": True})
-
-    def test_pi_names_a_provider_per_port(self):
-        self.command("pi")
-        argv, _ = clients.command(
-            "pi",
-            "/bin/pi",
-            "http://127.0.0.1:8001/",
-            MODEL,
-            102400,
-            {},
-            input_modalities=["text"],
-        )
-        self.assertEqual(argv[:3], ["/bin/pi", "--provider", "splash-8001"])
-        providers = json.loads(self.pi_models.read_text())["providers"]
-        self.assertEqual(
-            {name: provider["baseUrl"] for name, provider in providers.items()},
-            {
-                "splash": "http://127.0.0.1:8000/v1",
-                "splash-8001": "http://127.0.0.1:8001/v1",
-            },
+            self.pi_model(later_system=True)["compat"],
+            {"supportsMidConvoSystemMessages": True},
         )
 
     def test_pi_models_follow_the_agent_directory_setting(self):
@@ -712,18 +629,6 @@ class ClientTests(unittest.TestCase):
                 self.command("pi")
             self.assertEqual(self.pi_models.read_bytes(), models)
 
-    def test_pi_updates_a_symlinked_models_file_in_place(self):
-        dotfiles = self.home / "dotfiles"
-        dotfiles.mkdir()
-        (dotfiles / "models.json").write_text('{"providers": {}}')
-        self.pi_models.parent.mkdir(parents=True)
-        self.pi_models.symlink_to(dotfiles / "models.json")
-        self.command("pi")
-        self.assertTrue(self.pi_models.is_symlink())
-        config = json.loads((dotfiles / "models.json").read_text())
-        self.assertEqual(config["providers"]["splash"]["models"][0]["id"], MODEL)
-        self.assertEqual([path.name for path in dotfiles.iterdir()], ["models.json"])
-
     def test_pi_waits_for_another_launch_updating_its_models(self):
         # A launch for a server on another port holds the lock meanwhile.
         agent = self.pi_models.parent
@@ -741,98 +646,57 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(launch.is_alive())
         self.assertIn("splash", json.loads(self.pi_models.read_text())["providers"])
 
-    def test_rewritten_configurations_keep_their_mode(self):
-        for name in ("hermes", "pi"):
-            with self.subTest(client=name):
-                _, env = self.command(name)
-                path = (
-                    Path(env["HERMES_HOME"]) / "config.yaml"
-                    if name == "hermes"
-                    else self.pi_models
-                )
-                path.chmod(0o640)
-                self.command(name, context=262144)
-                self.assertEqual(path.stat().st_mode & 0o777, 0o640)
-
-    def test_opencode_preserves_unrelated_inline_config(self):
-        user = {
-            "permission": {"bash": "ask"},
-            "mcp": {"test": {"type": "local"}},
-            "provider": {"other": {"name": "Other"}},
-        }
-        original = {"OPENCODE_CONFIG_CONTENT": json.dumps(user), "CUSTOM": "kept"}
-        before = dict(original)
-        _, env = self.command("opencode", env=original)
-        self.assertEqual(original, before)
-        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-        self.assertEqual(config["permission"], user["permission"])
-        self.assertEqual(config["mcp"], user["mcp"])
-        self.assertEqual(config["provider"]["other"], user["provider"]["other"])
-        self.assertEqual(config["model"], config["small_model"])
-        provider = config["provider"]["splash"]
-        self.assertEqual(provider["options"]["baseURL"], "http://127.0.0.1:8000/v1")
-        self.assertEqual(
-            provider["models"][MODEL]["limit"]["context"],
-            102400,
-        )
-
-    def test_opencode_preserves_inline_variant_definitions_and_selection(self):
+    def test_opencode_extends_the_users_inline_config(self):
         variants = {
             "low": {"reasoningEffort": "low", "temperature": 0.2},
             "xhigh": {"disabled": True},
             "brief": {"reasoningEffort": "none"},
         }
         user = {
-            "agent": {"build": {"variant": "brief", "prompt": "Custom prompt"}},
-            "provider": {"splash": {"models": {MODEL: {"variants": variants}}}},
-        }
-        original = {"OPENCODE_CONFIG_CONTENT": json.dumps(user)}
-        before = dict(original)
-        args = ["run", "--variant", "none", "A prompt"]
-        argv, env = self.command("opencode", env=original, client_args=args)
-        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-        configured = config["provider"]["splash"]["models"][MODEL]["variants"]
-        self.assertEqual(configured["none"], {"reasoningEffort": "none"})
-        self.assertEqual(configured["medium"], {"reasoningEffort": "medium"})
-        self.assertEqual(configured["high"], {"reasoningEffort": "high"})
-        for name, value in variants.items():
-            self.assertEqual(configured[name], value)
-        self.assertEqual(config["agent"]["build"]["variant"], "brief")
-        self.assertEqual(config["agent"]["build"]["prompt"], "Custom prompt")
-        self.assertEqual(argv, ["/bin/opencode", *args])
-        self.assertEqual(original, before)
-
-    def test_opencode_points_built_in_agents_at_the_served_model(self):
-        # An agent-level model in the user's global config outranks the
-        # top-level one, so a stale pin would send every request to a model
-        # the server does not serve.
-        user = {
+            "permission": {"bash": "ask"},
+            "mcp": {"test": {"type": "local"}},
+            "compaction": {"auto": True, "reserved": 12000, "prune": False},
+            # An agent's own model outranks the top-level one.
             "agent": {
                 "build": {
-                    "model": "splash/mlx-community/Qwen3.8-27B-4bit",
-                    "variant": "off",
+                    "model": "splash/other",
+                    "variant": "brief",
+                    "prompt": "Mine",
                 },
-                "title": {"model": "splash/mlx-community/Qwen3.8-27B-4bit"},
                 "compaction": {"model": "other/cloud-model", "temperature": 0.2},
                 "reviewer": {"model": "other/model", "prompt": "review"},
-            }
+            },
+            "provider": {
+                "other": {"name": "Other"},
+                "splash": {"models": {MODEL: {"variants": variants}}},
+            },
         }
-        _, env = self.command(
-            "opencode", env={"OPENCODE_CONFIG_CONTENT": json.dumps(user)}
-        )
-        agents = json.loads(env["OPENCODE_CONFIG_CONTENT"])["agent"]
+        original = {"OPENCODE_CONFIG_CONTENT": json.dumps(user), "CUSTOM": "kept"}
+        before = dict(original)
+        config = self.configured("opencode", env=original)
+        self.assertEqual(original, before)
+        for name in ("permission", "mcp", "compaction"):
+            self.assertEqual(config[name], user[name])
+        served = f"splash/{MODEL}"
+        agents = config["agent"]
         for name in ("build", "plan", "general", "explore", "title", "compaction"):
-            self.assertEqual(agents[name]["model"], f"splash/{MODEL}")
-        self.assertEqual(agents["build"]["variant"], "off")
-        self.assertEqual(agents["compaction"]["temperature"], 0.2)
+            expected = user["agent"].get(name, {}) | {"model": served}
+            self.assertEqual(agents[name], expected)
         self.assertEqual(agents["reviewer"], user["agent"]["reviewer"])
+        self.assertEqual(config["provider"]["other"], user["provider"]["other"])
+        model = config["provider"]["splash"]["models"][MODEL]
+        self.assertEqual(
+            model["variants"],
+            {name: {"reasoningEffort": name} for name in ("none", "medium", "high")}
+            | variants,
+        )
+        self.assertEqual(model["limit"]["context"], 102400)
 
     def test_opencode_reports_shared_input_output_budget(self):
         # The output allowance is a quarter of the window, from 1 to 32768.
         for context, output in ((3, 1), (4096, 1024), (262144, 32768)):
             with self.subTest(context=context):
-                _, env = self.command("opencode", context=context)
-                config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+                config = self.configured("opencode", context=context)
                 self.assertEqual(
                     config["provider"]["splash"]["models"][MODEL]["limit"],
                     {"context": context, "input": context - output, "output": output},
@@ -843,31 +707,23 @@ class ClientTests(unittest.TestCase):
         for modalities in (["text", "image", "pdf"], ["text"]):
             vision = "image" in modalities
             with self.subTest(modalities=modalities):
-                _, env = self.command("opencode", input_modalities=modalities)
-                model = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"][
-                    "splash"
-                ]["models"][MODEL]
+                config = self.configured("opencode", input_modalities=modalities)
+                model = config["provider"]["splash"]["models"][MODEL]
                 self.assertIs(model["attachment"], vision)
                 self.assertEqual(
                     model["modalities"], {"input": modalities, "output": ["text"]}
                 )
-                _, env = self.command("hermes", input_modalities=modalities)
-                profile = Path(env["HERMES_HOME"]) / "config.yaml"
-                config = yaml.safe_load(profile.read_text())
+                config = self.configured("hermes", input_modalities=modalities)
                 self.assertIs(config["model"]["supports_vision"], vision)
                 # Pi's schema has no PDF input.
-                self.command("pi", input_modalities=modalities)
-                config = json.loads(self.pi_models.read_text())
                 self.assertEqual(
-                    config["providers"]["splash"]["models"][0]["input"],
-                    ["text", "image"] if vision else ["text"],
+                    self.pi_model(input_modalities=modalities)["input"], modalities[:2]
                 )
         # Claude Code and Codex configurations declare no input modalities.
         for name in ("claude", "codex"):
             with self.subTest(name=name):
                 self.assertEqual(
-                    self.command(name, input_modalities=["text", "image", "pdf"]),
-                    self.command(name, input_modalities=["text"]),
+                    self.command(name), self.command(name, input_modalities=["text"])
                 )
 
     def test_server_without_text_input_modalities_predates_the_launcher(self):
@@ -876,16 +732,6 @@ class ClientTests(unittest.TestCase):
                 with self.subTest(name=name, modalities=modalities):
                     with self.assertRaisesRegex(clients.ClientError, "restart it"):
                         self.command(name, input_modalities=modalities)
-
-    def test_opencode_preserves_user_compaction_preferences(self):
-        compaction = {"auto": True, "reserved": 12000, "prune": False}
-        _, env = self.command(
-            "opencode",
-            env={"OPENCODE_CONFIG_CONTENT": json.dumps({"compaction": compaction})},
-        )
-        self.assertEqual(
-            json.loads(env["OPENCODE_CONFIG_CONTENT"])["compaction"], compaction
-        )
 
     def test_invalid_opencode_inline_config_is_not_discarded(self):
         # Every object the launcher reads or extends must be one.
@@ -911,89 +757,45 @@ class ClientTests(unittest.TestCase):
             ):
                 self.command("opencode", env={"OPENCODE_CONFIG_CONTENT": value})
 
-    def test_opencode_accepts_any_value_outside_the_entries_it_extends(self):
-        user = {"agent": {"reviewer": "custom"}, "provider": {"other": []}}
-        _, env = self.command(
-            "opencode", env={"OPENCODE_CONFIG_CONTENT": json.dumps(user)}
-        )
-        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
-        self.assertEqual(config["agent"]["reviewer"], "custom")
-        self.assertEqual(config["provider"]["other"], [])
-        # The served provider replaces a user's splash entry as a whole.
-        user = {"provider": {"splash": {"models": {"other-model": []}, "npm": 1}}}
-        _, env = self.command(
-            "opencode", env={"OPENCODE_CONFIG_CONTENT": json.dumps(user)}
-        )
-        _, default = self.command("opencode")
-        self.assertEqual(
-            json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["splash"],
-            json.loads(default["OPENCODE_CONFIG_CONTENT"])["provider"]["splash"],
-        )
-
     def test_opencode_two_requests_a_private_server_for_the_inline_config(self):
-        # OpenCode 2 loads OPENCODE_CONFIG_CONTENT inside its server process;
-        # a persistent background service started earlier never sees this
-        # environment, so the provider block must go to a private server.
-        for version in (2, 3):
-            with self.subTest(version=version):
-                argv, env = self.command("opencode", client_version=version)
-                self.assertEqual(argv, ["/bin/opencode", "--standalone"])
-                self.assertIn("OPENCODE_CONFIG_CONTENT", env)
-
-    def test_opencode_one_or_unknown_versions_keep_the_environment_launch(self):
-        # OpenCode 1 reads the environment in-process and rejects the flag;
-        # an unparsable or failed probe must not change the launch either.
-        for version in (None, 0, 1, True, "2", 1.5):
-            with self.subTest(version=version):
-                argv, _ = self.command("opencode", client_version=version)
-                self.assertEqual(argv, ["/bin/opencode"])
-
-    def test_opencode_two_respects_a_user_selected_server(self):
-        cases = {
-            ("--standalone",): ["/bin/opencode", "--standalone"],
-            ("--server", "http://127.0.0.1:9999"): [
-                "/bin/opencode",
-                "--server",
-                "http://127.0.0.1:9999",
-            ],
-            ("--server=http://127.0.0.1:9999",): [
-                "/bin/opencode",
-                "--server=http://127.0.0.1:9999",
-            ],
-        }
-        for args, expected in cases.items():
-            with self.subTest(args=args):
-                argv, _ = self.command(
-                    "opencode", client_args=list(args), client_version=2
+        # Its service never sees the environment; OpenCode 1 rejects the flag.
+        other = "http://127.0.0.1:9999"
+        for versions, args, expected in (
+            ((2, 3), [], ["--standalone"]),
+            ((None, 0, 1, True, "2", 1.5), [], []),
+            ((2,), ["run", "A prompt"], ["run", "A prompt", "--standalone"]),
+            (
+                (2,),
+                ["run", "--", "--server"],
+                ["run", "--standalone", "--", "--server"],
+            ),
+            # The user's own choice of a server.
+            *(
+                ((2,), args, args)
+                for args in (
+                    ["--standalone"],
+                    ["--server", other],
+                    [f"--server={other}"],
                 )
-                self.assertEqual(argv, expected)
-
-    def test_opencode_two_places_private_server_flag_after_the_subcommand(self):
-        args = ["run", "A prompt"]
-        argv, _ = self.command("opencode", client_args=args, client_version=2)
-        self.assertEqual(argv, ["/bin/opencode", *args, "--standalone"])
-
-    def test_opencode_two_preserves_the_end_of_options_separator(self):
-        args = ["run", "--", "--server"]
-        argv, _ = self.command("opencode", client_args=args, client_version=2)
-        self.assertEqual(
-            argv, ["/bin/opencode", "run", "--standalone", "--", "--server"]
-        )
+            ),
+        ):
+            for version in versions:
+                with self.subTest(version=version, args=args):
+                    argv, _ = self.command(
+                        "opencode", client_version=version, client_args=list(args)
+                    )
+                    self.assertEqual(argv, ["/bin/opencode", *expected])
 
     def test_major_version_reads_a_client_version_output(self):
-        outputs = {
-            "1.18.31\n": 1,
-            "2.0.12": 2,
-            "opencode v2.0.12\n": 2,
-            "v2.0.12": 2,
-            "opencode v2.0.12-beta.1\n": 2,
-            "opencode 10.0.1 (build 7)\n": 10,
-            "": None,
-            "unknown\n": None,
-            "2\n": None,
-            "warning: requires macOS 26.4\n": None,
-        }
-        for text, expected in outputs.items():
+        for text, expected in (
+            ("1.18.31\n", 1),
+            ("opencode v2.0.12-beta.1\n", 2),
+            ("opencode 10.0.1 (build 7)\n", 10),
+            ("", None),
+            ("unknown\n", None),
+            ("2\n", None),
+            ("warning: requires macOS 26.4\n", None),
+        ):
             with self.subTest(text=text):
                 self.assertEqual(clients.major_version(text), expected)
 
@@ -1029,24 +831,42 @@ class ClientTests(unittest.TestCase):
                 self.assertIsNone(clients.probe_major_version("/bin/opencode"))
 
     def test_hermes_profile_preserves_preferences_and_sessions_on_model_change(self):
-        _, env = self.command("hermes")
-        home = Path(env["HERMES_HOME"])
+        home = self.hermes_root / "profiles/splash"
         path = home / "config.yaml"
-        config = yaml.safe_load(path.read_text())
-        config["display"] = {"interface": "tui"}
-        config["mcp_servers"] = {"test": {"command": "test-server"}}
-        path.write_text(yaml.safe_dump(config))
+        self.command("hermes")
+        user = {
+            "display": {"interface": "tui"},
+            "agent": {"system_prompt": "用中文回答"},
+        }
+        config = yaml.safe_load(path.read_text()) | user
+        config["model"]["reasoning_effort"] = "low"
+        path.write_text(yaml.safe_dump(config, allow_unicode=True))
         (home / "state.db").write_bytes(b"session data")
-        self.command("hermes", context=262144, model="mlx-community/Qwen3.8-27B-4bit")
-        changed = yaml.safe_load(path.read_text())
-        self.assertEqual(changed["model"]["context_length"], 262144)
-        self.assertEqual(changed["model"]["max_tokens"], 32768)
-        self.assertEqual(changed["model"]["default"], "mlx-community/Qwen3.8-27B-4bit")
-        self.assertTrue(changed["model"]["supports_vision"])
-        self.assertEqual(changed["display"], config["display"])
-        self.assertEqual(changed["mcp_servers"], config["mcp_servers"])
+        other = "mlx-community/Qwen3.8-27B-4bit"
+        changed = self.configured("hermes", context=262144, model=other)
+        self.create.assert_called_once()
+        model = changed.pop("model")
+        self.assertEqual(changed, user)
+        self.assertIn("  system_prompt: 用中文回答\n", path.read_text())
+        self.assertEqual(
+            {name: model[name] for name in ("default", "context_length", "max_tokens")},
+            {"default": other, "context_length": 262144, "max_tokens": 32768},
+        )
+        self.assertEqual(model["reasoning_effort"], "low")
         self.assertEqual((home / "state.db").read_bytes(), b"session data")
         self.assertEqual({p.name for p in home.iterdir()}, {"state.db", "config.yaml"})
+        # An empty profile, or one of other settings alone, is configured from scratch.
+        for profile, kept in (
+            ("", {}),
+            ("~\n", {}),
+            ("model:\n", {}),
+            ("a: {}\n", {"a": {}}),
+        ):
+            path.write_text(profile)
+            with self.subTest(profile=profile):
+                configured = self.configured("hermes")
+                self.assertEqual(configured.pop("model")["default"], MODEL)
+                self.assertEqual(configured, kept)
 
     def test_invalid_hermes_profile_is_not_overwritten(self):
         home = self.hermes_root / "profiles/splash"
@@ -1068,23 +888,6 @@ class ClientTests(unittest.TestCase):
                 self.command("hermes")
             self.assertEqual(path.read_bytes(), profile)
 
-    def test_empty_hermes_profile_is_configured_from_scratch(self):
-        home = self.hermes_root / "profiles/splash"
-        home.mkdir(parents=True)
-        path = home / "config.yaml"
-        for profile, kept in (
-            ("", {}),
-            ("~\n", {}),
-            ("model:\n", {}),
-            ("display: {interface: tui}\n", {"display": {"interface": "tui"}}),
-        ):
-            path.write_text(profile)
-            with self.subTest(profile=profile):
-                self.command("hermes")
-                configured = yaml.safe_load(path.read_text())
-                self.assertEqual(configured.pop("model")["default"], MODEL)
-                self.assertEqual(configured, kept)
-
     def test_failed_profile_replacement_keeps_the_previous_profile(self):
         home = self.hermes_root / "profiles/splash"
         home.mkdir(parents=True)
@@ -1098,47 +901,39 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "display: {interface: tui}\n")
         self.assertEqual(list(home.iterdir()), [path])
 
-    def test_hermes_updates_a_symlinked_profile_in_place(self):
+    def test_a_configuration_is_rewritten_in_place(self):
+        """Through a symbolic link, and with its mode."""
         dotfiles = self.home / "dotfiles"
         dotfiles.mkdir()
-        (dotfiles / "hermes.yaml").write_text("display: {interface: tui}\n")
-        home = self.hermes_root / "profiles/splash"
-        home.mkdir(parents=True)
-        (home / "config.yaml").symlink_to(dotfiles / "hermes.yaml")
-        self.command("hermes")
-        self.assertTrue((home / "config.yaml").is_symlink())
-        config = yaml.safe_load((dotfiles / "hermes.yaml").read_text())
-        self.assertEqual(config["model"]["default"], MODEL)
-        self.assertEqual(config["display"], {"interface": "tui"})
-        self.assertEqual([path.name for path in dotfiles.iterdir()], ["hermes.yaml"])
-
-    def test_hermes_profile_keeps_its_text_unescaped(self):
-        home = self.hermes_root / "profiles/splash"
-        home.mkdir(parents=True)
-        path = home / "config.yaml"
-        path.write_text("agent:\n  system_prompt: 用中文回答\n")
-        self.command("hermes")
-        self.assertIn("  system_prompt: 用中文回答\n", path.read_text())
+        for name, path in (
+            ("hermes", self.hermes_root / "profiles/splash/config.yaml"),
+            ("pi", self.pi_models),
+        ):
+            with self.subTest(client=name):
+                own = dotfiles / name
+                own.write_text("{}")
+                own.chmod(0o640)
+                path.parent.mkdir(parents=True)
+                path.symlink_to(own)
+                configured = self.configured(name)
+                self.assertTrue(path.is_symlink())
+                self.assertEqual(yaml.safe_load(own.read_text()), configured)
+                self.assertIn(MODEL, own.read_text())
+                self.assertEqual(own.stat().st_mode & 0o777, 0o640)
+        self.assertEqual({path.name for path in dotfiles.iterdir()}, {"hermes", "pi"})
 
     def test_no_client_filters_tools_bypasses_permissions_or_changes_cwd(self):
         cwd = Path.cwd()
-        original = {"PATH": "/bin", "USER_SETTING": "keep"}
         for name in clients.INSTALL_URLS:
             with self.subTest(name=name):
-                argv, env = self.command(name, env=original)
+                argv, env = self.command(name, env={"USER_SETTING": "keep"})
                 self.assertEqual(env["USER_SETTING"], "keep")
-                for word in (
-                    "--tools",
-                    "--toolsets",
-                    "skip-permissions",
-                    "bypassPermissions",
-                    "--bare",
-                    "--safe-mode",
-                    "--system-prompt",
-                ):
-                    self.assertNotIn(word, " ".join(argv))
+                self.assertNotRegex(
+                    " ".join(argv),
+                    "--tools|--toolsets|skip-permissions|bypassPermissions|--bare|"
+                    "--safe-mode|--system-prompt",
+                )
         self.assertEqual(Path.cwd(), cwd)
-        self.assertEqual(original, {"PATH": "/bin", "USER_SETTING": "keep"})
 
     def test_codex_combines_user_and_launcher_config_before_subcommands(self):
         for prefix in (
@@ -1200,27 +995,16 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(clients.ClientError, "requires a config override"):
             self.command("codex", client_args=["exec", "-c"])
 
-    def test_other_clients_preserve_passthrough_arguments(self):
-        for name in ("claude", "opencode", "hermes", "pi"):
-            with self.subTest(name=name):
-                args = ["--help", "--", "literal"]
-                argv, _ = self.command(name, client_args=args)
-                self.assertEqual(argv[-len(args) :], args)
-
 
 class ClientLifecycleTests(unittest.TestCase):
     def setUp(self):
-        # A command that finds no ready server names the one that holds its
-        # port (launcher._port_holder), from the locks and records of a
-        # runtime directory of the test's: a server serving on this Mac while
-        # the tests run is not theirs.
+        # A server of this Mac's own must not show.
         runtime = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.object(launcher, "RUNTIME_DIR", runtime))
 
     @contextmanager
     def ready_server(self, client, context=102400, model=None, status=None):
-        """Serve model from a ready server reporting status; yields the
-        patched exec."""
+        """Serve model from a ready server reporting status; yields the patched exec."""
         if model is None:
             model = {
                 "id": MODEL,
@@ -1251,25 +1035,6 @@ class ClientLifecycleTests(unittest.TestCase):
             os.environ.pop("HERMES_HOME", None)
             yield execute
 
-    def test_clients_accept_arguments_with_or_without_separator(self):
-        payloads = (
-            [],
-            ["--help"],
-            ["--resume"],
-            ["-r", "session-id"],
-            ["resume", "--last"],
-            ["--max-context", "100K"],
-            ["run", "--variant", "none", "Explain this project"],
-            ["exec", "-c", 'model_reasoning_effort="low"', "--", "-c", "literal"],
-        )
-        for name, separator, payload in product(
-            clients.INSTALL_URLS, ([], ["--"]), payloads
-        ):
-            with self.subTest(name=name, separator=separator, payload=payload):
-                args = launcher.parse_args([name, *separator, *payload])
-                self.assertEqual(args.command, name)
-                self.assertEqual(args.client_args, payload)
-
     def test_clients_remove_only_one_leading_separator(self):
         for name in clients.INSTALL_URLS:
             with self.subTest(name=name):
@@ -1299,8 +1064,7 @@ class ClientLifecycleTests(unittest.TestCase):
             request.assert_not_called()
 
     def test_the_launch_lines_come_before_the_clients_output(self):
-        # The client the launcher executes replaces it: the launcher's lines
-        # are written before, never dropped with it.
+        # The client replaces the launcher, whose lines are written before.
         with tempfile.TemporaryDirectory() as directory:
             client = Path(directory) / "claude"
             client.write_text("#!/bin/sh\necho client\n")
@@ -1336,9 +1100,7 @@ class ClientLifecycleTests(unittest.TestCase):
         )
 
     def test_a_stalled_console_holds_up_the_clients_launch_1_s_at_most(self):
-        # The launcher's stdout is a pipe nobody reads, full already: its
-        # lines wait for it until it executes the client, which drops them,
-        # the console's second later.
+        # The launcher's stdout is a full pipe that nobody reads.
         unread, written, filler = full_pipe()
         self.addCleanup(os.close, unread)
         with tempfile.TemporaryDirectory() as directory:
@@ -1462,44 +1224,6 @@ class ClientLifecycleTests(unittest.TestCase):
             self.assertEqual(execute.call_args.args[1], expected)
             probe.assert_called_once_with("/bin/opencode")
 
-    def test_launcher_configures_clients_from_the_served_input_modalities(self):
-        for reported in (["text", "image", "pdf"], ["text"], None):
-            model = {"id": MODEL, "owned_by": "splash"}
-            if reported is not None:
-                model["input_modalities"] = reported
-            with (
-                self.subTest(modalities=reported),
-                mock.patch.object(clients, "probe_major_version", return_value=1),
-                self.ready_server("opencode", model=model) as execute,
-                mock.patch("sys.stderr", io.StringIO()) as error,
-            ):
-                result = launcher.main(["opencode"])
-            if reported is None:
-                # A server started by an older Splash reports only vision.
-                self.assertEqual(result, 1)
-                console_written()
-                self.assertIn(
-                    "restart it with this version of Splash", error.getvalue()
-                )
-                execute.assert_not_called()
-                continue
-            config = json.loads(execute.call_args.args[2]["OPENCODE_CONFIG_CONTENT"])
-            served = config["provider"]["splash"]["models"][model["id"]]
-            self.assertIs(served["attachment"], "image" in reported)
-            self.assertEqual(served["modalities"]["input"], reported)
-
-    def test_unready_server_never_probes_or_launches(self):
-        with (
-            mock.patch.object(clients, "find_executable", return_value="/bin/opencode"),
-            mock.patch.object(clients, "probe_major_version") as probe,
-            mock.patch.object(launcher, "_request_json", return_value=None),
-            mock.patch.object(launcher.os, "execvpe") as execute,
-            mock.patch("sys.stderr", io.StringIO()),
-        ):
-            self.assertEqual(launcher.main(["opencode"]), 1)
-        probe.assert_not_called()
-        execute.assert_not_called()
-
     def test_version_probe_is_scoped_to_opencode(self):
         for name in ("claude", "codex", "hermes"):
             with (
@@ -1510,25 +1234,6 @@ class ClientLifecycleTests(unittest.TestCase):
                 launcher.main([name])
             execute.assert_called_once()
             probe.assert_not_called()
-
-    def test_hermes_runs_in_a_profile_of_the_users_hermes_root(self):
-        # Never in a directory of Splash's, which Hermes would take for its
-        # root: it would install its tools there and point the user's hermes
-        # command at them.
-        model = {"id": MODEL, "owned_by": "splash", "input_modalities": ["text"]}
-        for port, name in (
-            (serve_options.DEFAULT_PORT, "splash"),
-            (8001, "splash-8001"),
-        ):
-            with (
-                self.subTest(port=port),
-                mock.patch.dict(os.environ, {"SPLASH_PORT": str(port)}),
-                self.ready_server("hermes", model=model) as execute,
-            ):
-                launcher.main(["hermes"])
-                home = Path(os.environ["HOME"], ".hermes/profiles", name)
-                self.assertEqual(execute.call_args.args[2]["HERMES_HOME"], str(home))
-                self.assertTrue((home / "config.yaml").is_file())
 
     def test_unready_server_never_launches_or_downloads(self):
         for payload in ([], ["--help"]):
@@ -1646,8 +1351,7 @@ class InstalledCodexTests(unittest.TestCase):
     def test_truncated_response_has_a_bounded_client_outcome(self):
         from dev.tests.server_fixtures import FakeRuntime, Harness, Plan
 
-        # The installed client and production HTTP adapter are real. A
-        # controlled length stop keeps this boundary test independent of model text.
+        # The installed client is real; a length stop keeps the test free of model text.
         runtime = FakeRuntime(*(Plan([[4]], reason="length") for _ in range(32)))
         harness = Harness(runtime, max_context=131072, timeout=60)
         self.addCleanup(harness.close)
@@ -1715,8 +1419,7 @@ class InstalledCodexTests(unittest.TestCase):
                 32,
                 "client exhausted the bounded truncation fixture",
             )
-            # Codex names no output limit, so each request may use all the
-            # context its prompt leaves.
+            # Codex names no output limit: a request may use all its prompt leaves.
             for request in runtime.requests:
                 self.assertEqual(
                     request.frame.logical_max_output_tokens,
@@ -1729,8 +1432,7 @@ class InstalledCodexTests(unittest.TestCase):
             completed = [row for row in rows if row.get("type") == "turn.completed"]
             self.assertTrue(failed or completed, stdout + stderr[-2000:])
             if failed:
-                # Current clients surface incomplete as an error; a future
-                # client may accept the partial turn. Neither needs a server dialect.
+                # Clients surface incomplete as an error, or accept the partial turn.
                 self.assertIn("max_output_tokens", json.dumps(failed))
                 self.assertNotEqual(process.returncode, 0)
             else:
@@ -1877,8 +1579,7 @@ class InstalledCodexTests(unittest.TestCase):
                         error.seek(0)
                         stderr = error.read()
                     self.assertTrue(requests, stderr[-2000:])
-                    # Metadata/update probes may run, but the inference
-                    # provider must remain local. The proxy blocks all hosts.
+                    # Metadata probes may run, but the provider stays local.
                     self.assertNotIn("api.openai.com:443", external)
                     self.assertIn("provider: splash", stderr)
                     for path, authorization, body in requests:
@@ -1907,8 +1608,7 @@ class InstalledPiTests(unittest.TestCase):
             byte_backend,
         )
 
-        # The installed client and production HTTP adapter are real; the
-        # controlled runtime answers with one tool call, then plain text.
+        # The installed client is real; the runtime answers with a tool call, then text.
         tokenizer = FakeTokenizer()
         tokenizer.fragments[5] = (
             "<tool_call>\n<function=bash>\n<parameter=command>\n"

@@ -342,8 +342,8 @@ bool endsWith(std::span<const uint32_t> context, std::span<const uint32_t> tail)
   return context.size() >= tail.size() && std::ranges::equal(context.last(tail.size()), tail);
 }
 
-// What decode_sample_exclude_after decides for a row whose path past its
-// anchor holds `path` (metal/abi/Sampling.h ExcludedAfterParams).
+// What decode_sample_exclude decides for a row whose path past its
+// anchor holds `path` (metal/abi/Sampling.h ExcludedTokenParams).
 bool rowExcludes(const SamplingPolicy &policy, std::span<const uint32_t> path) {
   const size_t length = policy.excludedAfter.size(), held = std::min(path.size(), length);
   const uint32_t read = policy.excludedAfterRead | 1U;
