@@ -13,8 +13,8 @@ These documents run from using Splash to working on it:
   the words the code uses. Read it before the internals.
 - [Internals](internals.md): the code's boundaries, installation, weight
   loading, kernels, sparse attention, Neural Engine prefill, host steps,
-  residency, admission and eviction, sliding windows, the disk tier, the native
-  protocol, and failures.
+  residency, admission and eviction, replay points, scheduling, sliding windows,
+  the disk tier, the native protocol, and failures.
 - [Validate](validate.md): the checks, the release check and local benchmarks.
 - [Package](package.md): the release archive and bottle, the desktop app, its
   updates and releases, and private test releases.
