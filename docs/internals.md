@@ -1357,7 +1357,14 @@ captures these:
   once it is published, so a command that fails leaves the lane something to
   resume from. The last ones below the replay point and below the head stay
   cached, for prompts that differ just before those.
-- Junctions, where a later request parts from a cached chain.
+- The tail: a checkpoint 256 tokens before the replay point, if that is a
+  prefill chunk (2,048 tokens) or more past the state before it. Agents often
+  rewrite the end of their last message, and the next turn then resumes there.
+  It replaces no checkpoint, so a request leaves at most three states of its
+  prompt: its last checkpoint, its tail and its replay point.
+- Junctions, where a later request parts from a cached chain. A checkpoint just
+  before that point serves as the junction instead, unless a reply's decode
+  captured it. A conversation keeps one of these at a time.
 - The reply's states, one at each whole page while it decodes, each replacing
   the last.
 
@@ -1369,8 +1376,9 @@ one.
 The replay point is in use until its request ends, and so is the KV that it
 restores through. Then it becomes the cache's newest state. A prefill command
 reserves the buffers of the states it will reach before it runs. If they are
-refused, the replay point can take the buffers of the lane's checkpoint once the
-command has completed. A checkpoint does without.
+refused, the replay point can take the buffers of the lane's checkpoint, its tail
+if it has one, once the command has completed. A checkpoint does without, and a
+refused tail does not end its command.
 
 ### Replies
 
@@ -1416,7 +1424,8 @@ As a conversation grows, its older states become history. Under memory pressure
 only some of these are written to the SSD cache: the first of a chain, then one
 for every 8,192 tokens (`--cache-history-spacing`). Going back in a conversation
 then costs at most about that much prefill, as long as the SSD cache has room
-and takes writes.
+and takes writes. A prompt's tail checkpoint follows the same spacing at once:
+beside its request's last checkpoint it leaves without a write.
 
 ## Prefill and decode scheduling
 

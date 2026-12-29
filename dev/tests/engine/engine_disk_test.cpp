@@ -212,7 +212,7 @@ TEST(DiskCheckpointStaysUntilItsSuccessorIsPublished) {
 }
 
 // No checkpoint is planned within a prefill chunk of the replay boundary; one a chunk or more away is published, in RAM
-// or on disk, beside the replay state.
+// or on disk, beside the replay state. The tail checkpoint, planned when none is, is dropped where RAM is denied.
 TEST(NoCheckpointWithinAChunkOfTheReplayBoundary) {
   const uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
   for (bool denyRam : {false, true}) {
@@ -224,12 +224,14 @@ TEST(NoCheckpointWithinAChunkOfTheReplayBoundary) {
       const std::vector<uint32_t> prompt(kPrefillCheckpointTokens + remaining + 1, 71);
       bare.serve(request(1, prompt));
       const auto counters = engine.snapshot();
-      const uint64_t checkpoint = remaining >= chunk;
-      require(counters.checkpointPublications == checkpoint && counters.checkpointPublicationFailures == 0 &&
+      const std::vector<uint32_t> atCheckpoint(kPrefillCheckpointTokens + 1, 71);
+      const uint64_t kept = denyRam ? remaining >= chunk : 1;
+      require((cache.probe(atCheckpoint, {}).cachedTokens() == kPrefillCheckpointTokens) == (remaining >= chunk) &&
+                  counters.checkpointPublications == kept && counters.checkpointPublicationFailures == 0 &&
                   counters.replayStatePublications == 1 && counters.replayStatePublicationFailures == 0 &&
-                  executor.diskSnapshots == (denyRam ? 1 + checkpoint : 0) &&
-                  counters.resources.stateCache.entries == 1 + checkpoint &&
-                  counters.resources.stateCache.checkpointEntries == checkpoint && events.completedCount == 1 &&
+                  executor.diskSnapshots == (denyRam ? 1 + kept : 0) &&
+                  counters.resources.stateCache.entries == 1 + kept &&
+                  counters.resources.stateCache.checkpointEntries == kept && events.completedCount == 1 &&
                   events.failedCount == 0,
               "a checkpoint within a chunk of the replay boundary was planned or the final state was lost");
       executor.restoreControl->ready = true;
@@ -240,7 +242,8 @@ TEST(NoCheckpointWithinAChunkOfTheReplayBoundary) {
   }
 }
 
-// A lane cancelled past a skipped near-final checkpoint resumes from the checkpoint before it, in RAM or on disk.
+// A lane cancelled past a skipped near-final checkpoint resumes from its tail checkpoint in RAM, or on disk, where that
+// one is dropped, from the checkpoint before it.
 TEST(SkippedCheckpointKeepsPreviousRecoveryPoint) {
   for (bool disk : {false, true}) {
     test::BareEngine bare(512, 1);
@@ -248,7 +251,10 @@ TEST(SkippedCheckpointKeepsPreviousRecoveryPoint) {
     executor.deniedReservations = disk ? 1000 : 0;
     executor.tierStates();
     executor.restoreControl->promotionDenied = disk;
+    // Checkpoints at 4096 and the tail's at 7968, the replay point at 8224.
     const std::vector<uint32_t> prompt(2 * kPrefillCheckpointTokens + 33, 73);
+    const uint32_t tail = 2 * kPrefillCheckpointTokens + 32 - kTrimmedTailTokens;
+    const uint64_t kept = disk ? 1 : 2;
     engine.submit(request(1, prompt));
     for (uint32_t step = 0; step < 128; ++step) {
       static_cast<void>(engine.tick(step + 1));
@@ -261,16 +267,17 @@ TEST(SkippedCheckpointKeepsPreviousRecoveryPoint) {
                              [](const DraftBoundaryPlan &boundary) {
                                return boundary.boundary == 2 * kPrefillCheckpointTokens;
                              }) &&
-                before.checkpointPublications == 1 && before.checkpointPublicationFailures == 0 &&
-                before.resources.stateCache.checkpointEntries == 1 &&
-                before.resources.stateCache.checkpointRetirements == 0 && executor.diskSnapshots == (disk ? 1 : 0),
+                before.checkpointPublications == kept && before.checkpointPublicationFailures == 0 &&
+                before.resources.stateCache.checkpointEntries == kept &&
+                before.resources.stateCache.checkpointRetirements == 0 && before.captureCuts == 0 &&
+                executor.diskSnapshots == (disk ? 1 : 0),
             "a near-final checkpoint was planned or replaced its predecessor");
     engine.cancel(1, 0.0);
     runUntilIdle(engine);
     bare.serve(request(2, prompt));
-    require(events.starts.back() == kPrefillCheckpointTokens && engine.snapshot().cancelled == 1 &&
+    require(events.starts.back() == (disk ? kPrefillCheckpointTokens : tail) && engine.snapshot().cancelled == 1 &&
                 engine.snapshot().completed == 1 && events.failedCount == 0 &&
-                cache.snapshot().stateCache.checkpointEntries == 1,
+                cache.snapshot().stateCache.checkpointEntries == kept,
             "cancellation after a skipped checkpoint lost the earlier recovery point");
   }
 }
@@ -1939,6 +1946,45 @@ TEST(AHeadsKeptCheckpointIsNotWrittenBehind) {
               std::to_string(states.diskBytes) + " bytes on disk)");
   require(cache.stateResident(stateAtDepth(cache, prompt, kept)) && states.checkpointEntries == 1,
           "the head's kept checkpoint left RAM");
+}
+
+// The tail checkpoint and the rolling one it keeps are checkpoints like any: a persistent tier copies the replay point
+// alone, and both stay in RAM.
+TEST(TailAndItsKeptCheckpointAreNotWrittenBehind) {
+  test::TestKvTier tier(true);
+  test::BareEngine bare(1024, kDefaultLanes, test::engineConfig({.maxContext = 102400}), &tier);
+  auto &[storage, pool, cache, executor, events, engine] = bare;
+  tier.hold(512, 64);
+  executor.keptTier = OffloadControl::landing();
+  // Its checkpoint lands at 4096, its tail's at 8736, its replay point at 8992.
+  const std::vector<uint32_t> prompt = test::tokensFrom(1, 9000);
+  engine.submit(request(1, prompt));
+  double now = 1;
+  tickUntilIdle(engine, now);
+  tickBesideALaneAhead(engine, tier, now, [&] { return engine.snapshot().writeBehind.durable == 1; });
+  const StateCacheSnapshot states = cache.snapshot().stateCache;
+  require(engine.snapshot().writeBehind.durable == 1 && engine.snapshot().writeBehind.waiting == 0 &&
+              states.diskBytes == 64,
+          "write-behind did not copy the replay point alone (" + std::to_string(states.diskBytes) + " bytes on disk)");
+  require(cache.stateResident(stateAtDepth(cache, prompt, 4096)) &&
+              cache.stateResident(stateAtDepth(cache, prompt, 8736)) && states.checkpointEntries == 2,
+          "the tail or its kept checkpoint left RAM");
+}
+
+// A reclaim writes the prompt's last checkpoint and drops the tail beside it, as history within the spacing of a copy.
+TEST(AReclaimDropsATailBesideItsCheckpointUnwritten) {
+  test::EngineHarness h({.pages = 1024, .lanes = 1});
+  h.model.offloadTier = OffloadControl::landing();
+  h.model.restoreControl->ready = true;
+  // Its checkpoint lands at 4096, its tail's at 8736, its replay point at 8992.
+  const std::vector<uint32_t> prompt = test::tokensFrom(1, 9000);
+  h.serve(request(1, prompt));
+  require(stateAtDepth(h.cache, prompt, 8736) != 0, "fixture: the prompt kept no tail checkpoint");
+  while (test::releaseStep(h.cache, ReclaimClass::Ordinary).gave())
+    h.runUntilIdle();
+  require(stateAtDepth(h.cache, prompt, 4096) != 0 && stateAtDepth(h.cache, prompt, 8736) == 0 &&
+              h.cache.snapshot().stateCache.offloads == 1,
+          "a reclaim wrote the tail, or dropped the checkpoint below it");
 }
 
 } // namespace

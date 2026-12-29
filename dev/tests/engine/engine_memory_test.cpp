@@ -210,9 +210,9 @@ TEST(CancellationInFlightAtBoundaryPublishesNoState) {
   require(engine.commandInFlight() && executor.requests.size() == 1,
           "in-flight cancellation released resources owned by the command");
   runUntilIdle(engine);
-  // The command captured the replay state; it goes back to the pool.
+  // The command captured the tail checkpoint at 3840 and the replay state; they go back to the pool.
   const auto snapshot = engine.snapshot();
-  require(executor.captures.size() == 1 && *executor.evictedStateBytes == 64 &&
+  require(executor.captures.size() == 2 && *executor.evictedStateBytes == 128 &&
               snapshot.resources.stateCache.entries == 0 && snapshot.resources.stateCache.publications == 0 &&
               snapshot.replayStatePublications == 0 && snapshot.replayStatePublicationFailures == 0 &&
               snapshot.cancelled == 1,
@@ -378,16 +378,19 @@ TEST(BoundaryStatesAreCapturedInsideCommands) {
   bare.serve(request(1, std::vector<uint32_t>(prompt.begin(), prompt.begin() + 1057)));
   require(capturedStates(executor, 1) == std::vector<std::pair<uint32_t, uint64_t>>{{1056, 1057}},
           "a prompt's one command did not capture its replay point");
-  // Its commands end at 3104, 5152, 7200 and 8001.
+  // Its commands end at 3104, 5152, 7200 and 8001; its tail checkpoint at 7744 keeps the one at 4096 beside it.
   bare.serve(request(2, prompt));
   require(events.starts.back() == 1056 && executor.prefillChunks.at(2) == 4 &&
-              capturedStates(executor, 2) == std::vector<std::pair<uint32_t, uint64_t>>{{4096, 5152}, {8000, 8001}},
+              capturedStates(executor, 2) ==
+                  std::vector<std::pair<uint32_t, uint64_t>>{{4096, 5152}, {7744, 8001}, {8000, 8001}},
           "a checkpoint or a replay point inside a command was not captured there");
   auto counters = engine.snapshot();
-  require(counters.checkpointPublications == 1 && counters.replayStatePublications == 2 &&
-              counters.stateCaptures == 3 && counters.captureCuts == 0 &&
+  require(counters.checkpointPublications == 2 && counters.replayStatePublications == 2 &&
+              counters.stateCaptures == 4 && counters.captureCuts == 0 &&
               resources.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 4097), {}).resumeBoundary() ==
                   4096 &&
+              resources.lookup(std::vector<uint32_t>(prompt.begin(), prompt.begin() + 7745), {}).resumeBoundary() ==
+                  7744 &&
               resources.lookup(prompt, {}).resumeBoundary() == 8000,
           "the captured states were not published");
 
@@ -398,7 +401,7 @@ TEST(BoundaryStatesAreCapturedInsideCommands) {
           "a junction and a replay point in one command were not both captured");
   counters = engine.snapshot();
   require(counters.junctionMaterializations == 1 && counters.replayStatePublications == 4 &&
-              counters.stateCaptures == 6 && counters.captureCuts == 0,
+              counters.stateCaptures == 7 && counters.captureCuts == 0,
           "the branch's states were not published");
   bare.serve(request(5, branchingConversation(30'000)));
   require(events.starts.back() == 2112, "a third branch did not resume from the junction");
@@ -454,10 +457,11 @@ TEST(PassedCheckpointLeavesTheJunctionItsOwnClass) {
   executor.stateTier = OffloadControl::landing();
   bool memoryFull = false;
   executor.recycleBuffersWhile(memoryFull);
-  // Another conversation leaves the prompt at 3584, so the request plans a junction there past its checkpoint at 3072.
+  // Another conversation leaves the prompt at 3584 for a tail checkpoint and a replay point of its own, at 3728 and
+  // 3984, so the request plans a junction there past its checkpoint at 3072.
   std::vector<uint32_t> prompt = test::tokensFrom(1, 6001);
   std::vector<uint32_t> other(prompt.begin(), prompt.begin() + 3584);
-  other.resize(3685, 0);
+  other.resize(3985, 0);
   bare.serve(request(1, other));
   bare.serve(request(3, std::vector<uint32_t>(200, 7)));
   // A state's buffers now come only from a state the cache lets go and, while the engine may not grow, no free pages.
@@ -471,7 +475,7 @@ TEST(PassedCheckpointLeavesTheJunctionItsOwnClass) {
   const auto counters = engine.snapshot();
   require(capturedStates(executor, 2) == std::vector<std::pair<uint32_t, uint64_t>>{{3584, 4096}} &&
               counters.captureCuts == 0 && counters.junctionMaterializations == 1 &&
-              counters.recycledStatePublications == 1 && counters.checkpointPublications == 0 &&
+              counters.recycledStatePublications == 1 && counters.checkpointPublications == 1 &&
               executor.diskSnapshots == 0,
           "a passed checkpoint's refusal ended the command, or it was written to the SSD");
   host.pause(false);
@@ -526,7 +530,8 @@ TEST(NonFiniteCommandDropsItsCaptures) {
           "a non-finite command published its state or kept its buffers");
 }
 
-// Of two lanes computing one prompt the later finds the replay state cached and drops its own capture's buffers.
+// Of two lanes computing one prompt the later finds the tail checkpoint and the replay state cached and drops its own
+// captures' buffers.
 TEST(DuplicateCaptureIsDropped) {
   test::BareEngine bare(512);
   auto &[storage, pool, resources, executor, events, engine] = bare;
@@ -536,9 +541,10 @@ TEST(DuplicateCaptureIsDropped) {
   // It does not wait for a producer of a lower priority.
   bare.serve(request(2, prompt, {.priority = RequestPriority::Foreground}));
   const auto counters = engine.snapshot();
-  require(executor.prefillRows == 2 * prompt.size() && executor.captures.size() == 2 && counters.stateCaptures == 2 &&
-              counters.replayStatePublications == 1 && counters.deduplicatedStatePublications == 1 &&
-              counters.resources.stateCache.entries == 1 && *executor.evictedStateBytes == 64,
+  require(executor.prefillRows == 2 * prompt.size() && executor.captures.size() == 4 && counters.stateCaptures == 4 &&
+              counters.replayStatePublications == 1 && counters.checkpointPublications == 1 &&
+              counters.deduplicatedStatePublications == 2 && counters.resources.stateCache.entries == 2 &&
+              *executor.evictedStateBytes == 128,
           "a duplicate capture was published or kept its buffers");
 }
 
@@ -2543,8 +2549,8 @@ struct SuspendedImageTurn {
     const std::vector<uint32_t> prompt(4097, 5);
     engine.submit(withImage(request(1, prompt), kImage));
     tickUntilIdle(engine, now);
-    require(events.completedCount == 1 && resources.snapshot().stateCache.entries == 1,
-            "the first turn did not cache its prompt's state");
+    require(events.completedCount == 1 && resources.snapshot().stateCache.entries == 2,
+            "the first turn did not cache its prompt's state and tail checkpoint");
     executor.decodeFinishes = false;
     executor.deniedReservations = std::numeric_limits<uint32_t>::max();
     engine.submit(withImage(request(2, prompt, {.output = 10'000, .deadline = 100'000}), kImage, omitted));

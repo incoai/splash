@@ -535,6 +535,15 @@ public:
   // Writes of a state in use ignore the disk's write budget.
   [[nodiscard]] bool stateInUse(uint64_t kvBlock) const noexcept { return states_.inUse(kvBlock); }
   void noteHead(uint64_t kvBlock) { kv_.noteHead(kvBlock); }
+  void markTail(uint64_t block) noexcept { states_.markTail(block); }
+  void markBranchPoint(uint64_t block) noexcept { states_.markBranchPoint(block); }
+  void recordBranchPoint(uint64_t block, uint64_t branchPoint) noexcept {
+    states_.recordBranchPoint(block, branchPoint);
+  }
+  [[nodiscard]] uint64_t branchPointOf(uint64_t block) const noexcept { return states_.branchPointOf(block); }
+  void retireBranchPoint(uint64_t block) noexcept { states_.retireBranchPoint(block); }
+  // A reply's decode published the block.
+  [[nodiscard]] bool heldReply(uint64_t block) const { return kv_.heldReply(block); }
   [[nodiscard]] uint32_t stateDepth(uint64_t kvBlock) const { return kv_.chainLength(kvBlock) * KvCache::pageTokens; }
   // Whether the next checkpoint a reclaim would take lies on this request's chain, before its prompt's end.
   [[nodiscard]] bool checkpointBeforePrompt(uint64_t requestId, uint32_t prompt) const {

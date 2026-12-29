@@ -253,6 +253,33 @@ uint64_t StateCache::resumePoint() const noexcept {
   return newest ? newest->id : 0;
 }
 
+void StateCache::markTail(uint64_t kvBlock) noexcept {
+  if (const auto found = entries_.find(kvBlock); found != entries_.end())
+    found->second.tail = true;
+}
+
+void StateCache::markBranchPoint(uint64_t kvBlock) noexcept {
+  if (const auto found = entries_.find(kvBlock); found != entries_.end() && !found->second.invalid)
+    found->second.branchPoint = true;
+}
+
+void StateCache::recordBranchPoint(uint64_t kvBlock, uint64_t branchPoint) noexcept {
+  if (const auto found = entries_.find(kvBlock); found != entries_.end() && !found->second.branchPoint)
+    found->second.branchParent = branchPoint;
+}
+
+uint64_t StateCache::branchPointOf(uint64_t kvBlock) const noexcept {
+  const auto found = entries_.find(kvBlock);
+  if (found == entries_.end() || found->second.invalid)
+    return 0;
+  return found->second.branchPoint ? kvBlock : found->second.branchParent;
+}
+
+void StateCache::retireBranchPoint(uint64_t kvBlock) noexcept {
+  if (has(kvBlock, [&](const Entry &at) { return at.branchPoint && !at.pins && !inUse(kvBlock); }))
+    static_cast<void>(erase(kvBlock, true));
+}
+
 uint64_t StateCache::bytes(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
   if (found == entries_.end())

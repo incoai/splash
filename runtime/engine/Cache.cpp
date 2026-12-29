@@ -1332,7 +1332,8 @@ bool Cache::keptLeaving(uint64_t block, const std::unordered_set<uint64_t> &gone
   };
   if (!takesCacheWrites() && lacking())
     return false;
-  if (writeWorth(block, gone).rank != 1)
+  // A tail checkpoint needs no write beside a copy that near, though no later request went on from it.
+  if (writeWorth(block, gone).rank != 1 && !(writes && states_.tail(block)))
     return true;
   if (!writes && !lacking())
     return true;

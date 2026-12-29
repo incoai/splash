@@ -29,6 +29,11 @@ inline constexpr uint32_t kPrefillCheckpointTokens =
 static_assert(kPrefillCheckpointTokens >= model::ExecutionLimits::draftContextTokens &&
                   kPrefillCheckpointTokens % KvCache::pageTokens == 0,
               "a prefill checkpoint interval spans a draft window and whole KV pages");
+// How far before a prompt's replay boundary its tail checkpoint sits (addTailCheckpoint): an agent's next turn often
+// rewrites the last few dozen tokens of this prompt's last message.
+inline constexpr uint32_t kTrimmedTailTokens = 256;
+static_assert(kTrimmedTailTokens % KvCache::pageTokens == 0,
+              "a tail checkpoint sits on a KV page boundary");
 // On a request's wait for memory, and on a recovery drain.
 inline constexpr double kResourceWaitTimeoutMilliseconds = 30000.0;
 // Memory the engine frees wakes a refused request at once; this retry finds what the host gives back.
@@ -277,6 +282,8 @@ private:
       uint32_t tokens = 0;
       // A rolling checkpoint, retired once a later state is published; otherwise a state later requests resume from.
       bool disposable = false;
+      // Planned by addTailCheckpoint; it retires no checkpoint before it.
+      bool tail = false;
     };
 
     EngineRequest request;
@@ -355,6 +362,8 @@ private:
     size_t stateBoundaryCursor = 0;
     uint64_t peersThrough = 0;  // submissions considered for shared boundaries
     StateCheckpoint latestCheckpoint;
+    // The block of the conversation's branch point on this chain, which its states record; 0 for none.
+    uint64_t branchPoint = 0;
     uint32_t captureRefusedAt = 0;
     // Its prompt renders an earlier reply back; its own last state then stays ordinary.
     bool rendersReplies = false;
@@ -505,6 +514,9 @@ private:
   [[nodiscard]] DraftContextPlan
   configureDraftStatePlan(Request &request, uint32_t stateBoundary,
                           uint32_t junctionBoundary);
+  // Plans a checkpoint kTrimmedTailTokens before the prompt's replay boundary, for a next turn that rewrites the
+  // prompt's tail, a prefill chunk or more past the state before it. It retires no checkpoint.
+  void addTailCheckpoint(Request &request, uint32_t stateBoundary);
   // Planned both ways it is reusable. Without `completeAfter` a new one needs a whole draft window before it.
   bool addStateBoundary(Request &request, uint32_t after, uint32_t tokens,
                         bool disposable, bool completeAfter);

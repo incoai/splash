@@ -1070,6 +1070,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   if (resuming)
     scheduler_.resumeFromResources(active.request.id, resumeBoundary, active.replayTokens);
   active.latestCheckpoint = {};
+  active.branchPoint = 0;
   active.unprovenState.reset();
   // A resume passes through its own reply, so only a start shows this.
   if (!resuming) {
@@ -1077,8 +1078,22 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     cache_.retireSpares(active.request.id);
   }
   if (lookup.state) {
-    active.unprovenState = lookup.state->kvBlock();
-    active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
+    const uint64_t restored = lookup.state->kvBlock();
+    active.unprovenState = restored;
+    active.latestCheckpoint = cache_.checkpointState(restored);
+    active.branchPoint = cache_.branchPointOf(restored);
+    // A restored checkpoint where the prompt leaves cached history too near for a junction of its own stays as that
+    // junction, and retires the one the conversation kept before. A reply's state serves only until a prompt passes it.
+    if (!resuming && active.latestCheckpoint && lookup.junctionBoundary &&
+        lookup.junctionBoundary < uint64_t{resumeBoundary} + kMinimumJunctionGain &&
+        resumeBoundary != promptReplayBoundary(active) && !cache_.heldReply(restored)) {
+      if (active.branchPoint && active.branchPoint != restored)
+        cache_.retireBranchPoint(active.branchPoint);
+      static_cast<void>(cache_.reuseStoredState(restored));
+      cache_.markBranchPoint(restored);
+      active.branchPoint = restored;
+      active.latestCheckpoint = {};
+    }
     // A restored replay point already is the ordinary state the lane needs.
     if (resumeBoundary == promptReplayBoundary(active)) {
       if (active.latestCheckpoint) {
@@ -1202,7 +1217,24 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   addStateBoundary(active, stateBoundary, promptReplayBoundary(active), false, true);
 
   static_cast<void>(addSharedPrefillBoundaries(active, stateBoundary, true));
+  addTailCheckpoint(active, stateBoundary);
   return pendingDraftStatePlan(active, stateBoundary);
+}
+
+void Engine::addTailCheckpoint(Request &active, uint32_t stateBoundary) {
+  // None for a lane that resumes past its prompt: under that memory pressure it would take one more state's buffers.
+  const uint32_t replay = promptReplayBoundary(active);
+  if (!config_.prefillCheckpointTokens || replay <= kTrimmedTailTokens || replayStateBoundary(active) != replay)
+    return;
+  const uint32_t tail = replay - kTrimmedTailTokens;
+  auto &plan = active.stateBoundaries;
+  const auto next = std::ranges::lower_bound(plan, tail, {}, &Request::StateBoundary::tokens);
+  // A junction nearer the replay point would retire it at once.
+  if (next != plan.end() && next->tokens < replay)
+    return;
+  const uint32_t before = next != plan.begin() ? std::prev(next)->tokens : stateBoundary;
+  if (tail >= uint64_t{before} + model::ExecutionLimits::prefillTokenBudget)
+    plan.insert(next, {.tokens = tail, .disposable = true, .tail = true});
 }
 
 bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
@@ -1217,6 +1249,7 @@ bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
       });
   if (found != active.stateBoundaries.end() && found->tokens == tokens) {
     found->disposable = found->disposable && disposable;
+    found->tail = found->tail && found->disposable;
     return false;
   }
   // Too close to `after` for a whole draft window, with no complete draft state there to extend.
@@ -1350,7 +1383,8 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
                                   bool fromLane, double now) {
   const bool checkpoint = objective.disposable;
   const bool replay = isReplayPoint(active, objective);
-  const bool keeps = keepsCheckpoint(active, objective);
+  const bool takesCheckpoint = keepsCheckpoint(active, objective);
+  const bool keeps = takesCheckpoint || objective.tail;
   uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
                        : replay   ? counters_.replayStatePublicationFailures
                                   : counters_.junctionMaterializationFailures;
@@ -1370,7 +1404,8 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   if (cache_.reuseCompositeState(block, checkpoint)) {
     ++counters_.deduplicatedStatePublications;
   } else {
-    if (checkpoint && checkpointPinned(active)) {
+    // A restore lease on the checkpoint before it stops a rolling one, not the tail, which keeps that one.
+    if (checkpoint && !keeps && checkpointPinned(active)) {
       ++failures;
       return false;
     }
@@ -1386,7 +1421,8 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       const auto attempt = [&] {
         state = model_.snapshot(active.request.id);
         // Refused beside a spare, the claim drops that and tries again.
-        if (!state && keeps && gives && active.latestCheckpoint && !checkpointShared(active) && !cache_.holdsSpare()) {
+        if (!state && takesCheckpoint && gives && active.latestCheckpoint && !checkpointShared(active) &&
+            !cache_.holdsSpare()) {
           const Need refusal = governor().need(active.claim.id);
           spared = !spared && replay && refusal.bytes && !refusal.hostRefused && uncontended(active.request.id) &&
                    cache_.cheaperIdlePoint(active.request.id, active.latestCheckpoint.kvBlock);
@@ -1396,7 +1432,8 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
         return StateBuffers{.ok = state != nullptr};
       };
       const ClaimSpec claim = stateClaim(active, objective, false);
-      recycled = allocate(attempt, claim, Refusal::Settled).freed && state;
+      // A tail only tries, as in reserveCaptures.
+      recycled = allocate(attempt, claim, objective.tail ? Refusal::SettledOnce : Refusal::Settled).freed && state;
       if (spared && !state)
         static_cast<void>(allocate(attempt, claim, Refusal::SettledOnce));
     }
@@ -1430,6 +1467,10 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     static_cast<void>(retireCheckpoint(active));
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
+  if (objective.tail)
+    cache_.markTail(block);
+  if (active.branchPoint)
+    cache_.recordBranchPoint(block, active.branchPoint);
   if (objective.tokens == headBoundary(active))
     cache_.noteHead(block);
   if (!checkpoint)
