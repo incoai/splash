@@ -1708,6 +1708,52 @@ TEST(RestoredReplyStateIsNoBranchPoint) {
           "a reply's state was kept as a branch point beside both prompts' replay points");
 }
 
+// A turn restored from the last one's tail checkpoint resumes off the checkpoint grid, within a chunk of the next grid
+// point. It keeps that point too, and a next turn that trims below its tail restores there.
+TEST(RestoredTailKeepsTheGridCheckpointAfterIt) {
+  test::EngineHarness h({.pages = 2048, .lanes = 1});
+  auto [resources, executor, events, engine] = h.parts();
+  // Its checkpoint lands at 4096, its tail's at 6912, its replay point at 7168.
+  const std::vector<uint32_t> first = test::tokensFrom(1, 7200);
+  h.serve(request(1, first));
+  // The second parts from it 60 tokens before that; its tail is at 11648, its replay point at 11904.
+  std::vector<uint32_t> second(first.begin(), first.begin() + 7108);
+  second.resize(11'920);
+  std::iota(second.begin() + 7108, second.end(), 1'000'000);
+  h.serve(request(2, second));
+  require(events.starts.back() == 6912 &&
+              std::ranges::any_of(executor.plans.at(2).boundaries,
+                                  [](const DraftBoundaryPlan &boundary) { return boundary.boundary == 8192; }),
+          "a turn restored from a tail did not checkpoint at the grid point after it");
+  std::vector<uint32_t> third(second.begin(), second.begin() + 11'520);
+  third.resize(13'000);
+  std::iota(third.begin() + 11'520, third.end(), 2'000'000);
+  h.serve(request(3, third));
+  require(events.starts.back() == 8192 && events.completedCount == 3 && events.failedCount == 0,
+          "a turn trimmed below the tail did not restore from the grid checkpoint after the restored tail");
+}
+
+// A turn that renders the reply back resumes off the grid too, but rewrote nothing: it plans no grid checkpoint.
+TEST(ContinuationAfterAReplyPlansNoGridCheckpoint) {
+  test::EngineHarness h({.pages = 2048, .lanes = 1});
+  auto [resources, executor, events, engine] = h.parts();
+  executor.decodeFinishes = false;
+  std::vector<uint32_t> prompt = test::tokensFrom(1, 7200);
+  h.serve(request(1, prompt, {.output = 300}));
+  // The reply, then the next message: a replay point at 11904, a tail at 11648.
+  prompt.resize(7500, 42);
+  prompt.push_back(198);
+  prompt.resize(11'920, 500);
+  h.serve(request(2, prompt));
+  std::vector<uint32_t> planned;
+  for (const DraftBoundaryPlan &boundary : executor.plans.at(2).boundaries)
+    planned.push_back(boundary.boundary);
+  const uint32_t resumed = events.starts.back();
+  require(resumed > 7200 && resumed + model::ExecutionLimits::prefillTokenBudget > 8192 &&
+              planned == std::vector<uint32_t>{11'648, 11'904, 11'920} && events.failedCount == 0,
+          "a turn that renders the reply back planned other boundaries than its tail and replay point");
+}
+
 // Refused its buffers, the tail checkpoint is dropped: its command goes on past it and leaves the lane's recovery point
 // for the retry of a cancelled one.
 TEST(DroppedTailKeepsTheRecoveryPoint) {

@@ -1365,6 +1365,10 @@ captures these:
 - Junctions, where a later request parts from a cached chain. A checkpoint just
   before that point serves as the junction instead, unless a reply's decode
   captured it. A conversation keeps one of these at a time.
+- One more checkpoint for a turn that resumed from a tail or from such a
+  checkpoint, and so off the 4,096-token grid. If it plans no other before its
+  own tail, it keeps the next grid point that lies a chunk or more before that,
+  for a next turn that trims more than a tail.
 - The reply's states, one at each whole page while it decodes, each replacing
   the last.
 

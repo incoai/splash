@@ -512,11 +512,11 @@ private:
   // A RAM copy of the state the restore read, which only saves its next read.
   [[nodiscard]] std::shared_ptr<const CompositeState> promotedCopy(Request &request, StateRestore &restore);
   [[nodiscard]] DraftContextPlan
-  configureDraftStatePlan(Request &request, uint32_t stateBoundary,
-                          uint32_t junctionBoundary);
+  configureDraftStatePlan(Request &request, const CacheLookup &lookup);
   // Plans a checkpoint kTrimmedTailTokens before the prompt's replay boundary, for a next turn that rewrites the
-  // prompt's tail, a prefill chunk or more past the state before it. It retires no checkpoint.
-  void addTailCheckpoint(Request &request, uint32_t stateBoundary);
+  // prompt's tail, a prefill chunk or more past the state before it. It retires no checkpoint. A turn that rewrote the
+  // one before may plan a rolling checkpoint too.
+  void addTailCheckpoint(Request &request, const CacheLookup &lookup);
   // Planned both ways it is reusable. Without `completeAfter` a new one needs a whole draft window before it.
   bool addStateBoundary(Request &request, uint32_t after, uint32_t tokens,
                         bool disposable, bool completeAfter);
