@@ -1830,12 +1830,15 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.transport.submit(job)
         call = self.native.calls[0]
         self.stopped_early(job, call)
+        release = mock.Mock()
+        self.assertTrue(self.transport.release_after_drain(job, release))
 
         self.native.fail()
         call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
         self.relaunch()
         end(self.transport)
 
+        release.assert_called_once_with()
         self.assertEqual(len(self.native.calls), 1)
         self.assertTrue(job.events.empty())
         self.assertEqual(self.outcomes(), [("started", 1), ("error", 1)])
@@ -1959,19 +1962,38 @@ class NativeBackendEarlyDoneTests(BackendCase):
                     DrivenRuntime(complete_on_close=complete_on_close)
                 )
                 self.assertEqual(self.terminal(job)[0], "done")
+                release = mock.Mock()
+                self.assertTrue(transport.release_after_drain(job, release))
                 transport.close()
 
+                release.assert_called_once_with()
                 self.assertTrue(job.events.empty())
                 self.assertEqual(records[-1]["error_code"], "server_shutdown")
 
     def test_a_drain_waits_for_a_call_after_its_early_done(self):
         transport, _, job, call = self.stopped()
         self.assertEqual(self.terminal(job)[0], "done")
+        release = mock.Mock()
+        self.assertTrue(transport.release_after_drain(job, release))
 
         self.assertEqual(transport.drain(0), 1)
+        release.assert_not_called()
         self.assertEqual(transport.runtime.cancel_count, 0)
         call.complete(result=success_result(call, tokens=(7, 8, 9)))
         self.assertEqual(transport.drain(1.0), 0)
+        release.assert_called_once_with()
+
+    def test_only_a_call_that_outlives_its_early_done_holds_a_release(self):
+        release = mock.Mock()
+        transport, _, job, call = self.submitted()
+        call.emit(wire.StartEvent(call.request_id, 2, 2))
+        self.assertFalse(transport.release_after_drain(job, release))
+
+        transport, _, job, call = self.stopped()
+        call.complete(result=success_result(call, tokens=(7, 8, 9)))
+        end(transport)
+        self.assertFalse(transport.release_after_drain(job, release))
+        release.assert_not_called()
 
 
 class ByteLevelTestTokenizer:

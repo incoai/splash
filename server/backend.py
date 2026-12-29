@@ -450,6 +450,8 @@ class _JobState:
     submitted_at: float = field(default_factory=time.monotonic)
     started_at: float = math.nan
     first_token_at: float = math.nan
+    # What the client's request holds past its early done, until the call has ended.
+    release: Callable[[], None] | None = None
 
     def detach(self):
         self.detached = True
@@ -1257,6 +1259,19 @@ class NativeBackend:
             del self.active[state.job.request_id]
             if not self.active:
                 self.drained.notify_all()
+        if state.release is not None:
+            state.release()
+            state.release = None
+
+    def release_after_drain(self, job, release):
+        """Call `release` once the engine has ended `job`, whose client had its done early; False if it need not wait.
+        It is called under the lock, so it must not block."""
+        with self.lock:
+            state = self.active.get(job.request_id)
+            if state is None or not state.client_done:
+                return False
+            state.release = release
+            return True
 
     def _on_event(self, state, event):
         job = state.job

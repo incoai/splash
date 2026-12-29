@@ -321,7 +321,9 @@ swapped for a cached copy).
 A reply that a `stop` string ends is complete at the match, before the engine has
 finished its step, unless a [grammar](#tool-calls) holds the output to a format. Its
 times are then the server's own, up to the match, and it has no draft counts and 0
-`deduplicated_tokens`; the request log has the engine's figures.
+`deduplicated_tokens`; the request log has the engine's figures. It keeps its
+`--queue-size` place until that step ends, so with every place taken a request sent
+right after the reply can get 503 `frontend_overloaded`; retry it.
 
 ### Going on from a reply
 
