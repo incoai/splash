@@ -374,6 +374,22 @@ public:
     if (!tensor) return;
     if (tensor->rows() != geometry_.vocabularySize || tensor->columns() != geometry_.hiddenSize)
       throw GgufError("unexpected shape for " + name);
+    const QuantFormat &q8 = kQuantFormats[GGUF_FMT_Q80];
+    // Opt-in Q8_0 applies only to a loaded, unrotated, untied 16-bit float token table with whole 32-element blocks.
+    if (options_.tokenWeights == TokenWeights::Q8_0 && !(options_.streamTable && geometry_.streamsTokenTable) &&
+        !file_.rotation() && file_.find("output.weight") != nullptr && float16Type(tensor->type) &&
+        tensor->columns() % q8.block_elements == 0) {
+      TensorRows rows = tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor));
+      rows.origin = RowOrigin::QuantizedFloat16;
+      rows.fileType = rows.type;
+      rows.fileRowBytes = rows.rowBytes;
+      rows.type = q8.ggml_type;
+      rows.rowBytes = ggufRowBytes(q8, tensor->columns());
+      image_.descriptor(rows.type, tensor->rows(), tensor->columns(), {}, {rows.rows * rows.rowBytes, 0, 0},
+                        tensor->name);
+      image_.copy(std::move(rows));
+      return;
+    }
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
 

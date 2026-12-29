@@ -201,6 +201,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--weights") {
       resources.weights =
           isFirst("original", "auto") ? model::gguf::Float16Weights::Published : model::gguf::Float16Weights::Q8_0;
+    } else if (option == "--token-weights") {
+      resources.tokenWeights =
+          isFirst("as-stored", "q8_0") ? model::gguf::TokenWeights::AsStored : model::gguf::TokenWeights::Q8_0;
     } else if (option == "--verify-rows") {
       resources.verifyRows = isFirst("auto", "all") ? model::VerifyRows::Auto : model::VerifyRows::All;
     } else if (option == "--gpu-share") {

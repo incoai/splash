@@ -665,6 +665,18 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--weights"),
     ),
     ServeOption(
+        "--token-weights",
+        "memory",
+        dict(
+            choices=("as-stored", "q8_0"),
+            default="as-stored",
+            help="how a loaded 16-bit float token embedding table loads (default: "
+            "as-stored): as-stored keeps the table in the model's format; q8_0 "
+            "quantizes an untied BF16 or F16 token table to Q8_0 on load",
+        ),
+        engine=EngineArgument("--token-weights"),
+    ),
+    ServeOption(
         "--kv-format",
         "memory",
         dict(

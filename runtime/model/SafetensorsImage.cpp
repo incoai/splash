@@ -493,13 +493,23 @@ public:
     image_.copy(rows(name, tensor, floatType(tensor), 1, tensor.bytes), Conversion::WidenToFloat32);
   }
 
-  // In its quantized format, or as stored in bf16 or F16.
+  // In its quantized format, or as stored in bf16 or F16 (or Q8_0 when --token-weights q8_0 is set).
   void embedding(const std::string &module) {
     const uint64_t vocabulary = geometry_.vocabularySize, hidden = geometry_.hiddenSize;
     const TensorRows source = [&] {
       if (const std::optional<TensorRows> codes = quantized(module, vocabulary, hidden)) return *codes;
       const SourceTensor &table = require(module + ".weight", {"BF16", "F16"}, {vocabulary, hidden});
-      return rows(module + ".weight", table, floatType(table), vocabulary, table.bytes / vocabulary);
+      TensorRows stored = rows(module + ".weight", table, floatType(table), vocabulary, table.bytes / vocabulary);
+      const QuantFormat &q8 = kQuantFormats[GGUF_FMT_Q80];
+      if (options_.tokenWeights == gguf::TokenWeights::Q8_0 && !(options_.streamTable && geometry_.streamsTokenTable) &&
+          hidden % q8.block_elements == 0) {
+        stored.origin = RowOrigin::QuantizedFloat16;
+        stored.fileType = stored.type;
+        stored.fileRowBytes = stored.rowBytes;
+        stored.type = q8.ggml_type;
+        stored.rowBytes = ggufRowBytes(q8, hidden);
+      }
+      return stored;
     }();
     image_.descriptor(source.type, vocabulary, hidden, {}, {vocabulary * source.rowBytes, 0, 0}, module);
     image_.copy(source);

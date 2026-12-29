@@ -47,16 +47,17 @@ std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                    const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
                                    SparseRowStoreOptions table, ExpertStoreOptions experts,
-                                   gguf::Float16Weights weights)
-    : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), plan, std::move(table), experts, weights) {}
+                                   gguf::Float16Weights weights, gguf::TokenWeights tokenWeights)
+    : GgufTargetLoader(backend, images, std::make_shared<Planned>(paths), plan, std::move(table), experts, weights,
+                       tokenWeights) {}
 
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                    std::shared_ptr<Planned> planned, const GgufTargetPlan &plan,
                                    SparseRowStoreOptions table, ExpertStoreOptions experts,
-                                   gguf::Float16Weights weights)
+                                   gguf::Float16Weights weights, gguf::TokenWeights tokenWeights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
                    [planned] { planned->source.checkUnchanged(); }, plan.layerImages, std::move(table),
-                   experts, weights),
+                   experts, weights, tokenWeights),
       planned_(std::move(planned)) {
   const gguf::PlanOptions options = readingValues(planOptions());
   planned_->images = plan.images(planned_->source.file(), options);

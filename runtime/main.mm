@@ -133,7 +133,7 @@ void printUsage(std::string_view executable) {
       " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache KEY_FILE] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off] [--ane-calibration again]"
-      " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
+      " [--activations auto|bf16] [--weights original|auto] [--token-weights as-stored|q8_0] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"

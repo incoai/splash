@@ -54,6 +54,7 @@ struct ModelLoadOptions final {
   bool expertFileCache = false;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  gguf::TokenWeights tokenWeights = gguf::TokenWeights::AsStored;
   VerifyRows verifyRows = VerifyRows::Auto;
   uint32_t lanes = ExecutionLimits::defaultLanes;
 };

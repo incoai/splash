@@ -508,6 +508,10 @@ extension LaunchOption {
             help: "Original loads every weight as the model’s files store it. Auto loads a model’s BF16 and F16 projections and head in 8 bits: about half their memory and faster answers, at a small cost in precision.",
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
+            flag: "--token-weights", title: "Token weights",
+            help: "As Stored keeps the token embedding table in the model’s format. Q8_0 quantizes an untied BF16 or F16 token table to 8 bits on load to save memory.",
+            section: .memory, kind: .choice(standard: "As Stored", choices: [("q8_0", "Q8_0")], custom: nil)),
+        LaunchOption(
             flag: "--kv-format", title: "KV cache",
             help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. Where available, 4-bit saves memory on long conversations. Muse Glimmer keeps its sliding windows in 16 bits.",
             section: .memory,

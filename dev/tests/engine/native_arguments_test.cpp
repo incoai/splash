@@ -183,6 +183,10 @@ void testServerCommandLines(const char *path) {
       {"weights_auto", [](NativeArguments &read) { read.resources.weights = model::gguf::Float16Weights::Q8_0; }},
       {"weights_default",
        [](NativeArguments &read) { read.resources.weights = model::gguf::Float16Weights::Published; }},
+      {"token_weights_q8_0",
+       [](NativeArguments &read) { read.resources.tokenWeights = model::gguf::TokenWeights::Q8_0; }},
+      {"token_weights_default",
+       [](NativeArguments &read) { read.resources.tokenWeights = model::gguf::TokenWeights::AsStored; }},
       // A relaunch asks for the first engine's context beside that engine's
       // MAX_CONTEXT: it is planned as that engine was, and serves what its
       // plan holds of the context.
@@ -242,7 +246,7 @@ void testServerCommandLines(const char *path) {
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
            a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
-           a.weights == b.weights && a.lanes == b.lanes;
+           a.weights == b.weights && a.tokenWeights == b.tokenWeights && a.lanes == b.lanes;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -374,6 +378,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
     refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
+  for (const char *value : {"q8", "auto", "Q8_0", "bf16", "original", ""})
+    refuses({"auto", "auto", "--token-weights", value}, "--token-weights requires as-stored or q8_0");
   for (const char *requests : {"0", "65", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
             "--max-concurrent-requests requires an integer in [1, 64]");

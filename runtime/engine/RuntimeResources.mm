@@ -561,13 +561,15 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
   files.weights = model::streamableWeights(config.modelRoot, config.model,
                                            {.streamExperts = true,
                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
-                                            .weights = config.weights});
+                                            .weights = config.weights,
+                                            .tokenWeights = config.tokenWeights});
   // A table that may stream goes through its smallest row cache here.
   files.target = model::plannedTarget(
       backend, config.modelRoot, config.model,
       {.streamedTableBytes = files.weights.tableBytes ? files.weights.tableMinimumBytes : 0,
        .readers = readers,
        .weights = config.weights,
+       .tokenWeights = config.tokenWeights,
        .verifyRows = config.verifyRows,
        .lanes = config.lanes});
   files.geometry = model::targetGeometry(files.target);
@@ -881,6 +883,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .expertFileCache = config.expertFileCache,
                                .readers = readers,
                                .weights = config.weights,
+                               .tokenWeights = config.tokenWeights,
                                .verifyRows = config.verifyRows,
                                .lanes = config.lanes});
     requireLoadedModel(loaded);

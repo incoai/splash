@@ -4116,6 +4116,192 @@ void checkOqhStreaming(const std::filesystem::path &directory) {
                         "invalid oQh row scale", "streamed zero expert scale accepted");
 }
 
+// Opt-in --token-weights q8_0: as-stored stays bit-identical; q8_0 quantizes an untied, loaded 16-bit float token
+// table to Q8_0 without touching the head, already-quantized tables, or streamed token tables.
+void checkTokenWeights(const std::filesystem::path &directory) {
+  using model::gguf::RowOrigin;
+  using model::gguf::TokenWeights;
+  const uint32_t bf16 = model::ggml::kBF16, f16 = model::ggml::kF16;
+  const auto bitsOf = [](uint64_t count, uint32_t type, uint32_t seed) {
+    const std::vector<float> drawn = q8_0Values(count, seed);
+    test_gguf::Bytes bytes;
+    for (const float value : drawn) {
+      const uint16_t h = type == model::ggml::kF16 ? gguf_reference::f2h(value) : splash::test::floatToBf16(value);
+      bytes.insert(bytes.end(), {uint8_t(h), uint8_t(h >> 8)});
+    }
+    return bytes;
+  };
+  const auto q8CopyMatches = [](const model::gguf::Copy *copy, const test_gguf::Bytes &bits, uint32_t fileType,
+                                uint64_t columns) {
+    if (!copy || copy->conversion != model::gguf::Conversion::None ||
+        copy->source.origin != RowOrigin::QuantizedFloat16 ||
+        copy->source.type != kQuantFormats[GGUF_FMT_Q80].ggml_type || copy->source.fileType != fileType)
+      return false;
+    const uint64_t q8RowBytes = model::ggufRowBytes(kQuantFormats[GGUF_FMT_Q80], columns);
+    if (copy->source.rowBytes != q8RowBytes) return false;
+    model::gguf::Repack repack;
+    repack.format = GGUF_FMT_Q80;
+    repack.rows = copy->source.rows;
+    repack.columns = columns;
+    repack.sources = {copy->source};
+    std::vector<uint8_t> rows(repack.rows * q8RowBytes);
+    model::readRepackRows(repack, 0, repack.rows, rows.data());
+    return rows == gguf_reference::quantizeQ8_0(float16Values(bits, fileType));
+  };
+
+  SmallTarget target = smallTarget(true);
+  const model::QwenTargetDimensions &g = target.geometry;
+  const uint64_t count = uint64_t{g.vocabularySize} * g.hiddenSize;
+  uint32_t seed = 3100;
+  for (const uint32_t storedType : {bf16, f16}) {
+    const std::string tag = storedType == bf16 ? "BF16" : "F16";
+    std::vector<Tensor> tensors = target.tensors;
+    const test_gguf::Bytes tokenBits = bitsOf(count, storedType, ++seed);
+    for (Tensor &tensor : tensors)
+      if (tensor.name == "token_embd.weight") {
+        tensor.type = storedType;
+        tensor.data = tokenBits;
+      }
+    const auto path = directory / ("token-weights-" + tag + ".gguf");
+    writeGguf(path, tensors, g);
+    model::WeightSource source(path);
+    const model::GgufFile gguf(source);
+    const std::vector<model::gguf::Image> defaults = model::gguf::planImages(gguf, architecture(g), g, {});
+    const std::vector<model::gguf::Image> stored =
+        model::gguf::planImages(gguf, architecture(g), g, {.tokenWeights = TokenWeights::AsStored});
+    const std::vector<model::gguf::Image> q8 =
+        model::gguf::planImages(gguf, architecture(g), g, {.tokenWeights = TokenWeights::Q8_0});
+    const model::gguf::Image &defaultEmb = defaults[g.layers + 1];
+    const model::gguf::Image &storedEmb = stored[g.layers + 1];
+    const model::gguf::Image &q8Emb = q8[g.layers + 1];
+    const auto *storedCopy = copyOf(storedEmb, "token_embd.weight");
+    const auto *q8Copy = copyOf(q8Emb, "token_embd.weight");
+    check(model::gguf::imageFormats(defaultEmb) == model::gguf::imageFormats(storedEmb) &&
+              defaultEmb.bytes == storedEmb.bytes && asStored(storedCopy, tokenBits) &&
+              storedCopy->source.type == storedType && storedCopy->source.origin == RowOrigin::Stored,
+          "token-weights default keeps GGUF " + tag + " token_embd.weight as stored");
+    check(q8CopyMatches(q8Copy, tokenBits, storedType, g.hiddenSize) && q8Emb.bytes < storedEmb.bytes &&
+              model::gguf::imageFormats(q8Emb) != model::gguf::imageFormats(storedEmb),
+          "token-weights q8_0 quantizes untied GGUF " + tag + " token_embd.weight to reference Q8_0");
+    check(model::gguf::imageFormats(q8[g.layers]) == model::gguf::imageFormats(stored[g.layers]) &&
+              q8[g.layers].bytes == stored[g.layers].bytes,
+          "token-weights q8_0 leaves GGUF head.bin untouched for " + tag);
+    // A streamed token table reads rows straight from the file, so it stays as stored while streaming.
+    model::QwenTargetDimensions streaming = g;
+    streaming.streamsTokenTable = true;
+    const std::vector<model::gguf::Image> streamed = model::gguf::planImages(
+        gguf, architecture(streaming), streaming, {.streamTable = true, .tokenWeights = TokenWeights::Q8_0});
+    const auto *streamedCopy = copyOf(streamed[g.layers + 1], "token_embd.weight");
+    check(streamed[g.layers + 1].streamedRows && asStored(streamedCopy, tokenBits) &&
+              streamedCopy->source.type == storedType,
+          "token-weights q8_0 leaves a streamed GGUF " + tag + " token table as stored");
+  }
+
+  // Already-quantized GGUF token_embd.weight is untouched under q8_0.
+  {
+    const auto path = directory / "token-weights-quantized.gguf";
+    writeGguf(path, target.tensors, g);
+    model::WeightSource source(path);
+    const model::GgufFile gguf(source);
+    const std::vector<model::gguf::Image> stored =
+        model::gguf::planImages(gguf, architecture(g), g, {.tokenWeights = TokenWeights::AsStored});
+    const std::vector<model::gguf::Image> q8 =
+        model::gguf::planImages(gguf, architecture(g), g, {.tokenWeights = TokenWeights::Q8_0});
+    const auto *q8Copy = copyOf(q8[g.layers + 1], "token_embd.weight");
+    check(q8Copy && q8Copy->source.origin == RowOrigin::Stored &&
+              model::gguf::imageFormats(q8[g.layers + 1]) == model::gguf::imageFormats(stored[g.layers + 1]) &&
+              q8[g.layers + 1].bytes == stored[g.layers + 1].bytes,
+          "token-weights q8_0 leaves an already-quantized GGUF token_embd.weight untouched");
+  }
+
+  // Missing output.weight (tied GGUF) is refused cleanly under q8_0.
+  {
+    std::vector<Tensor> tied = target.tensors;
+    const test_gguf::Bytes tokenBits = bitsOf(count, bf16, ++seed);
+    std::erase_if(tied, [](const Tensor &t) { return t.name == "output.weight"; });
+    for (Tensor &tensor : tied)
+      if (tensor.name == "token_embd.weight") {
+        tensor.type = bf16;
+        tensor.data = tokenBits;
+      }
+    const auto path = directory / "token-weights-tied.gguf";
+    writeGguf(path, tied, g);
+    check(names(plan(path, g, {.tokenWeights = TokenWeights::Q8_0}), {"output.weight (missing)"}),
+          "token-weights q8_0 refuses a GGUF missing output.weight");
+  }
+
+  // Safetensors checkpoint: untied BF16 embed_tokens quantizes under q8_0 without affecting lm_head; quantized stays
+  // untouched.
+  {
+    model::FlintLayout flint;
+    flint.layers = 2;
+    flint.hiddenSize = 256;
+    flint.vocabularySize = 256;
+    flint.attentionWidth = 512;
+    flint.attentionQueryHeads = 4;
+    flint.attentionKvHeads = 1;
+    flint.attentionHeadDimension = 128;
+    flint.packedFullWidth = 512 + 2 * 128;
+    flint.slidingWindow = 33;
+    flint.slidingLayers = 0b01;
+    flint.unrotatedLayers = 0b10;
+    flint.firstDraftMaskToken = 240;
+    flint.lastDraftMaskToken = 255;
+    flint.maskToken = 240;
+    flint.stopTokens = {1, 2};
+    flint.intermediateSize = 256;
+    flint.experts = 4;
+    flint.expertsPerToken = 2;
+    flint.expertIntermediateSize = 256;
+    flint.leadingDenseLayers = 1;
+    flint.sharedExpertGate = true;
+    const auto bitsAndGroup = [](const std::string &) { return std::pair{4u, 64u}; };
+    const test_gguf::Bytes embedBits = bitsOf(uint64_t{flint.vocabularySize} * flint.hiddenSize, bf16, ++seed);
+    std::vector<splash::test::SyntheticTensor> shard;
+    for (splash::test::SyntheticTensor &tensor : splash::test::mlxTargetTensors(flint, bitsAndGroup)) {
+      if (tensor.name.starts_with("model.embed_tokens.")) {
+        if (tensor.name == "model.embed_tokens.weight")
+          shard.push_back({tensor.name, "BF16", {flint.vocabularySize, flint.hiddenSize},
+                           std::vector<uint8_t>(embedBits.begin(), embedBits.end())});
+        continue;
+      }
+      shard.push_back(std::move(tensor));
+    }
+    const auto root = directory / "token-weights-mlx-bf16";
+    std::filesystem::create_directories(root);
+    splash::test::writeSyntheticShard(root / "model.safetensors", shard);
+    const model::SafetensorsCheckpoint checkpoint(root);
+    const auto norms = model::safetensors::normStorage(checkpoint, flint);
+    const std::vector<model::gguf::Image> stored =
+        model::safetensors::planImages(checkpoint, flint, norms, {.tokenWeights = TokenWeights::AsStored});
+    const std::vector<model::gguf::Image> q8 =
+        model::safetensors::planImages(checkpoint, flint, norms, {.tokenWeights = TokenWeights::Q8_0});
+    const auto *storedCopy = copyOf(stored[flint.layers + 1], "model.embed_tokens.weight");
+    const auto *q8Copy = copyOf(q8[flint.layers + 1], "model.embed_tokens.weight");
+    check(asStored(storedCopy, embedBits) && storedCopy->source.type == bf16 &&
+              storedCopy->source.origin == RowOrigin::Stored,
+          "token-weights default keeps safetensors BF16 embed_tokens as stored");
+    check(q8CopyMatches(q8Copy, embedBits, bf16, flint.hiddenSize) &&
+              q8[flint.layers + 1].bytes < stored[flint.layers + 1].bytes &&
+              model::gguf::imageFormats(q8[flint.layers]) == model::gguf::imageFormats(stored[flint.layers]),
+          "token-weights q8_0 quantizes untied safetensors BF16 embed_tokens to Q8_0 without touching lm_head");
+
+    const auto quantRoot = directory / "token-weights-mlx-quant";
+    std::filesystem::create_directories(quantRoot);
+    splash::test::writeSyntheticShard(quantRoot / "model.safetensors",
+                                      splash::test::mlxTargetTensors(flint, bitsAndGroup));
+    const model::SafetensorsCheckpoint quantCheckpoint(quantRoot);
+    const auto quantNorms = model::safetensors::normStorage(quantCheckpoint, flint);
+    const std::vector<model::gguf::Image> qStored =
+        model::safetensors::planImages(quantCheckpoint, flint, quantNorms, {.tokenWeights = TokenWeights::AsStored});
+    const std::vector<model::gguf::Image> qOptIn =
+        model::safetensors::planImages(quantCheckpoint, flint, quantNorms, {.tokenWeights = TokenWeights::Q8_0});
+    check(model::gguf::imageFormats(qOptIn[flint.layers + 1]) == model::gguf::imageFormats(qStored[flint.layers + 1]) &&
+              qOptIn[flint.layers + 1].bytes == qStored[flint.layers + 1].bytes,
+          "token-weights q8_0 leaves quantized safetensors embed_tokens untouched");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -4146,6 +4332,7 @@ int main() {
     guarded("overflowing coefficients", [&] { checkScaleOverflow(directory.path()); });
     guarded("planner on integer checkpoints and MX floats", [&] { checkSafetensorsIntegers(directory.path()); });
     guarded("planner on 16-bit weights under --weights", [&] { checkFloat16Weights(directory.path()); });
+    guarded("planner on token weights under --token-weights", [&] { checkTokenWeights(directory.path()); });
     guarded("planner on Qwen4's transformers layout", [&] {
       for (const uint32_t width : {qwen4TransformersGeometry().pleHeadDimension, 160u})
         checkQwen4Transformers(directory.path(), width);
