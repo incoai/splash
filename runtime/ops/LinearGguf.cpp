@@ -627,7 +627,10 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
   metal::InlineVector<PrefillSegments, kFusedSegments> dispatches = prefillSegments(p, w, takes);
   std::ranges::stable_sort(dispatches, {}, layoutOf);
   for (const PrefillSegments &d : dispatches) {
-    if (const LinearInput layout = layoutOf(d); layout != held) {
+    const LinearInput layout = layoutOf(d);
+    const bool samePairLayout =
+        layout == LinearInput::Int8TilePairs && held == LinearInput::Int8TilePairsOnly;
+    if (!samePairLayout && layout != held) {
       addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage, layout);
       held = layout;
     }

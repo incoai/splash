@@ -2105,6 +2105,19 @@ void floatSegmentGrids(metal::MetalBackend &backend) {
   }
 }
 
+void int8SwiGluInputLayouts() {
+  const Linear linear = gpu(10, 16);
+  constexpr uint32_t kN = 19968, kK = 6656;
+  const Projection q4k = blockProjection(kN, kK, 1, GGUF_FMT_Q4K);
+  const Projection q6k = blockProjection(kN, kK, 1, GGUF_FMT_Q6K);
+  const Projection down = blockProjection(kK, kN, 1, GGUF_FMT_Q4K);
+  const SwiGluProjections same{&q4k, &q4k, &down}, mixed{&q4k, &q6k, &down};
+  require(linear.swiGluMatrixInt8Input(same, 512) == LinearInput::Int8TilePairsOnly,
+          "pure Q4_K gate/up keeps an unread bf16 input");
+  require(linear.swiGluMatrixInt8Input(mixed, 512) == LinearInput::Int8TilePairs,
+          "mixed Q4_K gate and Q6_K up dropped the bf16 input");
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: linear-plan <production.metallib|--cpu>");
@@ -2123,6 +2136,7 @@ int main(int argc, char **argv) {
     prefillRowGroups();
     sideBySidePlans();
     prefillInt8Rule();
+    int8SwiGluInputLayouts();
     loraShapes();
     loraSums();
     if (std::string_view(argv[1]) == "--cpu") {

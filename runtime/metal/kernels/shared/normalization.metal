@@ -533,6 +533,8 @@ NORM_RMS_RESIDUAL_RMS_INT8(norm_rms_residual_e8_rms_int8_g32_pairs_e5_f32, Resid
                            RmsEpsilonE8, RmsEpsilonE5)
 NORM_RMS_RESIDUAL_RMS_TILE_PAIRS(norm_rms_residual_e8_rms_int8_tile_pairs_e5_f32, false, true, float, RmsEpsilonE8,
                                  RmsEpsilonE5)
+NORM_RMS_RESIDUAL_RMS_TILE_PAIRS(norm_rms_residual_e8_rms_int8_tile_pairs_only_e5_f32, false, false, float,
+                                 RmsEpsilonE8, RmsEpsilonE5)
 NORM_RMS_RESIDUAL_RMS_TILE_PAIRS(norm_rms_residual_e8_rms_int8_tile_pairs64_e5_f32, true, false, float, RmsEpsilonE8,
                                  RmsEpsilonE5)
 #undef NORM_RMS_RESIDUAL_RMS_TILE_PAIRS

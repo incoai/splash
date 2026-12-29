@@ -253,6 +253,7 @@ enum class LinearInput : uint8_t {
   Int8,           // int8 codes, scales per row and 64 inputs
   Int8ByRow,      // the same with a row's scales side by side, then what mins multiply
   Int8TilePairs,    // int8 codes by tiles of 32 rows in gguf_repack_k_words nibble-pair order, 32-input scales (Q4_K)
+  Int8TilePairsOnly, // Int8TilePairs when the bf16 rows are not read
   Int8TilePairs64,  // the same with 64-input scales and sums (Q4_K_UNIFORM, AF4G64)
   Int8G32Pairs,     // group-major [g][f][r][y][x] nibble-pair codes, float4 [g][f][y] scales+sums (Q4_K decode)
   // int8 codes by tiles of 32 rows, scales per row and as many inputs as the value says: with terms for 32, for 64 with

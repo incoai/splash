@@ -471,6 +471,7 @@ LinearInput Linear::matrixInt8Input(const Projection &p, uint32_t rows, LinearEp
     if (gate && !check(p)) return LinearInput::Plain;
     // Int8TilePairs64 omits writing plain bf16 output rows, so require every segment to consume it.
     if (layout == LinearInput::Int8TilePairs64 && !allTake) return LinearInput::Plain;
+    if (layout == LinearInput::Int8TilePairs && allTake) return LinearInput::Int8TilePairsOnly;
     return layout;
   }
   return LinearInput::Plain;
@@ -479,7 +480,11 @@ LinearInput Linear::matrixInt8Input(const Projection &p, uint32_t rows, LinearEp
 LinearInput Linear::swiGluMatrixInt8Input(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
   if (pairs(ffn, rows, chunkRows))
     return matrixInt8Input(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows);
-  return matrixInt8Input(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows);
+  const LinearInput gate = matrixInt8Input(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows);
+  const LinearInput up = matrixInt8Input(*ffn.up, rows, LinearEpilogue::UpWithGate, nullptr, chunkRows);
+  if (gate == up) return gate;
+  return gate == LinearInput::Int8TilePairsOnly && up == LinearInput::Plain ? LinearInput::Int8TilePairs
+                                                                            : LinearInput::Plain;
 }
 
 // The tile depends on the tensors' formats, which the shape does not name: take the rows of every tile that may run.

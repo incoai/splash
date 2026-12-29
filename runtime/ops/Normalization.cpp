@@ -107,20 +107,24 @@ PreparedInput Normalization::addRmsResidualRms(metal::CommandGraph &graph, metal
       rows.overlaps(output, rowBytes))
     throw std::invalid_argument("a norm's stream, rows and output share bytes");
   if ((layout == LinearInput::Int8 || layout == LinearInput::Int8G32Pairs || layout == LinearInput::Int8TilePairs ||
-       layout == LinearInput::Int8TilePairs64) &&
+       layout == LinearInput::Int8TilePairsOnly || layout == LinearInput::Int8TilePairs64) &&
       width <= SPLASH_STAGED_RESIDUAL_NORM_WIDTH) {
-    const bool tilePairs = layout == LinearInput::Int8TilePairs || layout == LinearInput::Int8TilePairs64;
+    const bool tilePairs = layout == LinearInput::Int8TilePairs || layout == LinearInput::Int8TilePairsOnly ||
+                           layout == LinearInput::Int8TilePairs64;
     const bool g32Pairs = layout == LinearInput::Int8G32Pairs;
     const uint32_t storageRows = tilePairs ? prefillStorageRows(rowCount) : matrixStorageRows(rowCount);
     const uint64_t codeBytes = gguf_prefill_int8_table_bytes(width, storageRows);
     const uint64_t scaleBytes =
-        g32Pairs                                   ? uint64_t{width / GGUF_PREFILL_INT8_TILES_GROUP} * storageRows * 8u
-        : layout == LinearInput::Int8TilePairs     ? gguf_int8_tiles_sums_bytes(width, storageRows)
-                                                   : gguf_prefill_int8_scale_bytes(width, storageRows);
+        g32Pairs                                      ? uint64_t{width / GGUF_PREFILL_INT8_TILES_GROUP} * storageRows * 8u
+        : layout == LinearInput::Int8TilePairs ||
+              layout == LinearInput::Int8TilePairsOnly
+                                                  ? gguf_int8_tiles_sums_bytes(width, storageRows)
+                                                  : gguf_prefill_int8_scale_bytes(width, storageRows);
     requireBytes(scratch.input, codeBytes, "norm int8 codes");
     requireBytes(scratch.sums, scaleBytes, "norm int8 scales");
     const char *const suffix = g32Pairs                                ? "int8_g32_pairs"
                                : layout == LinearInput::Int8TilePairs  ? "int8_tile_pairs"
+                               : layout == LinearInput::Int8TilePairsOnly ? "int8_tile_pairs_only"
                                : layout == LinearInput::Int8TilePairs64 ? "int8_tile_pairs64"
                                                                         : "int8";
     const std::string name =
