@@ -1462,6 +1462,16 @@ next, or those that followed the latest earlier occurrence of the lane's last
 tokens (`LookupIndex`). Where such copies fill the rows at a chance of 0.9 or
 more, the cycle runs no draft.
 
+With `--verify-rows auto`, unconstrained text chats can also copy code into
+JSON strings and unified diffs. When the last 4,096 characters of the rendered
+prompt contain an indented line, the server tokenizes that tail with JSON
+escaping and with the three diff line prefixes. The four views share a budget
+of 8,192 words including separators. A second request-local reverse trie
+proposes a continuation only on a longer match than the original history.
+The target verifies the proposed tokens as usual. These views have separate
+acceptance counts and never enter the prompt, KV cache or context length.
+Fixed verification (`--verify-rows all`) skips them.
+
 Under `--verify-rows auto` the host chooses the number of rows before the cycle
 runs:
 

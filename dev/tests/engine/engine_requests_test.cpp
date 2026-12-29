@@ -2756,6 +2756,21 @@ TEST(PrefillCanCompleteTheRequest) {
   }
 }
 
+TEST(LookupTokensAreOnlyProposals) {
+  test::EngineHarness h({.pages = 32, .engine = {.vocabularySize = 1000}});
+  auto value = request(1, {7, 8, 9});
+  value.lookupTokens = {7, 8, 9, 1000};
+  rejects([&] { h.engine.submit(value); }, "lookup token is out of vocabulary",
+          "the engine took an out-of-range proposal");
+  value.lookupTokens = {7, 8, 9, 10, UINT32_MAX, 11, 12};
+  require(std::ranges::equal(value.modelView().lookupTokens, value.lookupTokens),
+          "the model did not receive the proposed tokens");
+  h.engine.submit(std::move(value));
+  h.runUntilIdle();
+  require(h.events.outputs.at(1) == std::vector<uint32_t>{42},
+          "lookup tokens reached the output without verification");
+}
+
 TEST(OutOfVocabularyOutputFailsLaneOnly) {
   test::EngineHarness h({.pages = 64, .engine = {.vocabularySize = 1000}});
   auto [cache, model, events, engine] = h.parts();

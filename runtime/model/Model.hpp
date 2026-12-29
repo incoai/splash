@@ -162,6 +162,8 @@ struct ModelRequest final {
   const ThinkingBudget *thinkingBudget = nullptr;
   // Prompt tokens taken from a cached state. Every image whose pixels the request omits must end within them.
   uint32_t restoredTokens = 0;
+  // Alternative prompt spellings, separated by UINT32_MAX, for lookup only.
+  std::span<const uint32_t> lookupTokens{};
 };
 
 // An image, or a video's group of two frames, as the run of tokens it fills: a placeholder per merged patch group, and

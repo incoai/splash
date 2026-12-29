@@ -97,6 +97,9 @@ void Engine::submit(EngineRequest value) {
   if (outOfVocabulary(value.scoreTokens)) {
     throw std::invalid_argument("score token is out of vocabulary");
   }
+  for (uint32_t token : value.lookupTokens)
+    if (token != UINT32_MAX && token >= config_.vocabularySize)
+      throw std::invalid_argument("lookup token is out of vocabulary");
   if (value.thinkingBudget) {
     if (const char *reason = value.thinkingBudget->unusable())
       throw std::invalid_argument(reason);

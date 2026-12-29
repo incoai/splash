@@ -43,6 +43,7 @@ REQUEST_FIELDS = (
     "head_tokens",
     "thinking_start_count",
     *(f"call_opening_{at}" for at in range(5)),
+    "lookup_count",
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -154,6 +155,9 @@ def client_messages():
         "request_score": example_score_request(),
         "request_ignore_eos": example_ignore_eos_request(),
         "request_progress": example_progress_request(),
+        "request_lookup": replace(
+            example_ignore_eos_request(), lookup_tokens=(12, 42, 0xFFFFFFFF, 56, 87)
+        ),
         "request_video": example_video_request(),
         "cancel": p.CancelFrame(91),
         # Mask row 1 forces two tokens after its path, row 2 one.
@@ -506,6 +510,28 @@ class ProtocolPythonTests(unittest.TestCase):
                     )
         event = p.PixelsRequestEvent(91, (0, 2, 1023))
         self.assertEqual(decode_event(native_peer.serialize_event(event)), event)
+
+    def test_lookup_trailer_is_bounded_and_separate_from_prompt(self):
+        raw = example_request()
+        request = replace(raw, lookup_tokens=(42, 43, 0xFFFFFFFF, 12))
+        frame = p.serialize_message(request)
+        self.assertEqual(frame[-16:], struct.pack("<4I", *request.lookup_tokens))
+        self.assertEqual(
+            native_peer.decode_client_frame(
+                p.FrameType.REQUEST, frame[p.FRAME_HEADER_BYTES :]
+            ),
+            request,
+        )
+        video = replace(example_video_request(), lookup_tokens=request.lookup_tokens)
+        combined = p.serialize_message(video)
+        self.assertEqual(
+            combined[-28:], struct.pack("<7I", *request.lookup_tokens, 1, 2, 2)
+        )
+        self.assertEqual(decode_client(combined), video)
+        self.assertNotEqual(p.request_fingerprint(raw), p.request_fingerprint(request))
+        for bad in ((1,) * (p.MAX_LOOKUP_WORDS + 1), (-1,)):
+            with self.assertRaises(p.ProtocolError):
+                p.serialize_message(replace(raw, lookup_tokens=bad))
 
     def test_done_speculative_counts_round_trip_and_reject_inconsistent_totals(self):
         done = p.DoneEvent(

@@ -212,6 +212,7 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
+        verify_rows="auto",
     ):
         # What the engine reported when it became ready. A relaunch may lower the context: read max_context for that.
         served = backend.runtime.capabilities
@@ -268,6 +269,7 @@ class Frontend:
         if strict_thinking not in STRICT_THINKING_MODES:
             raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
+        self.adaptive_verification = verify_rows == "auto"
         self.sampling_defaults = dict(sampling_defaults or {})
         for name, value in self.sampling_defaults.items():
             if request_fields.sampling_refusal(name, value) is not None:
@@ -1201,6 +1203,16 @@ class Frontend:
                 partial(self.prompt_tokenizer.turns.keep, rendered.turn)
                 if rendered.turn is not None
                 else None
+            ),
+            lookup_tokens=(
+                self.prompt_tokenizer.lookup_tokens(
+                    rendered.text, wire.MAX_LOOKUP_WORDS
+                )
+                if self.adaptive_verification
+                and not constrained
+                and not image_spans
+                and max_new > 1
+                else ()
             ),
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,

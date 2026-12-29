@@ -15,15 +15,17 @@ constexpr size_t kInitialSlots = 256;
 
 LookupIndex::LookupIndex() : nodes_(1), table_(kInitialSlots) {}
 
-// The root takes the minimum match in one step. Every token of the key is verified, as hashes collide.
-size_t LookupIndex::locate(uint32_t parent, uint32_t pos) const noexcept {
+// The root consumes the minimum match in one step. Verify every token
+// of the key at the child's latest end, including on a hash collision.
+size_t LookupIndex::locate(uint32_t parent, std::span<const uint32_t> prefix) const noexcept {
+  const auto pos = prefix.size() - 1;
   static_assert(kMinimumMatch == 3);
   const auto depth = nodes_[parent].depth;
-  const uint32_t token = tokens_[pos - depth];
+  const uint32_t token = prefix[pos - depth];
   uint64_t key = (uint64_t{parent} << 32) | token;
   if (!parent) {
-    key ^= uint64_t{tokens_[pos - 1]} * 0xbf58476d1ce4e5b9ULL;
-    key ^= uint64_t{tokens_[pos - 2]} * 0x94d049bb133111ebULL;
+    key ^= uint64_t{prefix[pos - 1]} * 0xbf58476d1ce4e5b9ULL;
+    key ^= uint64_t{prefix[pos - 2]} * 0x94d049bb133111ebULL;
   }
   key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ULL;
   key = (key ^ (key >> 27)) * 0x94d049bb133111ebULL;
@@ -36,7 +38,7 @@ size_t LookupIndex::locate(uint32_t parent, uint32_t pos) const noexcept {
       continue;
     const uint32_t prev = latest(e.child);
     if (tokens_[prev - depth] == token &&
-        (parent || (tokens_[prev - 1] == tokens_[pos - 1] && tokens_[prev - 2] == tokens_[pos - 2])))
+        (parent || (tokens_[prev - 1] == prefix[pos - 1] && tokens_[prev - 2] == prefix[pos - 2])))
       return at;
   }
 }
@@ -46,7 +48,7 @@ void LookupIndex::grow() {
   table_.swap(old);
   for (auto e : old)
     if (e.child)
-      table_[locate(e.parent, latest(e.child))] = e;
+      table_[locate(e.parent, tokens().first(latest(e.child) + 1))] = e;
 }
 
 void LookupIndex::extend(uint32_t pos) {
@@ -64,7 +66,7 @@ void LookupIndex::extend(uint32_t pos) {
     else if (parent && node.second.token == token)
       link = &node.second.child;
     else {
-      auto &edge = table_[locate(parent, pos)];
+      auto &edge = table_[locate(parent, tokens().first(pos + 1))];
       if (!edge.child) {
         edge = {parent, kLeaf | pos};
         ++occupied_;
@@ -110,6 +112,41 @@ std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept 
     return {};
   const size_t begin = size_t{match_.end} + 1;
   return std::span(tokens_).subspan(begin, std::min<size_t>(count, tokens_.size() - begin));
+}
+
+LookupIndex::Proposal LookupIndex::propose(uint32_t count, const LookupIndex *shadow) const noexcept {
+  const Proposal raw{proposals(count), match_.length, false};
+  if (!shadow || !count || raw.length == kLongestMatch || tokens_.size() < kMinimumMatch)
+    return raw;
+
+  // Walk the shadow's reverse trie without inserting the request's suffix.
+  // A compressed edge can end at the beginning of either token sequence.
+  const uint32_t limit = static_cast<uint32_t>(std::min<size_t>(tokens_.size(), kLongestMatch));
+  uint32_t parent = 0, length = 0, end = 0;
+  while (length < limit) {
+    const auto &node = shadow->nodes_[parent];
+    const uint32_t token = tokens_[tokens_.size() - 1 - length];
+    uint32_t child;
+    if (parent && node.first.token == token)
+      child = node.first.child;
+    else if (parent && node.second.token == token)
+      child = node.second.child;
+    else
+      child = shadow->table_[shadow->locate(parent, tokens())].child;
+    if (!child) break;
+    end = shadow->latest(child);
+    const uint32_t depth = child & kLeaf ? end + 1 : shadow->nodes_[child].depth;
+    length = parent ? length + 1 : kMinimumMatch;
+    while (length < std::min(limit, depth) && tokens_[tokens_.size() - 1 - length] == shadow->tokens_[end - length])
+      ++length;
+    if ((child & kLeaf) || length < depth) break;
+    parent = child;
+  }
+  if (length <= raw.length) return raw;
+  const auto rest = shadow->tokens().subspan(end + 1);
+  const auto tail = rest.first(std::min<size_t>(count, rest.size()));
+  const auto chain = tail.first(std::ranges::find(tail, UINT32_MAX) - tail.begin());
+  return chain.empty() ? raw : Proposal{chain, length, true};
 }
 
 uint32_t LookupAcceptance::lengthBucket(uint32_t length) {
