@@ -203,6 +203,10 @@ public:
   [[nodiscard]] const std::string &splitPipeline(bool located = false) const noexcept {
     return located ? locatedSplitPipeline_ : splitPipeline_;
   }
+  // Whether its splits require staged INT8 query codes (quantized once per tile by
+  // codesPipeline() before them, not per split), and that kernel's name.
+  [[nodiscard]] bool int8Queries() const noexcept { return !codesPipeline_.empty(); }
+  [[nodiscard]] const std::string &codesPipeline() const noexcept { return codesPipeline_; }
   [[nodiscard]] const std::string &reducePipeline() const noexcept { return reducePipeline_; }
   [[nodiscard]] const std::string &splitPipeline(const Dispatch &dispatch) const noexcept {
     return pairs(dispatch) ? pairSplitPipeline_ : splitPipeline_;
@@ -241,6 +245,7 @@ private:
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;
+  std::string codesPipeline_;
   std::vector<std::string> otherStepSplits_;
   std::string pairSplitPipeline_;
   std::string pairReducePipeline_;
@@ -292,6 +297,7 @@ public:
   static void addStepSplits(metal::CommandGraph &graph, const AttentionPlan &plan, const AttentionRows &rows);
   // output.hidden must not alias the queries. `sinks`: one F32 a query head, if the plan's `sinks` is set.
   // AttentionOutput::Last needs a lastTiles plan.
+  // Tiled INT8 queries are consumed in place. Refill their BF16 staging before replay.
   static PreparedInput addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                     metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                     const metal::MetalBuffer &statistics,

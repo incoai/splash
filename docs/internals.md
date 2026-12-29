@@ -659,6 +659,11 @@ that the accelerators multiply whole pages. A layer of the 27B took 115 ms so
 for 2,048 rows after 128K tokens, against 189 in tiles of 8 rows. Decode lanes
 run in such parts too once they read enough pages.
 
+For dense tiled INT8 attention, `attention_q8q_codes` replaces the BF16
+queries with codes and per-row scales once per tile part before the splits.
+Replaying the graph requires refilling the queries. Lane and chunk kernels
+still quantize in their own workspace.
+
 Attention sinks are added to the softmax in the reduce, as a key without a
 value. The reduce writes the input of the output projection itself, with the
 output gate applied and the register tile's table where that is read.

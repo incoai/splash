@@ -150,7 +150,7 @@ public:
   void kernel(const std::string &where, const std::string &name) { names_.try_emplace(name, where); }
   // The reduce also writes the out-projection's table where that plan reads one, but not a chunk's in parts.
   void attention(const std::string &where, const AttentionPlan &plan) {
-    for (const std::string &name : {plan.splitPipeline(plan.dispatches().front()), plan.splitPipeline(true),
+    for (const std::string &name : {plan.codesPipeline(), plan.splitPipeline(plan.dispatches().front()), plan.splitPipeline(true),
                                     plan.reducePipeline(plan.dispatches().front())})
       if (!name.empty()) names_.try_emplace(name, where);
     if (!plan.chunk) names_.try_emplace(plan.reducePipeline() + tableSuffix(LinearInput::Table16), where);

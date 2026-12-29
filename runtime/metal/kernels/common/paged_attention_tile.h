@@ -247,40 +247,6 @@ inline void splash_attention_page_softmax(
   probabilities4[1] = bfloat4(high);
 }
 
-// Returns the scale of the lane's own row: NaN for a row holding an infinity or a NaN, whose scores are then NaN, and 0
-// for lanes past those of M rows.
-template <uint M, uint HeadDim>
-inline float splash_attention_query_codes(device const bfloat *queries, device int8_t *codes,
-                                          uint thread_index) {
-  constexpr uint LanesPerRow = SplashAttentionLanesPerRow;
-  static_assert(LanesPerRow == 4, "two xor shuffles reduce a row's four lanes");
-  constexpr uint Quarter = HeadDim / LanesPerRow;
-  if (thread_index >= LanesPerRow * M)
-    return 0.0f;
-  const uint first = thread_index / LanesPerRow * HeadDim + thread_index % LanesPerRow * Quarter;
-  device const bfloat4 *source = reinterpret_cast<device const bfloat4 *>(queries + first);
-  float maximum = 0.0f;
-  uint finite = 1;
-#pragma unroll
-  for (uint i = 0; i < Quarter / 4; ++i) {
-    const bfloat4 query = source[i];
-    finite &= !int8_activation_not_finite(query);
-    const float4 value = abs(float4(query));
-    maximum = max(maximum, max(max(value.x, value.y), max(value.z, value.w)));
-  }
-  maximum = max(maximum, simd_shuffle_xor(maximum, 1));
-  maximum = max(maximum, simd_shuffle_xor(maximum, 2));
-  finite &= simd_shuffle_xor(finite, 1);
-  finite &= simd_shuffle_xor(finite, 2);
-  const Int8Block block = int8_activation_block(maximum);
-  device char4 *target = reinterpret_cast<device char4 *>(codes + first);
-  // Rolled: unrolled, the compiler copies the operands into registers, which spill.
-#pragma clang loop unroll(disable)
-  for (uint i = 0; i < Quarter / 4; ++i)
-    target[i] = char4(int8_activation_code(float4(source[i]), block.inverse));
-  return as_type<float>(int8_activation_bits(block.scale, finite != 0));
-}
-
 // Each thread expands 16 consecutive dimensions of one token.
 template <uint D>
 inline void splash_q4_stage_keys(SplashKvPageTensors<SplashKvQ4> page, threadgroup bfloat *stage, uint thread_index) {
@@ -326,8 +292,22 @@ template <uint D> struct SplashQ4PageValues {
   }
 };
 
-// Its fused rows form one contiguous M x D tensor of queries. INT8 codes live in the threadgroup's own partials slot,
-// so that is written only after the last page.
+// One tile over its split's pages, whose K/V it reads in place or, for
+// packed Q4, through a BF16 stage: a tile (or a part of one) of
+// RowsPerTile rows. Queries are KV-head-major
+// [kv head][row][query head in group][dimension], so the tile's fused rows
+// form one contiguous M x D tensor. Each page is reached through its table
+// entry (kv_extent.h).
+// Three barriers per page order the score store, the softmax and the
+// probability reads of PV. Packed pages use the same three barriers.
+// Int8Queries (INT8 K/V only) scores the tile's queries as INT8 codes
+// against the INT8 keys, exact in int32 (|sum| < 2^22 at 256 dimensions);
+// the codes and their per-row scales were quantized once into the tile's
+// own staging region before the dispatch (attention_q8q_codes), so every
+// split reads them instead of re-quantizing.
+// A tree's tile (SplashAttentionTree) masks each row to its path's rows of
+// the block; its K/V, the store's, sit at the slots of their rows before
+// any tile runs, so a row of a later tile reads its ancestors' from them.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
           uint Window, typename CacheElement, bool Int8Queries>
 inline void splash_paged_attention_tile(
@@ -363,8 +343,11 @@ inline void splash_paged_attention_tile(
   device QueryElement *queries;
   float score_scale = splash_attention_scale<HeadDim>();
   if constexpr (Int8Queries) {
-    queries = reinterpret_cast<device int8_t *>(partials + slot * M * D);
-    score_scale *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index);
+    queries = reinterpret_cast<device int8_t *>(tile_queries);
+    if (thread_index < SplashAttentionLanesPerRow * M)
+      score_scale *= reinterpret_cast<device const float *>(
+          reinterpret_cast<device const uchar *>(tile_queries) + uint64_t{M} * D)[thread_index /
+                                                                                    SplashAttentionLanesPerRow];
   } else {
     queries = tile_queries;
   }
@@ -389,9 +372,8 @@ inline void splash_paged_attention_tile(
     tensors = addressing.page(page_table[page_begin]);
     splash_q4_stage_keys<D>(tensors, stage, thread_index);
   }
-  // Share staged keys and, for INT8 queries, the codes written to device memory.
-  threadgroup_barrier(Int8Queries ? mem_flags::mem_threadgroup | mem_flags::mem_device
-                                  : mem_flags::mem_threadgroup);
+  // Share staged keys and initial row statistics. Query codes are from an earlier dispatch.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   threadgroup Score *page_score_tile = reinterpret_cast<threadgroup Score *>(scores);
   auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
