@@ -4,6 +4,7 @@
 
 #include "model/Inkling2LoopSteps.hpp"
 #include "model/QwenTarget.hpp"
+#include "ops/Fv51.hpp"
 #include "ops/RelativeAttention.hpp"
 #include "ops/ShortConvolution.hpp"
 
@@ -27,9 +28,15 @@ public:
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
+  // The token table's rows into the residual stream.
+  void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
+                    uint32_t rows, ops::StepKind step) const override;
   // The token table's rows through its norm, in place.
   void addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
                          uint32_t rows) const override;
+  void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
+               metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch, ops::PreparedInput prepared,
+               const ops::HeadRanks &ranks = {}) const override;
   // Each lane's convolution state after its accepted path.
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
@@ -94,6 +101,8 @@ private:
   Inkling2LoopSteps steps_;
   // Key and value projections side by side, for decode steps where one row feeds both.
   std::vector<std::optional<ops::Projection>> keyValues_;
+  // Scratch buffers for Fermion FV51 weights, allocated only when weights_.fv51 is set.
+  ops::Fv51Scratch fv51Scratch_;
 };
 
 } // namespace splash::model
