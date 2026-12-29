@@ -348,8 +348,9 @@ start prints a memory breakdown and stops before it loads anything.
 
 The context limit
 is the model's native window, 256K tokens for the Qwen families and Flint,
-1,048,576 for Qwen4-35B-A3B, Muse Glimmer and Mistral 5 Nano and 1,010,000 for
-Inkling 2, when the budget holds it beside the weights and,
+1,048,576 for Qwen4-35B-A3B, 131,072 or 1,048,576 for Muse Glimmer depending
+on the checkpoint, 1,048,576 for Mistral 5 Nano, and 1,010,000 for Inkling 2, when
+the budget holds it beside the weights and,
 unless `--disable-ane`, the largest
 [Neural Engine split](internals.md#neural-engine-prefill) of a dense model, and
 otherwise what the budget holds. `--max-context` sets it, such as

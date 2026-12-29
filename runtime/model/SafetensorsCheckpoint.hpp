@@ -33,6 +33,7 @@ public:
                                  SourceContents contents = SourceContents::Files,
                                  const OqhManifest *manifest = nullptr);
   ~SafetensorsCheckpoint();
+  [[nodiscard]] bool ternaryPack() const noexcept;
   [[nodiscard]] bool holdsValues() const noexcept;
   [[nodiscard]] const SourceTensor *find(std::string_view name) const noexcept;
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;

@@ -17,6 +17,7 @@
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/OqhImage.hpp"
+#include "model/ScaledImage.hpp"
 #include "model/QwenHybridLayout.hpp"
 
 namespace splash::model::gguf {
@@ -175,6 +176,7 @@ struct Image {
   std::vector<Copy> copies;
   std::vector<Repack> repacks;
   std::vector<OqhSection> trellis;
+  std::vector<ScaledSection> scaled;
   std::optional<StreamedExperts> experts;
   // Its bytes with its routed experts, streamed or not, so that the persistent cache's namespace does not depend on
   // --expert-memory.
@@ -290,6 +292,7 @@ public:
   void repack(Repack repack);
   // One tensor of the image for each run of `parts` of one type, as a projection's segments each hold one format.
   void gatheredPlanes(std::vector<TensorRows> parts, uint64_t columns);
+  void scaled(ScaledSection part);
   void trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
                bool routed = false);
   // Gate, up and down in this order, each of experts * N rows, an empty one for experts without a gate; a repack of no

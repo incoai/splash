@@ -267,7 +267,9 @@ def _inspect(target, mmproj, language_only, scratch):
         repo = hub.Repository.local_directory(target)
         # The files at its root are the target's: a safetensors file in a
         # subdirectory, a draft's say, makes no MLX model.
-        if any("/" not in n and n.endswith(".safetensors") for n in repo.files):
+        if upstream.packed_checkpoint(repo) or any(
+            "/" not in n and n.endswith(".safetensors") for n in repo.files
+        ):
             if mmproj:
                 raise ModelError(
                     f"{mmproj} is a GGUF target's vision projector; an MLX "
