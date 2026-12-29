@@ -276,6 +276,10 @@ inline constexpr bool quant_prefill_int8_team_format(uint32_t format) { return f
 inline constexpr bool quant_prefill_int8_pair4_format(uint32_t format) {
   return format == GGUF_FMT_Q4K_UNIFORM || format == GGUF_FMT_AF4G64;
 }
+// Formats whose GateUp prefill pairs in one pass over coalesced Int8TilePairs64.
+inline constexpr bool quant_prefill_int8_pair_tiles_format(uint32_t format) {
+  return quant_prefill_int8_pair4_format(format);
+}
 // Whether halves hold a format's scales of 16 inputs, less a factor of the whole tensor.
 inline constexpr bool quant_prefill_int8_half_scales(uint32_t format) { return format == GGUF_FMT_NVFP4; }
 inline constexpr bool quant_prefill_int8_plane_format(uint32_t format) {

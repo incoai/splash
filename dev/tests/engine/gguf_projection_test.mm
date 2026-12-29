@@ -1942,26 +1942,29 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       fail(pair + ": the up projection on its gate's codes differs from its own");
   }
   // Such a pair as one gate/up plan writes the bits of its two passes, on the matrix tile and past its rows.
-  for (const uint32_t rows : {24u, 64u, 65u, 168u}) {
-    if (!takesFormat(Q4KU)) break;
-    constexpr uint32_t N = 512, K = 1024;
-    const Tensor gateTensor = tensor(backend, Q4KU, N, K), upTensor = tensor(backend, Q4KU, N, K);
-    const Projection gate = projection({&gateTensor}, N), up = projection({&upTensor}, N);
-    const auto pass = [&](LinearEpilogue epilogue) {
-      return Linear::plan({{N, K}, rows, epilogue}, rows <= kMatrixGroupRows ? kMatrix : kPrefill,
-                          FloatOutput::BFloat16);
-    };
-    const LinearPlan pair = pass(LinearEpilogue::GateUp);
-    const std::vector<uint16_t> x =
-        storageRows(activations(Inputs::Dense, pair.storageRows(), K), K, rows, pair.storageRows());
-    const std::string label = "int8 gate/up of " + std::to_string(rows) + " rows";
-    const Outcome alone = run(backend, linear, pass(LinearEpilogue::None), gate, nullptr, x, {}, kPoisonNaN, N, label),
-                  two = run(backend, linear, pass(LinearEpilogue::UpWithGate), up, nullptr, x, alone.output, kPoisonNaN,
-                            N, label),
-                  one = run(backend, teams, pair, up, &gate, x, {}, kPoisonNaN, N, label);
-    if (!sameRows(one.output, 0, two.output, 0, rows, N) ||
-        (rows > kMatrixGroupRows && one.int8Gemms.size() != 1))
-      fail(label + ": differs from its two passes, or takes two past the matrix tile's rows");
+  for (const Fmt f : {Q4KU, fmtNamed("af4g64")}) {
+    if (!takesFormat(f)) continue;
+    for (const uint32_t rows : {24u, 64u, 65u, 168u, 600u}) {
+      constexpr uint32_t N = 512, K = 1024;
+      const Tensor gateTensor = tensor(backend, f, N, K), upTensor = tensor(backend, f, N, K);
+      const Projection gate = projection({&gateTensor}, N), up = projection({&upTensor}, N);
+      const auto pass = [&](LinearEpilogue epilogue) {
+        return Linear::plan({{N, K}, rows, epilogue}, rows <= kMatrixGroupRows ? kMatrix : kPrefill,
+                            FloatOutput::BFloat16);
+      };
+      const LinearPlan pair = pass(LinearEpilogue::GateUp);
+      const std::vector<uint16_t> x =
+          storageRows(activations(Inputs::Dense, pair.storageRows(), K), K, rows, pair.storageRows());
+      const std::string label =
+          std::string(fmtName(f)) + " int8 gate/up of " + std::to_string(rows) + " rows";
+      const Outcome alone = run(backend, linear, pass(LinearEpilogue::None), gate, nullptr, x, {}, kPoisonNaN, N, label),
+                    two = run(backend, linear, pass(LinearEpilogue::UpWithGate), up, nullptr, x, alone.output, kPoisonNaN,
+                              N, label),
+                    one = run(backend, teams, pair, up, &gate, x, {}, kPoisonNaN, N, label);
+      if (!sameRows(one.output, 0, two.output, 0, rows, N) ||
+          (rows > kMatrixGroupRows && one.int8Gemms.size() != 1))
+        fail(label + ": differs from its two passes, or takes two past the matrix tile's rows");
+    }
   }
   // A NaN in one row's inputs and an infinity in another's leave those rows' outputs alone not finite.
   for (const Fmt f : tileFormats(LinearTile::GgufPrefillInt8)) {

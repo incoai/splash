@@ -123,8 +123,50 @@ inline device const uchar *prefill_int8_byte_meta(device const uchar *meta, uint
   return meta + quant_tile_index(column0 + coord.x, first / Fold, inputs / (32 * Fold)) * 2 * Fold;
 }
 
+template <GgufEpilogue Ep, class Out, bool Pair>
+__attribute__((always_inline)) inline void prefill_int8_store(const thread float (&sums)[kInt8RowFrags][kInt8Elements],
+                                                              device Out *output, device const bfloat *aux,
+                                                              PrefillInt8Shape p, uint row0, uint column0,
+                                                              ushort2 coord, Int8Team team, ushort lane, bool idle) {
+  if constexpr (Pair) {
+    threadgroup bfloat *pair_buf =
+        reinterpret_cast<threadgroup bfloat *>(team.sums) + team.row_slot * (GGUF_FRAGMENT_ROWS * kInt8FragN);
+    for (int f = 0; f < kInt8RowFrags; ++f) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!idle && team.member == 1) {
+#pragma unroll
+        for (ushort e = 0; e < kInt8Elements; ++e) pair_buf[e * 32 + lane] = bfloat(sums[f][e]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!idle && team.member == 0) {
+#pragma unroll
+        for (ushort e = 0; e < kInt8Elements; ++e) {
+          const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
+          const uint m = row0 + coord.y + f * GGUF_FRAGMENT_ROWS + offset.y;
+          if (m >= p.rows) continue;
+          const ulong o = ulong(m) * p.out_stride + p.out_offset + column0 + coord.x + offset.x;
+          const float v = float(bfloat(sums[f][e])) * splash_silu(float(pair_buf[e * 32 + lane]));
+          output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
+        }
+      }
+    }
+    return;
+  }
+  if (idle) return;
+#pragma unroll
+  for (int f = 0; f < kInt8RowFrags; ++f)
+#pragma unroll
+    for (ushort e = 0; e < kInt8Elements; ++e) {
+      const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
+      const uint m = row0 + coord.y + f * GGUF_FRAGMENT_ROWS + offset.y;
+      if (m >= p.rows) continue;
+      const ulong o = ulong(m) * p.out_stride + p.out_offset + column0 + coord.x + offset.x;
+      output[o] = gguf_epilogue<Ep, Out>(sums[f][e], aux, o);
+    }
+}
+
 // Direct-in-register Q4_K / Q5_K int8 prefill over Int8TileRows with 4 KB/strip FP32 cooperative scale staging.
-template <uint F, GgufEpilogue Ep, class Out>
+template <uint F, GgufEpilogue Ep, class Out, bool Pair = false>
 inline void prefill_int8_k4_tile(device const char *row_codes, device const float2 *row_scales,
                                  device const uchar *w0, device const uchar *w1, device const uchar *meta,
                                  device Out *output, device const bfloat *aux, PrefillInt8Shape p, uint2 tile,
@@ -253,27 +295,16 @@ inline void prefill_int8_k4_tile(device const char *row_codes, device const floa
           int8_stage_mins(headers, terms, units, uint(superblocks), x, uint(sb_from / 2) + u, sums);
     }
   }
-  if (idle) return;
-#pragma unroll
-  for (int f = 0; f < kInt8RowFrags; ++f)
-#pragma unroll
-    for (ushort e = 0; e < kInt8Elements; ++e) {
-      const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
-      const uint m = row0 + coord.y + f * GGUF_FRAGMENT_ROWS + offset.y;
-      if (m >= p.rows) continue;
-      const ulong o = ulong(m) * p.out_stride + p.out_offset + column0 + coord.x + offset.x;
-      output[o] = gguf_epilogue<Ep, Out>(sums[f][e], aux, o);
-    }
+  prefill_int8_store<Ep, Out, Pair>(sums, output, aux, p, row0, column0, coord, team, lane, idle);
 }
 
 // Zero-TG 4-bit int8 prefill (Q4K_UNIFORM, AF4G64) over coalesced Int8TilePairs64 with lockstep L1 cache sharing.
-template <uint F, GgufEpilogue Ep, class Out>
+template <uint F, GgufEpilogue Ep, class Out, bool Pair = false>
 inline void prefill_int8_4bit_tile(device const char *row_codes, device const float2 *row_scales,
                                    device const uchar *w0, device const uchar *w1, device const uchar *meta,
                                    device Out *output, device const bfloat *aux, PrefillInt8Shape p, uint2 tile,
                                    Int8Team team, ushort lane) {
   (void)w1;
-  (void)team;
   using namespace mpp::tensor_ops;
   constexpr bool kUniform = F == GGUF_FMT_Q4K_UNIFORM;
   const uint column0 = tile.x * kInt8FragN, row0 = tile.y * GGUF_PREFILL_INT8_ROWS;
@@ -368,17 +399,7 @@ inline void prefill_int8_4bit_tile(device const char *row_codes, device const fl
       fold(1, acc1);
     }
   }
-  if (idle) return;
-#pragma unroll
-  for (int f = 0; f < kInt8RowFrags; ++f)
-#pragma unroll
-    for (ushort e = 0; e < kInt8Elements; ++e) {
-      const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
-      const uint m = row0 + coord.y + f * GGUF_FRAGMENT_ROWS + offset.y;
-      if (m >= p.rows) continue;
-      const ulong o = ulong(m) * p.out_stride + p.out_offset + column0 + coord.x + offset.x;
-      output[o] = gguf_epilogue<Ep, Out>(sums[f][e], aux, o);
-    }
+  prefill_int8_store<Ep, Out, Pair>(sums, output, aux, p, row0, column0, coord, team, lane, idle);
 }
 
 // Compact cooperative stage for 4 Q6_K 32-groups (half a superblock, 128 inputs): 5,120 B per buffer (10,240 B double-buffered = 3 TGs/core).

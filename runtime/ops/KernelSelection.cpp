@@ -380,9 +380,9 @@ bool prefillSharesStage(const KernelCalibration &calibration, uint32_t format, u
 
 // Row tiles per column walk. A last block of 9 to 15 row tiles runs badly, so such a chunk keeps 8.
 uint32_t int8PrefillWalk(const KernelCalibration &calibration, uint32_t rows, uint32_t k,
-                         uint32_t kernelFormat, uint32_t team) noexcept {
+                         uint32_t kernelFormat, uint32_t team, bool pair) noexcept {
   if (quant_prefill_int8_byte_format(kernelFormat) ||
-      (calibration.projection.int8Pair4 && team == 1 && quant_prefill_int8_pair4_format(kernelFormat)))
+      (calibration.projection.int8Pair4 && (team == 1 || pair) && quant_prefill_int8_pair4_format(kernelFormat)))
     return 2 * GGUF_PREFILL_INT8_BYTE_TILES;
   if (k <= kShortWalkInputs) return 4;
   const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
@@ -412,7 +412,7 @@ uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, u
 }
 
 Int8PrefillThreadgroup int8PrefillThreadgroup(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
-                                              uint32_t k, uint32_t kernelFormat, uint32_t team) noexcept {
+                                              uint32_t k, uint32_t kernelFormat, uint32_t team, bool pair) noexcept {
   if (team == 1) {
     const uint32_t stack = int8PrefillStack(calibration, rows, columns, k, kernelFormat);
     const bool pair4 = calibration.projection.int8Pair4 && quant_prefill_int8_pair4_format(kernelFormat);
@@ -421,6 +421,8 @@ Int8PrefillThreadgroup int8PrefillThreadgroup(const KernelCalibration &calibrati
         (stack == 1 && quant_prefill_int8_plane_format(kernelFormat));
     return {stack, strips ? GGUF_PREFILL_INT8_SIMDGROUPS : 1};
   }
+  if (pair && calibration.projection.int8Pair4 && quant_prefill_int8_pair_tiles_format(kernelFormat))
+    return {int8PrefillStack(calibration, rows, columns, k, kernelFormat), 1};
   // Two teams of two share weights, one above the other, but none beside a half tile's, which waits at another barrier.
   const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   const bool half = (rows - 1) % GGUF_PREFILL_INT8_ROWS < GGUF_FRAGMENT_ROWS;
@@ -432,10 +434,13 @@ bool int8PairTakes(const KernelCalibration &calibration, uint32_t rows, const Pr
                    const Projection &up) noexcept {
   constexpr uint32_t kMostRows = 512;
   const std::vector<QuantizedSegment> &g = gate.blocks().segments, &u = up.blocks().segments;
-  return calibration.projection.int8Teams && rows <= kMostRows && g.size() == 1 && u.size() == 1 &&
-         !g.front().isFloat() && g.front().kernelFormat() == u.front().kernelFormat() &&
-         quant_prefill_int8_team_format(u.front().kernelFormat()) && !gate.rotation && !up.rotation &&
-         !gate.planeInputs() && !up.planeInputs();
+  if (g.size() != 1 || u.size() != 1 || g.front().isFloat() ||
+      g.front().kernelFormat() != u.front().kernelFormat() || gate.rotation || up.rotation ||
+      gate.planeInputs() || up.planeInputs())
+    return false;
+  const uint32_t format = u.front().kernelFormat();
+  if (calibration.projection.int8Pair4 && quant_prefill_int8_pair_tiles_format(format)) return true;
+  return calibration.projection.int8Teams && rows <= kMostRows && quant_prefill_int8_team_format(format);
 }
 
 FloatPlan selectFloatPlan(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize, uint32_t formatId,

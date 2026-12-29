@@ -513,7 +513,7 @@ void prefillInt8Rule() {
                             mixedBound = linear.scratchSize(mixed.shape(), kChunk),
                             mixedDecode = linear.scratchSize(mixed.shape(), kMaximumDecodeTileRows);
     require(sameScratch(linear.scratchSize(af4.shape(), kChunk), bound) &&
-                sameScratch(q6k, family == 10 ? bound : bf16Bound) && sameScratch(q2k, bf16Bound) &&
+                sameScratch(q6k, bf16Bound) && sameScratch(q2k, bf16Bound) &&
                 mixedBound.input == mixedDecode.input && mixedBound.sums == mixedDecode.sums,
             "the chunk scratch bound holds int8 codes and scales for a shape of formats the tile does not take");
   }

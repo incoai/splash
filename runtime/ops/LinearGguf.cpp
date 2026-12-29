@@ -600,7 +600,7 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
                  splits = plan.configuration().splits, team = pair ? 2 : splits;
   const auto usesPair4 = [&](uint32_t format) {
     return calibration_.projection.int8Pair4 && plan.configuration().tile == LinearTile::GgufPrefillInt8 &&
-           team == 1 && quant_prefill_int8_pair4_format(format);
+           splits == 1 && quant_prefill_int8_pair4_format(format);
   };
   const auto layoutOf = [&](const PrefillSegments &d) {
     if (plan.configuration().tile == LinearTile::GgufMatrixInt8) return int8MatrixInput(d.kernelFormat);
@@ -651,19 +651,22 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
     // A simdgroup, or a team of them, for each row tile and 32 columns.
     const bool staged = quant_prefill_int8_stage_format(d.kernelFormat),
                pair4 = usesPair4(d.kernelFormat),
+               pairTiles = pair && calibration_.projection.int8Pair4 &&
+                           quant_prefill_int8_pair_tiles_format(d.kernelFormat),
                teams = calibration_.projection.int8Teams && quant_prefill_int8_team_format(d.kernelFormat);
-    const auto [stack, across] = int8PrefillThreadgroup(calibration_, w.rows, d.columns, k, d.kernelFormat, team);
+    const auto [stack, across] = int8PrefillThreadgroup(calibration_, w.rows, d.columns, k, d.kernelFormat, team, pair);
     const uint32_t simdgroups = stack * across * team,
                    groups = d.columns / (GGUF_TILE_COLUMNS / GGUF_PREFILL_INT8_SIMDGROUPS * across) *
                             ((rowTiles + stack - 1) / stack),
                    width = staged || (teams && !pair4) ? groups : GGUF_PREFILL_INT8_GRID;
     const std::string baseKernel = kernelInstance("gguf_prefill_int8_" + d.format + "_" + epilogue, plan.destination());
     const std::string kernel = kernelInstance(
-        std::string("gguf_prefill_int8_") + (staged ? "shared_" : pair4 ? "pairs_" : "") + d.format + "_" + epilogue,
+        std::string("gguf_prefill_int8_") + (staged ? "shared_" : pair4 ? "pairs_" : "") + d.format + "_" +
+            (pairTiles ? "p" : epilogue),
         plan.destination());
     graph.add(kernel, std::move(bindings),
               GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k,
-                                    std::max(int8PrefillWalk(calibration_, w.rows, k, d.kernelFormat, team), stack),
+                                    std::max(int8PrefillWalk(calibration_, w.rows, k, d.kernelFormat, team, pair), stack),
                                     stack},
               {width, (groups + width - 1) / width, 1}, {simdgroups * 32, 1, 1});
     if (staged || d.kernelFormat == GGUF_FMT_Q4K) {

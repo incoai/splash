@@ -280,6 +280,29 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
         uint2(group.x * across + simd_group % across, group.y * stack + simd_group / across),                          \
         Int8Team{0, nullptr, nullptr, simd_group % across, simd_group / across, stack}, lane);                         \
   }
+#define GGUF_PREFILL_INT8_PAIRS_PAIR_KERNEL(Tile, F, f)                                                                \
+  kernel void gguf_prefill_int8_pairs_##f##_p(                                                                         \
+      device const char *codes [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]],                     \
+      device const bfloat *aux [[buffer(11)]], device const float2 *scales [[buffer(12)]],                             \
+      constant GgufPrefillInt8Params &params [[buffer(13)]], uint2 tid [[threadgroup_position_in_grid]],               \
+      ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]],                 \
+      ushort simdgroups [[simdgroups_per_threadgroup]]) {                                                              \
+    (void)simdgroups;                                                                                                  \
+    constant GgufPrefillSegmentsParams &p = params.segments;                                                           \
+    threadgroup bfloat pair_shared[GGUF_PREFILL_INT8_BYTE_TILES * GGUF_FRAGMENT_ROWS * kInt8FragN];                    \
+    const uint stack = params.stack, member = simd_group % 2, row_slot = simd_group / 2, width = kInt8FragN,           \
+               rows = (p.rows + GGUF_PREFILL_INT8_ROWS * stack - 1) / (GGUF_PREFILL_INT8_ROWS * stack),                \
+               groups[3] = {p.cols[0] / width * rows, p.cols[1] / width * rows, p.cols[2] / width * rows},             \
+               at = tid.y * GGUF_PREFILL_INT8_GRID + tid.x;                                                            \
+    if (at >= groups[0] + groups[1] + groups[2]) return;                                                               \
+    GGUF_SEGMENT_OF(at, groups, 1u);                                                                                   \
+    const uint2 group = prefill_int8_walk(local, uint2(p.cols[s] / width, rows), params.walk / stack);                 \
+    if (member) w0 = w0b, w1 = w1b, meta = mb;                                                                         \
+    Tile<F, EpNone, bfloat, true>(codes, scales, w0, w1, meta, output, aux,                                            \
+        {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s], params.plane_input_size},               \
+        uint2(group.x, group.y * stack + row_slot),                                                                    \
+        Int8Team{member, reinterpret_cast<threadgroup float *>(pair_shared), nullptr, 0, row_slot, stack}, lane);      \
+  }
 #define GGUF_PREFILL_INT8_KERNELS(Macro, Tile, F, f)                                                                   \
   Macro(Tile, F, f, a, EpNone, bfloat) Macro(Tile, F, f, a_f32, EpNone, float)                                         \
   Macro(Tile, F, f, r, EpResidual, bfloat)                                                                             \
@@ -291,7 +314,9 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
   GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_KERNEL, prefill_int8_byte_tile, F, f)
 QUANT_PREFILL_INT8_PLANE_FORMATS(GGUF_PREFILL_INT8_PLANES)
 GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_PAIRS_KERNEL, prefill_int8_4bit_tile, GGUF_FMT_Q4K_UNIFORM, q4ku)
+GGUF_PREFILL_INT8_PAIRS_PAIR_KERNEL(prefill_int8_4bit_tile, GGUF_FMT_Q4K_UNIFORM, q4ku)
 GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_PAIRS_KERNEL, prefill_int8_4bit_tile, GGUF_FMT_AF4G64, af4g64)
+GGUF_PREFILL_INT8_PAIRS_PAIR_KERNEL(prefill_int8_4bit_tile, GGUF_FMT_AF4G64, af4g64)
 GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_KERNEL, prefill_int8_byte_tile, GGUF_FMT_AF8G64, af8g64)
 GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_KERNEL, prefill_int8_byte_tile, GGUF_FMT_Q80, q80)
 GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_K4_KERNEL, prefill_int8_k4_tile, GGUF_FMT_Q4K, q4k)
@@ -299,6 +324,7 @@ GGUF_PREFILL_INT8_KERNELS(GGUF_PREFILL_INT8_Q6K_KERNEL, prefill_int8_byte_tile, 
 #undef GGUF_PREFILL_INT8_BYTES
 #undef GGUF_PREFILL_INT8_PLANES
 #undef GGUF_PREFILL_INT8_KERNELS
+#undef GGUF_PREFILL_INT8_PAIRS_PAIR_KERNEL
 #undef GGUF_PREFILL_INT8_PAIRS_KERNEL
 #undef GGUF_PREFILL_INT8_Q6K_KERNEL
 #undef GGUF_PREFILL_INT8_K4_KERNEL
