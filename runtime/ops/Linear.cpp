@@ -433,6 +433,28 @@ LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uin
   return plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows).input();
 }
 
+LinearInput Linear::matrixInt8Input(const Projection &p, uint32_t rows, LinearEpilogue epilogue, const Projection *gate,
+                                    uint32_t chunkRows) const {
+  const Projection &first = gate ? *gate : p;
+  if (p.rotation || p.lora || first.rotation || first.lora) return LinearInput::Plain;
+  if (plan(p, rows, epilogue, gate, chunkRows).configuration().tile != LinearTile::GgufMatrixInt8)
+    return LinearInput::Plain;
+  LinearInput layout = LinearInput::Plain;
+  for (const QuantizedSegment &s : first.blocks().segments) {
+    if (!quant_matrix_int8_format(s.kernelFormat())) return LinearInput::Plain;
+    const LinearInput own = int8MatrixInput(s.kernelFormat());
+    if (layout != LinearInput::Plain && own != layout) return LinearInput::Plain;
+    layout = own;
+  }
+  return layout;
+}
+
+LinearInput Linear::swiGluMatrixInt8Input(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
+  if (pairs(ffn, rows, chunkRows))
+    return matrixInt8Input(*ffn.up, rows, LinearEpilogue::GateUp, ffn.gate, chunkRows);
+  return matrixInt8Input(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows);
+}
+
 // The tile depends on the tensors' formats, which the shape does not name: take the rows of every tile that may run.
 uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const {
   uint32_t storage = 0;

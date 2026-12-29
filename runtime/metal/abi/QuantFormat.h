@@ -285,6 +285,9 @@ inline constexpr bool quant_prefill_int8_plane_format(uint32_t format) {
 inline constexpr bool quant_prefill_int8_byte_format(uint32_t format) {
   return false QUANT_PREFILL_INT8_BYTE_FORMATS(QUANT_PREFILL_INT8_IS);
 }
+inline constexpr bool quant_matrix_int8_format(uint32_t format) {
+  return quant_prefill_int8_plane_format(format) || format == GGUF_FMT_Q4K;
+}
 inline constexpr bool quant_prefill_int8_stage_format(uint32_t format) {
   return false QUANT_PREFILL_INT8_STAGE_FORMATS(QUANT_PREFILL_INT8_IS);
 }

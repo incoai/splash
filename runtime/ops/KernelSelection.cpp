@@ -198,7 +198,7 @@ bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept {
 
 SegmentFormats segmentFormats(std::span<const Projection *const> projections) noexcept {
   SegmentFormats formats{.registerTiles = 0, .decodeInt8Takes = true, .prefillInt8Inputs = UINT32_MAX,
-                         .matrixInt8Takes = true, .int8Teams = true};
+                         .matrixInt8Takes = true, .matrixInt8Plane = true, .int8Teams = true};
   uint32_t bits16 = 0, count = 0, quantized = 0;
   for (const Projection *p : projections) {
     if (!p) continue;
@@ -214,7 +214,8 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
       formats.prefillInt8Inputs = std::min(formats.prefillInt8Inputs, inputs);
       if (p->int8BySegment) formats.segmentInt8Inputs = std::max(formats.segmentInt8Inputs, inputs);
       formats.prefillLookups |= quant_prefill_int8_stage_format(s.kernelFormat());
-      formats.matrixInt8Takes &= quant_prefill_int8_plane_format(s.kernelFormat());
+      formats.matrixInt8Takes &= quant_matrix_int8_format(s.kernelFormat());
+      formats.matrixInt8Plane &= quant_prefill_int8_plane_format(s.kernelFormat());
       formats.int8Teams &= quant_prefill_int8_team_format(s.kernelFormat());
       formats.split |= s.codes == QuantizedSegment::Codes::Split || s.codes == QuantizedSegment::Codes::Leading;
       const uint64_t n = uint64_t{s.outputSize} * s.inputSize;
@@ -252,8 +253,13 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
 
 static bool int8AtAnyRows(const KernelCalibration &calibration, Int8Activations int8Activations, LinearWorkload w,
                           const SegmentFormats &formats) noexcept {
-  return int8Activations == Int8Activations::EveryStep && formats.matrixInt8Takes &&
-         int8PrefillHolds(calibration, w, formats);
+  if (int8Activations != Int8Activations::EveryStep || !formats.matrixInt8Takes ||
+      !int8PrefillHolds(calibration, w, formats))
+    return false;
+  if (!formats.matrixInt8Plane && w.rows <= kMatrixGroupRows &&
+      (w.rows > GGUF_FRAGMENT_ROWS || uint64_t{w.matrix.outputSize} * w.matrix.inputSize < (1ull << 26)))
+    return false;
+  return true;
 }
 static LinearConfig int8PrefillConfig(const KernelCalibration &calibration, LinearWorkload w,
                                       const SegmentFormats &formats) noexcept {

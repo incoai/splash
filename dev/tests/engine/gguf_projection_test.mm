@@ -1637,9 +1637,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     for (const Tensor *t : parts) {
       const uint32_t format = t->segment.kernelFormat(), inputs = scaleInputs(format);
       const LinearInput layout =
-          int8.tile == LinearTile::GgufPrefillInt8 && quant_prefill_int8_pair4_format(format)
-              ? LinearInput::Int8TilePairs64
-              : int8PrefillInput(format);
+          int8.tile == LinearTile::GgufMatrixInt8
+              ? int8MatrixInput(format)
+              : (int8.tile == LinearTile::GgufPrefillInt8 && quant_prefill_int8_pair4_format(format)
+                     ? LinearInput::Int8TilePairs64
+                     : int8PrefillInput(format));
       formats.insert(format), layouts.insert(layout), scales.insert(scales.end(), t->N, inputs);
       if (!roundedDots.contains(inputs)) roundedDots[inputs] = products(parts, columns, int8Rounded(x, inputs), rows);
     }
@@ -1766,7 +1768,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
         for (const uint32_t rows : {224u, 168u, 136u, 65u})
           for (const bool outliers : {false, true}) chunk(p, {&t}, e, rows, outliers, fmtName(f));
       // A step's rows on the matrix tile, in one group of rows and in two.
-      if (quant_prefill_int8_plane_format(f))
+      if (quant_matrix_int8_format(f))
         for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate,
                                        LinearEpilogue::ClampedSquare})
           for (const uint32_t rows : {32u, 17u, 16u, 1u}) chunk(p, {&t}, e, rows, rows % 16 != 0, fmtName(f));

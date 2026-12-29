@@ -57,3 +57,6 @@
 #define SPLASH_STAGED_NORM_WIDTH 2048u
 #define SPLASH_STAGED_NORM_ROWS 64u
 #define SPLASH_STAGED_NORM_THREADS 1024u
+// Fused post-norm and next-norm rows within these bounds stage through threadgroup memory with vector loads.
+#define SPLASH_STAGED_RESIDUAL_NORM_WIDTH 7680u
+#define SPLASH_STAGED_RESIDUAL_NORM_THREADS 512u

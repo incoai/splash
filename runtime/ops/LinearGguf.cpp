@@ -325,8 +325,13 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
             config_.splits > 1 ? config_.splits * rows * n * sizeof(float) : 0,
             config_.splits > 1 ? uint64_t{n / GGUF_TILE_COLUMNS} * sizeof(uint32_t) : 0};
   }
-  if (config_.tile == LinearTile::GgufPrefillInt8 || config_.tile == LinearTile::GgufMatrixInt8)
+  if (config_.tile == LinearTile::GgufPrefillInt8)
     return {gguf_prefill_int8_table_bytes(k, storageRows()), gguf_int8_tiles_sums_bytes(k, storageRows()), 0, 0};
+  if (config_.tile == LinearTile::GgufMatrixInt8) {
+    const uint64_t rows = storageRows();
+    return {gguf_prefill_int8_table_bytes(k, rows),
+            std::max(gguf_int8_tiles_sums_bytes(k, rows), uint64_t{k / 32} * rows * 8u), 0, 0};
+  }
   // Split: [split][row][column] fp32 partials, one row group after another, and a counter per column tile of each.
   const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
   return config_.splits > 1
@@ -598,6 +603,7 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
            quant_prefill_int8_pair4_format(format);
   };
   const auto layoutOf = [&](const PrefillSegments &d) {
+    if (plan.configuration().tile == LinearTile::GgufMatrixInt8) return int8MatrixInput(d.kernelFormat);
     return usesPair4(d.kernelFormat) ? LinearInput::Int8TilePairs64 : int8PrefillInput(d.kernelFormat);
   };
   const auto addBf16 = [&](const Projection &segments) {
@@ -970,9 +976,22 @@ LinearInput int8PrefillInput(uint32_t kernelFormat) {
                                                                             : LinearInput::Int8Tiles;
 }
 
+LinearInput int8MatrixInput(uint32_t kernelFormat) {
+  return kernelFormat == GGUF_FMT_Q4K ? LinearInput::Int8G32Pairs : LinearInput::Int8;
+}
+
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
                                 uint32_t rows, uint32_t storageRows, LinearInput layout) {
+  if (layout == LinearInput::Int8G32Pairs) {
+    const uint32_t inputs = 4 * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * GGUF_PREFILL_INT8_TILES_GROUP;
+    graph.add("gguf_prefill_int8_quantize_g32_pairs", {input, codes, scales},
+              GgufPrefillInt8QuantizeParams{inputSize, rows, storageRows, GGUF_PREFILL_INT8_TILES_GROUP},
+              {(inputSize + inputs - 1) / inputs,
+               (storageRows + GGUF_PREFILL_INT8_QUANTIZE_ROWS - 1) / GGUF_PREFILL_INT8_QUANTIZE_ROWS, 1},
+              {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
+    return;
+  }
   // By row tiles a threadgroup holds one tile's rows of a simdgroup's 32 groups.
   const bool pairs = layout == LinearInput::Int8TilePairs || layout == LinearInput::Int8TilePairs64;
   const bool tiles = layout != LinearInput::Int8 && layout != LinearInput::Int8ByRow;

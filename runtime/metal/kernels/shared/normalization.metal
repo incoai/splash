@@ -1,6 +1,7 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/Normalization.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
+#include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/rms_inverse.h"
 
 // Suffixes: _f32 weights, _e5/_e8 epsilon, _f32_input reads an fp32 residual stream, _f32_rows writes fp32 too.
@@ -203,6 +204,142 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
     store_norm_spans<Table>(row_stream, next, output, table, sums, inverse_next, width, row, lane, sg);
   }
 }
+// Staged vector path for norm_rms_residual_rms (width <= SPLASH_STAGED_RESIDUAL_NORM_WIDTH, whole 64-column spans).
+// Keeps the exact 256-thread row_squares reduction order while replacing scalar register-spilling chunks with
+// coalesced bfloat4/packed_float4 loads and optional fused int8 quantization directly from threadgroup memory.
+static_assert(SPLASH_STAGED_RESIDUAL_NORM_WIDTH % 64 == 0, "the staged residual norm width is whole 64-column spans");
+static_assert(SPLASH_STAGED_RESIDUAL_NORM_THREADS % 256 == 0, "rms_inverse's 256 threads are whole simdgroups");
+
+union ResidualNormStage {
+  bfloat4 x[SPLASH_STAGED_RESIDUAL_NORM_WIDTH / 4];
+  float4 r[SPLASH_STAGED_RESIDUAL_NORM_WIDTH / 4];
+};
+
+enum class ResidualNormInt8 { None, Int8, Int8G32Pairs };
+
+template <ResidualNormInt8 Mode, class WV, class Post, class Next>
+inline void norm_rms_residual_rms_staged(device const bfloat *rows, device const float *post, device float *stream,
+                                         device const float *next, device bfloat *output, device char *codes,
+                                         device float2 *scales, uint width, uint row, uint row_count,
+                                         uint storage_rows, uint tid, uint lane, uint sg,
+                                         threadgroup ResidualNormStage &stage, threadgroup float *reductions) {
+#pragma clang fp reassociate(off)
+  constexpr uint kThreads = SPLASH_STAGED_RESIDUAL_NORM_THREADS;
+  constexpr uint kSimdgroups = kThreads / 32;
+  constexpr uint kVecsPerThread = (SPLASH_STAGED_RESIDUAL_NORM_WIDTH / 4 + kThreads - 1) / kThreads;
+  if constexpr (Mode == ResidualNormInt8::Int8G32Pairs) {
+    if (row >= row_count) {
+      const uint groups = width / GGUF_PREFILL_INT8_TILES_GROUP;
+      const uint frags = storage_rows / GGUF_FRAGMENT_ROWS;
+      const uint f = row >> 4, r = (row >> 3) & 1u, y = row & 7u;
+      const uint grp = lane / 8, sub = lane % 8, x_slot = sub >> 1, odd = sub & 1u;
+      device uint *codes_u = reinterpret_cast<device uint *>(codes);
+      device uint2 *scales_u = reinterpret_cast<device uint2 *>(scales);
+      for (uint span = sg; 4 * span < groups; span += kSimdgroups) {
+        const uint g = 4 * span + grp;
+        if (g >= groups) continue;
+        codes_u[(((ulong(g) * frags + f) * 2u + r) * 32u + y * 4u + x_slot) * 2u + odd] = 0u;
+        if (sub == 0) scales_u[((ulong(g) * frags + f) * 8u + y) * 2u + r] = uint2(0u);
+      }
+      return;
+    }
+  }
+  const uint vectors = width / 4;
+  device const bfloat4 *row_in = reinterpret_cast<device const bfloat4 *>(rows + ulong(row) * width);
+  device packed_float4 *row_stream = reinterpret_cast<device packed_float4 *>(stream + ulong(row) * width);
+  device const WV *post4 = reinterpret_cast<device const WV *>(post);
+  device const WV *next4 = reinterpret_cast<device const WV *>(next);
+  device bfloat4 *row_out = reinterpret_cast<device bfloat4 *>(output + ulong(row) * width);
+
+#pragma unroll
+  for (uint k = 0; k < kVecsPerThread; ++k) {
+    const uint col = tid + kThreads * k;
+    if (col < vectors) stage.x[col] = row_in[col];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float post_sum =
+      tid < 256 ? row_squares(reinterpret_cast<threadgroup const bfloat *>(stage.x), width, tid) : 0.0f;
+  const float inv_post = rms_inverse_of_sums<8, Post>(post_sum, width, reductions, tid, lane, sg);
+
+  float4 sv[kVecsPerThread];
+#pragma unroll
+  for (uint k = 0; k < kVecsPerThread; ++k) {
+    const uint col = tid + kThreads * k;
+    if (col < vectors) {
+      sv[k] = float4(row_stream[col]) + (float4(stage.x[col]) * inv_post) * float4(post4[col]);
+      row_stream[col] = sv[k];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (uint k = 0; k < kVecsPerThread; ++k) {
+    const uint col = tid + kThreads * k;
+    if (col < vectors) stage.r[col] = sv[k];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float next_sum =
+      tid < 256 ? row_squares(reinterpret_cast<threadgroup const float *>(stage.r), width, tid) : 0.0f;
+  const float inv_next = rms_inverse_of_sums<8, Next>(next_sum, width, reductions, tid, lane, sg);
+
+#pragma unroll
+  for (uint k = 0; k < kVecsPerThread; ++k) {
+    const uint col = tid + kThreads * k;
+    if (col < vectors) {
+      const bfloat4 ov = bfloat4((sv[k] * inv_next) * float4(next4[col]));
+      row_out[col] = ov;
+      if constexpr (Mode != ResidualNormInt8::None) stage.x[col] = ov;
+    }
+  }
+  if constexpr (Mode == ResidualNormInt8::Int8) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint groups = width / GGUF_PREFILL_INT8_GROUP;
+    threadgroup const bfloat *stage_bf = reinterpret_cast<threadgroup const bfloat *>(stage.x);
+    for (uint span = sg; 2 * span < groups; span += kSimdgroups) {
+      const uint g = 2 * span + lane / 16;
+      threadgroup const bfloat *gx = stage_bf + g * GGUF_PREFILL_INT8_GROUP;
+      const ulong dst_group = ulong(row) * width + g * GGUF_PREFILL_INT8_GROUP;
+      Int8Rows::write([gx](uint i) { return gx[i]; }, g < groups,
+                      reinterpret_cast<device uint *>(codes + dst_group),
+                      reinterpret_cast<device uint2 *>(scales) + ulong(g) * storage_rows + row, lane);
+    }
+  } else if constexpr (Mode == ResidualNormInt8::Int8G32Pairs) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint groups = width / GGUF_PREFILL_INT8_TILES_GROUP;
+    const uint frags = storage_rows / GGUF_FRAGMENT_ROWS;
+    const uint f = row >> 4, r = (row >> 3) & 1u, y = row & 7u;
+    const uint grp = lane / 8, sub = lane % 8, x_slot = sub >> 1, odd = sub & 1u;
+    threadgroup const bfloat *stage_bf = reinterpret_cast<threadgroup const bfloat *>(stage.x);
+    device uint *codes_u = reinterpret_cast<device uint *>(codes);
+    device uint2 *scales_u = reinterpret_cast<device uint2 *>(scales);
+    for (uint span = sg; 4 * span < groups; span += kSimdgroups) {
+      const uint g = 4 * span + grp;
+      const bool live = g < groups;
+      bfloat4 x = bfloat4(0.0bf);
+      if (live) {
+        threadgroup const bfloat *in = stage_bf + g * GGUF_PREFILL_INT8_TILES_GROUP;
+        const uint i = sub * 2;
+        x = bfloat4(in[i], in[i + 16], in[i + 1], in[i + 17]);
+      }
+      ushort largest = int8_activation_largest(int8_activation_magnitudes(x));
+      largest = max(largest, simd_shuffle_xor(largest, 1));
+      largest = max(largest, simd_shuffle_xor(largest, 2));
+      largest = max(largest, simd_shuffle_xor(largest, 4));
+      const bool finite = int8_activation_finite(largest);
+      const Int8Block block = int8_activation_block(largest);
+      const int4 q = int8_activation_code(float4(x), block.inverse);
+      int sum = q.x + q.y + q.z + q.w;
+      sum += simd_shuffle_xor(sum, 1);
+      sum += simd_shuffle_xor(sum, 2);
+      sum += simd_shuffle_xor(sum, 4);
+      if (!live) continue;
+      codes_u[(((ulong(g) * frags + f) * 2u + r) * 32u + y * 4u + x_slot) * 2u + odd] = as_type<uint>(char4(q));
+      if (sub == 0)
+        scales_u[((ulong(g) * frags + f) * 8u + y) * 2u + r] =
+            uint2(int8_activation_bits(block.scale, finite), int8_activation_bits(block.scale * float(sum), finite));
+    }
+  }
+}
+
 #define NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W) \
   device const bfloat *rows [[buffer(0)]], device const W *post [[buffer(1)]], device float *stream [[buffer(2)]], \
       device const W *next [[buffer(3)]], device bfloat *output [[buffer(4)]]
@@ -212,9 +349,25 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
 #define NORM_RMS_RESIDUAL_RMS(Name, W, Post, Next) \
   kernel void Name(NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W), constant uint &width [[buffer(5)]], \
                    NORM_RMS_RESIDUAL_RMS_THREADS) { \
-    threadgroup float reductions[16]; \
-    norm_rms_residual_rms_row<NoTable, W, Post, Next>(rows, post, stream, next, output, nullptr, nullptr, width, row, \
-                                                      tid, lane, sg, reductions); \
+    threadgroup ResidualNormStage stage; \
+    threadgroup float reductions[SPLASH_STAGED_RESIDUAL_NORM_THREADS / 32]; \
+    if (width <= SPLASH_STAGED_RESIDUAL_NORM_WIDTH) { \
+      norm_rms_residual_rms_staged<ResidualNormInt8::None, packed_float4, Post, Next>( \
+          rows, post, stream, next, output, nullptr, nullptr, width, row, 0, 0, tid, lane, sg, stage, reductions); \
+    } else { \
+      norm_rms_residual_rms_row<NoTable, W, Post, Next>(rows, post, stream, next, output, nullptr, nullptr, width, \
+                                                        row, tid, lane, sg, reductions); \
+    } \
+  }
+#define NORM_RMS_RESIDUAL_RMS_INT8(Name, Mode, W, Post, Next) \
+  kernel void Name(NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W), device char *codes [[buffer(5)]], \
+                   device float2 *scales [[buffer(6)]], constant RmsResidualInt8Params &p [[buffer(7)]], \
+                   NORM_RMS_RESIDUAL_RMS_THREADS) { \
+    threadgroup ResidualNormStage stage; \
+    threadgroup float reductions[SPLASH_STAGED_RESIDUAL_NORM_THREADS / 32]; \
+    norm_rms_residual_rms_staged<Mode, packed_float4, Post, Next>( \
+        rows, post, stream, next, output, codes, scales, p.width, row, p.rows, p.storage_rows, tid, lane, sg, stage, \
+        reductions); \
   }
 #define NORM_RMS_RESIDUAL_RMS_TABLE(Name, Table, W, Post, Next) \
   kernel void Name(NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W), device bfloat *table [[buffer(5)]], \
@@ -226,9 +379,14 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
   }
 // Muse Glimmer's: post norms of 1e-8, norms of 1e-5, F32 weights.
 NORM_RMS_RESIDUAL_RMS(norm_rms_residual_e8_rms_e5_f32, float, RmsEpsilonE8, RmsEpsilonE5)
+NORM_RMS_RESIDUAL_RMS_INT8(norm_rms_residual_e8_rms_int8_e5_f32, ResidualNormInt8::Int8, float, RmsEpsilonE8,
+                           RmsEpsilonE5)
+NORM_RMS_RESIDUAL_RMS_INT8(norm_rms_residual_e8_rms_int8_g32_pairs_e5_f32, ResidualNormInt8::Int8G32Pairs, float,
+                           RmsEpsilonE8, RmsEpsilonE5)
 NORM_RMS_RESIDUAL_RMS_TABLE(norm_rms_residual_e8_rms_table16_decode_e5_f32, gguf_sg::Table16, float, RmsEpsilonE8,
                             RmsEpsilonE5)
 #undef NORM_RMS_RESIDUAL_RMS_TABLE
+#undef NORM_RMS_RESIDUAL_RMS_INT8
 #undef NORM_RMS_RESIDUAL_RMS
 #undef NORM_RMS_RESIDUAL_RMS_THREADS
 #undef NORM_RMS_RESIDUAL_RMS_ARGUMENTS

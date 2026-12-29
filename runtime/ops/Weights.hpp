@@ -59,7 +59,7 @@ struct SegmentFormats final {
   // The most that one of any segment covers, where segments take the tile apart (Projection::int8BySegment).
   uint32_t segmentInt8Inputs = 0;
   bool prefillLookups = false;  // the int8 prefill tile looks up the codes of one at least
-  bool matrixInt8Takes = false, int8Teams = false;
+  bool matrixInt8Takes = false, matrixInt8Plane = false, int8Teams = false;
   bool split = false;           // a vocabulary head's split planes
   // Bits per weight in sixteenths, a pair's mean; 0 if unknown, which counts as the most a format stores.
   uint32_t weightBits16 = 0;
@@ -74,7 +74,7 @@ struct ProjectionShape final {
   // The quantized segments multiply the rotated input, which needs LinearScratch::rotated.
   bool rotated = false;
   // A shape without formats must bound a projection the int8 prefill tile takes.
-  SegmentFormats formats{.prefillInt8Inputs = 64, .matrixInt8Takes = true};
+  SegmentFormats formats{.prefillInt8Inputs = 64, .matrixInt8Takes = true, .matrixInt8Plane = true};
   // The output columns its plans are selected for, when not its own; 0 otherwise.
   uint32_t planOutputs = 0;
   // The values of a row of its LoRA update's t = A x; 0 without an adapter.

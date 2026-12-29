@@ -17,9 +17,11 @@ struct Planes {
 };
 
 struct Shared {
-  half2 table[kQuantPairTableEntries];
-  float parts[GGUF_COLUMN_SPLITS][GGUF_FRAGMENT_ROWS][GGUF_COLUMN_COLUMNS];
-  uint arrival;
+  union {
+    half2 table[kQuantPairTableEntries];
+    float parts[GGUF_COLUMN_SPLITS][GGUF_FRAGMENT_ROWS][GGUF_COLUMN_COLUMNS];
+    uint arrival;
+  };
 };
 
 // Elements t and t + 256 of a fragment's 16 x 32.
@@ -109,6 +111,7 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
     else store(row, column, total);
   });
   if (p.splits == 1) return;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   // One counter per 32 destination columns of each row group.
   device atomic_uint *counter =
       counters + rows_group * (p.out_stride / GGUF_COLUMN_COLUMNS) + destination0 / GGUF_COLUMN_COLUMNS;
@@ -166,6 +169,7 @@ inline void project_ranked(device const bfloat *input, Planes planes, device con
       float reached = 0.0f;
       for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) reached += shared.parts[s][0][0];
       if (reached == 0.0f) return;
+      if constexpr (F::Kind == QuantCodebook) threadgroup_barrier(mem_flags::mem_threadgroup);
       tile_sums<F, Fragments, false>(input, K, planes, column0, 0, groups, live, sg, lane, shared, own);
       // A simdgroup's elements o are a row's columns.
 #pragma unroll
@@ -206,8 +210,11 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
     for (uint o = 0; o < kOutputs; ++o) mix_sum[fi][o] = 0.0f;
   fused_formats()(p.format, [&](auto f) {
     typedef decltype(f) F;
-    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
     for (uint stream = 0; stream < HYPER_CONNECTION_MAXIMUM_STREAMS; ++stream) {
+      if constexpr (F::Kind == QuantCodebook) {
+        if (stream > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
+      }
       const uint stream_col0 = stream * hidden + out_col0;
       const auto fold = [&](ushort fi, auto elements) __attribute__((always_inline)) {
         const uint rows = live_rows(fi);

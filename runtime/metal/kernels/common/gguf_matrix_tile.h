@@ -62,14 +62,17 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
   device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  constexpr bool kFixedMeta = (GGUF_COLUMN_SPLITS % F::MetaGroups == 0);
+  const ushort fixed_mj = kFixedMeta ? ushort(g_begin % F::MetaGroups) : 0;
   for (uint g = g_begin; g < g_end; g += stride) {
     device uchar *g0 = c0 + ulong(g) * QUANT_TILE_ROWS * F::P0, *g1 = c1 + ulong(g) * QUANT_TILE_ROWS * F::P1,
                  *gm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+    const ushort mj = kFixedMeta ? fixed_mj : ushort(g % F::MetaGroups);
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
       const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
       half4 lo, hi;
-      dequant_chunk<F>(q, dequant_coef_at<F>(gm + 8 * j * F::MetaBytes, ushort(g % F::MetaGroups), q), tl, lo, hi);
+      dequant_chunk<F>(q, dequant_coef_at<F>(gm + 8 * j * F::MetaBytes, mj, q), tl, lo, hi);
 #pragma unroll
       for (ushort i = 0; i < 4; ++i) {
         first[4 * j + i] = lo[i];

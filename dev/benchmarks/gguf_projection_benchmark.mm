@@ -397,6 +397,13 @@ int main(int argc, char **argv) {
           cases.push_back({line, "matrix S" + std::to_string(splits), Linear::plan(w, matrix, destination),
                            matrix == policy, {}});
         }
+        if (quads && !hyper && !pairGate && rows <= kMatrixGroupRows &&
+            std::all_of(images.begin(), images.end(),
+                        [&](const Image &i) { return quant_matrix_int8_format(i.format) && K % 256 == 0; })) {
+          const LinearConfig int8{.tile = LinearTile::GgufMatrixInt8};
+          cases.push_back({line, "matrix int8", Linear::plan(w, int8, destination), int8 == policy, {}});
+          cases.push_back({line, "matrix int8 codes", Linear::plan(w, int8, destination), false, {}, true});
+        }
         for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
           for (uint32_t splits = 1; splits <= LinearConfig::kMaximumSplits; splits *= 2) {
             const bool registerTile = tile == LinearTile::GgufRegister;
@@ -485,7 +492,11 @@ int main(int argc, char **argv) {
                               .residual = epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix
                                               ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
-                              .prepared = c.codes ? PreparedInput{input, int8PrefillInput(images.back().format)}
+                              .prepared = c.codes
+                                              ? PreparedInput{input,
+                                                              c.plan.configuration().tile == LinearTile::GgufMatrixInt8
+                                                                  ? int8MatrixInput(images.back().format)
+                                                                  : int8PrefillInput(images.back().format)}
                                           : c.plan.input() == LinearInput::Table16 ? table
                                                                                    : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;

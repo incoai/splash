@@ -42,6 +42,57 @@ template [[host_name("gguf_prefill_int8_quantize")]] kernel decltype(gguf_prefil
 template [[host_name("gguf_prefill_int8_quantize_by_row")]] kernel decltype(gguf_prefill_int8_quantize<false>)
     gguf_prefill_int8_quantize<true>;
 
+// Group-major [g][f][r][y][x] uint2 nibble-pair codes and [g][f][y] float4 scales+sums quantizer for Q4_K GgufMatrixInt8.
+kernel void gguf_prefill_int8_quantize_g32_pairs(device const bfloat *input [[buffer(0)]],
+                                                 device uint *codes [[buffer(1)]],
+                                                 device uint2 *scales [[buffer(2)]],
+                                                 constant GgufPrefillInt8QuantizeParams &p [[buffer(3)]],
+                                                 uint2 tid [[threadgroup_position_in_grid]],
+                                                 ushort lane [[thread_index_in_simdgroup]],
+                                                 ushort simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Rows = GGUF_PREFILL_INT8_QUANTIZE_ROWS;
+  const uint span = tid.x * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + simd_group;
+  const uint groups = p.input_size / GGUF_PREFILL_INT8_TILES_GROUP;
+  const uint grp = lane / 8, sub = lane % 8, g = 4 * span + grp;
+  if (4 * span >= groups) return;
+  const bool live = g < groups;
+  const uint frags = p.storage_rows / GGUF_FRAGMENT_ROWS;
+  const uint x_slot = sub >> 1, odd = sub & 1u;
+  for (uint row = tid.y * Rows, end = min(row + Rows, p.storage_rows); row < end; ++row) {
+    const uint f = row >> 4, r = (row >> 3) & 1u, y = row & 7u;
+    const ulong c_idx = (((ulong(g) * frags + f) * 2u + r) * 32u + y * 4u + x_slot) * 2u + odd;
+    if (row >= p.rows) {
+      if (!live) continue;
+      codes[c_idx] = 0u;
+      if (sub == 0) scales[((ulong(g) * frags + f) * 8u + y) * 2u + r] = uint2(0u);
+      continue;
+    }
+    const ulong base = ulong(row) * p.input_size + g * GGUF_PREFILL_INT8_TILES_GROUP;
+    bfloat4 x = bfloat4(0.0bf);
+    if (live) {
+      device const bfloat *in = input + base;
+      const uint i = sub * 2;
+      x = bfloat4(in[i], in[i + 16], in[i + 1], in[i + 17]);
+    }
+    ushort largest = int8_activation_largest(int8_activation_magnitudes(x));
+    largest = max(largest, simd_shuffle_xor(largest, 1));
+    largest = max(largest, simd_shuffle_xor(largest, 2));
+    largest = max(largest, simd_shuffle_xor(largest, 4));
+    const bool finite = int8_activation_finite(largest);
+    const Int8Block block = int8_activation_block(largest);
+    const int4 q = int8_activation_code(float4(x), block.inverse);
+    int sum = q.x + q.y + q.z + q.w;
+    sum += simd_shuffle_xor(sum, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    sum += simd_shuffle_xor(sum, 4);
+    if (!live) continue;
+    codes[c_idx] = as_type<uint>(char4(q));
+    if (sub == 0)
+      scales[((ulong(g) * frags + f) * 8u + y) * 2u + r] =
+          uint2(int8_activation_bits(block.scale, finite), int8_activation_bits(block.scale * float(sum), finite));
+  }
+}
+
 // The same rows by row tiles (Int8TileRows), with p.scale_inputs inputs a scale. A lane codes the 32-group `group` of
 // rows y, y + 8, y + 16 and y + 24 of a tile, whose words lie side by side, so that only wider sums cross lanes.
 // When `Pairs` is true, each 32-group is permuted into gguf_repack_k_words nibble-pair order for direct Q4_K unpacking.
