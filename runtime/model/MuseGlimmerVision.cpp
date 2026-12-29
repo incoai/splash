@@ -106,7 +106,6 @@ void bindMuseGlimmerCheckpoint(const SafetensorsCheckpoint &checkpoint, const op
   for (auto &s : plan.sections) {
     const uint32_t rows = s.stacked ? s.rows / s.tensors.size() : s.rows;
     const uint32_t cols = s.columns;
-    if (s.stacked) s.splitHead = layout.headDimension;
     if (s.patch) s.frameChannelPatch = true;
     for (const auto &gguf : s.tensors) {
       if (gguf == "v.patch_embd.weight.1") continue; // both frames are in the first tensor
@@ -127,6 +126,8 @@ void bindMuseGlimmerCheckpoint(const SafetensorsCheckpoint &checkpoint, const op
       if (four) in.minimum = source.require(name + "_min", {rows, cols / 32}, "F16");
       s.inputs.push_back(std::move(in));
     }
+    if (s.stacked)
+      for (vision::Input &in : s.inputs) in.splitHead = layout.headDimension;
   }
   source.requireAllRead(vision::kCheckpointPrefixes);
   vision::placeQuantizedMatrices(plan);

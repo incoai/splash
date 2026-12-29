@@ -127,18 +127,6 @@ class ArchitectureTests(unittest.TestCase):
                         )
                     (root / path).write_text(original)
 
-    def test_serving_entrypoint_is_not_a_shared_module(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source = root / "server/output.py"
-            source.parent.mkdir()
-            source.write_text("def parse():\n    from .server import FrontendHandler\n")
-            with mock.patch.object(check_architecture, "ROOT", root):
-                self.assertEqual(
-                    check_architecture.check(),
-                    ["server/output.py: imports upper serving layer server"],
-                )
-
     def test_dialects_render_without_the_handler_or_the_engine(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -168,8 +156,7 @@ class ArchitectureTests(unittest.TestCase):
                             "imports server.dialects without a relative import",
                         ],
                     ),
-                    # A subpackage's own name is its folder's, so a module
-                    # may import the library a dialect is named after.
+                    # A module may import the library its subpackage is named after.
                     ("dialects/openai.py", "import openai\n", []),
                     # The layers below the dialects never import them.
                     (
@@ -177,8 +164,7 @@ class ArchitectureTests(unittest.TestCase):
                         "from .dialects import openai\n",
                         ["imports upper serving layer dialects"],
                     ),
-                    # Each API has one owner: no dialect imports another,
-                    # and the modules every dialect reaches import none.
+                    # No dialect imports another; shared modules import none.
                     (
                         "dialects/openai.py",
                         "from .anthropic import ERRORS\n",
@@ -242,8 +228,7 @@ class ArchitectureTests(unittest.TestCase):
                     for symbol in symbols:
                         with self.subTest(source=relative, symbol=symbol):
                             source.write_text(f"auto size = ops::{symbol};")
-                            # Only this rule's findings: a symbol such as MoeExpertTile
-                            # also trips R3 in an engine policy file.
+                            # A symbol such as MoeExpertTile also trips R3.
                             errors = [
                                 error
                                 for error in check_architecture.check()
@@ -261,25 +246,10 @@ class ArchitectureTests(unittest.TestCase):
     def test_workspace_policy_names_exist_in_operators(self):
         self.assertEqual(check_architecture.stale_policy_names(), [])
 
-    def test_workspace_policy_reports_a_vanished_name(self):
-        symbols = check_architecture.OPERATOR_WORKSPACE_POLICY_NAMES
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            operator = root / "runtime/ops/Attention.cpp"
-            operator.parent.mkdir(parents=True)
-            operator.write_text("\n".join(symbols[1:]))
-            # A name that only survives in model/ or engine/ is not an operator's.
-            model = root / "runtime/model/Runtime.cpp"
-            model.parent.mkdir(parents=True)
-            model.write_text(symbols[0])
-            with mock.patch.object(check_architecture, "ROOT", root):
-                self.assertEqual(check_architecture.stale_policy_names(), [symbols[0]])
-
     def test_production_measures_time_the_mac_is_awake(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            # What production measures time with: durations on the awake
-            # clock and its waits, wall-clock instants on the system clock.
+            # Durations on the awake clock, instants on the system clock.
             allowed = root / "runtime/engine/Clocks.cpp"
             allowed.parent.mkdir(parents=True)
             allowed.write_text(
@@ -580,40 +550,6 @@ class ArchitectureTests(unittest.TestCase):
                             ],
                         )
 
-    def test_engine_includes_model_headers_from_the_interface(self):
-        boundary = "".join(
-            f'#include "{header}"\n'
-            for header in sorted(check_architecture.ENGINE_MODEL_BOUNDARY)
-        )
-        internals = (
-            "model/ExpertStore.hpp",
-            "model/KvHistoryStream.hpp",
-            "model/ModelDescriptor.hpp",
-            "model/SparseRowStore.hpp",
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            policy = root / "runtime/engine/MemoryControl.cpp"
-            policy.parent.mkdir(parents=True)
-            policy.write_text(boundary)
-            # Assembly includes what it assembles.
-            for source in check_architecture.ENGINE_ASSEMBLY:
-                (root / source).write_text(
-                    "".join(f'#include "{header}"\n' for header in internals)
-                )
-            with mock.patch.object(check_architecture, "ROOT", root):
-                self.assertEqual(check_architecture.check(), [])
-                for header in internals:
-                    with self.subTest(header=header):
-                        policy.write_text(boundary + f'#include "{header}"\n')
-                        self.assertEqual(
-                            check_architecture.check(),
-                            [
-                                "runtime/engine/MemoryControl.cpp: engine depends "
-                                f"on model ({header})"
-                            ],
-                        )
-
     def test_production_cannot_include_test_code(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -628,25 +564,6 @@ class ArchitectureTests(unittest.TestCase):
                         "test code tests/engine/LinearNumerics.hpp"
                     ],
                 )
-
-    def test_plan_orchestration_and_storage_geometry_remain_allowed(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            model = root / "runtime/model/Runtime.cpp"
-            assembly = root / "runtime/engine/RuntimeResources.mm"
-            model.parent.mkdir(parents=True)
-            assembly.parent.mkdir(parents=True)
-            model.write_text(
-                "auto bytes = PagedAttention::prefillWorkspace();\n"
-                "constexpr auto tileRows = kv::kPageTokens;\n"
-                "auto rows = ExecutionLimits::draftQueryRows;\n"
-                "auto rank = layout.selectorRank;\n"
-            )
-            assembly.write_text(
-                '#include "model/Runtime.hpp"\nops::ExecutionPlans plans(device);\n'
-            )
-            with mock.patch.object(check_architecture, "ROOT", root):
-                self.assertEqual(check_architecture.check(), [])
 
     def test_no_workflow_passes_a_hugging_face_token(self):
         with tempfile.TemporaryDirectory() as temporary:

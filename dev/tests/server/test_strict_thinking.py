@@ -1,33 +1,24 @@
-"""--strict-thinking auto, on and off: the requests whose thinking it holds to
-the close, through each API, and what /status and the Done line count."""
+"""--strict-thinking auto, on and off, through each API."""
 
 import io
 import json
 import os
 import unittest
 from dataclasses import replace
+from itertools import product
 from unittest import mock
 
 from dev.tests import server_fixtures as fixtures
-from dev.tests.server.test_chat_formats import (
-    flint_format,
-    flint_tokenizer,
-    inkling2_format,
-    inkling2_tokenizer,
-)
+from dev.tests.server.test_chat_formats import flint, inkling2
 from server import diagnostics
 from server import protocol as wire
 from server import server as api
 from server.chat_format import QWEN
-from server.chat_templates import ChatTemplates
 
 STRICT = wire.RequestFlag.STRICT_THINKING
 PARAMETERS = {"type": "object", "properties": {"city": {"type": "string"}}}
 # The weather tool as each API declares it.
-CHAT_TOOL = {
-    "type": "function",
-    "function": {"name": "weather", "parameters": PARAMETERS},
-}
+CHAT_TOOL = fixtures.function_tool("weather", parameters=PARAMETERS)
 RESPONSES_TOOL = {"type": "function", "name": "weather", "parameters": PARAMETERS}
 MESSAGES_TOOL = {"name": "weather", "input_schema": PARAMETERS}
 # The Qwen format over the fake vocabulary, whose </think> is token 26.
@@ -127,10 +118,9 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
 
     def test_output_under_a_grammar_is_the_grammars_to_end(self):
         # A grammar lets no stop token end thinking (tool_schema).
-        strict_tool = {
-            "type": "function",
-            "function": {"name": "weather", "parameters": PARAMETERS, "strict": True},
-        }
+        strict_tool = fixtures.function_tool(
+            "weather", parameters=PARAMETERS, strict=True
+        )
         response_format = {
             "type": "json_schema",
             "json_schema": {"name": "answer", "schema": {"type": "object"}},
@@ -141,10 +131,7 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
                 {"tools": [CHAT_TOOL], "tool_choice": "required"},
                 {
                     "tools": [CHAT_TOOL],
-                    "tool_choice": {
-                        "type": "function",
-                        "function": {"name": "weather"},
-                    },
+                    "tool_choice": fixtures.function_tool("weather"),
                 },
                 {"tools": [CHAT_TOOL], "parallel_tool_calls": False},
                 {"tools": [strict_tool]},
@@ -188,12 +175,19 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
                 runtime = fixtures.FakeRuntime()
                 self.send(self.harness(runtime, strict_thinking=mode), requests)
                 self.assertEqual(self.flags(runtime), expected)
+                # A budget of the whole output gives the engine the thinking's end.
+                budgets = [
+                    request.frame.thinking_budget for request in runtime.requests
+                ]
+                self.assertEqual(
+                    [each and each.tokens for each in budgets],
+                    [32 if held else None for held in expected],
+                )
 
     def test_status_and_the_done_line_count_it(self):
         records = []
         runtime = fixtures.FakeRuntime(
-            # Ended by the limit after its thinking and inside it, with tools and
-            # without, and by the model inside it.
+            # Ended by the limit after and inside its thinking, and by the model.
             fixtures.Plan([[1, 26, 27]], reason="length"),
             fixtures.Plan([[1]], reason="length"),
             fixtures.Plan([[1]], reason="length"),
@@ -251,41 +245,15 @@ class StrictThinkingTests(fixtures.HarnessTestCase):
 
 
 class ModelOpenedReasoningTests(unittest.TestCase):
-    """Flint and Inkling 2: the option acts on neither."""
-
     def test_a_model_that_opens_its_own_reasoning_is_never_held(self):
-        flint, inkling = flint_tokenizer(), inkling2_tokenizer()
-        for name, tokenizer, chat_format, templates in (
-            ("Flint", flint, flint_format(flint), None),
-            (
-                "Inkling 2",
-                inkling,
-                inkling2_format(inkling),
-                ChatTemplates(inkling, opens_own_message=True),
-            ),
-        ):
-            for mode in ("auto", "on"):
-                frontend = fixtures.make_frontend(
-                    tokenizer,
-                    None,
-                    "test-model",
-                    4096,
-                    10,
-                    2,
-                    vision=False,
-                    chat_format=chat_format,
-                    chat_templates=templates,
-                    strict_thinking=mode,
-                )
-                for tools in ([], [CHAT_TOOL]):
-                    with self.subTest(family=name, mode=mode, tools=bool(tools)):
-                        body = fixtures.chat_body(max_tokens=32)
-                        if tools:
-                            body["tools"] = tools
-                        job = frontend.prepare(body, deadline=fixtures.FOREVER)
-                        self.assertEqual(
-                            (job.thinking, bool(job.flags & STRICT)), (False, False)
-                        )
+        for family, mode in product((flint(), inkling2()), ("auto", "on")):
+            frontend = family.frontend(strict_thinking=mode)
+            for fields in ({}, {"tools": [CHAT_TOOL]}):
+                with self.subTest(family=family, mode=mode, **fields):
+                    body = fixtures.chat_body(max_tokens=32, **fields)
+                    job = frontend.prepare(body, deadline=fixtures.FOREVER)
+                    self.assertFalse(job.thinking)
+                    self.assertFalse(job.flags & STRICT)
 
 
 if __name__ == "__main__":

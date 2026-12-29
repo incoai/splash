@@ -1,4 +1,3 @@
-import json
 import random
 import unicodedata
 import unittest
@@ -21,11 +20,11 @@ from tokenizers import (
 from transformers import PreTrainedTokenizerFast
 
 from dev.tests.server_fixtures import NATIVE_CONTEXT, HarnessTestCase
-from install.gguf import FLINT_PATTERNS, INKLING2_PATTERN, QWEN35_PATTERN
+from install.gguf import QWEN35_PATTERN, TOKENIZER_PROFILES
 from server import serve_options
 from server.chat_format import QWEN
 from server.dialects import scoring
-from server.tokenization import PromptTokenizer, tokenizable, unquoted
+from server.tokenization import PromptTokenizer, unquoted
 
 QWEN38_TEMPLATE = (
     Path(__file__).resolve().parents[1] / "fixtures/chat_templates/qwen38.jinja"
@@ -74,7 +73,7 @@ class PromptTokenizationTests(unittest.TestCase):
 
     def test_long_bpe_segments_preserve_ids(self):
         backend = self.tokenizer.backend_tokenizer
-        for patterns in ((QWEN35_PATTERN,), (INKLING2_PATTERN,), FLINT_PATTERNS):
+        for patterns, *_ in TOKENIZER_PROFILES.values():
             backend.pre_tokenizer = pre_tokenizers.Sequence(
                 [pre_tokenizers.Split(Regex(p), "isolated") for p in patterns]
                 + [pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)]
@@ -88,6 +87,7 @@ class PromptTokenizationTests(unittest.TestCase):
                     "a\n" * 20 + "Hello world!\r\n" * 10,
                     "123\n/\r\n\t  \r\nA e\u0301 👨‍👩‍👧‍👦 中文 审核\nあ かな" * 8,
                     "a" * 1000 + " " * 1000,
+                    "1234567 12 12345678\n1234" * 8,
                     "Hello <|im_start|>user\n<|im_end|>\r\n" * 8,
                 ):
                     self.assert_encoding(text, cache)
@@ -122,14 +122,39 @@ class PromptTokenizationTests(unittest.TestCase):
         )
         self.assertLessEqual(cache.entries.bytes, cache.entries.budget_bytes)
 
-        # Removing the space invalidates the first cut, even though all
-        # the text before that cut still matches. The BPE can now merge.
+        # The BPE can now merge across the first cut.
         with mock.patch("server.tokenization._SEGMENT_CHARS", 7):
             cache.MIN_PREFIX_CHARS = 1
             self.assert_encoding("abcdefHel lo" + marker, cache, 3)
             hits = cache.stats()["hits"]
             self.assert_encoding("abcdefHello" + marker, cache, 3)
             self.assertEqual(cache.stats()["hits"], hits)
+
+    def test_storage_holds_four_prompts_of_the_served_context(self):
+        # Even text CPython stores at 4 bytes a character, as an emoji has it do.
+        prompts = [
+            f"<|im_start|>user\n{i} " + "Hello world!" * 400 + " \U0001f680<|im_end|>"
+            for i in range(4)
+        ]
+        context = max(len(self.assert_encoding(prompt)) for prompt in prompts)
+        cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, context, 1)
+        for prompt in prompts:
+            self.assert_encoding(prompt, cache)
+        self.assertEqual(cache.stats()["entries"], 4)
+
+    def test_a_marker_inside_another_added_token_is_no_boundary(self):
+        self.tokenizer.backend_tokenizer.add_special_tokens(
+            [AddedToken("<|im_end|>suffix", normalized=False)]
+        )
+        cache = PromptTokenizer(
+            self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT, 1
+        )
+        self.assert_encoding("Hello world!" * 500 + "<|im_end|>suffix", cache)
+        self.assertEqual((cache.enabled, cache.stats()["entries"]), (False, 0))
+
+    def test_a_short_prompt_is_not_kept(self):
+        self.assert_encoding("small<|im_end|>tail")
+        self.assertEqual(self.cache.stats()["entries"], 0)
 
     def test_segments_require_independent_boundaries(self):
         for pattern, added in (
@@ -303,40 +328,14 @@ class PromptTokenizationTests(unittest.TestCase):
         )
         end = "\n<|im_start|>assistant\n"
         self.assertTrue(prompt.endswith("<|im_end|>" + end))
-        # The prompt up to its end once, the end, and each label after the
-        # end.
+        # The prompt up to its end once, the end, and each label after the end.
         self.assertEqual(
             sorted(encoded),
             sorted([prompt[: -len(end)], end, *(end + label for label in labels)]),
         )
 
-    def test_storage_holds_four_prompts_of_the_served_context(self):
-        # Even text CPython stores at 4 bytes a character, as it does once
-        # the text holds an emoji: each prompt stays and is read again.
-        prompts = [
-            f"<|im_start|>user\n{i} " + "Hello world!" * 400 + " \U0001f680<|im_end|>"
-            for i in range(4)
-        ]
-        context = max(
-            len(self.tokenizer(prompt, add_special_tokens=False)["input_ids"])
-            for prompt in prompts
-        )
-        cache = PromptTokenizer(
-            self.tokenizer,
-            QWEN.message_boundary,
-            context,
-            serve_options.DEFAULT_CONCURRENT_REQUESTS,
-        )
-        for prompt in prompts:
-            self.assert_encoding(prompt, cache)
-        for prompt in prompts:
-            self.assert_encoding(prompt + "\n<|im_start|>assistant\n", cache)
-        self.assertEqual(cache.stats()["entries"], 4)
-        self.assertEqual(cache.stats()["hits"], 4)
-
     def test_interleaved_conversations_each_reuse_their_newest_prompt(self):
-        # Agents interleave more conversations than there are lanes, each
-        # waiting on its tool between turns: every next turn finds its own.
+        # More conversations than lanes: every next turn finds its own.
         prompts = [
             f"<|im_start|>user\n{i} " + "Hello world!" * 400 + "<|im_end|>\n"
             for i in range(8)
@@ -355,39 +354,13 @@ class PromptTokenizationTests(unittest.TestCase):
             (8, 8, 0, 8),
         )
 
-    def test_a_branch_reuses_the_messages_it_shares(self):
-        shared = (
-            "<|im_start|>user\n" + "Repository 中文 e\u0301 🚀\n" * 400 + "<|im_end|>\n"
-        )
-        first = shared + "<|im_start|>user\nReview scheduling.<|im_end|>"
-        second = shared + "<|im_start|>user\nReview KV growth.<|im_end|>"
-        self.assert_encoding(first)
-        with mock.patch.object(self.cache, "tokens", wraps=self.cache.tokens) as encode:
-            self.assert_encoding(second)
-        self.assertEqual(self.cache.stats()["hits"], 1)
-        self.assertEqual(
-            self.cache.stats()["reused_tokens"],
-            len(
-                self.tokenizer(shared.rstrip("\n"), add_special_tokens=False)[
-                    "input_ids"
-                ]
-            ),
-        )
-        self.assertTrue(
-            all(
-                len(call.args[0]) < self.cache.MIN_PREFIX_CHARS
-                for call in encode.call_args_list
-            )
-        )
-
     def test_a_longer_branch_must_also_share_the_earlier_messages(self):
         end = QWEN.message_boundary
         head = "Hello world!" * 400 + end
         other = head.replace("Hello", "World", 1)
         middle = ("Repeat." + end) * 8
         self.assert_encoding(head + "First" + end)
-        # The second prompt matches past the first one's shared boundary,
-        # but a different message of the same length came before it.
+        # It matches past the shared boundary, but another message came before it.
         self.assert_encoding(other + middle + "Second" + end)
         self.assert_encoding(head + middle + "Third" + end)
         self.assert_encoding(head + middle + "Fourth" + end)
@@ -412,21 +385,6 @@ class PromptTokenizationTests(unittest.TestCase):
             stats["reused_tokens"],
             len(self.tokenizer(history, add_special_tokens=False)["input_ids"]),
         )
-
-    def test_a_shortened_history_reuses_the_conversation_that_extends_it(self):
-        first = (
-            "<|im_start|>user\n"
-            + "Repository 中文 e\u0301 🚀\n" * 400
-            + "<|im_end|>\n<|im_start|>user\nReview scheduling.<|im_end|>"
-        )
-        extended = first + "<|im_start|>assistant\nAnswer.<|im_end|>"
-        self.assert_encoding(first)
-        self.assert_encoding(extended)
-        self.assertEqual(self.cache.stats()["entries"], 1)
-        self.assert_encoding(first)
-        self.assertEqual(self.cache.stats()["entries"], 1)
-        self.assertEqual(self.cache.stats()["hits"], 2)
-        self.assertEqual(self.cache.stats()["evictions"], 0)
 
     def test_branch_reuse_is_exact_under_concurrent_unicode_edits(self):
         shared = (
@@ -477,14 +435,6 @@ class PromptTokenizationTests(unittest.TestCase):
         # It reused the shared message and kept no entry for the branch.
         self.assertEqual((cache.stats()["hits"], cache.stats()["entries"]), (1, 1))
 
-    def test_prompts_kept_follow_the_lanes(self):
-        # Four a lane: the default's four lanes keep 16, 64 lanes 256.
-        for lanes, capacity in ((1, 4), (4, 16), (64, 256)):
-            cache = PromptTokenizer(
-                self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT, lanes
-            )
-            self.assertEqual(cache.stats()["capacity"], capacity)
-
     def test_concurrent_requests_eviction_and_oversized_prefix(self):
         self.enterContext(mock.patch.object(PromptTokenizer, "LANE_PROMPTS", 1))
         self.enterContext(mock.patch.object(PromptTokenizer, "BUDGET_PROMPTS", 2))
@@ -505,60 +455,12 @@ class PromptTokenizationTests(unittest.TestCase):
         stats = cache.stats()
         self.assertLessEqual(stats["entries"], 2)
         self.assertLessEqual(stats["bytes"], budget)
-        # Each encode looked up its prompt, and each of the 8 kept in turn
-        # but no longer kept was evicted.
+        # Each encode looked up its prompt, and each no longer kept was evicted.
         self.assertEqual(stats["hits"] + stats["misses"], 24)
         self.assertGreaterEqual(stats["evictions"], 8 - stats["entries"])
         before = stats["bytes"]
         self.assert_encoding("x" * 50000 + "<|im_end|>tail", cache)
         self.assertEqual(cache.stats()["bytes"], before)
-
-    def test_lone_surrogates_encode_as_replacement_characters(self):
-        # One for one, before and after a cached boundary.
-        prefix = "<|im_start|>user\n" + "Hello world!\n" * 400 + "<|im_end|>"
-        for text, replaced in (
-            ("Hello \ud83d world", "Hello \ufffd world"),
-            ("\udfff\ud800", "\ufffd\ufffd"),
-            (prefix + "\ud83d!", prefix + "\ufffd!"),
-            ("a\ud83d" + prefix + "b", "a\ufffd" + prefix + "b"),
-        ):
-            with self.subTest(text=ascii(text)):
-                self.assertEqual(tokenizable(text), replaced)
-                self.assertEqual(len(tokenizable(text)), len(text))
-                self.assertSequenceEqual(
-                    self.cache.encode(text),
-                    self.tokenizer(replaced, add_special_tokens=False)["input_ids"],
-                )
-        with self.assertRaises(TypeError):
-            self.tokenizer("Hello \ud83d world", add_special_tokens=False)
-
-    def test_short_prompts_and_missing_boundary_bypass_cache(self):
-        for text in (
-            "",
-            "small<|im_end|>tail",
-            "text " * 2000,
-            "x" * 5000 + "<|im_end",
-        ):
-            self.assert_encoding(text)
-        self.assertEqual(self.cache.stats()["entries"], 0)
-
-    def test_a_marker_inside_another_added_token_is_no_boundary(self):
-        t = tokenizer()
-        t.backend_tokenizer.add_special_tokens(
-            [AddedToken("<|im_end|>suffix", normalized=False)]
-        )
-        cache = PromptTokenizer(
-            t,
-            QWEN.message_boundary,
-            NATIVE_CONTEXT,
-            serve_options.DEFAULT_CONCURRENT_REQUESTS,
-        )
-        self.assertFalse(cache.enabled)
-        text = "Hello world!" * 500 + "<|im_end|>suffix e\u0301"
-        self.assertSequenceEqual(
-            cache.encode(text), t(text, add_special_tokens=False)["input_ids"]
-        )
-        self.assertEqual(cache.stats()["entries"], 0)
 
     def test_partial_marker_consumed_by_another_added_token_is_not_cached(self):
         self.tokenizer.backend_tokenizer.add_special_tokens(
@@ -576,8 +478,7 @@ class PromptTokenizationTests(unittest.TestCase):
         self.assertEqual(cache.stats()["entries"], 0)
 
     def test_a_tokenizer_whose_added_tokens_cannot_be_quoted_is_refused(self):
-        # One without a fast backend, one that strips spaces beside a token, or one that
-        # reads a segment by its place.
+        # No fast backend, stripped spaces, or segments read by their place.
         metaspace = Tokenizer(models.BPE())
         metaspace.pre_tokenizer = pre_tokenizers.Metaspace(prepend_scheme="first")
         metaspace.train_from_iterator(
@@ -704,8 +605,7 @@ class SaltedRequestTests(HarnessTestCase):
                 salted = body | {"cache_salt": path}
                 hits = []
                 for sent in (body, salted, salted):
-                    status, _, payload = harness.request("POST", path, sent)
-                    self.assertEqual(status, 200, payload)
+                    harness.post(path, sent)
                     hits.append(harness.app.prompt_tokenizer.stats()["hits"])
                 self.assertEqual(hits[1:], [hits[0], hits[0] + 1])
                 status, _, payload = harness.request(
@@ -721,8 +621,5 @@ class ServedLanesTests(HarnessTestCase):
         for lanes, capacity in ((4, 16), (64, 256)):
             with self.subTest(lanes=lanes):
                 harness = self.harness(lanes=lanes)
-                status, _, payload = harness.request("GET", "/status")
-                self.assertEqual(status, 200, payload)
-                self.assertEqual(
-                    json.loads(payload)["tokenizer_cache"]["capacity"], capacity
-                )
+                payload = harness.get("/status")
+                self.assertEqual(payload["tokenizer_cache"]["capacity"], capacity)

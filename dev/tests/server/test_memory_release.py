@@ -1,5 +1,4 @@
-"""POST /v1/memory/release over HTTP: a request takes no fields, and the answer
-says whether the engine gave its weights back."""
+"""POST /v1/memory/release over HTTP."""
 
 import json
 import unittest
@@ -10,11 +9,9 @@ from dev.tests.server_fixtures import RELEASED_WEIGHTS, FakeRuntime, HarnessTest
 from server import runtime as engine_runtime
 from server import server as api
 
-# The section of each case native_loop_weights_test.cpp checks, with the code and words
-# of the 409.
+# Each case native_loop_weights_test.cpp checks, with the 409's code and words.
 KEPT = {
-    # A restore leaves the weights released until its last image is back, and
-    # the Neural Engine split's program comes back a tick later.
+    # A restore keeps them released until its last image and the split are back.
     "restoring": (
         {**RELEASED_WEIGHTS, "restoring": True},
         "engine_busy",
@@ -61,8 +58,7 @@ class MemoryReleaseTests(HarnessTestCase):
         self.assertEqual(runtime.release_calls, 3)
 
     def test_the_idle_release_off_does_not_stop_a_release(self):
-        # --idle-release off turns only the timer off: the engine releases on
-        # request, and the server answers its document as for any release.
+        # --idle-release off turns only the timer off.
         weights = {**RELEASED_WEIGHTS, "idle_release_seconds": None}
         runtime = FakeRuntime()
         runtime.release_event = native_peer.status_event(weights=weights)
