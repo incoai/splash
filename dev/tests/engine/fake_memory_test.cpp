@@ -26,14 +26,11 @@
 #include <vector>
 
 using namespace splash;
+using namespace splash::test;
 
 namespace {
 
-using test::FakeElasticPool;
-using test::FakeMemory;
-using test::HostEvent;
-using test::rejects;
-using test::require;
+constexpr std::string_view testArea = "fake-memory";
 
 constexpr uint64_t kGiB = 1ULL << 30;
 constexpr uint64_t kMiB = 1ULL << 20;
@@ -45,9 +42,9 @@ FakeMemory::Config sixteen(std::vector<HostEvent> script = {}) {
 
 std::optional<engine::HostMemory> host(FakeMemory &memory) { return memory.hostMemory()(); }
 
-// Over seeded sequences of allocations, holds and releases, FakeMemory's holders, total, peak, record and the
-// backend's statistics stay consistent.
-void testTheBooksBalanceOverSeededSequences() {
+// Over seeded sequences of allocations, holds and releases, FakeMemory's holders, total, peak, record and the backend's
+// statistics stay consistent.
+TEST(TheBooksBalanceOverSeededSequences) {
   const std::array<const char *, 4> holders{"kv", "states", "experts", "spilled_reads"};
   const metal::AllocationAdmission refuse = [](uint64_t, const std::function<void()> &) {
     return metal::AllocationResult(metal::AllocationFailure::EngineBudget);
@@ -104,9 +101,8 @@ void testTheBooksBalanceOverSeededSequences() {
   }
 }
 
-// A refusal through the real governor, at the engine's limit or the host's, holds nothing and leaves no
-// reservation.
-void testARefusalThroughTheGovernorHoldsNothing() {
+// A refusal through the real governor, at the engine's limit or the host's, holds nothing and leaves no reservation.
+TEST(ARefusalThroughTheGovernorHoldsNothing) {
   FakeMemory memory(sixteen({{100.0, 10 * kGiB, engine::MemoryPressure::Normal}}));
   metal::MetalBackend backend("");
   std::optional<engine::MemoryGovernor> governor = test::governorOver(backend, memory, {.limitBytes = 4 * kGiB});
@@ -123,15 +119,15 @@ void testARefusalThroughTheGovernorHoldsNothing() {
     require(governor->snapshot().headroomBytes == 1 * kGiB, "a refused allocation left a reservation behind");
   };
   refused(2 * kGiB, metal::AllocationFailure::EngineBudget);
-  // Other applications take 10 GiB: 3 GiB of the host's spare memory are
-  // left, 1 GiB above its spare reserve, inside the warning margin.
+  // Other applications take 10 GiB: 3 GiB of the host's spare memory are left, 1 GiB above its spare reserve, inside
+  // the warning margin.
   memory.advanceTo(100.0);
   refused(kGiB / 2, metal::AllocationFailure::HostPressure);
 }
 
-// The host script applies each event at its instant and never goes back; the scripts the scenarios use say what
-// they name.
-void testTheHostScriptMovesTheHostAtItsInstants() {
+// The host script applies each event at its instant and never goes back; the scripts the scenarios use say what they
+// name.
+TEST(TheHostScriptMovesTheHostAtItsInstants) {
   FakeMemory memory(sixteen({{0.0, 6 * kGiB, engine::MemoryPressure::Normal},
                              {250.0, 9 * kGiB, engine::MemoryPressure::Warning},
                              {400.0, 2 * kGiB, engine::MemoryPressure::Normal}}));
@@ -150,8 +146,7 @@ void testTheHostScriptMovesTheHostAtItsInstants() {
               !memory.nextEvent(),
           "the last event did not apply");
   rejects([&] { memory.advanceTo(999.0); }, "went back", "the host clock went back");
-  // Other applications and the engine beyond the host: none available, and
-  // the excess is recorded.
+  // Other applications and the engine beyond the host: none available, and the excess is recorded.
   FakeMemory full(sixteen({{0.0, 14 * kGiB, engine::MemoryPressure::Normal}}));
   full.hold("kv", 3 * kGiB);
   require(host(full)->available == 0 && full.peakOverHost() == kGiB, "a host past its memory has memory available");
@@ -167,7 +162,7 @@ void testTheHostScriptMovesTheHostAtItsInstants() {
 }
 
 // A write to the backend's statistics behind FakeMemory's back fails its check.
-void testAWriteBehindItsBackFailsTheCheck() {
+TEST(AWriteBehindItsBackFailsTheCheck) {
   FakeMemory memory(sixteen());
   memory.hold("kv", kMiB);
   memory.check();
@@ -175,9 +170,9 @@ void testAWriteBehindItsBackFailsTheCheck() {
   rejects([&] { memory.check(); }, "not what fake memory counts", "a write behind fake memory's back passed");
 }
 
-// The fake pool gives back the fewest whole units above its floor that reach the bytes asked, grows a unit under
-// the admission up to its cap, and a refusal changes nothing.
-void testThePoolReleasesAndGrowsByUnits() {
+// The fake pool gives back the fewest whole units above its floor that reach the bytes asked, grows a unit under the
+// admission up to its cap, and a refusal changes nothing.
+TEST(ThePoolReleasesAndGrowsByUnits) {
   FakeMemory memory(sixteen());
   metal::MetalBackend backend("");
   std::optional<engine::MemoryGovernor> governor = test::governorOver(backend, memory, {.limitBytes = 6 * kGiB});
@@ -211,13 +206,12 @@ void testThePoolReleasesAndGrowsByUnits() {
           "a refused growth changed the pool");
 }
 
-// The KV storage allocates its extents, runway included, through FakeMemory under the governor and gives them back
-// as it releases them.
-void testTheStorageAllocatesThroughMemory() {
+// The KV storage allocates its extents, runway included, through FakeMemory under the governor and gives them back as
+// it releases them.
+TEST(TheStorageAllocatesThroughMemory) {
   FakeMemory memory(sixteen());
   metal::MetalBackend backend("");
-  std::optional<engine::MemoryGovernor> governor =
-      test::governorOver(backend, memory, {.limitBytes = 28 * 4096 + 1});
+  std::optional<engine::MemoryGovernor> governor = test::governorOver(backend, memory, {.limitBytes = 28 * 4096 + 1});
   test::TestKvStorage storage(32, 4096, 4);
   std::optional<test::ClaimScope> start = test::startScope(governor);
   engine::KvPool pool(storage.through(memory, governor->allocationAdmission()), 8);
@@ -238,10 +232,8 @@ void testTheStorageAllocatesThroughMemory() {
           "growth past the limit was not refused or held something");
 }
 
-// The test model allocates lane buffers, state buffers, floors and staging through FakeMemory, reuses pooled
-// buffers first, and a refusal holds nothing; a floor takes idle hot extents before it allocates, which its
-// shortfall still counts, as a start may take them.
-void testTheModelAllocatesThroughMemory() {
+// A floor takes idle hot extents before it allocates, and its shortfall still counts them.
+TEST(TheModelAllocatesThroughMemory) {
   FakeMemory memory(sixteen());
   metal::MetalBackend backend("");
   std::optional<engine::MemoryGovernor> governor = test::governorOver(backend, memory, {.limitBytes = 6 * kGiB});
@@ -255,8 +247,7 @@ void testTheModelAllocatesThroughMemory() {
   ModelRequest request;
   request.id = 1;
   request.maxNewTokens = 1;
-  require(model.begin(request).granted() && memory.held("states") == 256 * kMiB &&
-              model.heldStateBytes == 256 * kMiB,
+  require(model.begin(request).granted() && memory.held("states") == 256 * kMiB && model.heldStateBytes == 256 * kMiB,
           "a lane's state buffers were not allocated");
   metal::AllocationFailure refusal;
   model.requests.at(1).position = 64;
@@ -280,8 +271,7 @@ void testTheModelAllocatesThroughMemory() {
   require(model.begin(request).granted() && memory.held("states") == 256 * kMiB + 64 && !model.pooledLaneBytes,
           "a lane did not start from the pooled buffers");
   model.end(2);
-  require(model.releaseIdleBuffer(false) == 256 * kMiB &&
-              memory.held("states") == 64 && model.heldStateBytes == 64,
+  require(model.releaseIdleBuffer(false) == 256 * kMiB && memory.held("states") == 64 && model.heldStateBytes == 64,
           "a reclaim did not give the pooled buffers back");
   model.laneFootprintBytes = 7 * kGiB;
   request.id = 3;
@@ -295,9 +285,9 @@ void testTheModelAllocatesThroughMemory() {
   require(model.pools().size() == 1 && model.pools()[0] == &experts, "the model does not report its pool");
 }
 
-// Ended lanes leave one lane's buffers pooled; the rest are idle, a reclaim gives them back, and the next lane
-// starts from those kept.
-void testEndedLanesLeaveOneLanesBuffersPooled() {
+// Ended lanes leave one lane's buffers pooled; the rest are idle, a reclaim gives them back, and the next lane starts
+// from those kept.
+TEST(EndedLanesLeaveOneLanesBuffersPooled) {
   FakeMemory memory(sixteen());
   metal::MetalBackend backend("");
   std::optional<engine::MemoryGovernor> governor = test::governorOver(backend, memory, {.limitBytes = 6 * kGiB});
@@ -317,20 +307,19 @@ void testEndedLanesLeaveOneLanesBuffersPooled() {
           "ended lanes' buffers beyond one lane's are not idle: " +
               std::to_string(model.idleBufferBytes(0, false, true)));
   require(model.idleBufferBytes(0, false, false) == kGiB, "ended lanes' buffers without keeping a lane are not idle");
-  require(model.releaseIdleBuffer(true) == 768 * kMiB &&
-              memory.held("states") == 256 * kMiB && model.pooledLaneBytes == 256 * kMiB,
+  require(model.releaseIdleBuffer(true) == 768 * kMiB && memory.held("states") == 256 * kMiB &&
+              model.pooledLaneBytes == 256 * kMiB,
           "a reclaim that keeps the lane did not give back all but one lane's buffers");
   request.id = 5;
   require(model.begin(request).granted() && memory.held("states") == 256 * kMiB && !model.pooledLaneBytes,
           "the next lane did not start from the buffers kept");
 }
 
-// The harness checks every tick that FakeMemory agrees with each allocator: KV held beside the storage fails the
-// next tick.
-void testTheHarnessChecksTheBooksEveryTick() {
+// The harness checks every tick that FakeMemory agrees with each allocator: KV held beside the storage fails the next
+// tick.
+TEST(TheHarnessChecksTheBooksEveryTick) {
   test::EngineHarness harness({.memory = sixteen(), .limits = {.limitBytes = 6 * kGiB}});
-  harness.engine.submit(harness.request(1, std::vector<uint32_t>(65, 1)));
-  harness.runUntilIdle();
+  harness.serve(harness.request(1, std::vector<uint32_t>(65, 1)));
   require(harness.memory->held("kv") == harness.storage.allocatedBytes() && harness.memory->held("kv") > 0,
           "the engine's KV was not allocated through fake memory");
   harness.memory->hold("kv", 4096);
@@ -338,7 +327,7 @@ void testTheHarnessChecksTheBooksEveryTick() {
 }
 
 // A tick that left the engine unchanged spins only when it claims progress or names a wakeup already due.
-void testATickThatChangesNothingSpinsOnlyWhenItWouldRunAgain() {
+TEST(ATickThatChangesNothingSpinsOnlyWhenItWouldRunAgain) {
   using test::EngineHarness;
   require(EngineHarness::spins(true, true, std::nullopt, 5.0) && EngineHarness::spins(true, false, 5.0, 5.0) &&
               EngineHarness::spins(true, false, 4.0, 5.0),
@@ -352,34 +341,20 @@ void testATickThatChangesNothingSpinsOnlyWhenItWouldRunAgain() {
   require(harness.now() == 1.0, "the harness clock moved");
 }
 
-// The loop fixture allocates weights, KV and states through FakeMemory under the governor, runs the control pass,
-// and balances its books every tick.
-void testTheLoopFixtureRunsOverMemory() {
+// The loop fixture allocates weights, KV and states through FakeMemory under the governor, runs the control pass, and
+// balances its books every tick.
+TEST(TheLoopFixtureRunsOverMemory) {
   test::LoopFixture fixture({}, {}, {}, metal::kResidencyKeepAliveSeconds,
                             test::LoopOptions{.memory = sixteen(), .limits = {.limitBytes = 6 * kGiB}});
   require(fixture.memory->held("weights") == 3 * kGiB && fixture.memory->held("kv") == fixture.storage.allocatedBytes(),
           "the loop's weights or KV were not held");
   require(fixture.loop.receive(protocol::peer::serialize(test::request(1, 4))), "the request was refused");
-  fixture.run([&] { return test::idle(fixture.loop); }, "the loop did not finish the request");
+  fixture.run("the loop did not finish the request", [&] { return test::idle(fixture.loop); });
   require(fixture.control.has_value(), "the control pass was not wired");
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
-  static constexpr test::TestCase kTests[] = {
-      {"theBooksBalanceOverSeededSequences", testTheBooksBalanceOverSeededSequences},
-      {"aRefusalThroughTheGovernorHoldsNothing", testARefusalThroughTheGovernorHoldsNothing},
-      {"theHostScriptMovesTheHostAtItsInstants", testTheHostScriptMovesTheHostAtItsInstants},
-      {"aWriteBehindItsBackFailsTheCheck", testAWriteBehindItsBackFailsTheCheck},
-      {"thePoolReleasesAndGrowsByUnits", testThePoolReleasesAndGrowsByUnits},
-      {"theStorageAllocatesThroughMemory", testTheStorageAllocatesThroughMemory},
-      {"theModelAllocatesThroughMemory", testTheModelAllocatesThroughMemory},
-      {"endedLanesLeaveOneLanesBuffersPooled", testEndedLanesLeaveOneLanesBuffersPooled},
-      {"theHarnessChecksTheBooksEveryTick", testTheHarnessChecksTheBooksEveryTick},
-      {"aTickThatChangesNothingSpinsOnlyWhenItWouldRunAgain", testATickThatChangesNothingSpinsOnlyWhenItWouldRunAgain},
-      {"theLoopFixtureRunsOverMemory", testTheLoopFixtureRunsOverMemory},
-  };
-  const test::TestGroup groups[] = {{"fake-memory", kTests}};
-  return test::runTests("fake-memory", groups, argc, argv, [] { test::metalStatistics() = {}; });
+  return test::runTests("fake-memory", argc, argv, [] { test::metalStatistics() = {}; });
 }

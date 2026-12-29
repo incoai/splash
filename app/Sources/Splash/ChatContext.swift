@@ -1,30 +1,24 @@
 import Foundation
 import Observation
 
-/// How much of the running model's context the next prompt takes. Thinking and the reply share
-/// what it leaves: a prompt that leaves less than the reply allowance still goes, as a reply may be
-/// short, but one the context cannot hold does not.
+/// How much of the running model's context the next prompt takes.
 struct ContextUsage: Equatable, Sendable {
-    /// How full the context is: room for a reply, less than the allowance, or no room at all.
     enum Level { case normal, tight, full }
 
     let input: Int
     let limit: Int
 
-    /// The room a reply is meant to have: 4,096 tokens, or an eighth of a smaller context.
+    /// Tokens a reply is meant to have room for.
     var allowance: Int { min(4096, limit / 8) }
     var fits: Bool { input < limit }
     var level: Level { !fits ? .full : input > limit - allowance ? .tight : .normal }
-    /// The share of the context the prompt takes, at most all of it.
     var fraction: Double { min(1, Double(input) / Double(max(1, limit))) }
 
-    /// The exact figures: 12,345 of 262,144 tokens · 5%.
     var summary: String {
         let share = (Double(input) / Double(max(1, limit))).formatted(.percent.precision(.fractionLength(0)))
         return "\(input.formatted()) of \(limit.formatted()) tokens · \(share)"
     }
 
-    /// What a prompt short of room means for the reply, nil while there is room.
     var note: String? {
         switch level {
         case .normal: nil
@@ -33,15 +27,12 @@ struct ContextUsage: Equatable, Sendable {
         }
     }
 
-    /// The figures and the note, as the composer's ring says them.
     var explanation: String {
         [summary, note].compactMap(\.self).joined(separator: "\n")
     }
 }
 
-/// Counts the next prompt, the open conversation and the draft as the model reads them, after a
-/// pause in typing. A count belongs to its whole prompt: history, draft, images, model, reasoning
-/// effort and context; one finishing after the prompt changed is dropped.
+/// Counts the next prompt as the model reads it; a count finishing after the prompt changed is dropped.
 @MainActor @Observable
 final class ChatContext {
     struct Request: Equatable, Sendable {
@@ -51,9 +42,8 @@ final class ChatContext {
         let target: ChatTarget
         /// A restarted model may use another tokenizer even under the same name.
         var started: Date? = nil
-        /// Where the attachments are kept (`ChatStore.attachments`).
         let files: URL
-        /// The conversation whose prompt it is, nil for a new chat's.
+        /// Nil for a new chat.
         var conversation: UUID? = nil
 
         var messages: [ChatMessage] {
@@ -64,13 +54,10 @@ final class ChatContext {
 
     typealias Counter = @Sendable (Request) async throws -> Int
 
-    /// The last prompt counted in each conversation, by its id, nil for a new chat, and its count:
-    /// a chat opened again shows its last count at once, while its next prompt is counted. With
-    /// the last prompt of all alone, the ring went as each chat opened and came back once counted.
+    /// The last count of each conversation, nil for a new chat, shown while its next prompt is counted.
     private(set) var counted: [UUID?: (request: Request, usage: ContextUsage)] = [:]
     @ObservationIgnored private let counter: Counter
     @ObservationIgnored private let delay: Duration
-    /// The prompt being counted, or waiting for typing to pause.
     @ObservationIgnored private var pending: Request?
     @ObservationIgnored private var task: Task<Void, Never>?
 
@@ -80,23 +67,18 @@ final class ChatContext {
         self.counter = counter
     }
 
-    /// The count of exactly `request`, nil until it is counted.
     func usage(for request: Request) -> ContextUsage? {
         counted[request.conversation].flatMap { $0.request == request ? $0.usage : nil }
     }
 
-    /// The count to show for `conversation`, of `history`, with `target`: its last one, while the
-    /// next is counted, a reply streams or another reasoning effort is chosen, as long as the
-    /// conversation has only grown since by the draft counted and its reply, or had its last answer
-    /// asked again; for a conversation a new chat's message started, the new chat's.
+    /// The conversation's last count while only the draft counted and its reply came since, or its last answer is asked again.
     func shown(in conversation: UUID?, history: [ChatMessage], target: ChatTarget, started: Date?) -> ContextUsage? {
         for key in [conversation, nil] {
             guard let counted = counted[key], counted.request.target.sameModel(as: target), counted.request.started == started
             else { continue }
             let base = counted.request.history
             let grown = history.dropFirst(base.count)
-            // A new chat's count shows only on the chat its message started: other chats share its
-            // empty history. Message ids tell any other conversation apart.
+            // A new chat's count shows only on the chat its message started: other chats share its empty history.
             let sent = history.starts(with: base) && grown.count <= 2 && (!base.isEmpty || grown.first.map {
                 $0.role == .user && $0.text == counted.request.text && ($0.attachments ?? []) == counted.request.attachments
             } ?? true)
@@ -107,9 +89,7 @@ final class ChatContext {
         return nil
     }
 
-    /// Counts `request` once typing pauses, in place of the prompt counted before in its
-    /// conversation; nil counts nothing. A count that fails leaves none there: the server checks
-    /// every prompt it is sent.
+    /// Counts `request` once typing pauses; nil counts nothing, and a failed count leaves none.
     func refresh(_ request: Request?) {
         guard request != pending else { return }
         task?.cancel()
@@ -127,7 +107,7 @@ final class ChatContext {
 }
 
 extension ChatTarget {
-    /// Whether `other` is the same model, served the same way, whatever reasoning effort it asks for.
+    /// Whatever reasoning effort either asks for.
     func sameModel(as other: ChatTarget) -> Bool {
         url == other.url && model == other.model && acceptsImages == other.acceptsImages && context == other.context
             && apiKey == other.apiKey

@@ -2,9 +2,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 using namespace metal;
 
-// Native Metal oracle for the persistent Q8 page format. Production writes
-// pages directly from its prefill and verify kernels and does not link these
-// conversion or gather symbols.
+// The page format's oracle, apart from production, whose prefill and verify kernels write pages directly.
 constant uint SplashQ8PageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
 constant uint SplashQ8KVHeads = 4;
 constant uint SplashQ8HeadDimension = 256;
@@ -68,9 +66,7 @@ inline float splash_q8_load_value(
         page, head, token, dimension)]) * scale;
 }
 
-// Converts one BF16 cache page for one attention layer into per-token/head
-// symmetric Q8. Dispatch 256 threadgroups of 256 threads: 128 K rows followed
-// by 128 V rows. Each row has exactly one FP32 scale.
+// 256 threadgroups of 256 threads: 128 K rows, then 128 V rows, each with one FP32 scale.
 kernel void splash_q8_quantize_kv_page(
     device const bfloat *source_keys [[buffer(0)]],
     device const bfloat *source_values [[buffer(1)]],
@@ -139,8 +135,6 @@ kernel void splash_q8_quantize_kv_page(
     }
 }
 
-// Native-oracle conversion back into BF16 physical layouts. This symbol is
-// absent from the production metallib.
 kernel void splash_q8_dequantize_kv_page(
     device const char *source_keys [[buffer(0)]],
     device const float *source_key_scales [[buffer(1)]],
@@ -182,7 +176,6 @@ kernel void splash_q8_dequantize_kv_page(
     }
 }
 
-// Native-oracle logical gather. This symbol is absent from production.
 kernel void splash_q8_gather_logical_kv_page(
     device const char *source_keys [[buffer(0)]],
     device const float *source_key_scales [[buffer(1)]],

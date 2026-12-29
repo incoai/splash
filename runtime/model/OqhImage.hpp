@@ -14,11 +14,8 @@ namespace splash::model {
 
 struct OqhProjection;
 
-// An image-only tag ("OQH3"), outside the GGUF type and kernel format tables.
-// Keep the descriptor footprint of every other projection. For this tag the
-// four layout words are code, expert count, input and output rotation sizes.
-// Each expert owns [input signs, output signs], even when all the experts'
-// input signs on disk are shared. Row scales already include the code's unit.
+// An image-only tag ("OQH3"). Its layout words: code, expert count, input and output
+// rotation sizes. Each expert owns [input signs, output signs]; row scales include the code's unit.
 inline constexpr uint32_t kOqhImageType = 0x3348514f;
 
 [[nodiscard]] inline std::optional<GgufTensorDescriptor>
@@ -40,8 +37,7 @@ oqhDescriptor(uint32_t code, uint32_t outputs, uint32_t inputs, uint32_t experts
                               .metaTotalBytes = uint64_t{outputs} * sizeof(float)};
 }
 
-// The same row range of every matrix in a checkpoint projection. The plan
-// lives with its checkpoint, including across image releases and restores.
+// The same row range of every matrix in a checkpoint projection.
 struct OqhSection final {
   std::string name;
   const OqhProjection *source;
@@ -50,7 +46,6 @@ struct OqhSection final {
   uint64_t words, signs, scales;
 };
 
-// The same per-expert signs and scales in an image or in expert staging.
 void writeOqhMetadata(uint8_t *image, const OqhSection &section);
 void addOqhTasks(uint8_t *image, const OqhSection &section, std::vector<std::function<void()>> &tasks);
 
