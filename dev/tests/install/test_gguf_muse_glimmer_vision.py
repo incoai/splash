@@ -1,13 +1,4 @@
-"""Muse Glimmer 1.5's vision config, derived from its projector's header.
-
-The header is meta-models/Muse-Glimmer-1.5-30B-GGUF's
-mmproj-Muse-Glimmer-1.5-30B-INT4.gguf (revision 916bf4e) as the Hub's page of
-the file shows it: its 20 keys and its 810 tensors' names, shapes and types,
-without their data. What the derivation gives is held to the release's own
-config.json (meta-models/Muse-Glimmer-1.5-30B at revision 4bc2b40) and to the
-image_processor of its processor_config.json at that revision, as read from
-the Hub on 2026-12-18 (PROCESSOR).
-"""
+"""Its vision config, derived from its projector's header and held to the release's."""
 
 import json
 import tempfile
@@ -36,8 +27,7 @@ PROCESSOR = {
     "rescale_factor": 0.00392156862745098,
     "temporal_patch_size": 2,
 }
-# What the installer reads of it (upstream._validate_processor), which the
-# projector's header derives (gguf.processor_config).
+# What the installer reads of it, which the projector's header derives.
 READ = {
     key: PROCESSOR[key]
     for key in (
@@ -152,8 +142,7 @@ class MuseGlimmerVisionConfigTests(unittest.TestCase):
         )
 
     def test_a_header_without_clip_use_gelu_derives_the_same(self):
-        """Some converters leave clip.use_gelu out; the projector type fixes
-        the activation, so the header derives the same configs."""
+        """The projector type fixes the activation where clip.use_gelu is left out."""
         values = metadata()
         del values["clip.use_gelu"]
         header = self.projector(values)
@@ -186,8 +175,7 @@ class MuseGlimmerVisionConfigTests(unittest.TestCase):
 
     def test_a_projector_of_another_type_or_header_is_refused(self):
         for values, table, message in (
-            # A projector of type muse-glimmer, the converter's for 1.0's
-            # tower and 1.5's alike, whose header tells neither apart.
+            # The converter's type for 1.0's tower and 1.5's alike.
             (
                 metadata(**{"clip.vision.projector_type": "muse-glimmer"}),
                 None,
@@ -197,6 +185,8 @@ class MuseGlimmerVisionConfigTests(unittest.TestCase):
             (None, tensors(table=1000), "position grid"),
             (None, tensors(frames=1), "two frames"),
             (metadata(**{"clip.use_gelu": False}), None, "architecture"),
+            # More blocks than the file has tensors.
+            (metadata(**{"clip.vision.block_count": 1000}), None, "block_count"),
         ):
             with (
                 self.subTest(message=message),

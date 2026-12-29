@@ -1,24 +1,17 @@
 import SwiftUI
 
-/// The width of the composer: the transcript's column (`main`'s max-width in page.css), so
-/// that the two line up.
+/// The composer's width: `main`'s max-width in page.css.
 private let column: CGFloat = 680
 
-/// The conversations at the side of the open one, in a sidebar that hides (`WithSidebar`), and the
-/// open one's title in the toolbar, which opens its menu. The window's toolbar is the Server's too,
-/// so that the switch and the Server's button stay where they are. The list and the title ask the
-/// same questions, to rename and to delete chats, which show here, whether the sidebar shows or not.
+/// The open conversation, the list of the others in a sidebar, and its title in the toolbar.
 struct ChatScreen: View {
     @Environment(AppState.self) private var state
-    /// The chat asked a new name for, and the name typed.
     @State private var renaming: Conversation?
     @State private var name = ""
-    /// The question to delete chats, while it asks, as it was asked.
     @State private var deletion: ChatDeletion?
-    /// The chats picked to delete while the list picks them, from a chat's Select; nil otherwise.
+    /// The chats picked to delete; nil while the list doesn't pick.
     @State private var picked: Set<UUID>?
-    /// Where the toolbar puts the open chat's title in the window, and how wide the window is (`ChatTitle`), kept
-    /// while a new chat has none, so that the next title starts in its place.
+    /// Kept while a new chat has no title, so that the next title starts in its place.
     @State private var titlePlace: TitlePlace?
 
     var body: some View {
@@ -27,16 +20,13 @@ struct ChatScreen: View {
         } content: {
             ConversationView()
         }
-        // The composer takes the keyboard as the Chat shows, unless a terminal of the drawer shows
-        // with it, which keeps it, as in a window that ⌘J opens.
+        // A terminal that shows keeps the keyboard.
         .onAppear { if !state.terminalShows { state.draft.focus() } }
-        // The open chat's title, in the window's top row; a new chat, with nothing in it, has none.
         .toolbar {
             if let open = state.chats.current, !open.messages.isEmpty {
                 ToolbarItem(placement: .navigation) {
                     ChatTitle(conversation: open, place: $titlePlace) { actions(for: open) }
                 }
-                // Plain text, as a window's title is, not a control on a band of glass.
                 .sharedBackgroundVisibility(.hidden)
             }
         }
@@ -53,7 +43,6 @@ struct ChatScreen: View {
         ), presenting: deletion) { deletion in
             Button("Delete", role: .destructive) {
                 state.delete(deletion.ids)
-                // Those picked, deleted, end the picking; another chat deleted leaves the rest.
                 if picked == deletion.ids { picked = nil } else { picked?.subtract(deletion.ids) }
             }
         } message: { deletion in
@@ -61,8 +50,6 @@ struct ChatScreen: View {
         }
     }
 
-    /// What can be done with a chat, as its title in the window's top row, its row's menu and a right
-    /// click on its row give it: pin it to the list's top, or take it off there; rename it; delete it.
     @ViewBuilder private func actions(for conversation: Conversation) -> some View {
         Button(conversation.pinned == nil ? "Pin" : "Unpin") { state.chats.pin(conversation.id, conversation.pinned == nil) }
         Button("Rename…") {
@@ -73,27 +60,19 @@ struct ChatScreen: View {
     }
 }
 
-/// The open chat's title, in the window's top row after a separator, which lines up with the sidebar's divider while
-/// the sidebar shows and follows the switch while it hides. Plain text, highlighted under the pointer, which opens the
-/// chat's menu.
+/// The open chat's title, lined up with the sidebar's divider while the sidebar shows; it opens the chat's menu.
 private struct ChatTitle<Actions: View>: View {
     @Environment(AppState.self) private var state
     let conversation: Conversation
-    /// Where the toolbar puts the title in the window, from which its way to the sidebar's divider is measured, and
-    /// how wide the window is; until that is known, the title doesn't show.
+    /// Until this is known, the title doesn't show.
     @Binding var place: TitlePlace?
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
-        // The way from where the toolbar puts the item to the sidebar's divider: room before the separator while
-        // the sidebar shows, after the title while it hides, so that the item keeps its size as the sidebar
-        // slides, and the toolbar leaves it where it is.
+        // The room goes before the separator or after the title, so that the item keeps its size as the sidebar slides.
         let room = max(0, sidebarWidth - (place?.x ?? sidebarWidth))
         let before = state.showsSidebar ? room : 0
-        // Either way the item ends that far past the sidebar's divider, the separator and the title: the title
-        // truncates to what the window leaves before the toolbar's buttons at its end at their widest, as in the
-        // window's least width before its place is known. Its 360 points in every window pushed the Server's button
-        // into the toolbar's overflow menu in the narrowest, a model running.
+        // The title truncates to what the window leaves before the toolbar's buttons at their widest.
         let window = place?.window ?? leastWindowWidth
         WholePoints {
             HStack(spacing: 8) {
@@ -103,21 +82,12 @@ private struct ChatTitle<Actions: View>: View {
             .padding(.leading, before)
             .padding(.trailing, room - before)
         }
-        // At its own size, which the toolbar sizes the item to as it changes: a frame that took any width offered
-        // kept the item at the width it first had, the title's alone, and the room added once its place was known
-        // drew past the item's edge, where clicks don't reach.
+        // The toolbar sizes the item to its content only at a fixed size.
         .fixedSize()
-        // Once it has its place, its room and its width take it within `settle`, as the toolbar sizes the item to
-        // them, and it fades in after, as what comes into a page does once what makes room for it has moved
-        // (`Motion.comingAndGoing`). Fading in on one animation with them, it came some points from its place, cut to
-        // the least window's width, and slid and widened as it showed: of the frames drawn 55, 78 and 101 ms after a
-        // new chat's first message was taken, each had some 100 pixels of it where the title, once still, has none.
-        // Its room and width changed at once instead, the toolbar left the item at its first width, the title over
-        // the switch before it, in one window of two.
+        // The title fades in only after the toolbar has sized the item.
         .animation(Motion.settle, value: place == nil)
         .animation(Motion.settle?.delay(Motion.settleSeconds)) { $0.opacity(place == nil ? 0 : 1) }
         .background(ToolbarProbe { place = $0 })
-        // Along with the sidebar as it slides.
         .animation(Motion.settle, value: state.showsSidebar)
     }
 
@@ -143,24 +113,19 @@ private struct ChatTitle<Actions: View>: View {
     }
 }
 
-/// Where the toolbar puts the open chat's title in its window, and how wide the window is, as the title's probe tells
-/// them (`ToolbarProbe`).
+/// Where the toolbar puts the open chat's title in its window, and the window's width.
 struct TitlePlace: Equatable {
     let x: CGFloat
     let window: CGFloat
 }
 
-/// The toolbar's buttons at its end at their widest, with its gaps: the terminal's, 36 points, and the Server's, 267
-/// with its title at its widest, 220 (`ServerButton`), 8 points apart and from the window's edge, after a flexible
-/// space of at least 8 with a gap of 8 on either side.
+/// The width of the toolbar's end: a flexible space, the Server's button (267) and the terminal's (36), with gaps of 8.
 private let toolbarEnd: CGFloat = 8 + 267 + 8 + 36 + 8 + 8 + 8
 
 /// The window's least width (`MainView`).
 private let leastWindowWidth: CGFloat = 800
 
-/// Lays its content out from its leading edge, in whole points. The toolbar centers each item in a slot it rounds up
-/// to whole points, so that an item a fraction of a point wide sits half a point in from where one a point wider
-/// would: a title placed by where it sits would move it, and chase itself.
+/// In whole points: the toolbar rounds an item's slot up and centers the item in it, so a fraction would move the title.
 private struct WholePoints: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let size = subviews.first?.sizeThatFits(proposal) ?? .zero
@@ -172,13 +137,7 @@ private struct WholePoints: Layout {
     }
 }
 
-/// Behind a toolbar item's content, at the content's own size. It tells where the item lies along x in its window,
-/// for the content to line up with the window's content under it, which the toolbar lays out apart, and how wide the
-/// window is: as it is first laid out in a window, as a window ends going into full screen or out of it, which moves
-/// the toolbar's items, and as the window is resized.
-/// Nothing else moves an item for good: as the toolbar sizes one, it centers it for a moment in its old place first,
-/// which the probe doesn't follow. As the content's size changes, it lays the toolbar out, which sizes the item to it:
-/// the toolbar lays itself out only as the window's content changes.
+/// Reports where a toolbar item lies in its window, and lays the toolbar out again as the item's content changes size.
 private struct ToolbarProbe: NSViewRepresentable {
     let report: @MainActor (TitlePlace) -> Void
 
@@ -193,7 +152,6 @@ private struct ToolbarProbe: NSViewRepresentable {
         init(report: @escaping @MainActor (TitlePlace) -> Void) {
             self.report = report
             super.init(frame: .zero)
-            // Observers by selector go as the probe does.
             for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification, NSWindow.didResizeNotification] {
                 NotificationCenter.default.addObserver(self, selector: #selector(moved), name: name, object: nil)
             }
@@ -206,7 +164,6 @@ private struct ToolbarProbe: NSViewRepresentable {
             let resized = size != frame.size
             super.setFrameSize(size)
             guard resized, window != nil else { return }
-            // Up to the toolbar, which measures its items as it lays them out.
             var view = superview
             while let ancestor = view {
                 ancestor.needsLayout = true
@@ -237,7 +194,6 @@ private struct ToolbarProbe: NSViewRepresentable {
     }
 }
 
-/// A question to delete chats: which, and what it says of them, as it was asked.
 struct ChatDeletion {
     let ids: Set<UUID>
     let title: String
@@ -255,7 +211,6 @@ struct ChatDeletion {
     }
 }
 
-/// A group of the chat list: the pinned chats, then the others by how long ago they changed.
 struct ChatSection: Identifiable {
     enum Group: CaseIterable {
         case pinned, today, yesterday, week, month, older
@@ -276,9 +231,7 @@ struct ChatSection: Identifiable {
     let chats: [Conversation]
     var id: Group { group }
 
-    /// The groups of `conversations`: those pinned, the last pinned first, so that they keep their
-    /// places as they change; then the others in their order by the day each changed last, in
-    /// `calendar`, as of `now`; a group that holds no chat left out.
+    /// The groups of `conversations`, the last pinned first, then by the day each changed last.
     static func of(_ conversations: [Conversation], now: Date, calendar: Calendar = .current) -> [ChatSection] {
         let today = calendar.startOfDay(for: now)
         let grouped = Dictionary(grouping: conversations) { conversation -> Group in
@@ -300,22 +253,19 @@ struct ChatSection: Identifiable {
     }
 }
 
-/// The conversations, the pinned first, then the others by how recent they are, under a new
-/// chat and the search; each has its menu, whose Select starts picking chats to delete at once.
 private struct ChatList<Actions: View>: View {
     @Environment(AppState.self) private var state
     @Binding var picked: Set<UUID>?
     @Binding var deletion: ChatDeletion?
     @ViewBuilder let actions: (Conversation) -> Actions
     @State private var query = ""
-    /// When the day groups were made; a new day makes them again, the app open past midnight.
+    /// When the day groups were made; a new day makes them again.
     @State private var today = Date.now
 
     var body: some View {
         let chats = state.chats
         let shown = chats.matching(query)
         VStack(spacing: 0) {
-            // A new chat, at the top of the chats it joins, its icon in line with the search's.
             Button {
                 state.newChat()
                 state.draft.focus()
@@ -333,7 +283,6 @@ private struct ChatList<Actions: View>: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search", text: $query, prompt: Text("Search"))
                     .textFieldStyle(.plain)
-                    // Esc clears it, as it does a search field.
                     .onExitCommand { query = "" }
                 if !query.isEmpty {
                     Button { query = "" } label: {
@@ -362,15 +311,12 @@ private struct ChatList<Actions: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in today = .now }
     }
 
-    /// While the list picks chats to delete, under the search field: picking every chat shown, or
-    /// none again; deleting those picked, which asks first; and Done, which ends the picking.
     private func picking(_ picked: Set<UUID>, shown: [Conversation]) -> some View {
         let all = !shown.isEmpty && shown.allSatisfy { picked.contains($0.id) }
         return HStack(spacing: 2) {
             Button(all ? "Deselect All" : "Select All") { self.picked = all ? [] : Set(shown.map(\.id)) }
                 .disabled(shown.isEmpty)
             Spacer()
-            // The chats picked that the search shows.
             Button("Delete") { deletion = ChatDeletion(shown.filter { picked.contains($0.id) }) }
                 .disabled(!shown.contains { picked.contains($0.id) })
             Button("Done") { self.picked = nil }
@@ -380,8 +326,6 @@ private struct ChatList<Actions: View>: View {
         .padding(.bottom, 4)
     }
 
-    /// What the list says where it has no chat to show: that there is none yet, or that none holds
-    /// what is searched for, which the search field's button clears.
     private var empty: some View {
         VStack(spacing: 4) {
             Text(query.isEmpty ? "No Chats Yet" : "No Results for “\(query)”")
@@ -396,20 +340,10 @@ private struct ChatList<Actions: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    /// The conversations in their groups, the latest first in each, the open one held highlighted.
-    /// The list takes each change at once, as a lazy stack can: a chat pinned, unpinned, sent to or
-    /// new shows at once in its new place, one deleted goes at once, and the rows around them take
-    /// their places. Sliding to its new place, a chat drew over the rows it passed; one coming or
-    /// going faded over the rows moving; and with nothing moving, one that came after the others
-    /// had moved left its place empty for a quarter of a second first.
     private func list(_ shown: [Conversation]) -> some View {
         let chats = state.chats
         let sections = ChatSection.of(shown, now: today)
-        // A lazy stack, not a sidebar list, whose source-list rows AppKit insets further: with
-        // every row laid out, showing the Chat took 160 ms with 500 chats and 550 with 2,000,
-        // against 30 to 50 lazily. Its rows don't slide: scrolled, it moved a row it had put aside
-        // from where it last had it, which flew from the list's foot to its top over every row as
-        // a chat above the screen was pinned.
+        // A lazy stack: a sidebar list lays every row out, and its rows are inset further.
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 ForEach(sections) { section in
@@ -443,21 +377,15 @@ private struct ChatList<Actions: View>: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
         }
-        // At once, whatever else changes with it, as the server's stage animates the window (`MainView`).
         .animation(nil, value: sections.map { $0.chats.map(\.id) })
     }
 }
 
-/// A conversation in the list: its title, highlighted as the app's buttons are, held while open;
-/// the highlight in line with the search field. Under the pointer, a button at its end opens its
-/// menu, as a right click does; while the list picks chats to delete, a check before the title
-/// says whether it is picked, and a click picks it or not.
 private struct ChatRow<Actions: View>: View {
     let conversation: Conversation
     let open: Bool
-    /// Whether it is picked, while the list picks chats to delete; nil otherwise.
+    /// Whether it is picked; nil while the list doesn't pick.
     let picked: Bool?
-    /// Whether its reply streams.
     let answering: Bool
     let choose: () -> Void
     @ViewBuilder let actions: () -> Actions
@@ -480,8 +408,7 @@ private struct ChatRow<Actions: View>: View {
             }
             .contentShape(.rect)
         }
-        // Room at the end for the menu's button while it shows, and the highlight kept while the
-        // pointer is on that button.
+        // The highlight stays while the pointer is on the menu's button.
         .buttonStyle(HoverStyle(padding: EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: more ? 30 : 8), held: open && picked == nil,
                                 hovered: hovering))
         .overlay(alignment: .trailing) {
@@ -500,18 +427,11 @@ private struct ConversationView: View {
     var body: some View {
         let shown = state.chats.current.flatMap { $0.messages.isEmpty ? nil : $0 }
         ChatColumn(newChat: shown == nil) {
-            // What the composer leaves goes at once, and what it makes room for fades in once it
-            // has moved (`Motion.comingAndGoing`): the transcript faded out under the composer
-            // moving over it as a new chat opened, and in under the composer moving away as a
-            // chat got its first message, and so did the mark.
             if let conversation = shown {
                 LiveTranscript(page: page(conversation))
                     .toolbarLine()
                     .transition(Motion.comingAndGoing)
             } else {
-                // A new chat: the mark, showing what the Server does, over the composer, and while a
-                // start warms up why it can take long, in the room under the mark, so that the
-                // composer stays in its place.
                 VStack(spacing: 0) {
                     StatusMark(look: state.serverStatus.look, since: state.server.since, size: 44)
                     Text(state.serverStatus.note ?? "")
@@ -523,38 +443,28 @@ private struct ConversationView: View {
                 }
                 .transition(Motion.comingAndGoing)
             }
-            // One composer either way, so that its text view, and what the input method composes
-            // in it, stays when a chat gets its first message or a new chat opens.
+            // One composer either way, so that its text view keeps what the input method composes.
             footer
         }
-        // The composer moves, whole, between a new chat's middle and a conversation's foot.
         .animation(Motion.settle, value: shown == nil)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
     }
 
-    /// The composer, standing on its foot, the line under it, which the column places: from there
-    /// it reaches up as far as what it holds, and tells the column how far by its guides.
+    /// The composer, standing on its foot, which the column places.
     private var footer: some View {
         Composer(draft: state.draft)
             .frame(maxWidth: column)
             .padding(.horizontal, 32)
             .padding(.bottom, 24)
             .fixedSize(horizontal: false, vertical: true)
-            // As wide as the column, the composer in its middle, so that its foot starts on a
-            // whole point: a column of an odd width put the foot half a point in, and Stop's glyph,
-            // placed from there, drew a pixel to the right of its place once it had travelled.
+            // As wide as the column, so that its foot starts on a whole point in a column of an odd width.
             .frame(maxWidth: .infinity)
             .frame(height: 0, alignment: .bottom)
-            // As it travels, its foot moves and it stands on it, as tall as what it holds then
-            // (`Composer`), its controls where they were as what was over them goes. Its parts
-            // each moving from where they were to where they go, the card drew empty and as tall
-            // as before, 237 points, for the first 100 ms after the server took a new chat's
-            // first message, its text and what was over it gone; then shrank to 77 as it went.
+            // Its parts move with it as one.
             .geometryGroup()
     }
 
-    /// `conversation` as the page shows it, Ask Again as the Server allows.
     private func page(_ conversation: Conversation) -> TranscriptPage {
         let server = state.server
         let askAgain = TranscriptPage.AskAgain(enabled: server.answers && state.chats.streaming == nil,
@@ -563,19 +473,8 @@ private struct ConversationView: View {
     }
 }
 
-/// The open chat, laid out down the window: a conversation's transcript over the composer at the
-/// foot, or a new chat's mark over the composer in the middle, where the room over the mark and
-/// under the composer is a third and two thirds of what the window leaves them. That room is
-/// measured as if the composer held nothing over its text, so that what comes over its text, the
-/// line that says why and what is attached, grows it up, the mark with it, and moves neither its
-/// text nor what is under it: split with it, the line that says why moved the text 17 points down
-/// and the mark 8 up. The composer stands on its foot (`ConversationView.footer`), which the column
-/// places, and tells how far it reaches over it by its guides. It reaches past the column's top
-/// where it holds more than the column is tall, as a draft taller than the window holds does, or
-/// one of some lines in the 240 points the drawer leaves the Chat at the least (`WithDrawer`): it
-/// stands on its foot still, and a conversation's transcript has no height left.
+/// The composer under the transcript, or in the middle under the mark, where what comes over its text doesn't move it.
 private struct ChatColumn: Layout {
-    /// Whether it lays a new chat out.
     let newChat: Bool
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -587,7 +486,6 @@ private struct ChatColumn: Layout {
         let pages = subviews.dropLast()
         let width = ProposedViewSize(width: bounds.width, height: nil)
         let reach = composer.dimensions(in: width)
-        // How far the composer reaches over its foot, and how far it would with nothing over its text.
         let height = -reach[.composerTop], plain = -reach[.composerPlain]
         var foot = bounds.maxY
         if newChat {
@@ -600,14 +498,13 @@ private struct ChatColumn: Layout {
             if newChat {
                 page.place(at: CGPoint(x: bounds.midX, y: foot - height), anchor: .bottom, proposal: width)
             } else {
-                // None, not less, where the composer reaches past the column's top.
                 let left = max(0, foot - height - bounds.minY)
                 page.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: left))
             }
         }
     }
 
-    // No alignment guides of its own, which would otherwise be looked for in the transcript.
+    // No guides of its own, which would otherwise be looked for in the transcript.
     func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
                            subviews: Subviews, cache: inout ()) -> CGFloat? { nil }
 
@@ -616,9 +513,8 @@ private struct ChatColumn: Layout {
 }
 
 extension VerticalAlignment {
-    /// The composer's top (`Composer`), which the column it stands in places (`ChatColumn`).
     static let composerTop = VerticalAlignment(ComposerTop.self)
-    /// Where the composer's top would be with nothing over its text (`Composer`).
+    /// Where the composer's top would be with nothing over its text.
     static let composerPlain = VerticalAlignment(ComposerPlain.self)
 
     private enum ComposerTop: AlignmentID {
@@ -630,9 +526,7 @@ extension VerticalAlignment {
     }
 }
 
-/// The transcript of the open conversation, with the reply that streams in it: a view of its own,
-/// the one that reads the reply, so that each flush of it draws the transcript alone, which sends
-/// the page that reply, and the conversation, the same, is neither built nor compared again.
+/// The one view that reads the streaming reply, so that a flush of it draws the transcript alone.
 private struct LiveTranscript: View {
     @Environment(AppState.self) private var state
     let page: TranscriptPage

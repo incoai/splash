@@ -3,8 +3,7 @@ import Testing
 
 @testable import Splash
 
-/// A runtime of a test's own, in a temporary folder, whose launcher is a Python script of Fakes/
-/// that the system's Python runs, and a loopback port nothing serves, for the script to serve on.
+/// A runtime of a test's own, whose launcher is a script of Fakes/, and a loopback port nothing serves.
 struct FakeRuntime {
     let root: URL
     let port: Int
@@ -17,8 +16,7 @@ struct FakeRuntime {
         for folder in ["install", ".venv/bin", "chats"] {
             try manager.createDirectory(at: root.appending(path: folder), withIntermediateDirectories: true)
         }
-        // /usr/bin/python3 can be Apple's launcher; resolve the real interpreter before linking
-        // it under the name `python`, which the launcher otherwise tries to find on PATH.
+        // /usr/bin/python3 can be Apple's launcher: the real interpreter is linked under the name `python`.
         let resolver = Process()
         resolver.executableURL = URL(filePath: "/usr/bin/python3")
         resolver.arguments = ["-c", "import sys; print(sys.executable)"]
@@ -38,8 +36,7 @@ struct FakeRuntime {
         port = freePort()
     }
 
-    /// Lists `model` as installed, of `family` where one is given: an assembly record of no files,
-    /// or, given `bytes`, of one that takes them, the launcher's.
+    /// Lists `model` as installed, by a record of no files or of one that takes `bytes`.
     func install(_ model: String, family: String? = nil, bytes: Int64? = nil) throws {
         let link = Runtime(root: root).models.appending(path: model)
         try FileManager.default.createDirectory(at: link, withIntermediateDirectories: true)
@@ -52,10 +49,11 @@ struct FakeRuntime {
     /// The folder of the chats of `state`.
     var chats: URL { root.appending(path: "chats") }
 
-    /// An app's state on this runtime, its logs and defaults in the runtime's folder, its API key in
-    /// a Keychain service of its own (`Keychain.forTests`).
+    /// An app's state on this runtime, with logs, defaults and a key of its own.
     @MainActor func state() -> AppState {
-        AppState(runtime: Runtime(root: root), folders: .init(logs: root, chats: chats), keychain: .forTests(),
-                 defaults: .kept(in: root), shell: { .bare })
+        let state = AppState(runtime: Runtime(root: root), folders: .init(logs: root, chats: chats), keychain: MemoryKeychain(),
+                             defaults: .kept(in: root), shell: { .bare })
+        state.refresh()
+        return state
     }
 }

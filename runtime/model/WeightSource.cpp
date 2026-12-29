@@ -1,7 +1,8 @@
 #include "model/WeightSource.hpp"
 #include "AwakeClock.hpp"
+#include "HostPages.hpp"
+#include "ReadsInFlight.hpp"
 
-#include <mach/mach.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -29,6 +30,10 @@ namespace {
 
 // The block a Blocks read takes (SourceRead).
 constexpr uint64_t kBlockBytes = 4096;
+
+// The most bytes one pread reads: Darwin fails a count above INT_MAX with
+// EINVAL, and one tensor can be larger (a 2.75 GiB BF16 embedding).
+constexpr size_t kPreadBytes = size_t{1} << 30;
 
 // Bytes [offset, offset + size) of the file open at `fd`, of `fileBytes`
 // bytes, as the aligned blocks they lie in, into the reading thread's buffer
@@ -62,7 +67,8 @@ void readWeightBytes(int fd, uint64_t offset, std::span<uint8_t> bytes) {
       offset > uint64_t(std::numeric_limits<off_t>::max()) - bytes.size())
     throw std::overflow_error("weight read offset overflow");
   while (!bytes.empty()) {
-    const ssize_t count = pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
+    const ssize_t count =
+        pread(fd, bytes.data(), std::min<size_t>(bytes.size(), kPreadBytes), static_cast<off_t>(offset));
     if (count < 0 && errno == EINTR) continue;
     if (count < 0) throw std::system_error(errno, std::generic_category(), "read weight bytes");
     if (!count) throw std::runtime_error("truncated weight file");
@@ -116,6 +122,7 @@ void WeightSource::readData(uint64_t offset, std::span<uint8_t> bytes, SourceRea
   readFile(impl_->dataOffset + offset, bytes, read);
 }
 void WeightSource::readFile(uint64_t offset, std::span<uint8_t> bytes, SourceRead read) const {
+  const ReadsInFlight::Read listed(impl_->path.native(), offset, bytes.size());
   try {
     if (read == SourceRead::Blocks && impl_->reads == WeightReads::Uncached &&
         offset <= std::numeric_limits<uint64_t>::max() - bytes.size() &&
@@ -155,20 +162,13 @@ std::optional<FileCacheSample> sampleFileCache() noexcept {
       levelSize != sizeof(level) || sysctlbyname("vm.vm_page_filecache_min", &floor, &floorSize, nullptr, 0) ||
       floorSize != sizeof(floor))
     return std::nullopt;
-  const mach_port_t host = mach_host_self();
-  vm_size_t pageSize = 0;
-  vm_statistics64_data_t pages{};
-  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-  const bool sampled =
-      host_page_size(host, &pageSize) == KERN_SUCCESS &&
-      host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&pages), &count) == KERN_SUCCESS;
-  mach_port_deallocate(mach_task_self(), host);
-  if (!sampled || !pageSize) return std::nullopt;
+  const auto free = liveHostPages("vm.page_free_count"), fileBacked = liveHostPages("vm.page_pageable_external_count");
+  if (!free || !fileBacked) return std::nullopt;
+  const uint64_t page = static_cast<uint64_t>(getpagesize());
   return FileCacheSample{.normalPressure = level == 1, // DISPATCH_MEMORYPRESSURE_NORMAL
-                         .fileBackedBytes = uint64_t{pages.external_page_count} * pageSize,
-                         .floorBytes = uint64_t{floor} * pageSize,
-                         .freeBytes = uint64_t{pages.free_count - std::min(pages.free_count, pages.speculative_count)} *
-                                      pageSize};
+                         .fileBackedBytes = *fileBacked * page,
+                         .floorBytes = floor * page,
+                         .freeBytes = *free * page};
 }
 
 bool fileCacheRoom(const FileCacheSample &sample) noexcept {

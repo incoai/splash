@@ -20,8 +20,7 @@ SpilledKvReads::SpilledKvReads(KvHistoryStream &stream, uint32_t sequence,
   if (!sources_.front()) throw std::invalid_argument("a streamed prefill has no page sources");
 }
 
-// What a command dropped unconsumed, or whose encode failed, started ends;
-// what it could not read has no one to read it.
+// Ends what a dropped or failed command started; its failures have no reader left.
 SpilledKvReads::~SpilledKvReads() {
   try {
     end();
@@ -41,8 +40,6 @@ ops::AttentionBlocks SpilledKvReads::verify(metal::CommandGraph &graph, uint32_t
   return cache_->addResolve(graph, layer, sources_, blocks, laneLists, locations_, stats_);
 }
 
-// The sequence's first chunk of the command begins the stream, and its first
-// chunk of each layer stages the layer.
 PrefillKv SpilledKvReads::prefill(metal::CommandGraph &graph, uint32_t layer, uint32_t sequence,
                                   uint32_t chunkFirstPage, uint32_t chunkPages, const PrefillKv &pool,
                                   const ops::AttentionBlocks &blocks, uint32_t count) {

@@ -1,12 +1,5 @@
-// ane::Handoff (runtime/ane/Handoff.mm) between Metal commands and an agent the CPU plays, under Metal's shader
-// validation. For each way the agent can behave, a command of eight layers, each its GPU work, a signal of the layer's
-// `ready`, more GPU work and a wait for its `done`, completes within the handoff's bound of the fault and far from
-// Metal's own limit, and leaves the backend healthy; finish() reports whether every job succeeded, and how long the
-// agent took over them; a failure stops the handoff for good, and the commands after it run on the GPU alone; while
-// the agent behaves, the GPU never passes a layer's wait before the agent has seen its ready. cancel() and the
-// destructor return within the bound, and a report after the handoff is gone does nothing. The premise the handoff
-// stands on: a shared event never decreases, whether the CPU or the GPU signals below its value, and a GPU wait on a
-// value it has passed completes at once.
+// ane::Handoff between Metal commands and an agent the CPU plays: whatever the agent does, a command completes within
+// the bound and the backend stays healthy.
 #include "AwakeClock.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -43,10 +36,9 @@ using metal::SharedEvent;
 using test::require;
 
 constexpr auto kBound = std::chrono::milliseconds(100);
-// How far past the bound a command may complete: GPU work, notifications and validation's overhead.
+// GPU work, notifications and validation's overhead past the bound.
 constexpr auto kSlack = std::chrono::milliseconds(250);
-// The watchdog's limit: a command still waiting at the ticket's first watchdog check, after one second, fails the
-// test there, well before Metal fails a command buffer whose wait stays unmet (5 s).
+// A command that still waits fails the test well before Metal fails its buffer (5 s).
 constexpr double kCommandTimeoutSeconds = 1.0;
 constexpr uint32_t kLayers = 8;
 
@@ -54,12 +46,10 @@ double milliseconds(AwakeClock::duration duration) {
   return std::chrono::duration<double, std::milli>(duration).count();
 }
 
-// The value `event` has reached.
 uint64_t reached(const SharedEvent &event) {
   return [(__bridge id<MTLSharedEvent>)event.nativeHandle() signaledValue];
 }
 
-// Whether `event` reaches `value` within `limit`.
 bool awaitValue(const SharedEvent &event, uint64_t value, std::chrono::milliseconds limit) {
   auto reachedValue = std::make_shared<std::promise<void>>();
   std::future<void> future = reachedValue->get_future();
@@ -67,9 +57,7 @@ bool awaitValue(const SharedEvent &event, uint64_t value, std::chrono::milliseco
   return future.wait_for(limit) == std::future_status::ready;
 }
 
-// How the agent treats the faulty job: as every other one (run, raise the event to the job's `done`, report
-// success), report failure from inside its start before the GPU's ready, report failure once the ready is reached,
-// throw from its start, never run nor report, run three bounds late, or report success and then failure.
+// Of the faulty job: Late runs three bounds late, and Twice reports success, then failure.
 enum class Behaviour { Succeed, FailBeforeReady, FailAfterReady, ThrowAtStart, Never, Late, Twice };
 
 const char *name(Behaviour behaviour) {
@@ -85,10 +73,8 @@ const char *name(Behaviour behaviour) {
   return "";
 }
 
-// The agent: a thread that runs the jobs it was given in order, each once the event reaches its wait and taking
-// `pace` from then, as the Neural Engine does. Its `faulty`-th job, counted from 0 over its life, takes `behaviour`.
-// The GPU work it can see is the first word of `markers`, which each layer's work before its ready adds one to, and
-// word 1 + k, which the work after layer k's wait sets.
+// Runs its jobs in order as the Neural Engine does, each for `pace` once its ready is reached; job `faulty` takes
+// `behaviour`. Layer k adds one to word 0 of `markers` before its ready and sets word 1 + k after its wait.
 class Agent final {
 public:
   Agent(Behaviour behaviour, uint32_t faulty, const MetalBuffer &markers,
@@ -119,14 +105,12 @@ public:
       changed_.notify_all();
     };
   }
-  // The jobs it was started for, and those it reported.
   [[nodiscard]] uint32_t started() const {
     std::lock_guard lock(mutex_);
     return started_;
   }
   [[nodiscard]] uint32_t reported() const { return reported_; }
-  // Whether, for every job before `count` it ran, the GPU had done the work before its ready and not passed its
-  // wait when the agent saw the ready. Job k is layer k % kLayers of a command, whose markers start at 0.
+  // Whether the GPU had done each job's work before its ready, and not passed its wait, when the agent saw the ready.
   [[nodiscard]] bool ordered(uint32_t count) const {
     std::lock_guard lock(mutex_);
     for (const Seen &seen : seen_)
@@ -141,7 +125,6 @@ private:
     uint64_t wait, signal;
     ane::Handoff::Report report;
   };
-  // What the GPU had done when the agent saw job `index`'s ready.
   struct Seen {
     uint32_t index, before;
     bool passed;
@@ -203,14 +186,12 @@ private:
   std::thread thread_;
 };
 
-// A dispatch of test_add_u32 that adds `increment` to the first `count` words of `buffer`.
 ComputeDispatch addition(const MetalBuffer &buffer, const uint32_t &count, const uint32_t &increment) {
   return {"test_add_u32", {{0, buffer}}, {{1, &count, sizeof(count)}, {2, &increment, sizeof(increment)}},
           {1, 1, 1}, {1, 1, 1}};
 }
 
-// A command of kLayers layers over `markers` (Agent): each adds one to word 0, signals its ready, adds one to a word
-// past the markers, waits for its done and sets its marker. Its jobs start through `start` before it is committed.
+// A command of kLayers layers: each works, signals its ready, works, waits for its done and sets its marker.
 struct Layers {
   Layers(MetalBackend &backend, const MetalBuffer &markers) {
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
@@ -219,7 +200,7 @@ struct Layers {
     counter = backend.view(markers, 0, 4);
     scratch = backend.view(markers, 4 * (1 + kLayers), 4);
   }
-  // Runs one command; the milliseconds it took to complete once committed.
+  // The milliseconds the command took once committed.
   double run(MetalBackend &backend, ane::Handoff &handoff, const ane::Handoff::Start &start) {
     std::vector<ComputeDispatch> dispatches;
     std::vector<EventStep> events;
@@ -263,13 +244,12 @@ void behaves(MetalBackend &backend, Behaviour behaviour, uint32_t faulty) {
   require(handoff.finish().has_value() == !fails, label + ": finish() reported " + (fails ? "success" : "failure"));
   require(handoff.retired() == fails && handoff.reason().empty() == !fails,
           label + ": retired " + std::to_string(handoff.retired()) + " for " + handoff.reason());
-  // While the agent behaves, the GPU waits for each layer's done; a failure as the jobs start releases every wait
-  // before the GPU runs.
+  // A failure as the jobs start releases every wait before the GPU runs.
   const bool atStart = behaviour == Behaviour::FailBeforeReady || behaviour == Behaviour::ThrowAtStart;
   require(agent.ordered(!fails ? kLayers : atStart ? 0 : faulty),
           label + ": the GPU passed a wait before the agent saw its ready");
 
-  // The command after it: the agent's jobs as before, or none once the handoff stopped.
+  // The agent's jobs as before, or none once the handoff stopped.
   const std::string reason = handoff.reason();
   std::memset(markers.contents(), 0, markers.sizeBytes());
   const uint32_t started = agent.started();
@@ -283,9 +263,7 @@ void behaves(MetalBackend &backend, Behaviour behaviour, uint32_t faulty) {
   require(backend.healthy(), label + ": the next command left the backend unhealthy");
 }
 
-// finish() reports the agent's time over a command's jobs, each from the notice of its ready to its report: at least
-// the time it took over each, less the notices' delays, and no longer than the command; the longest job's no shorter
-// than the time it took, less its notice's delay, and no longer than the command.
+// finish() times a job from the notice of its ready to its report, the notice's delay not counted.
 void times(MetalBackend &backend) {
   constexpr auto kPace = std::chrono::milliseconds(20), kNotice = std::chrono::milliseconds(5);
   ane::Handoff handoff(backend, kBound);
@@ -303,11 +281,21 @@ void times(MetalBackend &backend) {
                    : std::string("a failure")) +
               " for 8 jobs of " + std::to_string(kPace.count()) + " ms in a command of " + std::to_string(command) +
               " ms");
+  // Of two jobs ready at once, one a lane, the second's wait behind the first is in no time.
+  ane::Handoff lanes(backend, kBound);
+  Agent one(Behaviour::Succeed, kLayers, markers, kPace);
+  const auto start = AwakeClock::now();
+  for (uint32_t lane = 0; lane < ane::Handoff::kLanes; ++lane) {
+    const uint64_t ready = lanes.next(lane), done = lanes.next(lane);
+    lanes.event(lane).signal(ready);
+    lanes.queue(ready, done, one.start(), lane);
+  }
+  const std::optional<ane::Handoff::Ran> both = lanes.finish();
+  require(both && both->total <= AwakeClock::now() - start, "finish() counted a job's wait behind the other lane's");
   std::cout << "PASS finish() reports the agent's time over a command's jobs\n";
 }
 
-// cancel() releases the jobs of a command never committed and waits for the agent's reports, at most a bound; the
-// destructor too; and a report after the handoff is gone does nothing.
+// cancel() and the destructor wait at most a bound, and a report after the handoff is gone does nothing.
 void cancels(MetalBackend &backend) {
   const MetalBuffer markers = zeroed(backend);
   const auto queued = [&](ane::Handoff &handoff, Agent &agent) {
@@ -362,8 +350,7 @@ void cancels(MetalBackend &backend) {
   std::cout << "PASS cancel() and the destructor return within the bound\n";
 }
 
-// A shared event never decreases: the CPU and the GPU signalling below its value leave it there, and a GPU wait on a
-// value it has passed completes at once.
+// The handoff relies on it: a signal below the event's value leaves it, and a wait on a passed value completes.
 void eventsNeverDecrease(MetalBackend &backend) {
   const SharedEvent event = backend.newSharedEvent();
   event.signal(10);

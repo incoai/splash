@@ -1,39 +1,6 @@
-// LoRA adapters (model/LoraAdapter.hpp, ops/Lora.hpp) against PEFT's formula on the CPU: a checkpoint written as
-// PEFT saves one (adapter_model.safetensors of lora_A [r][in] and lora_B [out][r] under PEFT's names, in F32, BF16
-// or F16), attached by the loader to a layer's projections in each weight format, and run through the plans the
-// device's policy picks for a decode step and a prefill chunk, against y = W x + s B (A x) in fp64 from the
-// checkpoint's values, s = lora_alpha / r or, with use_rslora, lora_alpha / sqrt(r) (peft/tuners/lora/layer.py):
-// - every format, on a layer of an attention's q|k|v (q without k's update) and o, a dense FFN's gate, up and down
-//   (the SwiGLU with its residual; up of a rank_pattern rank padded to another step than gate's), a GDN's qkv|z|b|a
-//   input and its output in a GGUF's tiled value-head order and in the grouped one (ops::GdnHeadOrder: the adapter's
-//   A columns are the grouped order's), the vocabulary head into fp32, and Prism ML's rotated input (the update
-//   reads x, not the rotated rows);
-// - each output within the distance of the plan's own run without the update from its fp64 value, plus the update's
-//   bf16 roundings (A, t = A x and B: 2^-7 of sum |s B| |A x|) and two bf16 units of the output: a missing,
-//   transposed, misplaced or misscaled update lies far outside; the updates' rms within 3% of the fp64 updates past
-//   the rounding of both runs;
-// - rows 1 to 16 of a decode step, ragged steps past them (lanes of 1, 3, 16 and 5 rows and the like, to two row
-//   groups), and prefill chunks to 300 rows and a chunk's tail, on the representative formats; fewer on the rest;
-// - a zero adapter leaves no resident buffer or update. Its projections including the FFN run exactly the
-//   original dispatches and match bit for bit, with a cache fingerprint that still identifies the adapter;
-// - memory: loraAdapterBytes plans the packed buffer before the weights load. The plans write no
-//   byte past the scratch Linear::scratchSize sizes for the shape with its update (guard bands) and allocate none;
-//   a start of a small Qwen3.8 model, and of a small Muse Glimmer, with an adapter of every module it takes and
-//   lm_head counts the adapter's bytes among the target's weights and its updates' scratch in the arenas, and its
-//   backend holds at Ready no byte the plan leaves uncounted that the same start without the adapter does not;
-// - a Qwen4 shared expert gets adapted dense projections without changing its original weight views;
-//   and refusals by name of tensors and shapes no module of the target takes;
-// - Muse Glimmer, whose attention's gates are a module of their own (self_attn.gate_proj): a small one loaded from
-//   its GGUF through its plan and its loader, its queries and gates of one type (one segment of its fused row
-//   [q | gate | k | v]) and of two (two segments, four in the row), with an adapter of every module of two layers
-//   and lm_head attached as a start attaches one. Each projection as its target runs it, the fused input, the output
-//   and the down projection plain, the gate/up pair alone and the head into fp32, at a decode step's rows and a
-//   prompt chunk's, against fp64 from the GGUF's values in the checkpoint's row order: q's update lands on rows
-//   [0, 4096), the gates' on [4096, 8192), k's and v's after them, an adapter of q alone, of the gates alone or of
-//   k alone nowhere else, and the adapter takes the bytes its sizing planned, the same for one segment or two;
-// - an adapter of some layers by PEFT's layers_to_transform and layers_pattern, its configuration through the check
-//   every start runs.
-// The section "negative" checks the checks, with references gone wrong that they must refuse.
+// LoRA adapters against PEFT's formula y = W x + s B (A x) in fp64: checkpoints as PEFT saves them, attached by the
+// loader and run through the device's plans, for every weight format and module. "negative" checks the checks, with
+// references gone wrong that they must refuse.
 //
 //   lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] [negative] [NAME of a format...]
 #include "GgufFormatReference.hpp"
@@ -90,9 +57,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// The layer's shapes: hidden 1024 (a rotation block), an attention of q 512 (with its gate), k and v 128 and o
-// 1024 x 512; an FFN of 768; a GDN of four key heads and 16 value heads of 16, qkv 512, z 256, and b|a: b's 16
-// rows and a's 16 padded to a quantized tile's 64, as the loaders pad them (gguf::tiledRows).
+// The layer's shapes: an attention, an FFN and a GDN over hidden 1024, whose b|a rows are padded to a quantized tile's
+// 64 as the loaders pad them (gguf::tiledRows).
 constexpr uint32_t kHidden = 1024, kQuery = 512, kKv = 128, kFfn = 768, kGdnQkv = 512, kGdnZ = 256, kGdnBa = 64,
                    kVocabulary = 2048;
 constexpr model::LoraGdnHeads kGdnHeads{4, 16, 16};
@@ -335,13 +301,12 @@ struct Run {
   std::vector<std::array<uint64_t, 6>> grids;
   std::vector<std::vector<uint32_t>> constants;
   bool intact = true;
+  bool judged = true;      // whether validation leaves the int8 tiles it ran their sums
   uint64_t allocated = 0;  // bytes the backend allocated while the run encoded and ran
 };
 enum class Kind { Plain, Residual, Head, SwiGlu, GateUp };
-// One run of the projection's production plan for `rows` rows (a chunk's tail of `chunkRows`): Plain into bf16,
-// Residual with `residual`, Head into fp32, SwiGlu the FFN down(silu(gate x) * up x) + residual, GateUp the pair
-// silu(gate x) * up x alone, `p` its up projection, as a target whose FFN ends in a post norm runs it before its
-// plain down projection.
+// One run of the production plan for `rows` rows, a chunk's tail of `chunkRows`. SwiGlu is the whole FFN with
+// `residual`; GateUp the pair alone, as a target with a post norm runs it.
 Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection &p, const std::vector<float> &x,
         const std::vector<float> &residual, uint32_t rows, uint32_t chunkRows = 0, const Projection *gate = nullptr,
         const Projection *up = nullptr) {
@@ -391,6 +356,11 @@ Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection
     const auto g = d.threadgroups, t = d.threadsPerThreadgroup;
     out.grids.push_back({g.x, g.y, g.z, t.x, t.y, t.z});
     out.constants.push_back(d.constants);
+    for (uint32_t f = 0; f < FMT_COUNT; ++f)
+      if (d.pipelineName.starts_with("gguf_prefill_int8_" + formatName(f) + "_"))
+        out.judged &= test::judges(test::validationKeeps(backend.capabilities().appleGpuFamily, f, rows, true));
+    // Validation loses whole tiles of this kernel at three row groups, without a LoRA too.
+    if (d.pipelineName.starts_with("gguf_decode_int8_pq20_")) out.judged &= !test::shaderValidation();
   }
   if (p.lora) {
     const char *finish = kind == Kind::Head     ? "lora_tile_a_f32"
@@ -527,6 +497,7 @@ struct Tally {
 Tally compare(const Run &lora, const Run &base, const std::vector<double> &refBase, const std::vector<double> &delta,
               const std::vector<double> &magnitude, bool fp32, const std::string &label) {
   Tally t;
+  if (!lora.judged || !base.judged) return t;
   for (size_t i = 0; i < lora.y.size(); ++i) {
     const double want = refBase[i] + delta[i], got = lora.y[i], plain = base.y[i];
     ++t.values;
@@ -661,9 +632,8 @@ struct Adapter {
   bool rslora = false;
   Dtype dtype = Dtype::F32;
   Module q, v, o, gate, up, down, qkv, z, beta, gdnAlpha, outTiled, outGrouped, head;
-  // rank_pattern gives v_proj (by its whole name), in_proj_b and up_proj (by their trailing parts) ranks of their
-  // own, and alpha_pattern in_proj_b an alpha of its own: their projections run at their largest padded rank, the
-  // rest of each module's rows zeros. The gate and up are separate projections with independent padding.
+  // rank_pattern and alpha_pattern give modules, by whole names or trailing parts, ranks and alphas of their own; a
+  // projection runs at its largest padded rank, the others' rows zeros.
   uint32_t vRank = 0, betaRank = 0, upRank = 0;
   double betaAlpha = 0;
   [[nodiscard]] std::vector<Module> modules() const {
@@ -962,6 +932,7 @@ void checkRows(MetalBackend &backend, const Linear &linear, const Layer &l, cons
   }
   if (!b.intact || !u.intact) fail(at + " ffn: a write past a buffer");
   if (takesLoraPipelines(b)) fail(at + " ffn: the FFN without updates ran a LoRA kernel");
+  if (!b.judged || !u.judged) return;
   const double eBase = ffnError(b.y, r.ffnBase, r.residual), eLora = ffnError(u.y, r.ffnLora, r.residual);
   double dError = 0, dRms = 0, noise = 0;
   for (size_t i = 0; i < u.y.size(); ++i) {
@@ -993,8 +964,7 @@ void checkRows(MetalBackend &backend, const Linear &linear, const Layer &l, cons
 }
 
 // ---------------------------------------------------------------- sections
-// The formats every row count runs on: GGUF's K-quants, Q8_0 and an IQ codebook, MXFP4, NVFP4, BF16, and MLX's
-// affine 4- and 8-bit formats of groups of 64.
+// The formats every row count runs on.
 std::vector<uint32_t> deepFormats() {
   std::vector<uint32_t> formats = {Q4K, Q6K, Q80, IQ2XXS, MXFP4, NVFP4, BF16};
   for (uint32_t f = 0; f < FMT_COUNT; ++f)
@@ -1102,6 +1072,7 @@ void zero(MetalBackend &backend) {
               if (takesLoraPipelines(ru) || ru.pipelines != rb.pipelines || ru.grids != rb.grids ||
                   ru.constants != rb.constants)
                 fail(at + ": the dispatches changed");
+              if (!ru.judged || !rb.judged) return;
               ++c.compared;
               for (size_t i = 0; i < ru.y.size(); ++i) {
                 if (!std::isfinite(ru.y[i]) || !std::isfinite(rb.y[i]) ||
@@ -1150,10 +1121,8 @@ void zero(MetalBackend &backend) {
   section("B = 0: identical dispatches and outputs for every projection and the FFN");
 }
 
-// PEFT's layers_to_transform with layers_pattern ("layers", the part of a module's name before its layer's number):
-// an adapter of the layer's decoder layers 0 and 2, whose file holds their modules alone, as PEFT saves one. The
-// check of its configuration every start runs (model::loraAdapterLayout) gives the layout of the same adapter without
-// them; it applies whole, layers 0 and 2 against PEFT's formula, layer 1 and the head without an update.
+// PEFT's layers_to_transform with layers_pattern: an adapter of layers 0 and 2 applies whole to those and leaves layer
+// 1 and the head without an update.
 void layers(MetalBackend &backend) {
   const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
   const Linear prefill(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
@@ -1350,11 +1319,8 @@ void shared(MetalBackend &backend) {
 }
 
 // ---------------------------------------------------------------- Muse Glimmer
-// A small Muse Glimmer (gguf_fixtures::museGlimmerLayout: its family's attention, 32 query heads of 128 over 2 KV
-// heads, of the layer's hidden size, FFN and vocabulary) loaded from a GGUF of random bounded values through its plan
-// and its loader, and the fp32 values of its projections' rows in the checkpoint's order, which an adapter's B
-// follows: the GGUF's, the rows of q and k moved from each head's adjacent RoPE pairs, as its converter stores them
-// (row 2j of a head the checkpoint's j, row 2j + 1 its 64 + j), back to the checkpoint's half-split ones.
+// A small Muse Glimmer loaded from a GGUF of random values, and its projections' rows in the checkpoint's order, which
+// an adapter's B follows.
 struct MuseLayer {
   Tensor q, gate, k, v, o, ffnGate, ffnUp, ffnDown;
 };
@@ -1474,19 +1440,15 @@ struct MuseProjections {
 };
 MuseProjections museProjections(Muse &m, uint32_t layer, bool updates) {
   const model::MuseGlimmerLayerWeights &l = m.weights().layers[layer];
-  MuseProjections p{l.mixer.inputProjection, l.mixer.outputProjection, l.gateProjection, l.upProjection,
-                    l.downProjection, m.weights().logitsProjection};
+  MuseProjections p{l.mixer.inputProjection, l.mixer.outputProjection, l.ffn.gate, l.ffn.up, l.ffn.down,
+                    m.weights().logitsProjection};
   if (!updates)
     for (Projection *each : {&p.attention, &p.output, &p.gate, &p.up, &p.down, &p.head}) each->lora = {};
   return p;
 }
 
-// Every projection of `layer` as its target runs it (MuseGlimmerTarget::addPrefillLayer, QwenTarget::
-// addPrefillPostNormedFfn), at `rows` rows (a chunk tail of `chunkRows`), with and without the adapter:
-// the fused input and, unless `inputOnly`, the output and the down projection plain, the head into fp32 and the
-// gate/up pair alone. Each run without the update must also lie within a tenth of its outputs' rms of the fp64
-// reference, whose rows are the checkpoint's: an image of other rows, the stored pairs left adjacent or a head's
-// gates among its queries, lies their whole size from it.
+// Every projection as its target runs it, with and without the adapter; without it each must also lie within a tenth of
+// its outputs' rms of fp64 over the checkpoint's rows, so that rows in another order show.
 void checkMuseRows(MetalBackend &backend, const Linear &linear, const Muse &m, const MuseAdapter &a, uint32_t layer,
                    const MuseProjections &lora, const MuseProjections &base, uint32_t rows, uint32_t chunkRows,
                    const std::string &label, std::map<std::string, Tally> &total, std::vector<std::string> &paths,
@@ -1570,6 +1532,7 @@ void checkMuseRows(MetalBackend &backend, const Linear &linear, const Muse &m, c
   const Run u = run(backend, linear, Kind::GateUp, lora.up, x, noResidual, rows, chunkRows, &lora.gate);
   if (!b.intact || !u.intact) fail(at + " gate/up: a write past a buffer");
   if (takesLoraPipelines(b)) fail(at + " gate/up: the pair without updates ran a LoRA kernel");
+  if (!b.judged || !u.judged) return;
   const std::vector<float> zeros(u.y.size(), 0.f);
   const double eBase = ffnError(b.y, hBase, zeros), eLora = ffnError(u.y, hLora, zeros);
   Tally pair;
@@ -1593,9 +1556,7 @@ void checkMuseRows(MetalBackend &backend, const Linear &linear, const Muse &m, c
   path("gate/up", u);
 }
 
-// The adapter in `dir` attached to the target as a start attaches one (model::attachLoraAdapter over its weights),
-// after the sizing a start runs before its weights load (loraAdapterBytes over its layout's shapes); the bytes the
-// sizing planned, which the attach must take.
+// The adapter attached as a start attaches one, after its sizing (loraAdapterBytes), whose bytes the attach must take.
 uint64_t attachMuse(MetalBackend &backend, Muse &m, const MuseAdapter &a, const fs::path &dir,
                     const std::string &label) {
   writeAdapter(dir, a.modules, a.dtype, adapterConfig(a.rank, a.alpha, false, "", a.rankPattern()));
@@ -1656,13 +1617,13 @@ void muse(MetalBackend &backend) {
         }
         if (!placed)
           fail(name + ": layer " + std::to_string(layer) + "'s fused input does not hold the slots of q|gate, k and v");
-        for (const Projection *p : {&l.mixer.outputProjection, &l.gateProjection, &l.upProjection, &l.downProjection})
+        for (const Projection *p : {&l.mixer.outputProjection, &l.ffn.gate, &l.ffn.up, &l.ffn.down})
           if (!p->lora || p->lora.slots != 1)
             fail(name + ": a projection of layer " + std::to_string(layer) + " holds no update");
       }
       for (const uint32_t layer : {1u, 2u})
         for (const Projection *p :
-             {&m->weights().layers[layer].mixer.inputProjection, &m->weights().layers[layer].upProjection})
+             {&m->weights().layers[layer].mixer.inputProjection, &m->weights().layers[layer].ffn.up})
           if (p->lora) fail(name + ": a projection of layer " + std::to_string(layer) + " holds an update");
       if (!m->weights().logitsProjection.lora) fail(name + ": the head holds no update");
       std::map<std::string, Tally> decodeTally, prefillTally;
@@ -1918,9 +1879,7 @@ void refusals(MetalBackend &backend) {
   section("refusals by name and shape");
 }
 
-// The memory plan of a start with an adapter (model::loraAdapterBytes in ModelSizing, the updates' scratch in the
-// arenas): test::loadableConfig's model and test::museGlimmerConfig's, each without and with an adapter of every
-// module its layers take and lm_head, up_proj of a rank_pattern rank that pads to another step than gate_proj's.
+// The memory plan of a start with an adapter of every module its layers take, against one without.
 void plan(const char *metallib) {
   struct Start {
     engine::EngineMemoryBreakdown budget;
@@ -2033,9 +1992,8 @@ void plan(const char *metallib) {
       fail(model + "a start with an adapter: " + e.what());
     }
   }
-  // An adapter that does not fit the target is refused whole by the sizing a start runs before any weight loads
-  // (model::streamableWeights), naming its module: of a layer past the target's, of a GDN projection in an
-  // attention layer, and of other inputs than its projection's.
+  // An adapter that does not fit the target is refused whole by the start's sizing, naming its module: another layer,
+  // another kind of layer, other inputs.
   {
     const test::TemporaryDirectory root("splash-lora-misfit");
     engine::RuntimeResourcesConfig config = test::loadableConfig(metallib, root.path(), "lora-misfit");
@@ -2063,9 +2021,7 @@ void plan(const char *metallib) {
       }
     }
   }
-  // A looped Qwen4 (withLoopAdapter over test::flashNextConfig's Flash-Next of 8 weight layers, its loop layers 2
-  // and 3 run twice: 10 layer applications), whose weight layers attach updates: the sizing refuses an adapter of a
-  // layer past them, and takes one of theirs.
+  // A looped Qwen4's weight layers attach updates, not its applications: a layer past them is refused.
   {
     const test::TemporaryDirectory root("splash-lora-looped");
     const engine::RuntimeResourcesConfig config = test::flashNextConfig(metallib, root.path());

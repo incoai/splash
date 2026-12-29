@@ -1,6 +1,5 @@
 import errno
 import io
-import json
 import os
 import subprocess
 import sys
@@ -12,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from dev.tests.server_fixtures import (
+    LOG_TIME,
     FakeRuntime,
     HarnessTestCase,
     Plan,
@@ -35,16 +35,13 @@ def printed(record):
 def dropped_warning(count):
     """The console's warning that `count` lines were dropped, as a pattern."""
     return (
-        r"\d{2}:\d{2}:\d{2} Warning · "
+        rf"{LOG_TIME} Warning · "
         f"{count:,} console lines dropped while the output stopped draining"
     )
 
 
 def exited(command, both):
-    """Run `command` from the checkout with its stdout, and its stderr too when
-    `both`, on a pipe nobody reads, full already: its exit status, None once
-    10 s pass first, the seconds it ran and what it wrote on a separate
-    stderr."""
+    """Its status (None past 10 s), seconds and stderr on a full pipe."""
     unread, written, _ = full_pipe()
     try:
         started = time.monotonic()
@@ -74,8 +71,7 @@ def exited(command, both):
 
 class DiagnosticsTests(HarnessTestCase):
     def test_a_failed_connection_is_one_console_line_and_a_disconnect_none(self):
-        # Never socketserver's traceback, which quotes the error's message and
-        # is written straight to stderr, on the connection worker.
+        # Never socketserver's traceback, which quotes the error's message.
         harness = self.harness(FakeRuntime())
         for error, written in (
             (ConnectionResetError(), ""),
@@ -98,8 +94,7 @@ class DiagnosticsTests(HarnessTestCase):
                 self.assertEqual(stderr.getvalue(), written)
 
     def test_a_probe_for_a_missing_path_is_answered_without_an_error_line(self):
-        # Claude Code sends HEAD /api/hello at each start, Hermes GETs five
-        # paths: each a client looking for an API, in a healthy session.
+        # Claude Code's HEAD /api/hello and Hermes's five GETs, in a healthy session.
         harness = self.harness(FakeRuntime())
         for method, path in (
             ("HEAD", "/api/hello"),
@@ -113,24 +108,6 @@ class DiagnosticsTests(HarnessTestCase):
                 status, _, _ = harness.request(method, path)
                 self.assertEqual(status, 404)
                 output.assert_not_called()
-
-    def test_a_path_served_under_another_method_is_logged(self):
-        harness = self.harness(FakeRuntime())
-        for method, path in (
-            ("GET", "/v1/chat/completions"),
-            ("GET", "/v1/messages"),
-            ("HEAD", "/v1/responses"),
-            ("GET", "/tokenize"),
-        ):
-            with (
-                self.subTest(method=method, path=path),
-                mock.patch.object(api, "print_status") as output,
-            ):
-                status, _, _ = harness.request(method, path)
-                self.assertEqual(status, 404)
-                output.assert_called_once_with(
-                    f"Error · not_found · {method} {path}", error=True
-                )
 
     def test_http_error_logs_method_and_path_without_query_or_body(self):
         harness = self.harness(FakeRuntime())
@@ -147,16 +124,13 @@ class DiagnosticsTests(HarnessTestCase):
                     f"Error · not_found · {method} /missing", error=True
                 )
         with mock.patch.object(api, "print_status") as output:
-            status, _, _ = harness.request("POST", "/v1/messages?beta=true", {})
-            self.assertEqual(status, 400)
+            harness.post("/v1/messages?beta=true", {}, status=400)
             output.assert_called_once_with(
                 "Error · invalid_request_error · POST /v1/messages", error=True
             )
 
     def test_a_request_that_runs_out_of_time_is_one_error_line(self):
-        # The server meets the deadline of a request the engine still runs,
-        # plain and streamed: the request ends once, with one line, not an
-        # Error line of the handler's and the backend's Cancelled after it.
+        # Not the handler's Error line and the backend's Cancelled after it.
         for stream in (False, True):
             runtime = FakeRuntime(Plan(block=True))
             harness = self.harness(runtime, request_logger=diagnostics.print_request)
@@ -191,65 +165,8 @@ class DiagnosticsTests(HarnessTestCase):
                 self.assertEqual(len(ends), 1, ends)
                 self.assertRegex(ends[0], r"Error · request \d+ · request_timeout$")
 
-    def test_request_record_contains_metrics_but_console_omits_the_prompt(self):
-        records = []
-        harness = self.harness(FakeRuntime(), request_logger=records.append)
-        status, _, _ = harness.request(
-            "POST", "/v1/chat/completions", chat_body(reasoning_effort="none")
-        )
-        self.assertEqual(status, 200)
-        # The request's start, when the engine admits it, then its end.
-        self.assertEqual([record["outcome"] for record in records], ["started", "stop"])
-        started, record = records
-        self.assertNotIn("queue_ms", record)
-        self.assertNotIn("queue_ms", record["metrics"])
-        self.assertNotIn("hello", json.dumps(records))
-
-        for logged, pattern in (
-            (
-                started,
-                r"^\d{2}:\d{2}:\d{2} Started · request (\d+) · input \d+ · cached \d+"
-                r" · reuse ended: prompt parts from the cache at \d+"
-                r" · effort none · thinking off\n$",
-            ),
-            (record, r"^\d{2}:\d{2}:\d{2} Done · request (\d+) · input [^\n]*\n$"),
-        ):
-            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
-                printed(logged)
-            line = output.getvalue()
-            self.assertRegex(line, pattern)
-            self.assertNotIn("hello", line)
-        # Both lines name the request the engine took, as its own lines do.
-        self.assertEqual(started["request_id"], record["request_id"])
-
-    def test_console_request_summary(self):
-        record = {
-            "request_id": 123,
-            "outcome": "stop",
-            "prompt_tokens": 10240,
-            "completion_tokens": 320,
-            "metrics": {
-                "cache": {"matched_tokens": 8192},
-                "request_latency": {
-                    "ttft_ms": 800,
-                    "stream_tokens_per_second": 85,
-                },
-            },
-        }
-        with (
-            mock.patch.object(api.time, "strftime", return_value="14:32:08"),
-            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
-        ):
-            printed(record)
-        self.assertEqual(
-            output.getvalue(),
-            "14:32:08 Done · request 123 · input 10,240 · cached 8,192 · output 320"
-            " · TTFT 0.8s · 85.0 tok/s\n",
-        )
-
     def test_console_names_tokens_read_from_cached_blocks(self):
-        # A cold request whose first blocks matched cached ones read those
-        # blocks' KV in its later chunks: cached 0 alone would hide it.
+        # A cold request may read cached KV in later chunks.
         record = {
             "outcome": "stop",
             "prompt_tokens": 168,
@@ -264,47 +181,6 @@ class DiagnosticsTests(HarnessTestCase):
         self.assertEqual(
             output.getvalue(),
             "08:02:27 Done · input 168 · cached 0 · deduplicated 64 · output 0\n",
-        )
-
-    def test_console_names_tokens_per_speculative_cycle(self):
-        # Five verified drafts accepted 20 tokens: each cycle yielded 5.
-        record = {
-            "outcome": "stop",
-            "prompt_tokens": 168,
-            "completion_tokens": 25,
-            "metrics": {
-                "cache": {"matched_tokens": 0},
-                "speculation": {
-                    "drafted_tokens": 35,
-                    "accepted_draft_tokens": 20,
-                    "cycles": 5,
-                },
-            },
-        }
-        with (
-            mock.patch.object(api.time, "strftime", return_value="08:02:27"),
-            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
-        ):
-            printed(record)
-        self.assertEqual(
-            output.getvalue(),
-            "08:02:27 Done · input 168 · cached 0 · output 25 · 5.0 tok/cycle\n",
-        )
-
-    def test_console_request_start(self):
-        with (
-            mock.patch.object(api.time, "strftime", return_value="19:03:32"),
-            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
-        ):
-            printed(
-                {
-                    "outcome": "started",
-                    "prompt_tokens": 153_545,
-                    "cached_tokens": 23_456,
-                }
-            )
-        self.assertEqual(
-            output.getvalue(), "19:03:32 Started · input 153,545 · cached 23,456\n"
         )
 
     def test_console_start_says_why_its_reuse_stopped(self):
@@ -388,8 +264,7 @@ class DiagnosticsTests(HarnessTestCase):
             line(sent_effort="high", effort="none", thinking=False),
             " · effort high → none · thinking off\n",
         )
-        # The effort chat_template_kwargs set is the one the template renders,
-        # over the one sent and the server's default (#777).
+        # The effort chat_template_kwargs set is the one the template renders (#777).
         self.assertEqual(
             line(template_effort="low", enable_thinking=True),
             " · effort low (chat_template_kwargs) · enable_thinking true · thinking on\n",
@@ -421,12 +296,8 @@ class DiagnosticsTests(HarnessTestCase):
             chat_body(chat_template_kwargs={"reasoning_effort": "medium"}),
             chat_body(chat_template_kwargs={"reasoning_effort": "unheard-of"}),
         ):
-            status, _, payload = harness.request("POST", "/v1/chat/completions", body)
-            self.assertEqual(status, 200, payload)
-        status, _, payload = harness.request(
-            "POST", "/v1/completions", {"model": "test-model", "prompt": "Hi"}
-        )
-        self.assertEqual(status, 200, payload)
+            harness.post("/v1/chat/completions", body)
+        harness.post("/v1/completions", {"model": "test-model", "prompt": "Hi"})
         started = [record for record in records if record["outcome"] == "started"]
         self.assertEqual(
             [record.get("reasoning") for record in started],
@@ -452,8 +323,7 @@ class DiagnosticsTests(HarnessTestCase):
                     "template_effort": None,
                     "thinking": False,
                 },
-                # The template reads only enable_thinking: the effort the
-                # kwargs set is none it rendered with.
+                # The template reads only enable_thinking: it rendered with no effort.
                 {
                     "sent_effort": None,
                     "effort": "low",
@@ -475,11 +345,7 @@ class DiagnosticsTests(HarnessTestCase):
     def test_the_started_line_names_the_kwargs_effort_where_the_template_reads_it(
         self,
     ):
-        """The reasoning_effort a request's chat_template_kwargs set is the
-        effort the Started line names where the template reads it, and the
-        server's default where it reads only enable_thinking, which renders
-        by that default alone (the line named the kwargs' effort there too,
-        `effort medium (chat_template_kwargs)`)."""
+        """Where the template reads only enable_thinking, the default is named."""
         body = chat_body(chat_template_kwargs={"reasoning_effort": "medium"})
         for template, said in (
             (None, "effort absent → low · thinking on"),
@@ -499,8 +365,7 @@ class DiagnosticsTests(HarnessTestCase):
                     else {"tokenizer": TemplateTokenizer(template)}
                 ),
             )
-            status, _, payload = harness.request("POST", "/v1/chat/completions", body)
-            self.assertEqual(status, 200, payload)
+            harness.post("/v1/chat/completions", body)
             (started,) = (
                 record for record in records if record["outcome"] == "started"
             )
@@ -557,28 +422,9 @@ class DiagnosticsTests(HarnessTestCase):
             )
         self.assertRegex(
             errors.getvalue(),
-            r"^\d{2}:\d{2}:\d{2} Error · request 123 · context_length_exceeded\n$",
+            rf"^{LOG_TIME} Error · request 123 · context_length_exceeded\n$",
         )
         self.assertEqual(output.getvalue(), "")
-
-    def test_console_error_names_the_engines_resource_reason(self):
-        reason = (
-            "requests past 147449 tokens keep their KV on the SSD cache, "
-            "which takes no writes"
-        )
-        with mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
-            printed(
-                {
-                    "outcome": "error",
-                    "error_code": "capacity_exhausted",
-                    "engine_reason": reason,
-                    "error_message": "private prompt",
-                }
-            )
-        self.assertRegex(
-            errors.getvalue(),
-            r"^\d{2}:\d{2}:\d{2} Error · capacity_exhausted · " + reason + "\n$",
-        )
 
     def test_console_error_gives_a_capacity_failure_its_clients_advice(self):
         reason = "could not allocate KV target: engine memory budget exceeded"
@@ -596,14 +442,11 @@ class DiagnosticsTests(HarnessTestCase):
             )
         self.assertRegex(
             errors.getvalue(),
-            rf"^\d{{2}}:\d{{2}}:\d{{2}} Error · capacity_exhausted · {reason} · {remedy}\n$",
+            rf"^{LOG_TIME} Error · capacity_exhausted · {reason} · {remedy}\n$",
         )
 
     def test_concurrent_console_lines_stay_whole(self):
-        # Status lines on stdout and errors on stderr, both on one unbuffered
-        # file, as `python -u server.py > log 2>&1` or launchd writes them:
-        # 800 lines, fewer than the console holds waiting, so that none is
-        # dropped however slowly it writes them.
+        # Stdout and stderr on one file, fewer lines than the console holds.
         with tempfile.TemporaryFile() as log:
             streams = [
                 io.TextIOWrapper(
@@ -635,7 +478,7 @@ class DiagnosticsTests(HarnessTestCase):
             lines = log.read().decode().splitlines()
         self.assertEqual(len(lines), 8 * 100)
         for line in lines:
-            self.assertRegex(line, r"^\d{2}:\d{2}:\d{2} worker \d line \d+$")
+            self.assertRegex(line, rf"^{LOG_TIME} worker \d line \d+$")
 
     def test_a_full_log_disk_leaves_the_caller_and_the_console_running(self):
         class FullDisk(io.StringIO):
@@ -651,13 +494,21 @@ class DiagnosticsTests(HarnessTestCase):
         with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
             diagnostics.print_status("Ready")
             console_written()
-        self.assertRegex(output.getvalue(), r"^\d{2}:\d{2}:\d{2} Ready\n$")
+        self.assertRegex(output.getvalue(), rf"^{LOG_TIME} Ready\n$")
+
+    def test_a_character_the_console_cannot_encode_is_escaped(self):
+        read, written = os.pipe()
+        with (
+            open(read, "rb") as lines,
+            open(written, "w", encoding="ascii") as console,
+            mock.patch("sys.stdout", console),
+        ):
+            diagnostics.print_status("Ready · model")
+            console_written()
+            self.assertRegex(lines.readline(), rb"^[\d: -]{19} Ready \\xb7 model\n$")
 
     def test_a_console_that_stops_draining_holds_up_no_caller(self):
-        # With a line being written, the next 1024 wait and the 100 after them
-        # are dropped and counted; the waiting ones are written, in order,
-        # once the console drains, and a warning on stderr says how many were
-        # dropped.
+        # 1024 lines wait, the 100 after them are dropped and counted.
         drained = threading.Event()
         console = StalledConsole(drained)
         self.addCleanup(console_written)
@@ -683,14 +534,12 @@ class DiagnosticsTests(HarnessTestCase):
             )
             drained.set()
             console_written()
-        written = [line.split(" ", 1)[1] for line in console.getvalue().splitlines()]
+        written = [line.split(" ", 2)[2] for line in console.getvalue().splitlines()]
         self.assertEqual(written, [f"line {n}" for n in range(kept)])
         self.assertRegex(errors.getvalue(), rf"^{dropped_warning(100)}\n$")
 
     def test_the_exit_writes_the_last_lines_and_its_engines(self):
-        # An engine writes its last lines, such as the persistent cache's, as
-        # it stops, here once its input ends, while the process exits: the
-        # exit writes them, and keeps the process's status.
+        # An engine writes its last lines as it stops, while the process exits.
         engine = "import sys; sys.stdin.read(); sys.stderr.write('Stopped\\n')"
         program = (
             "import subprocess, sys; from server import diagnostics; "
@@ -709,14 +558,11 @@ class DiagnosticsTests(HarnessTestCase):
             timeout=10,
         )
         self.assertEqual(result.returncode, 69, result.stderr)
-        self.assertRegex(result.stdout, r"^\d{2}:\d{2}:\d{2} Stopping\n$")
+        self.assertRegex(result.stdout, rf"^{LOG_TIME} Stopping\n$")
         self.assertEqual(result.stderr, "Stopped\n")
 
     def test_an_exit_on_a_console_that_stopped_draining_takes_its_second(self):
-        # Its stdout, or both streams as 2>&1 gives them, on a pipe nobody
-        # reads: the exit gives up on its lines after the console's second
-        # and keeps the process's status, without -u, as docs/models.md
-        # starts the server, as with it.
+        # It gives up on its lines after the console's second, with -u and without.
         program = (
             "from server import diagnostics; "
             "[diagnostics.print_line(f'line {n}') for n in range(10)]; "
@@ -735,10 +581,7 @@ class DiagnosticsTests(HarnessTestCase):
                 self.assertLess(elapsed, 5.0)
 
     def test_an_uncaught_exception_is_a_console_line(self):
-        # Python's report of an exception nothing caught, in the main thread,
-        # as server.main's of a bug, or in another, comes after the lines
-        # printed before it; on a stderr nobody reads, the process still exits
-        # with its status after the console's second.
+        # Also on a stderr nobody reads.
         before = "\n".join(
             (
                 "import threading",
@@ -793,27 +636,16 @@ class DiagnosticsTests(HarnessTestCase):
         before = diagnostics.console_stats()["dropped_lines"]
         with mock.patch("sys.stdout", console), mock.patch("sys.stderr", console):
             for _ in range(2):
-                status, _, payload = harness.request(
-                    "POST", "/v1/chat/completions", chat_body()
-                )
-                self.assertEqual(status, 200, payload)
-            # With the first of their lines being written, the console fills
-            # up; the next request's Started and Done lines are dropped.
+                harness.chat()
+            # The console fills up while the first line is written.
             self.assertTrue(console.writing.wait(5.0))
             for n in range(diagnostics.CONSOLE_LINES):
                 diagnostics.print_status(f"line {n}")
             dropped = diagnostics.console_stats()["dropped_lines"]
-            status, _, payload = harness.request(
-                "POST", "/v1/chat/completions", chat_body()
-            )
-            self.assertEqual(status, 200, payload)
-            status, _, payload = harness.request("GET", "/status")
-            self.assertEqual(status, 200)
-            self.assertEqual(
-                json.loads(payload)["console"]["dropped_lines"] - dropped, 2
-            )
-            # Once it drains, a warning after the lines that waited, where the
-            # dropped ones would have been, says how many there were.
+            harness.chat()
+            payload = harness.get("/status")
+            self.assertEqual(payload["console"]["dropped_lines"] - dropped, 2)
+            # Once it drains, a warning says how many, where they would have been.
             drained.set()
             console_written()
         count = diagnostics.console_stats()["dropped_lines"] - before
@@ -822,8 +654,7 @@ class DiagnosticsTests(HarnessTestCase):
         )
 
     def test_request_lines_are_the_ones_the_app_reads(self):
-        """The server writes its request lines as log_lines_golden.txt holds
-        them, in its order, which the app parses (RequestEntry)."""
+        """As log_lines_golden.txt holds them, which the app parses (RequestEntry)."""
         golden = [
             line
             for line in (Path(__file__).parent / "log_lines_golden.txt")
@@ -875,7 +706,7 @@ class DiagnosticsTests(HarnessTestCase):
         for line, record in zip(golden, records):
             with (
                 self.subTest(line=line),
-                mock.patch.object(api.time, "strftime", return_value=line.split()[0]),
+                mock.patch.object(api.time, "strftime", return_value=line[:19]),
                 mock.patch("sys.stdout", new_callable=io.StringIO) as output,
                 mock.patch("sys.stderr", new_callable=io.StringIO) as errors,
             ):

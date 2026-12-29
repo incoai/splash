@@ -13,11 +13,7 @@
 
 namespace splash::json {
 
-// An object member's name. A name spelled in the source is written as it is:
-// its constructor runs at compile time and refuses anything but a string
-// literal free of quotes, backslashes and control characters, so a character
-// array filled at run time does not compile as one. A name read at run time
-// is escaped.
+// An object member's name. The literal constructor refuses at compile time what would need escaping.
 class Key final {
 public:
   template <size_t N> consteval Key(const char (&name)[N]) : text_(name, N - 1), plain_(true) {
@@ -38,13 +34,7 @@ private:
   bool plain_ = false;
 };
 
-// Writes one JSON document and places every comma and colon: an object's
-// members are key() then a value, an array's are values. A double prints to
-// 10 significant digits; exact() prints one to the digits that read back as
-// it; one that is not finite, which JSON cannot spell, prints as null. str()
-// throws std::logic_error for a document that is empty, unclosed or holds a
-// key without a value, as a value without a key in an object or a key outside
-// one throws at once.
+// A double prints to 10 digits, exact() to those that read back as it, one not finite as null.
 class Writer final {
 public:
   Writer() { out_.precision(10); }
@@ -68,7 +58,7 @@ public:
     put(flag ? std::string_view("true") : std::string_view("false"));
     return *this;
   }
-  // Integers print as numbers, a uint8_t too; char is text, not a number.
+  // A uint8_t prints as a number; char is text.
   template <std::integral T>
     requires(!std::same_as<T, bool> && !std::same_as<T, char>)
   Writer &value(T number) {
@@ -139,7 +129,6 @@ private:
     bool keyed = false;
   };
 
-  // Whether the key is its object's first member, which takes no comma.
   bool beforeKey() {
     if (frames_.empty() || frames_.back().frame != Frame::Object || frames_.back().keyed)
       throw std::logic_error("a JSON key outside an object or after another key");
@@ -179,8 +168,6 @@ private:
     put(bracket);
     return *this;
   }
-  // The one escaping rule: runs of plain characters as they are, the rest
-  // as JSON escapes.
   void string(std::string_view text) {
     constexpr char hex[] = "0123456789abcdef";
     put('"');
@@ -209,16 +196,13 @@ private:
     put(text.substr(run));
     put('"');
   }
-  // The one rule for a floating value: a finite one at the stream's
-  // precision, and null for an infinity or NaN, which JSON has no number for.
   template <std::floating_point T> void floating(T number) {
     if (std::isfinite(number))
       out_ << number;
     else
       put("null");
   }
-  // Punctuation, keys and strings go straight to the stream's buffer;
-  // numbers go through the stream for its precision.
+  // Numbers go through the stream for its precision.
   void put(char character) { out_.rdbuf()->sputc(character); }
   void put(std::string_view text) { out_.rdbuf()->sputn(text.data(), static_cast<std::streamsize>(text.size())); }
 
