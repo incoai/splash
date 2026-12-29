@@ -196,7 +196,7 @@ struct LinearConfig final {
   LinearTile tile = LinearTile::GgufStaged;
   // K partitions, a power of two; always 1 on GgufPrefill.
   uint32_t splits = 1;
-  static constexpr uint32_t kMaximumSplits = 16;
+  static constexpr uint32_t kMaximumSplits = GGUF_MAXIMUM_SPLITS;
   // Gate and up in one dispatch: with decodeInt8, and always on GgufColumn.
   bool oneGateUpPass = false;
   // GgufStaged of rotated PQ2_0 segments in int8 activations, with one scale per row and rotation block.
@@ -438,9 +438,9 @@ private:
   // Returns the activations it leaves in the scratch table.
   LinearInput addGgufInt8(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                           const LinearPlan &plan, const Projection *gate) const;
-  void addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,
-                       const Projection &projection, const LinearPlan &plan,
-                       const Projection *gate) const;
+  PreparedInput addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,
+                                const Projection &projection, const LinearPlan &plan,
+                                const Projection *gate) const;
   void addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
   // `buffers.input` holds the rotated rows and their block sums.

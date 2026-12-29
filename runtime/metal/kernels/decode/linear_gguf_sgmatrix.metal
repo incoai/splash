@@ -116,9 +116,24 @@ template <class F> inline Coef<F> coefficient(CoefSource<F> src, uint u, uint j)
   else return s;
 }
 
-// A threadgroup decodes GGUF_TILE_COLUMNS columns of one segment and K partition tg.y for L request lanes of eight
+// Invert klogical and xt_offset for the four pairs of a 32-input group, in the same order as the table.
+inline vec<bfloat, 8> row_fragment(device const bfloat *x, uint width, uint span, uint q, uint fm, uint fn) {
+  const uint k = span * GGUF_TABLE16_SPAN_INPUTS + q * 32 + 4 * (fm >> 1) + (fm & 1);
+  vec<bfloat, 8> values;
+#pragma unroll
+  for (uint h = 0; h < 2; ++h) {
+    device const bfloat *p = x + fn * width + k + 16 * h;
+    values[4 * h] = p[0];
+    values[4 * h + 1] = p[width];
+    values[4 * h + 2] = p[2];
+    values[4 * h + 3] = p[width + 2];
+  }
+  return values;
+}
+
+// A threadgroup decodes one column tile of one segment and K partition tg.y for L request lanes of eight
 // rows, into bf16 rows or, for the epilogue GGUF_DECODE_FLOAT32, fp32 ones.
-template <class F, uint L>
+template <class F, uint L, bool Rows = false, bool Narrow = false>
 inline void decode(device const bfloat *table, device const float *sums, device uchar *w0,
                    device uchar *w1, device uchar *meta, device bfloat *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
@@ -127,13 +142,18 @@ inline void decode(device const bfloat *table, device const float *sums, device 
                    threadgroup uint *arrival) {
   typedef Shape<F> S;
   typedef Coef<F> C;
+  static_assert(!Rows || (L <= 2 && !S::HasMin && !S::Seeded), "plain rows supply no sums");
+  static_assert(!Narrow || Rows);
+  constexpr bool Solo = Narrow && L == 1;
+  constexpr uint Columns = Solo ? GGUF_REGISTER_COLUMNS : GGUF_TILE_COLUMNS;
   constexpr uint FG = 4 / S::CG;  // fragments per chain
-  const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
+  const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32;
+  const uint splits = Narrow ? GGUF_MAXIMUM_SPLITS : p.splits;
   const uint units = spans / S::UnitSpans;
   const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint fm = l.fm, fn = l.fn, c = fn / 2;
-  const uint base = tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
+  const uint base = tg.x * Columns + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
              plane_row = base % QUANT_TILE_ROWS;
   constexpr uint NC = GGUF_REGISTER_COLUMNS;
   threadgroup C *cu = coefs + sg * NC * S::J;
@@ -199,7 +219,8 @@ inline void decode(device const bfloat *table, device const float *sums, device 
         const bool closes = ((us * 2 + q) * S::CG + S::CG) % S::MinChains == 0;
 #pragma unroll
         for (uint r = 0; r < L; ++r) {
-          const vec<bfloat, 8> bq = xt[span * (GGUF_TABLE16_SPAN_VALUES / 8) + (r * K + (8 * q + fm) * 4 + c)];
+          const vec<bfloat, 8> bq = Rows ? row_fragment(table, K, span, q, fm, fn + r * 8)
+                                         : xt[span * (GGUF_TABLE16_SPAN_VALUES / 8) + r * K + (8 * q + fm) * 4 + c];
           float2 sum = float2(0), seed[S::CG];
           if ((S::HasMin || S::Seeded) && S::CG == 1 && closes) {
             // The sum of the term's inputs: this 32-input sum and, closing a term of 64 inputs, the span's other.
@@ -243,7 +264,7 @@ inline void decode(device const bfloat *table, device const float *sums, device 
       }
     }
   }
-  const uint column0 = p.out_offset + tg.x * GGUF_TILE_COLUMNS, stride = p.out_stride;
+  const uint column0 = p.out_offset + tg.x * Columns, stride = p.out_stride;
   const auto store = [&](uint row, uint column, float v) {
     gguf_decode_store(out, v, aux, ulong(row) * stride + column0 + column, epilogue);
   };
@@ -264,9 +285,14 @@ inline void decode(device const bfloat *table, device const float *sums, device 
     return;
   }
   each([&](uint row, uint column, float v) { *partial(tg.y, row, column) = v; });
-  device atomic_uint *counter = counters + column0 / GGUF_TILE_COLUMNS;
-  if (!split_arrive_last(counter, splits, tid, arrival)) return;
-  split_add<GGUF_TILE_COLUMNS, L * 8, GGUF_REGISTER_THREADS>(
+  if constexpr (Narrow && L == 2) return;  // The next dispatch adds these partials.
+  device atomic_uint *counter = counters + column0 / Columns;
+  if constexpr (Solo) {
+    if (!split_arrive_last_simdgroup(counter, splits, lane)) return;
+  } else {
+    if (!split_arrive_last(counter, splits, tid, arrival)) return;
+  }
+  split_add<Columns, L * 8, Solo ? 32u : GGUF_REGISTER_THREADS>(
       splits, L * 8, tid, [&](uint s, uint row, uint column, uint) { return partial(s, row, column); }, store);
   split_release(counter, tid);
 }
@@ -311,6 +337,83 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
 GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_SG_FORMAT
 #undef GGUF_SG_KERNEL
+
+#define GGUF_SG_ROWS(name, lanes, narrow)                                                                      \
+kernel void name(                                                                                              \
+    device const bfloat *x [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],      \
+    device uchar *meta [[buffer(3)]], device bfloat *out [[buffer(4)]],                                        \
+    device coherent(device) float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],         \
+    constant GgufDecodeParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],                     \
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],                      \
+    uint lane [[thread_index_in_simdgroup]]) {                                                                 \
+  threadgroup gguf_sg::Coef<FmtQ80> coefs[gguf_sg::kCoefs<FmtQ80>];                                            \
+  threadgroup uint arrival;                                                                                    \
+  gguf_sg::decode<FmtQ80, lanes, true, narrow>(x, nullptr, w0, w1, meta, out, partials, counters, nullptr, p,  \
+                                                GGUF_DECODE_PLAIN, tg, tid, sg, lane, nullptr, coefs, &arrival);\
+}
+GGUF_SG_ROWS(gguf_decode_sg_q80_rows, 1, false)
+GGUF_SG_ROWS(gguf_decode_sg_q80_split, 1, true)
+GGUF_SG_ROWS(gguf_decode_sg_q80_partials, 2, true)
+#undef GGUF_SG_ROWS
+
+// Each half of the grid adds one tile's partials in the same split order as split_sums.
+// A separate dispatch lets all its groups work on the sum instead of the last group of each column tile.
+kernel void gguf_decode_sg_q80_sum(device const float4 *partials [[buffer(0)]], device bfloat *out [[buffer(1)]],
+                                   uint index [[thread_position_in_grid]], uint vectors [[threads_per_grid]]) {
+#pragma clang fp reassociate(off)
+  const uint width = vectors / 2;
+  const uint first = index < width ? index : index + (GGUF_MAXIMUM_SPLITS - 1) * width;
+  float4 sum(0.0f);
+#pragma unroll
+  for (uint s = 0; s < GGUF_MAXIMUM_SPLITS; ++s) sum += partials[first + s * width];
+#pragma unroll
+  for (uint i = 0; i < 4; ++i) out[4 * index + i] = bfloat(sum[i]);
+}
+
+// At one Q6_K unit (256 inputs), each lane loads its two columns' scales once.
+kernel void gguf_decode_sg_q6k_unit(
+    device const vec<bfloat, 8> *table [[buffer(0)]], device const float2 *seeds [[buffer(1)]],
+    device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],
+    device bfloat *out [[buffer(5)]], constant uint &stride [[buffer(6)]],
+    uint tile [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+#pragma clang fp reassociate(off)
+  using F = FmtQ6K;
+  static_assert(F::MetaGroups == 8 && F::Group == 16 && GGUF_TILE_COLUMNS == QUANT_TILE_ROWS &&
+                quant_register_unit(F::Id) == 32 * F::MetaGroups, "one plane tile and one meta unit");
+  const auto layout = sgmatrix::lane_map(lane);
+  const uint fm = layout.fm, fn = layout.fn, c = fn / 2;
+  const uint within = GGUF_REGISTER_COLUMNS * sg + fm, column = tile * GGUF_TILE_COLUMNS + within;
+  const F::Meta scales[2] = {F::loadMeta(meta + column * F::MetaBytes),
+                             F::loadMeta(meta + (column + 8) * F::MetaBytes)};
+  float2 acc[2] = {float2(0.0f), float2(0.0f)};
+#pragma unroll
+  for (ushort j = 0; j < F::MetaGroups; ++j) {
+    const vec<bfloat, 8> values = table[(j * 8u + fm) * 4u + c];
+    const auto fragments = reinterpret_cast<thread const bfloat2 *>(&values);
+    const float2 seed0 = seeds[(2 * j) * 4 + c];
+    const float2 seed1 = seeds[(2 * j + 1) * 4 + c];
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      const uint at = (tile * F::MetaGroups + j) * QUANT_TILE_ROWS + within + nf * 8;
+      const F::Chunk codes = F::loadChunk(w0 + at * F::P0, w1 + at * F::P1, c);
+      const float2 scale = F::coef(scales[nf], j).s;
+#pragma unroll
+      for (uint h = 0; h < 2; ++h) {
+        float2 dot = h ? seed1 : seed0;
+#pragma unroll
+        for (uint f = 2 * h; f < 2 * h + 2; ++f)
+          sgmatrix::mma_acc<bfloat>(dot, gguf_sg::operand<F>(codes, f, nullptr), fragments[f]);
+        acc[nf] = fma(dot, scale[h], acc[nf]);
+      }
+    }
+  }
+#pragma unroll
+  for (uint nf = 0; nf < 2; ++nf)
+#pragma unroll
+    for (uint i = 0; i < 2; ++i)
+      out[(fn + i) * stride + column + nf * 8] = gguf_epilogue<EpNone>(acc[nf][i], nullptr, 0);
+}
 
 // Up to three column segments in one dispatch, all with the same K splits. A pipeline holds only its dispatch's
 // formats: with all of them the first start takes far longer and the kernel spills registers.

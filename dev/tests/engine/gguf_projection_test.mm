@@ -538,6 +538,49 @@ LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilog
 }
 
 // ---------------------------------------------------------------- decode
+// A three-lane projection reads a prepared table. Its leading rows must also be produced
+// with partial tiles, poisoned padding, reused inputs and an in-place destination.
+void registerInputs(MetalBackend &backend, const Linear &linear) {
+  for (const auto [n, k] : {LinearMatrix{256, 8192}, LinearMatrix{320, 10240}}) {
+    const Tensor w = tensor(backend, Q80, n, k);
+    const Projection p = projection({&w}, n);
+    for (const uint32_t splits : {8u, LinearConfig::kMaximumSplits}) {
+      const auto plan = [&](uint32_t rows) {
+        return Linear::plan({{n, k}, rows, LinearEpilogue::None},
+                            {.tile = LinearTile::GgufRegister, .splits = splits}, FloatOutput::BFloat16);
+      };
+      for (const auto kind : {Inputs::Dense, Inputs::Sparse}) {
+        constexpr uint32_t referenceRows = 3 * kLaneRows;
+        const auto x = activations(kind, referenceRows, k);
+        const Outcome ref = run(backend, linear, plan(referenceRows), p, nullptr,
+                                storageRows(x, k, referenceRows, referenceRows), {}, kPoisonNaN, n, "three-lane Q8_0");
+        for (uint32_t rows : {1u, 7u, 8u, 9u, 13u, 16u}) {
+          const auto trial = plan(rows);
+          const Scratch scratch(backend, trial.scratchSize());
+          scratch.poison(kPoisonNaN);
+          const Operands o(backend, trial, storageRows(x, k, rows, trial.storageRows()), {});
+          const Guarded second(backend, o.output.bytes, 0xFF);
+          CommandGraph graph;
+          LinearBuffers b = o.bindings(trial, scratch);
+          b.prepared = linear.add(graph, b, p, trial);
+          b.output = second.view;
+          static_cast<void>(linear.add(graph, b, p, trial));
+          b.prepared = {};
+          b.output = b.input;
+          static_cast<void>(linear.add(graph, b, p, trial));
+          static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+          if (!scratch.intact() || !o.input.intact() || !o.output.intact() || !second.intact())
+            fail("register inputs: guard or split counter", true);
+          for (const Guarded *result : {&o.output, &second, &o.input})
+            if (!sameRows(ref.output, 0, result->halves(), 0, rows, n))
+              fail("register inputs: Q8_0 rows differ from the table");
+        }
+      }
+    }
+  }
+  section("register inputs: partial tiles, reuse and in-place projection");
+}
+
 // Within fp64 at every lane count, split and epilogue, and each lane's rows those of a one-lane projection bit for bit.
 void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, uint32_t K,
                 const std::vector<Fmt> &formats) {
@@ -2708,6 +2751,10 @@ int main(int argc, char **argv) {
       for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
         if (!wants(tile == LinearTile::GgufRegister ? "register" : "staged")) continue;
         decodeTile(backend, linear, tile, kDecodeInputs, tileFormats(tile));
+        if (tile == LinearTile::GgufRegister) {
+          if (testedFormat(Q80)) registerInputs(backend, linear);
+          if (testedFormat(Q6K)) decodeTile(backend, linear, tile, quant_register_unit(GGUF_FMT_Q6K), {Q6K});
+        }
         fusedDecode(backend, linear, tile);
         gateUpPairs(backend, linear, tile);
       }
