@@ -201,47 +201,66 @@ enum LogSource: String, CaseIterable {
 struct WithDrawer<Content: View>: View {
     @Environment(AppState.self) private var state
     @ViewBuilder let content: Content
-    @State private var room: CGFloat = 0
-
-    /// In points; leaves the content 240 at least.
-    private var tallest: CGFloat { room == 0 ? 640 : max(120, min(640, room - 240)) }
 
     var body: some View {
         let shown = state.showsDrawer
-        let height = min(state.drawerHeight, tallest)
-        VStack(spacing: 0) {
-            content
-                .transaction(value: shown) { $0.animation = nil }
-            // Closed, it stays in the window, clipped to no height, which keeps its terminals' views.
-            DrawerView(tallest: tallest)
-                .frame(height: height, alignment: .top)
-                .modifier(GivesKeyboardBack(shown: shown))
-                .transaction(value: shown) { $0.animation = nil }
-                .modifier(Slide(shown: shown ? 1 : 0, height: height))
-                .allowsHitTesting(shown)
-                .accessibilityHidden(!shown)
+        // The room is the window's own height, read here: the stack's would grow with the drawer
+        // once the content cannot shrink further, and the drawer's clamp would chase it.
+        GeometryReader { geo in
+            let room = geo.size.height
+            // In points; the drawer may fill the window, the content shrunk to nothing.
+            let tallest = room == 0 ? 640 : max(120, room)
+            let height = min(state.drawerHeight, tallest)
+            Stack(shown: shown ? 1 : 0, height: height, room: room,
+                  content: content
+                    .transaction(value: shown) { $0.animation = nil }
+                    // Filled to the top, the content shows nothing, so neither should it speak.
+                    .accessibilityHidden(shown && height >= room),
+                  drawer: DrawerView(tallest: tallest)
+                    .modifier(GivesKeyboardBack(shown: shown))
+                    .transaction(value: shown) { $0.animation = nil }
+                    .allowsHitTesting(shown)
+                    .accessibilityHidden(!shown))
+            // Animated here, not where `shown` changes: SwiftUI misses a closing in one turn with unanimated changes.
+            .animation(Motion.settle, value: shown)
         }
-        // Animated here, not where `shown` changes: SwiftUI misses a closing in one turn with unanimated changes.
-        .animation(Motion.settle, value: shown)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room = $0 }
     }
 }
 
-/// The drawer's height as one animated value, so that the window is laid out again at each frame.
-private struct Slide: ViewModifier, @preconcurrency Animatable {
+/// The content and the drawer as one stack: the drawer's height a single animated value, so that
+/// the window is laid out again at each frame and the two move as one.
+private struct Stack<Content: View, Drawer: View>: View, @preconcurrency Animatable {
+    /// 0 closed, 1 open; the drawer's share of the animation.
     var shown: CGFloat
+    /// The drawer's height when open, and the room both share, in points.
     let height: CGFloat
+    let room: CGFloat
+    let content: Content
+    // Closed, the drawer stays in the window, clipped to no height, which keeps its terminals' views.
+    let drawer: Drawer
 
     var animatableData: CGFloat {
         get { shown }
         set { shown = newValue }
     }
 
-    func body(content: Content) -> some View {
-        content
-            // Whole points keep the content's bottom and the drawer's edge together, each rounded to pixels on its own.
-            .frame(height: (height * shown).rounded(), alignment: .top)
-            .clipped()
+    var body: some View {
+        // Whole points keep the content's bottom and the drawer's edge together, each rounded to pixels on its own.
+        let drawerHeight = (height * shown).rounded()
+        VStack(spacing: 0) {
+            // The content keeps the room the drawer leaves, clipped to it: what it cannot shrink
+            // below -- a sidebar's header, say -- stays behind the drawer instead of pushing the
+            // drawer's bottom out of the window.
+            content
+                .frame(height: room == 0 ? nil : max(0, room - drawerHeight), alignment: .top)
+                .clipped()
+            // The drawer lays out at its full height and shows through a window that slides, so
+            // its terminals keep their size while it opens and closes.
+            drawer
+                .frame(height: height, alignment: .top)
+                .frame(height: drawerHeight, alignment: .top)
+                .clipped()
+        }
     }
 }
 
