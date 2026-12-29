@@ -12,6 +12,8 @@
 #include "engine/RuntimeResources.hpp"
 #include "engine/SplitLoan.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/PagedAttention.h"
+#include "metal/abi/RoPE.h"
 #include "metal/BackendInstrumentation.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/AneLayers.hpp"
@@ -24,6 +26,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <compare>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -181,6 +184,168 @@ Fixture writeFixture(const std::filesystem::path &root, uint32_t hidden = 768,
   return fixture;
 }
 
+struct DispatchShape final {
+  std::string pipelineName;
+  uint64_t gridX = 0, gridY = 0, gridZ = 0;
+  uint64_t groupX = 0, groupY = 0, groupZ = 0;
+  std::vector<uint32_t> constants;
+  auto operator<=>(const DispatchShape &) const = default;
+};
+
+struct RopeChunkGeometry final {
+  uint32_t targetRows = 0;
+  uint32_t draftRows = 0;
+  float targetScale = 0.0F;
+  bool operator==(const RopeChunkGeometry &) const = default;
+};
+
+struct AttentionChunkGeometry final {
+  bool chunked = false;
+  std::string pipelineName;
+  uint32_t sequences = 0;
+  uint32_t firstSequence = 0;
+  uint32_t rows = 0;
+  uint32_t trees = 0;
+  uint32_t lastRows = 0;
+  uint32_t committedTokens = 0;
+  uint32_t rowBound = 0;
+  uint32_t layoutRow = 0;
+  uint32_t stageRow = 0;
+  uint32_t chunkStride = 0;
+  uint32_t pageTableEntries = 0;
+  uint32_t splitCount = 0;
+  uint32_t pass = 0;
+  uint32_t passPages = 0;
+  auto operator<=>(const AttentionChunkGeometry &) const = default;
+};
+
+struct CommandGeometry final {
+  std::vector<RopeChunkGeometry> ropeChunks;
+  std::vector<AttentionChunkGeometry> attentionDispatches;
+  std::vector<DispatchShape> dispatches;
+  bool hasAneFfnDispatch = false;
+};
+
+struct PrefillCommandRecord final {
+  uint32_t offset = 0;
+  uint32_t rows = 0;
+  uint64_t reruns = 0;
+  bool corruptedAfterCommand = false;
+  std::vector<CommandGeometry> submissions;
+  std::vector<std::vector<uint32_t>> targetPositions;
+};
+
+class CaptureScope final {
+public:
+  CaptureScope(metal::MetalBackend &backend, bool enabled) : backend_(backend), enabled_(enabled) {
+    if (enabled_) metal::BackendInstrumentation::captureCommands(backend_, true);
+  }
+  ~CaptureScope() {
+    if (enabled_) metal::BackendInstrumentation::captureCommands(backend_, false);
+  }
+  CaptureScope(const CaptureScope &) = delete;
+  CaptureScope &operator=(const CaptureScope &) = delete;
+
+private:
+  metal::MetalBackend &backend_;
+  bool enabled_;
+};
+
+class ProgramFaultScope final {
+public:
+  explicit ProgramFaultScope(const ane::ProgramInstrumentation::Faults &faults) {
+    ane::ProgramInstrumentation::arm(faults);
+  }
+  ~ProgramFaultScope() { ane::ProgramInstrumentation::arm({}); }
+  ProgramFaultScope(const ProgramFaultScope &) = delete;
+  ProgramFaultScope &operator=(const ProgramFaultScope &) = delete;
+};
+
+DispatchShape dispatchShapeOf(const metal::ComputeDispatch &dispatch) {
+  return {dispatch.pipelineName,
+          dispatch.threadgroups.x,
+          dispatch.threadgroups.y,
+          dispatch.threadgroups.z,
+          dispatch.threadsPerThreadgroup.x,
+          dispatch.threadsPerThreadgroup.y,
+          dispatch.threadsPerThreadgroup.z,
+          dispatch.constants};
+}
+
+bool isRopeTableKernel(std::string_view pipelineName) {
+  return pipelineName == "rope_build_tables" || pipelineName == "rope_build_tables_p64";
+}
+
+bool isAttentionGeometryKernel(std::string_view pipelineName) {
+  return pipelineName.starts_with("attention_") || pipelineName.find("_qkv") != std::string_view::npos;
+}
+
+AttentionChunkGeometry attentionGeometryOf(std::string_view pipelineName, const SplashAttentionParams &attention,
+                                           bool chunked, uint32_t pass, uint32_t passPages) {
+  require(attention.sequences == 1, "expected single-sequence attention geometry in " + std::string(pipelineName));
+  const SplashAttentionSequence &sequence = attention.sequence[0];
+  return {chunked,
+          std::string(pipelineName),
+          attention.sequences,
+          attention.first_sequence,
+          attention.rows,
+          attention.trees,
+          attention.last_rows,
+          sequence.committed_tokens,
+          sequence.row_bound,
+          sequence.layout_row,
+          sequence.stage_row,
+          sequence.chunk_stride,
+          sequence.page_table_entries,
+          sequence.split_count,
+          pass,
+          passPages};
+}
+
+CommandGeometry extractCommandGeometry(const metal::CapturedCommand &command) {
+  CommandGeometry geometry;
+  geometry.dispatches.reserve(command.dispatches.size());
+  for (const metal::ComputeDispatch &dispatch : command.dispatches) {
+    geometry.dispatches.push_back(dispatchShapeOf(dispatch));
+    geometry.hasAneFfnDispatch = geometry.hasAneFfnDispatch || dispatch.pipelineName.starts_with("ane_ffn_");
+    if (isRopeTableKernel(dispatch.pipelineName)) {
+      require(dispatch.bytes.size() == 1 && dispatch.bytes[0].sizeBytes == sizeof(RopeTableParams),
+              "unexpected RoPE table parameter payload in " + dispatch.pipelineName);
+      RopeTableParams params{};
+      std::memcpy(&params, dispatch.bytes[0].data, sizeof(params));
+      geometry.ropeChunks.push_back({params.target_rows, params.draft_rows, params.target_scale});
+      continue;
+    }
+    if (!isAttentionGeometryKernel(dispatch.pipelineName) || dispatch.bytes.empty()) continue;
+    const metal::BytesBinding &first = dispatch.bytes[0];
+    if (first.sizeBytes == sizeof(SplashAttentionChunkParams)) {
+      SplashAttentionChunkParams params{};
+      std::memcpy(&params, first.data, sizeof(params));
+      geometry.attentionDispatches.push_back(
+          attentionGeometryOf(dispatch.pipelineName, params.attention, true, params.pass, params.pass_pages));
+    } else if (first.sizeBytes == sizeof(SplashAttentionParams)) {
+      SplashAttentionParams params{};
+      std::memcpy(&params, first.data, sizeof(params));
+      geometry.attentionDispatches.push_back(attentionGeometryOf(dispatch.pipelineName, params, false, 0, 0));
+    }
+  }
+  return geometry;
+}
+
+std::vector<CommandGeometry> extractCapturedGeometries(metal::MetalBackend &backend) {
+  std::vector<CommandGeometry> geometries;
+  for (const metal::CapturedCommand &command : metal::BackendInstrumentation::takeCapturedCommands(backend))
+    geometries.push_back(extractCommandGeometry(command));
+  return geometries;
+}
+
+std::vector<uint32_t> expectedTargetPositions(uint32_t offset, uint32_t rows) {
+  std::vector<uint32_t> positions(uint64_t{rows} * 3);
+  for (uint32_t row = 0; row < rows; ++row)
+    positions[row * 3] = positions[row * 3 + 1] = positions[row * 3 + 2] = offset + row;
+  return positions;
+}
+
 // The captured rows from `first` on, the last row's logits and token, and the last decode cycle's logits where one ran.
 struct Run final {
   uint32_t first = 0;
@@ -194,6 +359,8 @@ struct Run final {
   std::vector<model::RuntimeInstrumentation::StepChoice> choices;
   // Commands the GPU ran again alone, as the split's work of them failed.
   uint64_t reruns = 0;
+  std::vector<PrefillCommandRecord> prefill;
+  std::vector<CommandGeometry> decode;
 };
 
 class Harness final : test::TargetHarness {
@@ -210,7 +377,8 @@ public:
   // `passes` a command (BatchPlan::passes); a stop token does not end the request, so every decode cycle runs.
   Run run(std::span<const uint32_t> ids, std::span<const uint32_t> commands, uint32_t passes, uint32_t cycles = 0,
           ops::AneFfn *split = nullptr, uint32_t maxNewTokens = 2,
-          model::VerifyRows verifyRows = model::VerifyRows::Auto, bool corruptRetainedKvAfterFirstCommand = false) {
+          model::VerifyRows verifyRows = model::VerifyRows::Auto, bool corruptRetainedKvAfterFirstCommand = false,
+          bool recordGeometry = false) {
     model::RuntimeContext context = this->context();
     context.verifyRows = verifyRows;
     context.aneFfn = split;
@@ -225,7 +393,6 @@ public:
     executor.beginColdRequest(request.modelView(), 0);
     const auto rows = static_cast<uint32_t>(ids.size());
     Run result;
-    // A cold prompt's draft context is its last window's rows (planDraftContext).
     result.first = rows - std::min(rows, model::ExecutionLimits::draftContextTokens);
     std::optional<uint32_t> firstToken;
     uint32_t offset = 0;
@@ -236,28 +403,50 @@ public:
       ModelBatchItem item = windowed(ModelBatchItem{request.id, offset, count, pageTable_, 1});
       item.inputTokens = ids.subspan(offset, count);
       const bool splits = split && split->splits(count);
-      // A GPU rerun uses the family's ordinary command chunks.
       const uint32_t arenaRows = chunkRows_;
       const uint32_t stepRows = splits ? split->firstStepRows(count) : count > chunkRows_ ? arenaRows : count;
       const uint64_t reruns = executor.telemetry().aneFfnReruns;
-      for (uint32_t pass = 0; pass < passes; ++pass) {
-        const std::vector<ModelStepResult> results = executor.prefill(plan, std::span(&item, 1));
-        require(results.size() == 1 && results[0].failure.empty(),
-                "prefill failed: " + (results.empty() ? std::string("no result") : results[0].failure));
-        firstToken = results[0].firstToken;
-        if (pass + 1 < passes) plan = followingPass(plan, executor.commandLimits().layers);
+      PrefillCommandRecord record{.offset = offset, .rows = count};
+      {
+        const CaptureScope capture(backend_, recordGeometry);
+        for (uint32_t pass = 0; pass < passes; ++pass) {
+          const std::vector<ModelStepResult> results = executor.prefill(plan, std::span(&item, 1));
+          require(results.size() == 1 && results[0].failure.empty(),
+                  "prefill failed: " + (results.empty() ? std::string("no result") : results[0].failure));
+          firstToken = results[0].firstToken;
+          if (pass + 1 < passes) plan = followingPass(plan, executor.commandLimits().layers);
+        }
+      }
+      record.reruns = executor.telemetry().aneFfnReruns - reruns;
+      if (recordGeometry) {
+        record.submissions = extractCapturedGeometries(backend_);
+        require(!record.submissions.empty(), "prefill command captured no GPU submission");
+        const CommandGeometry &executed = record.submissions.back();
+        uint32_t coveredRows = 0;
+        for (uint32_t chunk = 0; chunk < executed.ropeChunks.size(); ++chunk) {
+          const uint32_t chunkRows = executed.ropeChunks[chunk].targetRows;
+          const std::span<const uint32_t> positions = model::RuntimeInstrumentation::lastTargetPositions(executor, chunk);
+          const uint64_t needed = uint64_t{chunkRows} * 3;
+          require(positions.size() >= needed, "target positions buffer is smaller than the captured chunk");
+          record.targetPositions.emplace_back(positions.begin(), positions.begin() + needed);
+          coveredRows += chunkRows;
+        }
+        require(coveredRows == count, "captured RoPE table rows do not cover the prefill command");
       }
       if (corruptRetainedKvAfterFirstCommand && command == 0 && commands.size() > 1) {
         const auto retainedKeySlots = pages_->layerSpans(pageTable_.front(), 3);
-        require(!retainedKeySlots.front().empty(), "the retained KV page has no key bytes");
+        require(retainedKeySlots.front().size() >= sizeof(uint16_t), "the retained KV page has no key bytes");
+        uint16_t originalKey = 0;
         constexpr uint16_t corruptedKey = 0x447AU;
+        std::memcpy(&originalKey, retainedKeySlots.front().data(), sizeof(originalKey));
+        require(originalKey != corruptedKey, "the retained KV key already matched the corruption value");
         std::memcpy(retainedKeySlots.front().data(), &corruptedKey, sizeof(corruptedKey));
+        record.corruptedAfterCommand = true;
       }
+      if (recordGeometry) result.prefill.push_back(std::move(record));
       const uint32_t begin = std::max(offset, result.first);
       offset += count;
       if (begin >= offset) continue;
-      // Each of its chunks, a step of the split's or as the GPU ran it again, keeps those it captured, from its
-      // buffer's start.
       const uint32_t from = offset - count,
                      each = executor.telemetry().aneFfnReruns == reruns ? stepRows : arenaRows;
       uint32_t before = 0;
@@ -278,9 +467,18 @@ public:
     for (uint32_t cycle = 0, position = rows; cycle < cycles; ++cycle) {
       BatchPlan decode{.kind = WorkKind::Decode, .items = {{request.id, 0}}, .decodeStage = DecodeStage::Regular};
       ModelBatchItem step = windowed(ModelBatchItem{request.id, position, 0, pageTable_, 1});
-      const std::vector<ModelStepResult> decoded = executor.decode(decode, std::span(&step, 1));
+      std::vector<ModelStepResult> decoded;
+      {
+        const CaptureScope capture(backend_, recordGeometry);
+        decoded = executor.decode(decode, std::span(&step, 1));
+      }
       require(decoded.size() == 1 && decoded[0].failure.empty(),
               "a decode cycle failed: " + (decoded.empty() ? std::string("no result") : decoded[0].failure));
+      if (recordGeometry) {
+        std::vector<CommandGeometry> submissions = extractCapturedGeometries(backend_);
+        require(submissions.size() == 1, "decode cycle captured an unexpected number of GPU submissions");
+        result.decode.push_back(std::move(submissions.front()));
+      }
       position += static_cast<uint32_t>(decoded[0].outputTokens.size());
       const std::span<const float> stepLogits = model::RuntimeInstrumentation::lastLogits(executor, 0);
       result.decoded.assign(stepLogits.begin(), stepLogits.begin() + vocabulary_);
@@ -1001,6 +1199,117 @@ double farthestLayer(const Run &expected, const Run &got, uint32_t hidden) {
   return most;
 }
 
+template <class T>
+std::vector<T> sortedCopy(std::vector<T> values) {
+  std::ranges::sort(values);
+  return values;
+}
+
+template <class T>
+std::vector<T> combinedSorted(const std::vector<T> &first, const std::vector<T> &second) {
+  std::vector<T> combined;
+  combined.reserve(first.size() + second.size());
+  combined.insert(combined.end(), first.begin(), first.end());
+  combined.insert(combined.end(), second.begin(), second.end());
+  std::ranges::sort(combined);
+  return combined;
+}
+
+template <class Fail>
+void checkRecoveryGeometry(const Run &control, const Run &recovered, const std::string &label, const Fail &fail) {
+  if (control.prefill.size() != 3 || control.decode.size() != 1) {
+    fail(label + ": control did not record 3 prefill commands and 1 decode cycle");
+    return;
+  }
+  if (recovered.prefill.size() != 2 || recovered.decode.size() != 1) {
+    fail(label + ": recovery did not record 2 prefill commands and 1 decode cycle");
+    return;
+  }
+  for (size_t index = 0; index < control.prefill.size(); ++index) {
+    const PrefillCommandRecord &command = control.prefill[index];
+    if (command.reruns || command.submissions.size() != 1 || command.submissions.front().hasAneFfnDispatch) {
+      fail(label + ": control prefill command " + std::to_string(index) + " did not run once on the GPU alone");
+      return;
+    }
+  }
+  if (control.prefill[0].submissions[0].ropeChunks.size() != 1 ||
+      control.prefill[1].submissions[0].ropeChunks.size() != 1 ||
+      control.prefill[2].submissions[0].ropeChunks.size() != 1) {
+    fail(label + ": control prefill commands did not each build one RoPE chunk");
+    return;
+  }
+  const float scale = control.prefill[0].submissions[0].ropeChunks[0].targetScale;
+  const std::vector<RopeChunkGeometry> expectedControlRope{{2048, 0, scale}, {2048, 2047, scale}, {1, 1, scale}};
+  for (size_t index = 0; index < 3; ++index)
+    if (control.prefill[index].submissions[0].ropeChunks[0] != expectedControlRope[index])
+      fail(label + ": control prefill command " + std::to_string(index) + " had unexpected RoPE chunk rows");
+  const std::vector<std::vector<uint32_t>> expectedControlPositions{
+      expectedTargetPositions(0, 2048), expectedTargetPositions(2048, 2048), expectedTargetPositions(4096, 1)};
+  for (size_t index = 0; index < 3; ++index)
+    if (control.prefill[index].targetPositions != std::vector<std::vector<uint32_t>>{expectedControlPositions[index]})
+      fail(label + ": control prefill command " + std::to_string(index) + " had unexpected target positions");
+
+  const PrefillCommandRecord &first = recovered.prefill[0];
+  if (first.reruns != 1 || first.submissions.size() != 2) {
+    fail(label + ": recovery prefill command 0 recorded " + std::to_string(first.reruns) + " reruns and " +
+         std::to_string(first.submissions.size()) + " submissions");
+    return;
+  }
+  const CommandGeometry &attempt = first.submissions[0];
+  const CommandGeometry &rerun = first.submissions[1];
+  const std::vector<RopeChunkGeometry> expectedSplitRope{
+      {1024, 0, scale}, {1024, 0, scale}, {1024, 1023, scale}, {1024, 1024, scale}};
+  if (!attempt.hasAneFfnDispatch || attempt.ropeChunks != expectedSplitRope)
+    fail(label + ": failed split attempt did not use the 4x1024 ANE split geometry");
+  std::vector<uint32_t> splitOffsets;
+  bool splitAttentionMatches = !attempt.attentionDispatches.empty();
+  for (const AttentionChunkGeometry &dispatch : attempt.attentionDispatches) {
+    if (dispatch.rowBound != 1024 || dispatch.chunkStride != 1024) splitAttentionMatches = false;
+    splitOffsets.push_back(dispatch.committedTokens);
+  }
+  std::ranges::sort(splitOffsets);
+  splitOffsets.erase(std::unique(splitOffsets.begin(), splitOffsets.end()), splitOffsets.end());
+  const std::vector<uint32_t> expectedSplitOffsets{0, 1024, 2048, 3072};
+  if (!splitAttentionMatches || splitOffsets != expectedSplitOffsets)
+    fail(label + ": failed split attempt attention parameters did not cover 4x1024 chunks");
+
+  if (rerun.hasAneFfnDispatch) fail(label + ": GPU rerun emitted ANE FFN split dispatches");
+  const std::vector<RopeChunkGeometry> controlFirstRope{expectedControlRope[0], expectedControlRope[1]};
+  if (rerun.ropeChunks != controlFirstRope)
+    fail(label + ": GPU rerun RoPE chunks do not match control {2048, 2048}");
+  const std::vector<AttentionChunkGeometry> controlFirstAttention = combinedSorted(
+      control.prefill[0].submissions[0].attentionDispatches, control.prefill[1].submissions[0].attentionDispatches);
+  if (controlFirstAttention.empty() || sortedCopy(rerun.attentionDispatches) != controlFirstAttention)
+    fail(label + ": GPU rerun attention geometry does not match control {2048, 2048}");
+  const std::vector<DispatchShape> controlFirstDispatches =
+      combinedSorted(control.prefill[0].submissions[0].dispatches, control.prefill[1].submissions[0].dispatches);
+  if (controlFirstDispatches.empty() || sortedCopy(rerun.dispatches) != controlFirstDispatches)
+    fail(label + ": GPU rerun dispatch shapes do not match control {2048, 2048}");
+  const std::vector<std::vector<uint32_t>> expectedRerunPositions{
+      expectedControlPositions[0], expectedControlPositions[1]};
+  if (first.targetPositions != expectedRerunPositions)
+    fail(label + ": GPU rerun target positions do not match control {2048, 2048}");
+
+  const PrefillCommandRecord &continuation = recovered.prefill[1];
+  const PrefillCommandRecord &controlContinuation = control.prefill[2];
+  if (continuation.reruns || continuation.submissions.size() != 1 || continuation.submissions[0].hasAneFfnDispatch) {
+    fail(label + ": continuation prefill command did not run once on the GPU alone");
+    return;
+  }
+  const CommandGeometry &cont = continuation.submissions[0];
+  const CommandGeometry &controlCont = controlContinuation.submissions[0];
+  if (controlCont.attentionDispatches.empty() || cont.ropeChunks != controlCont.ropeChunks ||
+      cont.attentionDispatches != controlCont.attentionDispatches ||
+      cont.dispatches != controlCont.dispatches ||
+      continuation.targetPositions != controlContinuation.targetPositions)
+    fail(label + ": continuation prefill command geometry does not match control");
+
+  if (control.decode[0].attentionDispatches.empty() || recovered.decode[0].hasAneFfnDispatch ||
+      recovered.decode[0].attentionDispatches != control.decode[0].attentionDispatches ||
+      recovered.decode[0].dispatches != control.decode[0].dispatches)
+    fail(label + ": recovered decode cycle geometry does not match control");
+}
+
 // Prompts through the split whose Neural Engine weights are constants of a
 // program a layer (ops::AneFfn::takeLayers), without the attention's output
 // projection and with it, whose steps roll (QwenTarget::addPrefillLayers),
@@ -1154,11 +1463,31 @@ int runLayerPrograms(const char *metallib) {
   const std::array<uint32_t, 2> commands{4096, 1};
   const std::array<uint32_t, 3> gpuCommands{2048, 2048, 1};
   const std::array<uint32_t, 1> whole{4096};
-  const Run alone = harness.run(given, gpuCommands, 1, 1);
+  const Run alone = harness.run(given, gpuCommands, 1, 1, nullptr, 2, model::VerifyRows::Auto, false, true);
   const Run corrupted = harness.run(given, gpuCommands, 1, 1, nullptr, 2, model::VerifyRows::Auto, true);
   using Faults = ane::ProgramInstrumentation::Faults;
   if (corrupted.captured == alone.captured && corrupted.logits == alone.logits && corrupted.decoded == alone.decoded)
     fail("a changed retained KV byte did not change the same-request continuation");
+  const auto runRecovered = [&](Faults faults, uint32_t layer, uint32_t second, bool corruptAfterRecovery,
+                                const std::string &label) {
+    const std::unique_ptr<ops::AneFfn> faulty = splitOf();
+    std::unique_ptr<ops::AneLayers> made = programs(true);
+    for (uint32_t other = 0; other < made->layers(); ++other)
+      if (other != layer) made->load(other), made->unload(other);
+    faults.after = second;
+    Run got;
+    {
+      const ProgramFaultScope armed(faults);
+      faulty->takeLayers(ffns, std::move(made));
+      got = harness.run(given, commands, 1, 1, faulty.get(), 2, model::VerifyRows::Auto, corruptAfterRecovery, true);
+    }
+    const bool stalled = faults.stalledEvaluation != 0;
+    if (!stalled && faulty->throughLayers())
+      fail(label + ": the next command's weights were not fed in: " + faulty->reason());
+    checkRecoveryGeometry(alone, got, label, fail);
+    if (got.reruns != 1) fail(label + ": the GPU ran " + std::to_string(got.reruns) + " commands again");
+    return got;
+  };
   const std::pair<const char *, Faults (*)(uint64_t)> kinds[] = {
       {"a throwing", [](uint64_t at) { return Faults{.throwingEnqueue = at}; }},
       {"a failed", [](uint64_t at) { return Faults{.failingEvaluation = at}; }},
@@ -1168,19 +1497,8 @@ int runLayerPrograms(const char *metallib) {
     // Of a layer's first program, gate's and up's, 4 a command, or its second, down's and the attention's output's, 8.
     for (const auto &[layer, second, at] : {std::tuple{0u, 0u, uint64_t{1}}, std::tuple{0u, 1u, uint64_t{1}}, std::tuple{3u, 0u, uint64_t{4}}, std::tuple{5u, 1u, uint64_t{6}}}) {
       const std::string label = std::string(name) + " evaluation " + std::to_string(at) + " of layer " + std::to_string(layer) + "'s program " + std::to_string(second);
-      const std::unique_ptr<ops::AneFfn> faulty = splitOf();
-      std::unique_ptr<ops::AneLayers> made = programs(true);
-      for (uint32_t other = 0; other < made->layers(); ++other)
-        if (other != layer) made->load(other), made->unload(other);
-      Faults faults = arm(at);
-      faults.after = second;
-      ane::ProgramInstrumentation::arm(faults);
-      faulty->takeLayers(ffns, std::move(made));
-      const Run got = harness.run(given, commands, 1, 1, faulty.get());
-      ane::ProgramInstrumentation::arm({});
-      const bool stalled = arm(at).stalledEvaluation != 0;
+      const Run got = runRecovered(arm(at), layer, second, false, label);
       const Run &expected = alone;
-      if (got.reruns != 1) fail(label + ": the GPU ran " + std::to_string(got.reruns) + " commands again");
       if (got.captured != expected.captured) {
         size_t first = 0, differ = 0;
         const size_t width = size_t{hidden} * kLayers, rows = std::min(got.captured.size(), expected.captured.size()) / width;
@@ -1191,12 +1509,21 @@ int runLayerPrograms(const char *metallib) {
         fail(label + ": " + std::to_string(differ) + " of " + std::to_string(rows) +
              " continuation rows differ from the control, from row " + std::to_string(first));
       }
-      if (!stalled && faulty->throughLayers()) fail(label + ": the next command's weights were not fed in: " + faulty->reason());
       if (got.logits != expected.logits) fail(label + ": continuation logits differ from the same-geometry control");
       if (got.decoded != expected.decoded)
         fail(label + ": decoded logits differ from the same-geometry control");
       if (got.copied != expected.copied)
         fail(label + ": decode copied a different number of prompt tokens");
+      const std::string corruptedLabel = label + " with retained KV corrupted after recovery";
+      const Run corruptedRecovered = runRecovered(arm(at), layer, second, true, corruptedLabel);
+      if (corruptedRecovered.prefill.empty() || !corruptedRecovered.prefill[0].corruptedAfterCommand)
+        fail(corruptedLabel + ": retained KV corruption was not injected after recovery");
+      if (corruptedRecovered.captured == expected.captured)
+        fail(corruptedLabel + ": continuation rows did not change after retained KV corruption");
+      if (corruptedRecovered.logits == expected.logits)
+        fail(corruptedLabel + ": continuation logits did not change after retained KV corruption");
+      if (corruptedRecovered.decoded == expected.decoded)
+        fail(corruptedLabel + ": decoded logits did not change after retained KV corruption");
     }
   // A server's start (engine::aneFfnModel) with a directory of programs: none written, all written, one lost since. The
   // split it prepares runs them where all are there, in the bytes planned, and else has its weights fed in; it computes
