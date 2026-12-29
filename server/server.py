@@ -30,6 +30,7 @@ from install.models import ModelError
 
 from . import dialects, json_codec, serve_options, serve_record, unix_socket
 from . import runtime as engine_runtime
+from .adapter_files import read_adapter
 from .backend import (
     NativeBackend,
     NativeResult,
@@ -69,6 +70,7 @@ from .images import (
     MAX_SOURCE_PIXELS,
 )
 from .latency import RequestLatency
+from .live_view import LiveView
 from .metrics import prometheus_metrics
 from .origins import ANY_ORIGIN
 from .output import OutputReader, rejected_calls_line, validate_response_content
@@ -106,6 +108,7 @@ TCP_KEEPALIVE_OPTIONS = (
 STREAM_TCP_OPTIONS = ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),)
 ROOT = Path(__file__).parents[1]
 CHAT_HTML = Path(__file__).with_name("chat.html").read_bytes()
+LIVE_HTML = Path(__file__).with_name("live.html").read_bytes()
 CHAT_ASSETS = {
     f"/chat-assets/{name}": (Path(__file__).parent / "chat-assets" / name).read_bytes()
     for name in (
@@ -506,6 +509,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         elif path in CHAT_ASSETS:
             mime = "text/css" if path.endswith(".css") else "text/javascript"
             self._send(200, CHAT_ASSETS[path], f"{mime}; charset=utf-8")
+        elif path == "/live":
+            self._send(200, LIVE_HTML, "text/html; charset=utf-8")
         else:
             self._send(200, CHAT_HTML, "text/html; charset=utf-8")
 
@@ -523,6 +528,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def _get_status(self):
         self.send_json(200, self.server.status())
+
+    def _get_live(self):
+        self.send_json(200, self.server.live.snapshot())
 
     def _get_metrics(self):
         self._send(
@@ -932,12 +940,13 @@ _PAGE = Route(FrontendHandler._get_page, public=True)
 ROUTES = {
     **{
         ("GET", path): _PAGE
-        for path in ("/", "/index.html", "/favicon.ico", *CHAT_ASSETS)
+        for path in ("/", "/index.html", "/favicon.ico", "/live", *CHAT_ASSETS)
     },
     ("GET", "/health"): Route(FrontendHandler._get_health, public=True),
     ("GET", "/ready"): Route(FrontendHandler._get_ready, public=True),
     ("GET", "/status"): Route(FrontendHandler._get_status),
     ("GET", "/metrics"): Route(FrontendHandler._get_metrics),
+    ("GET", "/live.json"): Route(FrontendHandler._get_live),
     ("GET", dialects.responses.RESPONSE_PATH): Route(dialects.responses.get),
     ("DELETE", dialects.responses.RESPONSE_PATH): Route(dialects.responses.delete),
     ("GET", "/v1/models"): Route(
@@ -1060,6 +1069,8 @@ class FrontendServer(HTTPServer):
         )
         super().__init__(address, FrontendHandler, bind_and_activate)
         self.app = app
+        # The live page's viewers share one status snapshot.
+        self.live = LiveView(self.status)
 
     def status(self):
         status = self.app.status()
@@ -1514,6 +1525,7 @@ def main():
             lambda: runtime.capabilities.replies_file, thinking_key
         )
         server.app = app
+        server.live.adapter = read_adapter(model_root / "lora")
         # The app takes the server as ready from this record alone.
         serve_record.ready(args.serve_record)
         # Calls back at once if the engine has failed since it became ready.

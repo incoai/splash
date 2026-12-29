@@ -30,6 +30,7 @@ empty; Messages requires it.
 | `GET /health` | 200 while the server answers; public |
 | `GET /ready` | 200 while the server takes requests, else 503; public |
 | `GET /` | The chat page; public, off with `--no-webui` |
+| `GET /live`, `/live.json` | The live page and its data ([live page](#live-page)); the page is public and off with `--no-webui`, its data needs the key |
 
 ## Request fields
 
@@ -782,6 +783,32 @@ started.
 | `latency` | Histograms of the server's own steps: body, preparation, tokenization, grammar, images, queue and first token (`http_ttft`, from before the upload). |
 | `grammar_cache` | Whether compiled grammars are reused. |
 | `console.dropped_lines` | Log lines dropped because nobody read them ([console](server.md#console)). |
+
+### Live page
+
+`GET /live` draws what the engine is doing: its requests by phase, which lane each
+holds over the last minute, how wide its batches were over that minute, where first
+tokens' time went, its memory and KV pages, a LoRA adapter, its SSD cache, and what
+failed or holds the engine back. Under the lanes a GPU row shows which prompt's
+chunks and how many decode steps ran between two of the server's snapshots, from
+the engine's prefill and decode GPU time, so the lanes that a prompt chunk paused
+stand out; it is accurate to a snapshot's interval. Over the last minute it charts
+how busy the GPU and the Neural Engine were, how many prompt tokens came from the
+cache and how many draft tokens were accepted: the server samples the engine's
+running totals once a second while a page asks, and draws their growth. The server
+reads the adapter's name, rank, scale and targets from its files; the memory plan
+counts its matrices in the target's weights, and the page shows them there. The page
+reads `GET /live.json` twice a second, once a second while hidden, and keeps an API
+key only until it closes. The server asks the engine for its status at most four
+times a second, however many pages are open, and only while one asks: with none
+open it costs nothing.
+
+The engine reports what each request does, not when that changed or which lane or
+pages it holds. The server dates a change between two of its snapshots, so a bar
+starts or ends within a quarter second of the change, and gives lanes in the order
+the engine admits requests. A request's pages are estimated from its tokens and
+the page size in the status's `kv.block_tokens`, and the page map lays out the
+pool's counts in order, not where the pages are.
 
 ## Errors
 
