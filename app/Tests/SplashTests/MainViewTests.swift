@@ -148,7 +148,7 @@ extension MainViewTests {
         /// Clicks the Model row: the frame before, those after, and the one it settles on.
         func toggle() throws -> (before: Data, drawn: [Data], after: Data) {
             let before = try picture()
-            let row = NSPoint(x: 150, y: 106 + window.frame.height - closed)
+            let row = NSPoint(x: 150, y: 134 + window.frame.height - closed)
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 window.sendEvent(try #require(NSEvent.mouseEvent(
                     with: type, location: row, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,

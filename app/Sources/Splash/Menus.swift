@@ -4,6 +4,7 @@ import SwiftUI
 struct MenuBarPanel: View {
     @Environment(AppState.self) private var state
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @State private var models = false
     /// Measured, as a scroll view asks for no height of its own.
     @State private var modelRows: CGFloat = 0
@@ -81,6 +82,10 @@ struct MenuBarPanel: View {
             }
             if server.running || !state.installed.isEmpty {
                 Divider().padding(.horizontal, 8).padding(.vertical, 4)
+            }
+            PanelRow(title: "Settings…", shortcut: "⌘,") {
+                openSettings()
+                NSApp.activate()
             }
             PanelRow(title: "Quit Splash", shortcut: "⌘Q") { NSApp.terminate(nil) }
         }
