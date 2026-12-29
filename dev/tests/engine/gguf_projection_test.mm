@@ -650,7 +650,7 @@ void matrixWalk(MetalBackend &backend, const Linear &linear, uint32_t N, uint32_
       }
     }
   };
-  for (const Fmt f : {fmtNamed("af4g64"), Q4K, Q80}) {
+  for (const Fmt f : {fmtNamed("af4g64"), Q4K, Q80, IQ2XS}) {
     const Tensor t = tensor(backend, f, N, K);
     for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
       walked({&t}, epilogue, std::string(fmtName(f)) + " K=" + std::to_string(K) + " " + epilogueName(epilogue));
@@ -668,7 +668,7 @@ void matrixWalks(MetalBackend &backend) {
   device.gpuCoreCount = 12;
   device.memoryBytesPerSecond = 162'000'000'000;
   const Linear m6(device, Int8Activations::On, StepKind::Decode);
-  matrixWalk(backend, m6, 512, 2048, {40, 80, 112, 129, 144, 192}, 0);
+  matrixWalk(backend, m6, 512, 2048, {40, 56, 80, 112, 129, 144, 192}, 0);
   matrixWalk(backend, m6, 128, 8192, {80, 112, 144, 176}, 2);
   matrixWalk(backend, m6, 128, 8192, {200, 224, 256, 264, 400, 512}, 4);
 }
