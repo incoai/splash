@@ -1530,6 +1530,27 @@ bool ExpertStore::fillFree() {
   return !impl.fillFailed;
 }
 
+void ExpertStore::setLoop(LayerLoop loop) {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (loop.passes <= 1 || loop.first == loop.end) {
+    for (Impl::Size &size : impl.sizes) size.recycling.setPinWindow(0);
+    return;
+  }
+  if (loop.first > loop.end || loop.end > impl.blocks.size())
+    throw std::invalid_argument("expert store loop range exceeds its blocks");
+  // Serial advances once per streamed block load, so the repeat distance is the streamed blocks in the loop.
+  uint32_t span = 0;
+  std::vector<uint8_t> looped(impl.sizes.size(), 0);
+  for (uint32_t block = loop.first; block < loop.end; ++block) {
+    if (!impl.streams(block)) continue;
+    ++span;
+    looped[impl.blocks[block].size] = 1;
+  }
+  for (uint32_t index = 0; index < impl.sizes.size(); ++index)
+    impl.sizes[index].recycling.setPinWindow(looped[index] ? span : 0);
+}
+
 ExpertStoreStats ExpertStore::stats() const {
   ExpertStoreStats result;
   {

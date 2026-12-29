@@ -381,6 +381,207 @@ TEST(ClaimsAllocateNothing) {
   require(slots.ghostHits() > 0, "the loads hit no ghost");
 }
 
+TEST(FrequencyProtectsHotFrequentSlots) {
+  SlotRecycler slots(4);
+  for (uint64_t key = 0; key < 4; ++key) static_cast<void>(slots.claim(key, 1, false));
+  // Saturate key 0's frequency, then touch 1..3 once so key 0 sits oldest at T2's head.
+  slots.touch(*slots.find(0), 2, false);
+  slots.touch(*slots.find(0), 3, false);
+  slots.touch(*slots.find(0), 4, false);
+  slots.touch(*slots.find(1), 5, false);
+  slots.touch(*slots.find(2), 6, false);
+  slots.touch(*slots.find(3), 7, false);
+  // Evicting from T2 spares hotter key 0 and evicts colder key 1 instead.
+  static_cast<void>(slots.claim(10, 8, false));
+  require(slots.find(0).has_value() && !slots.find(1), "frequency did not spare the hotter T2 head");
+  // Touching the same slot repeatedly within one load must not raise its frequency more than once.
+  SlotRecycler dedup(3);
+  for (uint64_t key = 0; key < 3; ++key) static_cast<void>(dedup.claim(key, 1, false));
+  for (int i = 0; i < 4; ++i) dedup.touch(*dedup.find(0), 2, false);
+  dedup.touch(*dedup.find(1), 3, false);
+  dedup.touch(*dedup.find(2), 4, false);
+  // All three have frequency 1, so key 0 (oldest) is evicted first.
+  static_cast<void>(dedup.claim(10, 5, false));
+  require(!dedup.find(0), "repeated touches in one load inflated frequency");
+  // Without reuse, a formerly hot key decays and is evicted once a new recurring working set takes over.
+  uint64_t shiftLoad = 9;
+  for (int cycle = 0; cycle < 8; ++cycle) {
+    for (uint64_t key = 100; key < 104; ++key) {
+      if (const auto found = slots.find(key)) slots.touch(*found, shiftLoad++, false);
+      else static_cast<void>(slots.claim(key, shiftLoad++, false));
+    }
+  }
+  require(!slots.find(0), "a stale hot key failed to decay after a workload shift");
+}
+
+TEST(SoftPinWindowSmallCacheNeverDeadlocks) {
+  for (const uint32_t capacity : {1u, 2u, 4u, 8u, 16u}) {
+    SlotRecycler slots(capacity);
+    slots.setPinWindow(16);
+    // Pure-T1 misses exercising the T1-full fallback with every slot inside the soft-pin window.
+    for (uint64_t load = 1; load <= 100; ++load) {
+      const uint32_t taken = slots.claim(load, load, false);
+      require(taken < capacity, "soft-pin fallback returned a slot past capacity");
+    }
+    // Mixed T1 + T2 misses where every non-hard-pinned slot is inside the soft-pin window.
+    uint64_t nextKey = 1000, load = 101;
+    for (int step = 0; step < 100; ++step) {
+      if (const auto hit = slots.find(nextKey - 1)) slots.touch(*hit, load, false);
+      if (capacity == 1) ++load;
+      const uint32_t taken = slots.claim(nextKey++, load++, false);
+      require(taken < capacity, "mixed soft-pin fallback returned a slot past capacity");
+    }
+    // Hard pin (same load) must still throw when every slot is held by the active load.
+    const uint64_t hardLoad = load + 10;
+    for (uint32_t k = 0; k < capacity; ++k) static_cast<void>(slots.claim(5000 + k, hardLoad, false));
+    rejects([&] { static_cast<void>(slots.claim(6000, hardLoad, false)); }, "fewer slots",
+            "soft-pin fallback overrode hard pin");
+  }
+}
+
+TEST(LoadZeroHasNoUnderflow) {
+  SlotRecycler slots(2);
+  slots.setPinWindow(16);
+  const uint32_t first = slots.claim(10, 0, false);
+  const uint32_t second = slots.claim(11, 0, false);
+  require(first != second, "load 0 claims collided");
+  rejects([&] { static_cast<void>(slots.claim(12, 0, false)); }, "fewer slots", "load 0 hard pin failed");
+  slots.touch(first, 0, false);
+  require(slots.claim(12, 1, false) == second, "load 1 after load 0 failed");
+  slots.touch(first, 1, false);
+  require(slots.claim(13, 2, false) == second && slots.find(10) == first, "load 2 after load 1 failed");
+}
+
+TEST(CompactionPreservesFrequency) {
+  SlotRecycler slots(6);
+  for (uint64_t key = 0; key < 6; ++key) require(slots.claim(key, 1, false) == key, "fresh claim moved");
+  // Make key 5 (at slot 5 >= 4) hot, and keys 0..2 lukewarm so key 5 sits oldest in T2.
+  slots.touch(5, 2, false);
+  slots.touch(5, 3, false);
+  slots.touch(5, 4, false);
+  slots.touch(0, 5, false);
+  slots.touch(1, 6, false);
+  slots.touch(2, 7, false);
+  // Compaction to 4 evicts T1 (slots 3 and 4) and relocates key 5 from slot 5 into slot 3.
+  slots.compact(4, [](uint32_t) {}, [](uint32_t, uint32_t) {});
+  require(slots.find(5) == 3, "compaction did not relocate hot key 5 into slot 3");
+  // Next T2 eviction must spare relocated hot key 5 and evict lukewarm key 0.
+  static_cast<void>(slots.claim(100, 8, false));
+  require(slots.find(5).has_value() && !slots.find(0), "compaction lost moved slot's frequency");
+  // Compaction itself spares hotter T2 keys over colder ones.
+  SlotRecycler hot(4);
+  for (uint64_t key = 0; key < 4; ++key) static_cast<void>(hot.claim(key, 1, false));
+  hot.touch(*hot.find(0), 2, false);
+  hot.touch(*hot.find(0), 3, false);
+  hot.touch(*hot.find(0), 4, false);
+  hot.touch(*hot.find(1), 5, false);
+  hot.touch(*hot.find(2), 6, false);
+  hot.touch(*hot.find(3), 7, false);
+  hot.compact(2, [](uint32_t) {}, [](uint32_t, uint32_t) {});
+  require(hot.find(0).has_value(), "compaction evicted the hottest T2 key");
+}
+
+TEST(DefaultPinWindowZeroAndResetPreservesWindow) {
+  SlotRecycler slots(4);
+  require(slots.pinWindow() == 0, "default pin window must be zero");
+  for (uint64_t key = 0; key < 4; ++key) static_cast<void>(slots.claim(key, 1, false));
+  for (uint64_t key = 0; key < 3; ++key) slots.touch(*slots.find(key), 2, false);
+  // With pinWindow == 0, T1's key 3 from load 1 is immediately evicted at load 2.
+  static_cast<void>(slots.claim(4, 2, false));
+  require(!slots.find(3), "default zero pin window soft-pinned a T1 slot");
+  slots.setPinWindow(16);
+  slots.reset();
+  slots.resize(8);
+  require(slots.pinWindow() == 16, "reset or resize cleared pin window");
+}
+
+TEST(LoopPassPinLiftsTwoPassHitRate) {
+  constexpr uint32_t kSlots = 480, kLoopLayers = 16, kExtraLayers = 2, kExperts = 128, kRoute = 16;
+  // Deterministic heavy-tailed per-layer trace where Pass 2 repeats Pass 1's routes 16 loads later.
+  const auto run = [](uint32_t pinWindow) {
+    Arena arena(kSlots);
+    arena.order.setPinWindow(pinWindow);
+    uint64_t state = 0x9e3779b97f4a7c15ull;
+    const auto next = [&] {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      return state;
+    };
+    const auto sampleLayer = [&](uint32_t layer) {
+      std::vector<uint64_t> experts;
+      while (experts.size() < kRoute) {
+        // Quartic bias concentrates draws on low expert ids (heavy-tailed MoE routing).
+        const double u = double(next() & 0xffffffu) / double(1u << 24);
+        const uint64_t id = static_cast<uint64_t>(u * u * u * u * kExperts);
+        const uint64_t key = uint64_t{layer} << 32 | std::min<uint64_t>(id, kExperts - 1);
+        if (std::ranges::find(experts, key) == experts.end()) experts.push_back(key);
+      }
+      return experts;
+    };
+    uint64_t pass2Hits = 0, pass2Routes = 0, totalHits = 0, totalRoutes = 0;
+    for (uint32_t cycle = 0; cycle < 40; ++cycle) {
+      std::vector<std::vector<uint64_t>> pass1(kLoopLayers);
+      for (uint32_t layer = 0; layer < kLoopLayers; ++layer) {
+        pass1[layer] = sampleLayer(layer);
+        const uint32_t h = arena.route(pass1[layer], false);
+        if (cycle >= 10) {
+          totalHits += h;
+          totalRoutes += kRoute;
+        }
+      }
+      for (uint32_t layer = 0; layer < kLoopLayers; ++layer) {
+        // Pass 2 reuses 12 of Pass 1's 16 experts and swaps 4.
+        std::vector<uint64_t> keys(pass1[layer].begin(), pass1[layer].begin() + 12);
+        for (const uint64_t candidate : sampleLayer(layer))
+          if (keys.size() < kRoute && std::ranges::find(keys, candidate) == keys.end()) keys.push_back(candidate);
+        const uint32_t h = arena.route(keys, false);
+        if (cycle >= 10) {
+          pass2Hits += h;
+          pass2Routes += keys.size();
+          totalHits += h;
+          totalRoutes += keys.size();
+        }
+      }
+      for (uint32_t layer = kLoopLayers; layer < kLoopLayers + kExtraLayers; ++layer) {
+        const uint32_t h = arena.route(sampleLayer(layer), false);
+        if (cycle >= 10) {
+          totalHits += h;
+          totalRoutes += kRoute;
+        }
+      }
+    }
+    return std::pair{double(pass2Hits) / double(pass2Routes), double(totalHits) / double(totalRoutes)};
+  };
+  const auto [basePass2, baseTotal] = run(0);
+  const auto [pinnedPass2, pinnedTotal] = run(kLoopLayers);
+  require(pinnedPass2 > basePass2 + 0.04 && pinnedTotal > baseTotal + 0.02,
+          "loop pass pin did not lift two-pass hit rate: basePass2=" + std::to_string(basePass2) +
+              " pinnedPass2=" + std::to_string(pinnedPass2) + " baseTotal=" + std::to_string(baseTotal) +
+              " pinnedTotal=" + std::to_string(pinnedTotal));
+  // Scans with a nonzero pin window must still spare frequent slots.
+  Arena scan(6);
+  scan.order.setPinWindow(16);
+  const std::vector<uint64_t> frequent{0, 1, 2};
+  static_cast<void>(scan.route(frequent, false));
+  require(scan.route(frequent, false) == 3, "frequent keys not resident before scan");
+  for (uint64_t expert = 100; expert < 140; expert += 2) static_cast<void>(scan.route({expert, expert + 1}, true));
+  require(scan.route(frequent, false) == 3, "a scan with pinWindow set evicted frequent keys");
+  // Zero allocations on the hot path with pinWindow enabled.
+  SlotRecycler hot(64);
+  hot.setPinWindow(16);
+  uint64_t before = 0;
+  for (uint64_t load = 1; load <= 200; ++load) {
+    if (load == 50) before = allocations;
+    for (uint64_t k = 0; k < 8; ++k) {
+      const uint64_t key = k < 4 ? k : 100 + (load * 4 + k) % 80;
+      if (const auto slot = hot.find(key)) hot.touch(*slot, load, false);
+      else static_cast<void>(hot.claim(key, load, false));
+    }
+  }
+  require(allocations == before, "a pinned claim allocated: " + std::to_string(allocations - before));
+}
+
 } // namespace
 
 int main(int argc, char **argv) { return splash::test::runTests("slot-recycler", argc, argv); }

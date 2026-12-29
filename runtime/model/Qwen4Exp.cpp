@@ -180,6 +180,7 @@ Qwen4ExpWeights loadTargetWeights(metal::MetalBackend &backend, Qwen4ExpLayout l
       backend, weightLayout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Qwen4ExpWeights result;
         result.layout = layout;
+        if (layout.looped() && experts.store) experts.store->setLoop(layout.loop());
         result.pleHash = readPleHash(loader, layout);
         result.layers.reserve(weightLayout.layers);
         const uint32_t streams = layout.streamWidth();

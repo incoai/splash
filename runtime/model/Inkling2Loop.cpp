@@ -122,6 +122,7 @@ Inkling2LoopWeights loadTargetWeights(metal::MetalBackend &backend, Inkling2Loop
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Inkling2LoopWeights result;
         result.layout = layout;
+        if (experts.store) experts.store->setLoop(layout.schedule());
         result.layers.reserve(layout.weightLayers);
         for (uint32_t index = 0; index < layout.weightLayers; ++index) {
           WeightFile file = loader.layer(index);

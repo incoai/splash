@@ -7,6 +7,7 @@
 #include "model/ExpertChunkLayout.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/GgufImage.hpp"
+#include "model/LayerLoop.hpp"
 #include "model/SsdReaders.hpp"
 #include "model/WeightMemory.hpp"
 #include "ops/MoE.hpp"
@@ -63,6 +64,8 @@ public:
   // Reads a few absent experts into free slots; false once neither is left, and for good once a read failed, which a
   // load that routes the expert repeats and reports.
   [[nodiscard]] bool fillFree();
+  // Soft-pins sizes whose blocks repeat across a layer loop so earlier passes survive until the next pass.
+  void setLoop(LayerLoop loop);
   [[nodiscard]] ExpertStoreStats stats() const;
   // Source bytes read by loads, as the last round published them; any thread, never waits for a load.
   [[nodiscard]] uint64_t readBytes() const;
