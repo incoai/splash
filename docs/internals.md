@@ -866,7 +866,11 @@ each. In a prompt, `KvHistoryStream` stages one layer's pages at a time, and the
 usual kernels run over the staging. A command none of whose requests has such a
 page encodes as if spilling did not exist. A family declares its block size and
 row counts in `model::SparseKvShape`, from which the memory plan sizes the
-cache.
+cache. Each lane needs 16 rows of 512 blocks per layer. The automatic cache
+can lend its 4,096 extra slots per layer to the expert store under pressure.
+During verification the indexer uses the logits buffer after draft selection
+and before the target head writes its logits. The arena reserves the larger
+of the two sizes.
 
 ### Attention over selected tokens
 

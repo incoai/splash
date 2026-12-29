@@ -212,7 +212,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     step.rangeEnd = layers.end;
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       // A decode step's inputs were prepared per lane.
-      step.scratch = steps_.verifyScratch(geometry_.stepStorageRows());
+      step.scratch = steps_.verifyScratch(geometry_.stepStorageRows(), step.buffers.transient);
       std::array<uint32_t, ExecutionLimits::maximumBatchWidth> positions{};
       std::vector<metal::MetalBuffer> indexTables;
       for (uint32_t lane = 0; lane < d->step.lanes; ++lane) {

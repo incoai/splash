@@ -1210,9 +1210,9 @@ int main() {
                               {299'270'144, 240'861'184, 240'861'184});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {108'888'064, 101'744'640},
                               {320'536'576, 312'983'552, 312'983'552});
-    // PLE and the mixer share their row buffers with the block scores.
+    // Prefill shares the block scores with PLE and the mixer. Verify shares them with logits.
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {136'249'344, 127'664'128}, {464'683'008, 398'671'872, 398'671'872});
+                              {119'455'744, 110'870'528}, {464'683'008, 398'671'872, 398'671'872});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {147'800'064, 143'425'536}, {460'718'080, 380'895'232, 380'895'232});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),

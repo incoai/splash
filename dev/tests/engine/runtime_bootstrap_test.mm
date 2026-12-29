@@ -378,10 +378,10 @@ void testWarmupLeavesTheRestoreItsState() {
   // Qwen3.8-Flash-Next's: its Index runway, its readers' tables with two
   // staging buffers, and its hot block cache's floor.
   spilling.spill = {.enabled = true,
-                    .hotFloorBytes = 613'416'960,
+                    .hotFloorBytes = 408'944'640,
                     .indexRunwayBytes = 6'291'456,
                     .tableBytes = 589'824,
-                    .floorBytes = 6'881'280 + 613'416'960};
+                    .floorBytes = 6'881'280 + 408'944'640};
   uint32_t restored = 0, kept = 0;
   for (const ModelMemoryProfile &profile : {test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 1 * kGiB), spilling}) {
     const EngineMemoryPlan least = test::requireMemoryPlan(device(), profile);

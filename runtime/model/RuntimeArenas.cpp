@@ -348,7 +348,7 @@ uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
     const auto tensor = static_cast<DecodeTensor>(index);
     const uint32_t shares =
         decodeTensorShares(tensor, decodeTensorArenaLanes(tensor, geometry.target.lanes, draftLanes));
-    bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[index], shares, "decode tensor")), "decode arena");
+    bytes = checkedAdd(bytes, decodeTensorReservation(geometry, tensor, sizes[index], shares), "decode arena");
   }
   return bytes;
 }

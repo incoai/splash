@@ -27,6 +27,13 @@ uint64_t extentsBytes(const kv::Layout &layout, uint64_t pages, uint64_t pageByt
       [&](uint32_t extentPages) { return (pages + extentPages - 1) / extentPages * extentPages * pageBytes; });
 }
 
+// Keep another 8 rows of selections between steps when the budget allows it.
+uint64_t hotTarget(const StreamedMemoryInputs &in, uint32_t lanes) {
+  const auto &shape = *in.sparseKv;
+  const uint64_t slots = shape.requiredSlots(lanes) + uint64_t{8} * shape.selectedBlocks;
+  return extentsBytes(in.kvLayout, slots >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS, in.kvLayout.kvBytesPerModelPage());
+}
+
 // An automatic part may load whole or grow with the budget.
 struct Part final {
   uint64_t charged = 0;  // bytes the floors charge it
@@ -129,9 +136,7 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
   spill.slotBytes = in.kvSlotBytes;
   spill.laneSlots = shape.laneSlots();
   spill.hotFloorBytes = spill.hotTargetBytes = spillFloors.hotFloorBytes;
-  spill.hotLimitBytes = extentsBytes(
-      layout, shape.requiredSlots(in.lanes) >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS,
-      layout.kvBytesPerModelPage());
+  spill.hotLimitBytes = hotTarget(in, in.lanes);
   spill.indexRunwayBytes = spillFloors.indexRunwayBytes;
   spill.stagingBytes = spillFloors.stagingBytes(spill.floorTokens, spill.stagingBuffers);
   spill.tableBytes = readerTableBytes(in, spill.hotTargetBytes, spill.stagingBuffers);
@@ -163,26 +168,33 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
             "the floors of the memory plan require " + std::to_string(floors) +
                 " bytes but the Metal memory budget is " + std::to_string(in.hardBudgetBytes) + " bytes",
             floors};
-  // An explicit hot cache is paid first: what it adds beyond the staging it shares memory with, and its table.
-  if (spill.enabled && in.hotCacheBytes) {
-    const uint64_t target = *in.hotCacheBytes;
+  // A larger cache can give back its extra extents, but its table stays for the life of the engine.
+  const auto setHotTarget = [&](uint64_t target, uint64_t table) {
+    spill.hotTargetBytes = target;
+    spill.floorBytes += table;
+    spill.tableBytes += table;
+  };
+  // Preserve one lane's reuse when it fits. Only an explicit target can refuse a start.
+  if (spill.enabled) {
+    const uint64_t target = in.hotCacheBytes.value_or(hotTarget(in, 1));
     if (target < spill.hotFloorBytes)
       return {std::nullopt, "--sparse-kv-memory of " + std::to_string(target / kMiB) +
                                 " MiB is less than the hot block cache's floor, " +
                                 std::to_string(spill.hotFloorBytes / kMiB) + " MiB"};
     const uint64_t readers = spill.readerBytes(),
-                   added = saturatingSubtract(target, readers) +
-                           readerTableBytes(in, target, spill.stagingBuffers) - spill.tableBytes;
-    if (added > in.hardBudgetBytes - floors)
+                   table = readerTableBytes(in, target, spill.stagingBuffers) - spill.tableBytes,
+                   added = saturatingSubtract(target, readers) + table;
+    if (added <= in.hardBudgetBytes - floors) {
+      setHotTarget(target, table);
+      spill.hotLimitBytes = std::max(spill.hotLimitBytes, target);
+      floors += added;
+    } else if (in.hotCacheBytes) {
       return {std::nullopt, "--sparse-kv-memory of " + std::to_string(target / kMiB) +
                                 " MiB is more than the readers' floor, the larger of the hot block cache's floor "
                                 "and the history staging, " +
                                 std::to_string(readers / kMiB) + " MiB, and the " +
                                 std::to_string((in.hardBudgetBytes - floors) / kMiB) + " MiB the floors leave"};
-    spill.hotTargetBytes = target;
-    spill.hotLimitBytes = std::max(spill.hotLimitBytes, target);
-    spill.tableBytes = readerTableBytes(in, target, spill.stagingBuffers);
-    floors += added;
+    }
   }
   // A second staging buffer reads the next layer during this one's attention; costing only its table, it goes first.
   const auto readersAdded = [&] {
@@ -202,8 +214,7 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
     const uint64_t target = std::max(spill.hotTargetBytes, std::min(spill.hotLimitBytes, spill.readerBytes()));
     const uint64_t table = readerTableBytes(in, target, spill.stagingBuffers) - spill.tableBytes;
     if (target <= spill.hotTargetBytes || table > available) return 0;
-    spill.hotTargetBytes = target;
-    spill.tableBytes += table;
+    setHotTarget(target, table);
     return table;
   };
   if (spill.enabled && !readersAdded() && tableAdded() <= in.hardBudgetBytes - floors) {
@@ -284,10 +295,12 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
     plan.cachedStatesBytes = in.cachedStateBytes;
   }
   if (experts.automatic && plan.expertBytes) {
-    if (spill.enabled)
-      plan.expertLentBytes = std::min(spill.floorBytes - spill.heldBytes(),
+    if (spill.enabled) {
+      // Lend idle spill memory, including automatic reuse above the floor that staging does not already cover.
+      const uint64_t reuse = in.hotCacheBytes ? 0 : spill.readerBytes() - std::max(spill.hotFloorBytes, spill.stagingBytes);
+      plan.expertLentBytes = std::min(spill.floorBytes - spill.heldBytes() + reuse,
                                       saturatingSubtract(in.experts.storeBytes, plan.expertBytes));
-    else
+    } else
       plan.expertFloorShare = kExpertFloorShare;
   }
   return {plan, {}};

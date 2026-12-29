@@ -360,6 +360,8 @@ struct QwenTargetScratchBytes final {
   uint64_t decode = 0;
   // Of a prefill, what holds nothing while a layer's mixer or FFN runs: it lies over their workspace in the arena.
   uint64_t transient = 0;
+  // Verify scratch used after draft selection and before the target head writes logits.
+  uint64_t beforeHead = 0;
 };
 
 struct QwenDenseFfnWeights final {

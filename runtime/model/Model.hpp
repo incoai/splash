@@ -470,12 +470,10 @@ struct SparseKvShape final {
   uint32_t verifyRows = 0;
   uint32_t denseHistoryTokens = 0;
 
-  // Rows' worth of spare slots, so that the lanes' selections do not evict each other's blocks.
-  static constexpr uint32_t kSpareRows = 8;
-  // Slots a layer of the hot block cache; with fewer free, a lane's resolve throws.
+  // Only complete history blocks need slots. A verify row's partial block is on a Full page.
   [[nodiscard]] constexpr uint64_t laneSlots() const noexcept { return uint64_t{verifyRows} * selectedBlocks; }
   [[nodiscard]] constexpr uint64_t requiredSlots(uint32_t lanes) const noexcept {
-    return lanes ? uint64_t{lanes} * laneSlots() + uint64_t{kSpareRows} * selectedBlocks : 0;
+    return uint64_t{lanes} * laneSlots();
   }
   bool operator==(const SparseKvShape &) const = default;
 };

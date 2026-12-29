@@ -697,20 +697,21 @@ StreamedMemoryPlan requirePlan(const StreamedMemoryInputs &inputs) {
   return *result.plan;
 }
 
-// A verify block's 16 rows x 512 blocks and 8 rows' spare a layer, in whole extents: 585 MiB.
+// A verify block's 16 rows x 512 blocks a layer, in whole extents: 390 MiB.
 TEST(HotBlockCacheIsDefinedOnce) {
   const model::SparseKvShape shape = test::sparseKvShape();
-  require(shape.laneSlots() == 8'192 && shape.requiredSlots(0) == 0 && shape.requiredSlots(1) == 12'288 &&
-              shape.requiredSlots(4) == 36'864,
-          "the hot block cache's floor is not lanes x laneSlots and 8 rows' spare");
+  require(shape.laneSlots() == 8'192 && shape.requiredSlots(0) == 0 && shape.requiredSlots(1) == 8'192 &&
+              shape.requiredSlots(4) == 32'768,
+          "the hot block cache's floor is not the slots its lanes need");
   const KvSpillPlan spill = requirePlan(kFlashNext.inputs(kM5Pro)).spill;
   const kv::Layout layout = test::sparseKvLayout();
-  require(spill.enabled && spill.laneSlots == 8'192 && spill.hotFloorBytes == 6 * 256 * layout.kvBytesPerModelPage() &&
-              spill.hotFloorBytes == 613'416'960,
+  require(spill.enabled && spill.laneSlots == 8'192 && spill.hotFloorBytes == 4 * 256 * layout.kvBytesPerModelPage() &&
+              spill.hotFloorBytes == 408'944'640,
           "the hot floor is not requiredSlots(1) in whole extents");
   // Without --sparse-kv-memory its target is what the readers' memory holds,
   // up to its limit, never below its floor.
-  require(spill.hotTargetBytes >= spill.hotFloorBytes && spill.hotTargetBytes <= spill.hotLimitBytes &&
+  require(spill.hotLimitBytes == 18 * 256 * layout.kvBytesPerModelPage() &&
+              spill.hotTargetBytes >= spill.hotFloorBytes && spill.hotTargetBytes <= spill.hotLimitBytes &&
               spill.hotTargetBytes == std::min(spill.hotLimitBytes, spill.readerBytes()),
           "the hot cache's automatic target is not the readers' memory up to its limit");
   require(spill.indexRunwayBytes == 256 * layout.indexBytesPerModelPage() && spill.densePages == 64 &&
@@ -730,7 +731,7 @@ TEST(FlashNextOnTheThreeMacs) {
             std::string("Flash-Next's table on the ") + mac.name + " does not stream through its share");
     // Together they fill the budget, or leave the KV more where the experts load whole.
     const uint64_t charged = inputs.fixedBytes + inputs.arenaBytes[plan.expertBytes != 0][1] + inputs.laneStateBytes +
-                             spill.floorBytes +
+                             spill.floorBytes + (spill.readerBytes() - std::max(spill.stagingBytes, spill.hotFloorBytes)) +
                              (plan.expertBytes ? plan.expertBytes : kFlashNext.experts.allBytes) + plan.tableBytes +
                              budgetPagesHolding(test::sparseKvLayout(), 2'049) *
                                  (page + 32 * model::kLookupIndexTokenBytes);
@@ -800,10 +801,11 @@ TEST(SpillAllowanceFollowsASmallerRequestedContext) {
   inputs.requestedContextTokens = 16'384;
   const StreamedMemoryPlan plan = requirePlan(inputs);
   const uint64_t charged = inputs.fixedBytes + inputs.arenaBytes[plan.expertBytes != 0][1] + inputs.laneStateBytes +
-                           plan.spill.floorBytes + plan.expertBytes + plan.tableBytes +
+                           plan.spill.floorBytes + (585 - 390) * kMiB + plan.expertBytes + plan.tableBytes +
                            budgetPagesHolding(test::sparseKvLayout(), 513) *
                                (page + 32 * model::kLookupIndexTokenBytes);
-  require(plan.spill.enabled && plan.expertBytes && charged == hardBudget(kM6),
+  require(plan.spill.enabled && plan.expertBytes && plan.spill.hotTargetBytes == 585 * kMiB &&
+              plan.spill.hotFloorBytes == 390 * kMiB && charged == hardBudget(kM6),
           "Flash-Next with a 16K context kept more than 16K tokens resident beside its experts");
 }
 
@@ -1343,6 +1345,11 @@ TEST(OverridesAndRefusals) {
   const uint64_t staging = automatic.spill.stagingBytes;
   require(staging > 900 * kMiB && automatic.spill.readerBytes() == staging,
           "the Studio's readers were not its history staging");
+  inputs.hotCacheBytes = 390 * kMiB;
+  const KvSpillPlan minimum = requirePlan(inputs).spill;
+  require(minimum.hotFloorBytes == 390 * kMiB && minimum.hotTargetBytes == minimum.hotFloorBytes &&
+              minimum.readerBytes() == staging,
+          "a hot cache of exactly one lane's selections was not enough");
   inputs.hotCacheBytes = 900 * kMiB;
   const StreamedMemoryPlan within = requirePlan(inputs);
   inputs.hotCacheBytes = staging + kGiB;
@@ -1351,13 +1358,15 @@ TEST(OverridesAndRefusals) {
               within.spill.readerBytes() == staging && raised.spill.hotTargetBytes == staging + kGiB &&
               raised.spill.hotFloorBytes == automatic.spill.hotFloorBytes &&
               raised.spill.tableBytes > automatic.spill.tableBytes &&
+              raised.spill.floorBytes - raised.spill.tableBytes - raised.spill.stagingBytes ==
+                  automatic.spill.floorBytes - automatic.spill.tableBytes - staging &&
               automatic.expertBytes - raised.expertBytes ==
                   kGiB + raised.spill.tableBytes - automatic.spill.tableBytes &&
               raised.spill.readerBytes() == staging + kGiB,
           "--sparse-kv-memory did not take from the experts exactly what it adds to the readers and their tables");
   // Below its floor, or beyond what the floors leave, it is refused by name
   // as a setting, never as floors the budget cannot hold.
-  for (const auto &[bytes, refusal] : {std::pair<uint64_t, std::string>{300 * kMiB, "is less than"},
+  for (const auto &[bytes, refusal] : {std::pair<uint64_t, std::string>{390 * kMiB - 1, "is less than"},
                                        std::pair<uint64_t, std::string>{24 * kGiB, "MiB the floors leave"}}) {
     inputs.hotCacheBytes = bytes;
     const StreamedMemoryResult refused = planStreamedMemory(inputs);
@@ -1421,6 +1430,9 @@ TEST(SpillHoldsTheArenasOfASpillingRuntime) {
                         kFlashNext.experts.allBytes + kFlashNext.table.allBytes;
   for (inputs.hardBudgetBytes = base; !requirePlan(inputs).spill.enabled; inputs.hardBudgetBytes += 16 * kMiB)
     require(inputs.hardBudgetBytes < base + 4 * kGiB, "no budget let the target spill");
+  const KvSpillPlan tight = requirePlan(inputs).spill;
+  require(tight.hotTargetBytes == tight.hotFloorBytes && tight.hotFloorBytes == 390 * kMiB,
+          "an automatic cache reserved spare rows at the first budget that can spill");
   inputs.spillArenaBytes.fill({chunk + kExtra, chunk + kExtra});
   require(!requirePlan(inputs).spill.enabled, "spilling was planned beside arenas its runtime does not run");
   inputs.hardBudgetBytes += kExtra;
@@ -1507,12 +1519,23 @@ TEST(ServedPlanStagesAsTheSizedPlan) {
 TEST(PlanSetsTheStoresFloor) {
   const StreamedMemoryInputs inputs = kFlashNext.inputs(kM6);
   const StreamedMemoryPlan spilling = requirePlan(inputs);
-  require(spilling.spill.enabled && spilling.expertBytes && spilling.expertFloorShare == 1.0 &&
-              spilling.expertLentBytes == spilling.spill.floorBytes - spilling.spill.heldBytes(),
+  const KvSpillPlan &spill = spilling.spill;
+  const uint64_t reuse = spill.readerBytes() - std::max(spill.hotFloorBytes, spill.stagingBytes);
+  require(spill.enabled && spilling.expertBytes && spilling.expertFloorShare == 1.0 &&
+              spilling.expertLentBytes == spill.floorBytes - spill.heldBytes() + reuse,
           "a store that can spill does not keep what the plan charges it, lent the idle spill floors");
+  StreamedMemoryInputs small = inputs;
+  small.requestedContextTokens = 65'536;
+  const StreamedMemoryPlan automatic = requirePlan(small);
+  small.hotCacheBytes = automatic.spill.hotTargetBytes;
+  const StreamedMemoryPlan fixed = requirePlan(small);
+  require(automatic.expertBytes == fixed.expertBytes &&
+              automatic.expertLentBytes == fixed.expertLentBytes + 195 * kMiB,
+          "an idle automatic cache did not lend the store its eight spare rows");
   StreamedMemoryInputs nearly = inputs;
-  nearly.hardBudgetBytes += inputs.experts.allBytes - spilling.expertBytes - 800 * kMiB;
   nearly.experts.storeBytes = inputs.experts.allBytes + 256 * kMiB;
+  // The store can borrow one byte more than its staging and every expert need.
+  nearly.hardBudgetBytes += nearly.experts.storeBytes - spilling.expertBytes - spilling.expertLentBytes + 1;
   const StreamedMemoryPlan most = requirePlan(nearly);
   require(most.expertBytes + most.expertLentBytes == nearly.experts.storeBytes,
           "the idle spill floors do not lend a store its staging beside every expert");

@@ -43,8 +43,8 @@ using test::TestKvCopy;
 
 constexpr uint32_t kExtentPages = 256, kPlaces = 8;
 constexpr uint32_t kExtentSlots = kExtentPages * kPlaces;
-// A lane of 16 rows selects 1,024 slots, more than the 512 that the floors keep spare.
-constexpr uint32_t kSelectedBlocks = 64;
+// One lane's selections fill one extent exactly.
+constexpr uint32_t kSelectedBlocks = kExtentSlots / SPLASH_TARGET_VERIFY_ROWS;
 
 constexpr model::SparseKvShape shapeOf(uint32_t selectedBlocks) {
   return {.blockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, .selectedBlocks = selectedBlocks,
@@ -223,8 +223,15 @@ void refusesWhatItCannotPlace(const char *metallib) {
   require(cache.reserveLane(0).granted() && cache.stats().slotsPerLayer == kExtentSlots,
           "a lane's floor is not one extent");
   auto stats = std::make_shared<KvReadStats>();
-  static_cast<void>(resolve(backend, cache, 0, lanes, {blocksOf(0, 256)}, stats));
+  const auto full = resolve(backend, cache, 0, lanes, {blocksOf(1, 257)}, stats);
   require(stats->misses == kExtentSlots, "a resolve did not fill the cache");
+  // The first page misses. Every hit after it must keep its slot while the misses take the last page's.
+  auto mixed = std::make_shared<KvReadStats>();
+  const auto next = resolve(backend, cache, 0, lanes, {blocksOf(0, 256)}, mixed);
+  require(mixed->misses == kPlaces && mixed->hits == kExtentSlots - kPlaces &&
+              std::equal(next[0].begin() + kPlaces, next[0].end(), full[0].begin()) &&
+              std::set<uint32_t>(next[0].begin(), next[0].end()).size() == kExtentSlots,
+          "a resolve at the floor displaced a hit or shared a slot");
   std::vector<uint32_t> past = blocksOf(0, 256);
   past.push_back(256 * kPlaces);
   rejects([&] { static_cast<void>(resolve(backend, cache, 0, lanes, {past}, std::make_shared<KvReadStats>())); },
@@ -356,11 +363,12 @@ void growsAsAPool(MetalBackend &backend) {
   const uint64_t extent = extentBytes(layout);
   uint64_t allocated = 0;
   bool refuse = false;
-  KvBlockCache cache = makeCache(backend, layout, 4, [&](uint64_t bytes, const std::function<void()> &allocate) {
+  const auto admit = [&](uint64_t bytes, const std::function<void()> &allocate) {
     if (refuse) return metal::AllocationResult(metal::AllocationFailure::EngineBudget);
     allocated += bytes;
     return test::admitAll(bytes, allocate);
-  });
+  };
+  KvBlockCache cache = makeCache(backend, layout, 4, admit, 80);
   require(cache.extentBytes() == extent, "the cache's extent is not the pool's");
   // Three lanes that wait lack two extents together, not one each.
   require(cache.lanesShortfallBytes(3) == 2 * extent && !cache.lanesShortfallBytes(0),

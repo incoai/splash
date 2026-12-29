@@ -667,6 +667,13 @@ constexpr uint32_t decodeTensorCount =
 [[nodiscard]] constexpr uint32_t decodeTensorShares(DecodeTensor tensor, uint32_t lanes) noexcept {
   return decodeRowTensor(tensor) ? ops::mostStorageRows(ExecutionLimits::stepRows(lanes)) / kDecodeRows : lanes;
 }
+// The draft and target heads use the same logits. Between them the target may use their storage as scratch.
+// Only the reservation grows, so the row stride and slices still follow the vocabulary.
+[[nodiscard]] inline uint64_t decodeTensorReservation(const RuntimeGeometry &geometry, DecodeTensor tensor,
+                                                      uint64_t stride, uint32_t shares) {
+  const uint64_t bytes = checkedMultiply(stride, shares, "decode tensor");
+  return alignUp(tensor == DecodeTensor::Logits ? std::max(bytes, geometry.targetScratch.beforeHead) : bytes);
+}
 // More than `lanes` where plans store whole tiles: padding rows read stale activations, and no row reads theirs.
 [[nodiscard]] uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
                                       uint32_t lanes);
@@ -715,7 +722,9 @@ public:
           laneViews_[index].push_back(view(cursor + uint64_t{lane} * stride, stride));
       for (uint32_t width = 1; width <= lanes(tensor); ++width)
         slices_[index].push_back(view(cursor, uint64_t{decodeTensorShares(tensor, width)} * stride));
-      cursor += alignUp(checkedMultiply(stride, shares, "decode tensor"));
+      if (tensor == DecodeTensor::Logits && geometry_.targetScratch.beforeHead)
+        beforeHead_ = backend_.view(base_, cursor, geometry_.targetScratch.beforeHead);
+      cursor += decodeTensorReservation(geometry_, tensor, stride, shares);
     }
     if (cursor != decodeArenaBaseBytes(geometry_, operators))
       throw std::logic_error("decode arena mismatch");
@@ -776,6 +785,7 @@ public:
   [[nodiscard]] metal::MetalBuffer all(DecodeTensor tensor) const { return batchSlice(tensor, lanes(tensor)); }
 
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
+  [[nodiscard]] const metal::MetalBuffer &beforeHead() const noexcept { return beforeHead_; }
   // Some of a step's packed rows of a row tensor; empty if the target does not use the tensor.
   [[nodiscard]] metal::MetalBuffer rows(DecodeTensor tensor, ops::LaneRows rows) const {
     if (!decodeRowTensor(tensor))
@@ -835,6 +845,7 @@ private:
   std::array<uint64_t, decodeTensorCount> offsets_{};
   std::array<uint64_t, decodeTensorCount> sizes_{};
   std::vector<metal::MetalBuffer> buffers_;
+  metal::MetalBuffer beforeHead_;
   metal::MetalBuffer gateScratch_;
   ops::LinearScratch linearScratch_;
   uint64_t bytes_ = 0;

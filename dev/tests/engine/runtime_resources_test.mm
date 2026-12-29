@@ -2332,6 +2332,25 @@ void testDecodeArenaHoldsAStepsPackedRows(const char *metallibPath) {
                 at(rows) == at(step) + lane.first * row && rows.sizeBytes() == lane.rows * row,
             "a lane's rows of a decode row tensor are not its packed rows");
   }
+  // A verify can need less or more than the logits. Its last score must leave the head's ranks intact.
+  const auto logits = model::DecodeTensor::Logits;
+  const uint64_t bytes = arena.all(logits).sizeBytes();
+  require(!arena.beforeHead(), "a target without verify scratch got an extra view");
+  for (const uint64_t scores : {bytes / 2, bytes + sizeof(float)}) {
+    auto sparse = geometry;
+    sparse.targetScratch.beforeHead = scores;
+    const model::DecodeArena shared(backend, sparse, operators);
+    const uint64_t extra = alignUp(std::max(scores, bytes)) - alignUp(bytes);
+    require(model::plannedDecodeBytes(sparse, operators) == model::plannedDecodeBytes(geometry, operators) + extra &&
+                shared.beforeHead().sizeBytes() == scores && shared.all(logits).sizeBytes() == bytes &&
+                shared.rows(logits, lane).sizeBytes() == lane.rows * bytes / kStepRows &&
+                at(shared.rows(logits, lane)) == at(shared.all(logits)) + lane.first * bytes / kStepRows,
+            "the verify score reservation changed the logits rows or charged their memory twice");
+    auto *ranks = static_cast<uint32_t *>(shared.all(model::DecodeTensor::HeadRanks).contents());
+    ranks[0] = 42;
+    std::memset(shared.beforeHead().contents(), 0, scores);
+    require(ranks[0] == 42, "the verify scores overwrote the head's ranks");
+  }
   const metal::MetalBuffer hidden = arena.target().get(model::TargetTensor::Hidden0);
   const metal::MetalBuffer hiddenRows = arena.rows(model::TargetTensor::Hidden0, lane);
   require(hidden.sizeBytes() == kStepRows * hiddenRow && at(hiddenRows) == at(hidden) + lane.first * hiddenRow &&

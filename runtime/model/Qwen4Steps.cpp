@@ -78,7 +78,6 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
   const bool own = !decode && g.joinsExperts();
   const bool transient = !decode;
   const uint64_t stream = bytesFor<uint16_t>(g.streamWidth());
-  const uint64_t scores = decode ? bytesFor<float>(uint64_t{g.stepRows()} * scoreStride(g)) : prefillScoreBytes(g);
   const uint64_t ple = bytesFor<uint16_t>(g.pleWidth()), pleValue = bytesFor<uint16_t>(g.hiddenSize);
   std::vector<Tensor> result{
       {&Qwen4Scratch::streams, g.streamRowBytes(), 0, true},
@@ -94,8 +93,7 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       {&Qwen4Scratch::indexerKey, bytesFor<float>(BLOCK_INDEXER_DIMENSION), 0, false, transient},
       {&Qwen4Scratch::qsaQueries, bytesFor<uint16_t>(kIndexWidth), 0, false, transient},
       {&Qwen4Scratch::qsaKeys, keyRowBytes(decode), keyFixedBytes(g, decode), false, transient},
-      // In a prefill the residual mix and the PLE rows reuse the scores' and the bitmaps' memory.
-      {&Qwen4Scratch::qsaScores, 0, scores, false, transient},
+      // A prefill also uses the bitmap for PLE rows.
       {&Qwen4Scratch::qsaMask, std::max(bytesFor<uint32_t>(maskWords(g)), decode ? 0 : ple + pleValue), 0, false,
        transient},
       // Rows fill whole tiles but for the last tile of each sequence, of which there is at most one a lane.
@@ -115,6 +113,8 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
     result.push_back({&Qwen4Scratch::qsaRowMasks, bytesFor<uint32_t>(1), 0, false});
     if (g.shardedSelection && ops::BlockIndexer::shardsSelection(g.contextTokens()))
       result.push_back({&Qwen4Scratch::qsaSelectScratch, ops::BlockIndexer::selectScratchRowBytes(), 0, false});
+  } else {
+    result.push_back({&Qwen4Scratch::qsaScores, 0, prefillScoreBytes(g), false, true});
   }
   if (pleRowBytes) {
     result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, own});
@@ -224,7 +224,8 @@ void Qwen4Steps::writeConstants() const {
 QwenTargetScratchBytes Qwen4Steps::scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
                                                 uint32_t prefillChunks, bool looped) {
   const Layout bytes = layout(geometry, tableRowBytes, prefillChunks, looped);
-  return {bytes.prefillBytes, bytes.decodeBytes, bytes.prefillTransient};
+  return {bytes.prefillBytes, bytes.decodeBytes, bytes.prefillTransient,
+          bytesFor<float>(uint64_t{geometry.stepRows()} * scoreStride(geometry))};
 }
 
 QwenTargetScratchBytes Qwen4Steps::allocatedBytes() const noexcept {
@@ -364,12 +365,13 @@ void Qwen4Steps::addPromptRows(std::vector<uint32_t> &rows, std::span<const uint
   qwen4PleRows(weights_, from, prompt.subspan(from, end - from), prompt, rows.data() + base);
 }
 
-Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
+Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows, metal::MetalBuffer scores) const {
   if (!rows || rows > geometry_.stepStorageRows()) throw std::out_of_range("Qwen4 verify rows");
   Qwen4Scratch scratch{.scoreRows = geometry_.stepRows(),
                        .maskWords = maskWords(geometry_),
                        .listStride = listStride(geometry_),
                        .keyLayerRows = geometry_.stepRows()};
+  scratch.qsaScores = std::move(scores);
   for (const Placed &tensor : decodeTensors_)
     scratch.*tensor.field = backend_.view(decode_, tensor.offset, tensor.rowBytes * rows + tensor.fixedBytes);
   return scratch;

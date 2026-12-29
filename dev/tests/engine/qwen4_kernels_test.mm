@@ -2230,8 +2230,9 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
     const auto covers = [&](std::string_view family, const model::Qwen4ExpWeights &targetWeights,
                             const model::QwenTargetGeometry &geometry, uint32_t window) {
       const model::Qwen4Steps steps(targetWeights, geometry, backend, 1);
-      const model::Qwen4Scratch prefill = steps.prefillScratch(0, transient(geometry), window),
-                                verify = steps.verifyScratch(geometry.stepRows());
+      const auto bytes = model::Qwen4Steps::scratchBytes(geometry, 0, 1, false);
+      const model::Qwen4Scratch prefill = steps.prefillScratch(0, scratch(backend, bytes.transient), window),
+                                verify = steps.verifyScratch(geometry.stepRows(), scratch(backend, bytes.beforeHead));
       const uint64_t scores = uint64_t{prefill.scoreRows} * prefill.maskWords * 32;
       const std::string name = std::string(family) + "'s " + std::to_string(window) + "-token window";
       // Every history must be copied out before the mix and QSA can use PLE's streams.

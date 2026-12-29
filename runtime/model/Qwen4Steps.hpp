@@ -114,7 +114,7 @@ public:
   [[nodiscard]] double milliseconds(std::span<const uint32_t> prompt, uint32_t from) override;
 
   // The scratch of a decode step's first `rows` rows.
-  [[nodiscard]] Qwen4Scratch verifyScratch(uint32_t rows) const;
+  [[nodiscard]] Qwen4Scratch verifyScratch(uint32_t rows, metal::MetalBuffer scores = {}) const;
   // `path`: the part of the lane's verify path the CPU knows, whose PLE rows startVerifyReads reads.
   void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
                          std::span<const uint32_t> path);

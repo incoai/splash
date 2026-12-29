@@ -103,7 +103,7 @@ struct KvSpillPlan final {
   uint64_t laneSlots = 0;
   uint64_t hotFloorBytes = 0;
   uint64_t hotTargetBytes = 0;
-  // The hot cache's target, or the floors of the most lanes if those need more.
+  // The automatic target's cap, including spare rows, raised for a larger explicit target.
   uint64_t hotLimitBytes = 0;
   uint32_t stagingBuffers = 0;
   uint64_t stagingBytes = 0;

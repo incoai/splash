@@ -689,8 +689,8 @@ memory holds much less. It needs no option, and turns off with
 - The next turn goes on from there without reading the conversation again, and
   with `--persistent-cache` after a restart too.
 
-`--sparse-kv-memory` sets the memory for the parts read back. Auto takes what is set
-aside for reading history anyway; a size below the floor, or beyond what the plan
+`--sparse-kv-memory` sets the memory for the parts read back. Auto keeps up to eight extra
+rows for reuse when memory allows. A size below the floor, or beyond what the plan
 leaves, is refused with both figures. A long prompt whose history is on the SSD is
 read alone. `/status` reports all this under `kv_spill` and
 `memory_plan.budget.kv_spill`, and the start names the context and what bounds it.
