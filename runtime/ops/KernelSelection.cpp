@@ -119,9 +119,12 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 }
 
 bool int8PrefillHolds(const KernelCalibration &calibration, LinearWorkload w, const SegmentFormats &formats) noexcept {
+  const uint32_t prefill =
+      calibration.projection.int8Q6k ? formats.prefillInt8InputsWithQ6k : formats.prefillInt8Inputs;
+  const uint32_t segment =
+      calibration.projection.int8Q6k ? formats.segmentInt8InputsWithQ6k : formats.segmentInt8Inputs;
   return std::min(w.matrix.outputSize, w.matrix.inputSize) >= kPrefillInt8Side &&
-         std::max(formats.prefillInt8Inputs, w.rows > kWholeProjectionRows ? formats.segmentInt8Inputs : 0) >=
-             calibration.projection.prefillInt8Inputs;
+         std::max(prefill, w.rows > kWholeProjectionRows ? segment : 0) >= calibration.projection.prefillInt8Inputs;
 }
 bool int8PrefillTakes(const KernelCalibration &calibration, LinearWorkload w, const SegmentFormats &formats) noexcept {
   const uint32_t rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
@@ -131,9 +134,15 @@ bool int8PrefillTakes(const KernelCalibration &calibration, LinearWorkload w, co
 }
 
 // The inputs one scale covers, 0 where the tile does not take the segment.
-uint32_t int8PrefillInputs(const QuantizedSegment &s) noexcept {
+uint32_t int8PrefillInputs(const QuantizedSegment &s, bool allowQ6k) noexcept {
+  const uint32_t format = s.kernelFormat();
   const bool partStage = s.inputSize % GGUF_PREFILL_INT8_STAGE_INPUTS != 0;
-  return partStage && quant_prefill_int8_stage_format(s.kernelFormat()) ? 0 : quant_prefill_int8_inputs(s.kernelFormat());
+  const bool wholeSuperblock =
+      quant_prefill_int8_stage_format(format) || format == GGUF_FMT_Q4K || format == GGUF_FMT_Q6K;
+  if (partStage && wholeSuperblock) return 0;
+  // Q6_K's double-buffered byte-staged int8 kernel beats bf16 on Apple10 despite 16-input scales.
+  if (format == GGUF_FMT_Q6K) return allowQ6k ? 32 : 0;
+  return quant_prefill_int8_inputs(format);
 }
 
 // Past the column tile's rows: a decode step's plans, whatever lanes share it, and a chunk's of up to one tile's rows.
@@ -155,7 +164,8 @@ LinearConfig decodeInt8Config(const KernelCalibration &calibration, LinearWorklo
 } // namespace
 
 bool int8PrefillTakes(const KernelCalibration &calibration, const QuantizedSegment &segment) noexcept {
-  return !segment.isFloat() && int8PrefillInputs(segment) >= calibration.projection.prefillInt8Inputs;
+  return !segment.isFloat() &&
+         int8PrefillInputs(segment, calibration.projection.int8Q6k) >= calibration.projection.prefillInt8Inputs;
 }
 
 bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8Activations,
@@ -191,8 +201,9 @@ bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept {
 }
 
 SegmentFormats segmentFormats(std::span<const Projection *const> projections) noexcept {
-  SegmentFormats formats{.registerTiles = 0, .decodeInt8Takes = true, .prefillInt8Inputs = UINT32_MAX,
-                         .matrixInt8Takes = true, .int8Teams = true};
+  SegmentFormats formats{.registerTiles = 0, .decodeInt8Takes = true, .prefillInt8Inputs = UINT16_MAX,
+                         .prefillInt8InputsWithQ6k = UINT16_MAX, .matrixInt8Takes = true, .matrixInt8Plane = true,
+                         .int8Teams = true};
   uint32_t bits16 = 0, count = 0, quantized = 0;
   for (const Projection *p : projections) {
     if (!p) continue;
@@ -204,11 +215,17 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
       formats.registerTakes &= quant_register_tensor(format, s.inputSize);
       formats.registerTiles = std::max(formats.registerTiles, registerTiles(format));
       formats.decodeInt8Takes &= quant_decode_int8_format(format);
-      const uint32_t inputs = int8PrefillInputs(s);
+      const uint16_t inputs = uint16_t(int8PrefillInputs(s, false)),
+                     inputsWithQ6k = uint16_t(int8PrefillInputs(s, true));
       formats.prefillInt8Inputs = std::min(formats.prefillInt8Inputs, inputs);
-      if (p->int8BySegment) formats.segmentInt8Inputs = std::max(formats.segmentInt8Inputs, inputs);
+      formats.prefillInt8InputsWithQ6k = std::min(formats.prefillInt8InputsWithQ6k, inputsWithQ6k);
+      if (p->int8BySegment) {
+        formats.segmentInt8Inputs = std::max(formats.segmentInt8Inputs, inputs);
+        formats.segmentInt8InputsWithQ6k = std::max(formats.segmentInt8InputsWithQ6k, inputsWithQ6k);
+      }
       formats.prefillLookups |= quant_prefill_int8_stage_format(s.kernelFormat());
-      formats.matrixInt8Takes &= quant_prefill_int8_plane_format(s.kernelFormat());
+      formats.matrixInt8Takes &= quant_matrix_int8_format(s.kernelFormat());
+      formats.matrixInt8Plane &= quant_prefill_int8_plane_format(s.kernelFormat());
       formats.int8Teams &= quant_prefill_int8_team_format(s.kernelFormat());
       formats.split |= s.codes == QuantizedSegment::Codes::Split || s.codes == QuantizedSegment::Codes::Leading;
       const uint64_t n = uint64_t{s.outputSize} * s.inputSize;
@@ -246,8 +263,16 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
 
 static bool int8AtAnyRows(const KernelCalibration &calibration, Int8Activations int8Activations, LinearWorkload w,
                           const SegmentFormats &formats) noexcept {
-  return int8Activations == Int8Activations::EveryStep && formats.matrixInt8Takes &&
-         int8PrefillHolds(calibration, w, formats);
+  if (int8Activations != Int8Activations::EveryStep || !formats.matrixInt8Takes ||
+      !int8PrefillHolds(calibration, w, formats))
+    return false;
+  if (!formats.matrixInt8Plane) {
+    if (!calibration.projection.int8Pair4) return false;
+    if (w.rows <= kMatrixGroupRows &&
+        (w.rows > GGUF_FRAGMENT_ROWS || uint64_t{w.matrix.outputSize} * w.matrix.inputSize < (1ull << 24)))
+      return false;
+  }
+  return true;
 }
 static LinearConfig int8PrefillConfig(const KernelCalibration &calibration, LinearWorkload w,
                                       const SegmentFormats &formats) noexcept {
@@ -355,8 +380,10 @@ bool prefillSharesStage(const KernelCalibration &calibration, uint32_t format, u
 
 // Row tiles per column walk. A last block of 9 to 15 row tiles runs badly, so such a chunk keeps 8.
 uint32_t int8PrefillWalk(const KernelCalibration &calibration, uint32_t rows, uint32_t k,
-                         uint32_t kernelFormat) noexcept {
-  if (quant_prefill_int8_byte_format(kernelFormat)) return 2 * GGUF_PREFILL_INT8_BYTE_TILES;
+                         uint32_t kernelFormat, uint32_t team, bool pair) noexcept {
+  if (quant_prefill_int8_byte_format(kernelFormat) ||
+      (calibration.projection.int8Pair4 && (team == 1 || pair) && quant_prefill_int8_pair4_format(kernelFormat)))
+    return 2 * GGUF_PREFILL_INT8_BYTE_TILES;
   if (k <= kShortWalkInputs) return 4;
   const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   if (calibration.projection.int8PairsRowTiles && quant_prefill_int8_plane_format(kernelFormat) &&
@@ -371,9 +398,11 @@ uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, u
   const uint64_t cores = calibration.cores, weights = uint64_t{columns} * k,
                  across = columns / GGUF_TILE_COLUMNS * GGUF_PREFILL_INT8_SIMDGROUPS;
   const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
-  if (!quant_prefill_int8_plane_format(kernelFormat)) {
-    const uint32_t most = quant_prefill_int8_byte_format(kernelFormat) ? GGUF_PREFILL_INT8_BYTE_TILES
-                                                                       : GGUF_PREFILL_INT8_STAGE_TILES,
+  const bool pair4 = calibration.projection.int8Pair4 && quant_prefill_int8_pair4_format(kernelFormat);
+  if (!quant_prefill_int8_plane_format(kernelFormat) || pair4) {
+    const uint32_t most = (quant_prefill_int8_byte_format(kernelFormat) && kernelFormat != GGUF_FMT_Q6K) || pair4
+                              ? GGUF_PREFILL_INT8_BYTE_TILES
+                              : GGUF_PREFILL_INT8_STAGE_TILES,
                    groups = (tiles + most - 1) / most;
     return (tiles + groups - 1) / groups;
   }
@@ -383,13 +412,17 @@ uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, u
 }
 
 Int8PrefillThreadgroup int8PrefillThreadgroup(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
-                                              uint32_t k, uint32_t kernelFormat, uint32_t team) noexcept {
+                                              uint32_t k, uint32_t kernelFormat, uint32_t team, bool pair) noexcept {
   if (team == 1) {
     const uint32_t stack = int8PrefillStack(calibration, rows, columns, k, kernelFormat);
-    const bool strips = quant_prefill_int8_byte_format(kernelFormat) ||
-                        (stack == 1 && quant_prefill_int8_plane_format(kernelFormat));
+    const bool pair4 = calibration.projection.int8Pair4 && quant_prefill_int8_pair4_format(kernelFormat);
+    const bool strips =
+        (quant_prefill_int8_byte_format(kernelFormat) && kernelFormat != GGUF_FMT_Q6K) || pair4 ||
+        (stack == 1 && quant_prefill_int8_plane_format(kernelFormat));
     return {stack, strips ? GGUF_PREFILL_INT8_SIMDGROUPS : 1};
   }
+  if (pair && calibration.projection.int8Pair4 && quant_prefill_int8_pair_tiles_format(kernelFormat))
+    return {int8PrefillStack(calibration, rows, columns, k, kernelFormat), 1};
   // Two teams of two share weights, one above the other, but none beside a half tile's, which waits at another barrier.
   const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   const bool half = (rows - 1) % GGUF_PREFILL_INT8_ROWS < GGUF_FRAGMENT_ROWS;
@@ -401,10 +434,13 @@ bool int8PairTakes(const KernelCalibration &calibration, uint32_t rows, const Pr
                    const Projection &up) noexcept {
   constexpr uint32_t kMostRows = 512;
   const std::vector<QuantizedSegment> &g = gate.blocks().segments, &u = up.blocks().segments;
-  return calibration.projection.int8Teams && rows <= kMostRows && g.size() == 1 && u.size() == 1 &&
-         !g.front().isFloat() && g.front().kernelFormat() == u.front().kernelFormat() &&
-         quant_prefill_int8_team_format(u.front().kernelFormat()) && !gate.rotation && !up.rotation &&
-         !gate.planeInputs() && !up.planeInputs();
+  if (g.size() != 1 || u.size() != 1 || g.front().isFloat() ||
+      g.front().kernelFormat() != u.front().kernelFormat() || gate.rotation || up.rotation ||
+      gate.planeInputs() || up.planeInputs())
+    return false;
+  const uint32_t format = u.front().kernelFormat();
+  if (calibration.projection.int8Pair4 && quant_prefill_int8_pair_tiles_format(format)) return true;
+  return calibration.projection.int8Teams && rows <= kMostRows && quant_prefill_int8_team_format(format);
 }
 
 FloatPlan selectFloatPlan(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize, uint32_t formatId,

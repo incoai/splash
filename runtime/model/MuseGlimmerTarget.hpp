@@ -30,6 +30,7 @@ private:
   // The next layer's input norm or the final norm, once the FFN's post norm wrote it.
   struct PrefillStep : QwenTarget::PrefillStep {
     std::optional<ops::PreparedInput> normalized{};
+    uint32_t nextScratchEnd = 0;
   };
 
   // Norms the token rows in place, after the image rows were written over them.

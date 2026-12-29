@@ -26,6 +26,7 @@ MuseGlimmerWeights loadTargetWeights(metal::MetalBackend &backend, MuseGlimmerLa
           qkv.keepDecodeMatrix = std::ranges::any_of(qkv.blocks().segments, [](const auto &segment) {
             return segment.formatId == GGUF_FMT_Q4K;
           });
+          qkv.int8BySegment = true;
           layer.attentionPostNorm = format.norm(file, hidden, "attention-post-norm", layout.postNormEpsilon);
           layer.ffnNorm = format.norm(file, hidden, "ffn-norm");
           layer.ffn = readDenseFfn(file, format, layout);

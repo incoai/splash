@@ -314,6 +314,59 @@ std::pair<FloatErrors, Errors> checkResidualRms(metal::MetalBackend &backend, ui
   return all;
 }
 
+void checkResidualRmsInt8TilePairs(metal::MetalBackend &backend) {
+  constexpr uint32_t kWidth = 6656, kRows = 64;
+  constexpr uint64_t kOutputBytes = uint64_t{kRows} * kWidth * 2;
+  const ops::NormWeights post = makeWeights(backend, kWidth, true, SPLASH_RMS_EPSILON_E8, 7),
+                         next = makeWeights(backend, kWidth, true, SPLASH_RMS_EPSILON_E5, 11);
+  const metal::MetalBuffer values = makeRows(backend, kWidth, kRows, 1.0, 13);
+  const uint32_t storageRows = ops::prefillStorageRows(kRows);
+  const auto scratch = [&] {
+    return ops::LinearScratch{zeroed(backend, gguf_prefill_int8_table_bytes(kWidth, storageRows)),
+                              zeroed(backend, gguf_int8_tiles_sums_bytes(kWidth, storageRows)), {}, {}};
+  };
+  const auto poisoned = [&](const uint8_t byte) {
+    metal::MetalBuffer buffer = zeroed(backend, kOutputBytes);
+    std::memset(buffer.contents(), byte, buffer.sizeBytes());
+    return buffer;
+  };
+  const auto run = [&](ops::LinearInput layout, uint8_t poison, const metal::MetalBuffer &stream,
+                       const metal::MetalBuffer &output, const ops::LinearScratch &written) {
+    metal::CommandGraph graph;
+    const ops::PreparedInput prepared =
+        ops::Normalization::addRmsResidualRms(graph, values, post, stream, next, output, kWidth, kRows, written,
+                                              layout);
+    require(graph.dispatches().size() == 1 && prepared.layout == layout,
+            "a fused norm reported another int8 tile-pair layout");
+    const std::string kernel =
+        std::string("norm_rms_residual_e8_rms_int8_tile_pairs") +
+        (layout == ops::LinearInput::Int8TilePairsOnly ? "_only" : "") + "_e5_f32";
+    require(graph.dispatches().front().pipelineName == kernel, "a fused norm ran another int8 tile-pair kernel");
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    if (layout == ops::LinearInput::Int8TilePairsOnly) {
+      const std::vector<uint8_t> bytes(kOutputBytes, poison);
+      require(!std::memcmp(output.contents(), bytes.data(), kOutputBytes),
+              "a codes-only fused norm wrote unused bf16 rows");
+    }
+  };
+  const ops::LinearScratch normal = scratch(), only = scratch(), reference = scratch();
+  const metal::MetalBuffer normalOutput = poisoned(0xa5), onlyOutput = poisoned(0x5a);
+  const metal::MetalBuffer normalStream = makeFloatRows(backend, kWidth, kRows, 0.25, 17),
+                           onlyStream = makeFloatRows(backend, kWidth, kRows, 0.25, 17);
+  run(ops::LinearInput::Int8TilePairs, 0xa5, normalStream, normalOutput, normal);
+  run(ops::LinearInput::Int8TilePairsOnly, 0x5a, onlyStream, onlyOutput, only);
+  require(!std::memcmp(normal.input.contents(), only.input.contents(), normal.input.sizeBytes()) &&
+              !std::memcmp(normal.sums.contents(), only.sums.contents(), normal.sums.sizeBytes()),
+          "the codes-only fused norm differs from the one that also writes bf16 rows");
+  metal::CommandGraph quantize;
+  ops::addGgufPrefillInt8Quantize(quantize, normalOutput, reference.input, reference.sums, kWidth, kRows, storageRows,
+                                  ops::LinearInput::Int8TilePairs);
+  static_cast<void>(backend.submitCommandAsync(quantize.dispatches()).wait());
+  require(!std::memcmp(normal.input.contents(), reference.input.contents(), reference.input.sizeBytes()) &&
+              !std::memcmp(normal.sums.contents(), reference.sums.contents(), reference.sums.sizeBytes()),
+          "a fused norm's tile pairs differ from its rows' int8 preparation");
+}
+
 // The token norm of an fp32 stream, in place, within a few fp32 steps of fp64.
 FloatErrors checkFloatRows(metal::MetalBackend &backend, uint32_t width, uint32_t rows) {
   FloatErrors all;
@@ -467,6 +520,7 @@ int main(int argc, char **argv) {
                 << " fp32 steps, norm worst error " << normed.worst
                 << " bf16 steps, RMS " << normed.rms() << " PASS\n";
     }
+    checkResidualRmsInt8TilePairs(backend);
     std::cout << "normalization: PASS\n";
   } catch (const std::exception &error) {
     std::cerr << "normalization: FAIL: " << error.what() << '\n';

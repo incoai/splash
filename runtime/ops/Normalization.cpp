@@ -106,17 +106,50 @@ PreparedInput Normalization::addRmsResidualRms(metal::CommandGraph &graph, metal
   if (rows.overlaps(stream, rowBytes, streamBytes) || output.overlaps(stream, rowBytes, streamBytes) ||
       rows.overlaps(output, rowBytes))
     throw std::invalid_argument("a norm's stream, rows and output share bytes");
+  if ((layout == LinearInput::Int8 || layout == LinearInput::Int8G32Pairs || layout == LinearInput::Int8TilePairs ||
+       layout == LinearInput::Int8TilePairsOnly || layout == LinearInput::Int8TilePairs64) &&
+      width <= SPLASH_STAGED_RESIDUAL_NORM_WIDTH) {
+    const bool tilePairs = layout == LinearInput::Int8TilePairs || layout == LinearInput::Int8TilePairsOnly ||
+                           layout == LinearInput::Int8TilePairs64;
+    const bool g32Pairs = layout == LinearInput::Int8G32Pairs;
+    const uint32_t storageRows = tilePairs ? prefillStorageRows(rowCount) : matrixStorageRows(rowCount);
+    const uint64_t codeBytes = gguf_prefill_int8_table_bytes(width, storageRows);
+    const uint64_t scaleBytes =
+        g32Pairs                                      ? uint64_t{width / GGUF_PREFILL_INT8_TILES_GROUP} * storageRows * 8u
+        : layout == LinearInput::Int8TilePairs ||
+              layout == LinearInput::Int8TilePairsOnly
+                                                  ? gguf_int8_tiles_sums_bytes(width, storageRows)
+                                                  : gguf_prefill_int8_scale_bytes(width, storageRows);
+    requireBytes(scratch.input, codeBytes, "norm int8 codes");
+    requireBytes(scratch.sums, scaleBytes, "norm int8 scales");
+    const char *const suffix = g32Pairs                                ? "int8_g32_pairs"
+                               : layout == LinearInput::Int8TilePairs  ? "int8_tile_pairs"
+                               : layout == LinearInput::Int8TilePairsOnly ? "int8_tile_pairs_only"
+                               : layout == LinearInput::Int8TilePairs64 ? "int8_tile_pairs64"
+                                                                        : "int8";
+    const std::string name =
+        normKernel("norm_rms_residual" + std::string(epsilonSuffix(post.epsilon)) + "_rms_" + suffix, next, width);
+    const uint32_t gridRows = tilePairs ? storageRows / 4u : g32Pairs ? storageRows : rowCount;
+    graph.add(name, {std::move(rows), post.buffer, std::move(stream), next.buffer, output, scratch.input, scratch.sums},
+              RmsResidualInt8Params{width, rowCount, storageRows}, {gridRows, 1, 1},
+              {SPLASH_STAGED_RESIDUAL_NORM_THREADS, 1, 1});
+    return {std::move(output), layout};
+  }
+  const LinearInput effective = layout == LinearInput::Table16 ? layout : LinearInput::Plain;
   const std::string name = normKernel("norm_rms_residual" + std::string(epsilonSuffix(post.epsilon)) + "_rms" +
-                                          (layout == LinearInput::Plain ? "" : tableSuffix(layout) + std::string("_decode")),
+                                          (effective == LinearInput::Plain ? "" : tableSuffix(effective) + std::string("_decode")),
                                       next, width);
   metal::BufferList buffers{std::move(rows), post.buffer, std::move(stream), next.buffer, output};
-  if (layout != LinearInput::Plain) {
-    requireTableScratch(scratch, layout, width, rowCount);
+  if (effective != LinearInput::Plain) {
+    requireTableScratch(scratch, effective, width, rowCount);
     buffers.push_back(scratch.input);
     buffers.push_back(scratch.sums);
+    graph.add(name, std::move(buffers), width, {rowCount, 1, 1});
+  } else {
+    const uint32_t threads = width <= SPLASH_STAGED_RESIDUAL_NORM_WIDTH ? SPLASH_STAGED_RESIDUAL_NORM_THREADS : 256u;
+    graph.add(name, std::move(buffers), width, {rowCount, 1, 1}, {threads, 1, 1});
   }
-  graph.add(name, std::move(buffers), width, {rowCount, 1, 1});
-  return {std::move(output), layout};
+  return {std::move(output), effective};
 }
 
 } // namespace splash::ops

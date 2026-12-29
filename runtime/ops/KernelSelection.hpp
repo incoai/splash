@@ -67,7 +67,7 @@ struct UnitFormats final {
                                       uint32_t columns, uint32_t k) noexcept;
 // The row tiles down a column that an int8 prefill dispatch takes before the next. Every walk writes the same bits.
 [[nodiscard]] uint32_t int8PrefillWalk(const KernelCalibration &calibration, uint32_t rows, uint32_t k,
-                                       uint32_t kernelFormat) noexcept;
+                                       uint32_t kernelFormat, uint32_t team = 1, bool pair = false) noexcept;
 // The row tiles a threadgroup of an int8 prefill dispatch stacks: in the plane formats all of a chunk of 3, 5 or 7
 // where that pays, else 1, or 2 of an even count with int8PairsRowTiles.
 [[nodiscard]] uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
@@ -78,7 +78,7 @@ struct Int8PrefillThreadgroup final {
 };
 [[nodiscard]] Int8PrefillThreadgroup int8PrefillThreadgroup(const KernelCalibration &calibration, uint32_t rows,
                                                             uint32_t columns, uint32_t k, uint32_t kernelFormat,
-                                                            uint32_t team) noexcept;
+                                                            uint32_t team, bool pair = false) noexcept;
 // Whether the int8 prefill tile computes this gate and up in one pass, to the bits of two.
 [[nodiscard]] bool int8PairTakes(const KernelCalibration &calibration, uint32_t rows, const Projection &gate,
                                  const Projection &up) noexcept;

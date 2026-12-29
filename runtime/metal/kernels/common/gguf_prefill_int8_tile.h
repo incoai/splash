@@ -42,6 +42,9 @@ struct Int8DeviceRows {
   uint quad(uint m, uint at) const {
     return *((device const uint *)(codes + ulong(min(m, last)) * input_size + at));
   }
+  uint2 quad2(uint m, uint at) const {
+    return *((device const uint2 *)(codes + ulong(min(m, last)) * input_size + at));
+  }
   float2 scale(uint m, uint g) const { return scales[ulong(g) * storage_rows + min(m, last)]; }
 };
 
@@ -50,7 +53,7 @@ struct Int8DeviceRows {
 
 // Sums a simdgroup's 32 columns over groups g_begin, g_begin + stride, ... in the destination's layout. Early loads a
 // group's scales before the matmuls; else uniform Q4_K's weights' load beside the last of them, the others' after.
-template <uint F, bool Early, ushort Fragments, class Rows>
+template <uint F, bool Early, ushort Fragments, ushort TileRows = GGUF_FRAGMENT_ROWS, class Rows>
 __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w0, device const uchar *w1,
                                                            device const uchar *meta, uint plane_input_size,
                                                            uint column0, Rows rows, uint row0, uint g_begin,
@@ -58,6 +61,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
                                                            thread float (&sums)[Fragments][kInt8Elements]) {
   using namespace mpp::tensor_ops;
   static_assert(Fragments <= 2, "a fragment's int32 sums are acc0 or acc1");
+  static_assert(TileRows == GGUF_FRAGMENT_ROWS || (TileRows == 8 && Fragments == 1),
+                "eight-row short tile is single-fragment");
   constexpr bool kAffine = quant_affine_format(F), kUniform = F == GGUF_FMT_Q4K_UNIFORM;
   constexpr int BITS = kUniform ? 4 : int(quant_affine_bits(F));
   static_assert(BITS == 4 || (kAffine && BITS == 5), "codes of 4 bits, or an affine format's of 5");
@@ -67,9 +72,9 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const int cx = coord.x >> 2;
 
-  constexpr auto desc = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
+  constexpr auto desc = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, 32, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
-  constexpr auto desc_set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
+  constexpr auto desc_set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, 32, false, true, false,
                                                 matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroup> op;
   matmul2d<desc_set, execution_simdgroup> op_set;
@@ -94,8 +99,17 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   const uint m_base = row0 + coord.y;
   // `first` sets the fragment's sums instead of adding to them.
   const auto step = [&](int f, uint at, bool first) __attribute__((always_inline)) {
-#pragma unroll
-    for (int r = 0; r < 2; ++r) int8_put(ct_a, r * 4, rows.quad(m_base + f * GGUF_FRAGMENT_ROWS + r * 8, at));
+    const uint2 a0 = rows.quad2(m_base + f * GGUF_FRAGMENT_ROWS, at);
+    int8_put(ct_a, 0, a0.x);
+    int8_put(ct_a, 8, a0.y);
+    if constexpr (TileRows == 8) {
+      int8_put(ct_a, 4, 0u);
+      int8_put(ct_a, 12, 0u);
+    } else {
+      const uint2 a1 = rows.quad2(m_base + f * GGUF_FRAGMENT_ROWS + 8, at);
+      int8_put(ct_a, 4, a1.x);
+      int8_put(ct_a, 12, a1.y);
+    }
     if (first) {
       if (f == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1);
     } else {
@@ -106,7 +120,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   struct Coefficients {
     uint4 sz0, sz1;                    // an affine format's
     half4 pair0, pair1, pair2, pair3;  // uniform Q4_K's, two columns each
-    float2 sa[Fragments][2];
+    float2 sa[Fragments][TileRows == 8 ? 1 : 2];
   };
   device const half2 *pairs =
       reinterpret_cast<device const half2 *>(meta) + quant_tile_index(n_run, 0, plane_input_size / 256);
@@ -123,8 +137,10 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 #pragma unroll
     for (int f = 0; f < Fragments; ++f)
 #pragma unroll
-      for (int r = 0; r < 2; ++r) c.sa[f][r] = rows.scale(m_base + f * GGUF_FRAGMENT_ROWS + r * 8, g);
+      for (int r = 0; r < (TileRows == 8 ? 1 : 2); ++r)
+        c.sa[f][r] = rows.scale(m_base + f * GGUF_FRAGMENT_ROWS + r * 8, g);
   };
+
   const auto scale = [&](thread const Coefficients &c, int e) __attribute__((always_inline)) {
     if constexpr (kUniform) {
       const half4 of = e >> 3 ? (e & 2 ? c.pair3 : c.pair2) : (e & 2 ? c.pair1 : c.pair0);
@@ -135,10 +151,12 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   const auto group_fold = [&](thread const Coefficients &c) __attribute__((always_inline)) {
 #pragma unroll
     for (int e = 0; e < kInt8Elements; ++e) {
+      if constexpr (TileRows == 8)
+        if ((e & 4) != 0) continue;
       const float2 sz = scale(c, e);
 #pragma unroll
       for (int f = 0; f < Fragments; ++f) {
-        const float2 sa = c.sa[f][(e & 7) >> 2];
+        const float2 sa = c.sa[f][TileRows == 8 ? 0 : ((e & 7) >> 2)];
         sums[f][e] = fma(sa.x * sz.x, float(f ? acc1[e] : acc0[e]), fma(sz.y, sa.y, sums[f][e]));
       }
     }
@@ -161,17 +179,23 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     if constexpr (Early || kUniform) row_scales(g, c);
     if constexpr (Early) weight_scales(g, c);
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
+    for (int hp = 0; hp < 2; ++hp) {
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
-        uint bits = (wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu;
-        if (BITS == 5) bits |= prefill_int8_fifth(hb[q][t >> 1], t & 1);
-        int8_put(ct_b, (q >> 1) * 8 + (q & 1) * 4, bits);
+        uint lo = wv[q][hp] & 0x0f0f0f0fu;
+        uint hi = (wv[q][hp] >> 4) & 0x0f0f0f0fu;
+        if (BITS == 5) {
+          lo |= prefill_int8_fifth(hb[q][hp], 0);
+          hi |= prefill_int8_fifth(hb[q][hp], 1);
+        }
+        const int col = (q >> 1) * 8 + (q & 1) * 4;
+        int8_put(ct_b, col, lo);
+        int8_put(ct_b, 16 + col, hi);
       }
       if constexpr (kUniform && !Early)
-        if (t == 3) weight_scales(g, c);
+        if (hp == 1) weight_scales(g, c);
 #pragma unroll
-      for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
+      for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + hp * 8, hp == 0);
     }
     if constexpr (!Early && !kUniform) weight_scales(g, c), row_scales(g, c);
     group_fold(c);
@@ -182,6 +206,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 struct Int8Team {
   uint member;
   threadgroup float *sums;  // the others', each [32 rows][32 columns] in the lanes' order
+  threadgroup float4 *k4_scales = nullptr;
+  uint col_slot = 0, row_slot = 0, stack = 1;
 
   template <int Fragments> void join(thread float (&own)[Fragments][kInt8Elements], ushort lane) const {
     const auto at = [&](uint other, int f, int e) { return ((other * 32 + f * kInt8Elements) + e) * 32 + lane; };

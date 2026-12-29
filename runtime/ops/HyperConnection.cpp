@@ -171,9 +171,7 @@ bool HyperConnection::takesCodes(const Linear &prefill, const Projection &down, 
 
 void HyperConnection::addCodedMix(metal::CommandGraph &graph, const Linear &prefill, const HyperCodedMix &mix,
                                   HyperShape shape, uint32_t rows, const HyperBranches &branches) {
-  const uint32_t width = shape.width(), rowTiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS,
-                 wholeGroups = prefillWholeGroups(prefill.calibration(), rows, width),
-                 groups = gguf_prefill_groups(rows, wholeGroups);
+  const uint32_t width = shape.width(), rowTiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   if (!takesCodes(prefill, mix.down, mix.up, rows) || shape.streamElement != FloatOutput::BFloat16 ||
       mix.down.outputSize != shape.rank || mix.down.inputSize != width || mix.up.outputSize != width ||
       mix.up.inputSize != shape.rank || shape.rank % 32)
@@ -187,9 +185,20 @@ void HyperConnection::addCodedMix(metal::CommandGraph &graph, const Linear &pref
   graph.add("gguf_prefill_int8_q80_l", {mix.codes, down.plane0, down.meta, mix.low},
             GgufMatrixParams{{rows, width, shape.rank, 0, down.kernelFormat(), 1}, 2},
             {uint64_t{shape.rank} / 32 * rowTiles, 1, 1}, {shape.streams * 32, 1, 1});
+  const bool adds = !branches.added.empty() && !branches.stores;
+  if (prefill.calibration().matmulLanes == MatmulLanes::Quads && shape.hidden % 32 == 0) {
+    metal::BufferList bindings{mix.low, up.plane0, up.meta, mix.mixed, mix.streams, mix.norm.buffer, mix.codes};
+    if (adds) bindings.insert(bindings.end(), {branches.added.front().rows, branches.added.front().weights});
+    else bindings.resize(9, mix.norm.buffer);
+    graph.add(std::string("gguf_prefill_matrix_q80_u_streams") + (adds ? "_branch" : ""), std::move(bindings),
+              GgufMatrixParams{{rows, shape.rank, width, 0, up.kernelFormat(), 1}, 2},
+              {uint64_t{shape.hidden} / 32 * rowTiles, 1, 1}, {shape.streams * 32, 1, 1});
+    return;
+  }
+  const uint32_t wholeGroups = prefillWholeGroups(prefill.calibration(), rows, width),
+                 groups = gguf_prefill_groups(rows, wholeGroups);
   metal::BufferList bindings{mix.low, up.plane0, up.plane1Slot(), up.meta, mix.mixed, mix.streams, mix.norm.buffer,
                              mix.codes};
-  const bool adds = !branches.added.empty() && !branches.stores;
   if (adds) bindings.insert(bindings.end(), {branches.added.front().rows, branches.added.front().weights});
   else bindings.resize(10, mix.norm.buffer);
   graph.add(std::string("gguf_prefill_q80_u_streams") + (adds ? "_branch" : ""), std::move(bindings),

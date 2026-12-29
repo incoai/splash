@@ -2,9 +2,11 @@
 // in simdgroup, then partition order, so a value does not depend on the other columns or rows.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/HyperConnection.h"
 #include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
+#include "metal/kernels/common/hyper_streams.h"
 #include "metal/kernels/common/logit_key.h"
 #include "metal/kernels/common/row_walk.h"
 #include "metal/kernels/common/split_reduce.h"
@@ -17,9 +19,11 @@ struct Planes {
 };
 
 struct Shared {
-  half2 table[kQuantPairTableEntries];
-  float parts[GGUF_COLUMN_SPLITS][GGUF_FRAGMENT_ROWS][GGUF_COLUMN_COLUMNS];
-  uint arrival;
+  union {
+    half2 table[kQuantPairTableEntries];
+    float parts[GGUF_COLUMN_SPLITS][GGUF_FRAGMENT_ROWS][GGUF_COLUMN_COLUMNS];
+    uint arrival;
+  };
 };
 
 // Elements t and t + 256 of a fragment's 16 x 32.
@@ -60,8 +64,12 @@ inline void tile_sums(device const bfloat *rows, uint K, Planes planes, uint col
                                                GGUF_COLUMN_SPLITS, shared.table, ushort(lane), fold);
   };
   // Selected once, outside the K loop.
-  constexpr bool shortTile = Fragments == 1 && (F::Id == GGUF_FMT_Q4K || is_same<F, FmtAF4G64>::value ||
-                                                is_same<F, FmtAF4G128>::value);
+  constexpr bool shortTile =
+      Fragments == 1 && (F::Id == GGUF_FMT_Q4K || F::Id == GGUF_FMT_Q5K || F::Id == GGUF_FMT_Q6K ||
+                         F::Id == GGUF_FMT_Q80 || F::Id == GGUF_FMT_IQ4XS || F::Id == GGUF_FMT_IQ4NL ||
+                         F::Id == GGUF_FMT_IQ3S || F::Id == GGUF_FMT_IQ3XXS || F::Id == GGUF_FMT_IQ2XXS ||
+                         F::Id == GGUF_FMT_IQ2XS || F::Id == GGUF_FMT_IQ2S ||
+                         is_same<F, FmtAF4G64>::value || is_same<F, FmtAF4G128>::value);
   if (shortTile && live <= 8)
     sums(integral_constant<ushort, 8>());
   else if (Walked && live <= GGUF_FRAGMENT_ROWS)
@@ -108,6 +116,7 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
     else store(row, column, total);
   });
   if (p.splits == 1) return;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   // One counter per 32 destination columns of each row group.
   device atomic_uint *counter =
       counters + rows_group * (p.out_stride / GGUF_COLUMN_COLUMNS) + destination0 / GGUF_COLUMN_COLUMNS;
@@ -165,6 +174,7 @@ inline void project_ranked(device const bfloat *input, Planes planes, device con
       float reached = 0.0f;
       for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) reached += shared.parts[s][0][0];
       if (reached == 0.0f) return;
+      if constexpr (F::Kind == QuantCodebook) threadgroup_barrier(mem_flags::mem_threadgroup);
       tile_sums<F, Fragments, false>(input, K, planes, column0, 0, groups, live, sg, lane, shared, own);
       // A simdgroup's elements o are a row's columns.
 #pragma unroll
@@ -205,8 +215,11 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
     for (uint o = 0; o < kOutputs; ++o) mix_sum[fi][o] = 0.0f;
   fused_formats()(p.format, [&](auto f) {
     typedef decltype(f) F;
-    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
     for (uint stream = 0; stream < HYPER_CONNECTION_MAXIMUM_STREAMS; ++stream) {
+      if constexpr (F::Kind == QuantCodebook) {
+        if (stream > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
+      }
       const uint stream_col0 = stream * hidden + out_col0;
       const auto fold = [&](ushort fi, auto elements) __attribute__((always_inline)) {
         const uint rows = live_rows(fi);
@@ -499,3 +512,57 @@ GGUF_MATRIX_TRELLIS_STAGED(48) GGUF_MATRIX_TRELLIS_STAGED(56) GGUF_MATRIX_TRELLI
 #undef GGUF_SEGMENT_INDEX
 #undef GGUF_SEGMENTS
 #undef GGUF_SEGMENT
+
+// Coded hyper-connection up projection over bf16 low rows directly through register-decoded Q8_0 matmul2d(16, 32, 32),
+// fused with the stream mix. One threadgroup computes all four streams of 32 rows x 32 hidden columns without staging.
+template <bool Adds>
+kernel void gguf_prefill_matrix_q80_u_streams(
+    device const bfloat *low [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *meta [[buffer(2)]],
+    device bfloat *output [[buffer(3)]], device const bfloat *streams [[buffer(4)]],
+    device const float *norm [[buffer(5)]], device const uchar *codes [[buffer(6)]],
+    device const bfloat *branch [[buffer(7)]], device const float *branch_weights [[buffer(8)]],
+    constant GgufMatrixParams &params [[buffer(9)]], uint x [[threadgroup_position_in_grid]],
+    uint grid [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint stream [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Streams = HYPER_CONNECTION_MAXIMUM_STREAMS;
+  constexpr ushort Rows = GGUF_PREFILL_INT8_ROWS, Cols = GGUF_COLUMN_COLUMNS;
+  alignas(bfloat4) threadgroup bfloat gates[Streams][Rows][Cols];
+  constant GgufColumnParams &p = params.column;
+  const uint width = p.out_stride, hidden = width / Streams, inputs = p.input_size, groups = inputs / 32;
+  const uint2 at = row_group_walk(x, grid, (p.rows + Rows - 1) / Rows, params.walk);
+  const uint column0 = at.x * Cols, row0 = at.y * Rows;
+  threadgroup half2 *none = nullptr;
+  matrix_sums<FmtQ80, Rows>(
+      low + ulong(row0) * inputs, inputs, w0, w0, meta, stream * hidden + column0, 0, groups, 1, none, ushort(lane),
+      [&](ushort fi, auto elements) __attribute__((always_inline)) {
+        const uint base = uint(fi) * GGUF_FRAGMENT_ROWS;
+        elements([&](uint row, uint col, float v) __attribute__((always_inline)) {
+          gates[stream][base + row][col] = bfloat(v);
+        });
+      });
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const float *inverses = reinterpret_cast<device const float *>(codes + hyper_code_inverses(width, p.rows));
+  for (uint i = stream * 32 + lane; i < Rows * (Cols / 4); i += Streams * 32) {
+    const uint row = i / (Cols / 4), col = (i % (Cols / 4)) * 4;
+    if (row0 + row >= p.rows) continue;
+    const uint r = row0 + row;
+    const float4 added =
+        Adds ? float4(*reinterpret_cast<device const bfloat4 *>(branch + ulong(r) * hidden + column0 + col))
+             : float4(0.0f);
+    float4 sum = 0.0f;
+#pragma unroll
+    for (uint s = 0; s < Streams; ++s) {
+      const uint of_stream = r * Streams + s, value = s * hidden + column0 + col;
+      float4 v = float4(*reinterpret_cast<device const bfloat4 *>(streams + ulong(r) * width + value));
+      if (Adds) v = float4(bfloat4(hyper_combined(v, added, branch_weights[of_stream])));
+      const float4 normed = v * *reinterpret_cast<device const float4 *>(norm + value) * inverses[of_stream];
+      const float4 gate = float4(*reinterpret_cast<threadgroup const bfloat4 *>(&gates[s][row][col]));
+      sum = hyper_mix_accum(sum, normed, gate);
+    }
+    *reinterpret_cast<device bfloat4 *>(output + ulong(r) * hidden + column0 + col) = hyper_mix_finish(sum);
+  }
+}
+template [[host_name("gguf_prefill_matrix_q80_u_streams")]] kernel decltype(gguf_prefill_matrix_q80_u_streams<false>)
+    gguf_prefill_matrix_q80_u_streams<false>;
+template [[host_name("gguf_prefill_matrix_q80_u_streams_branch")]] kernel decltype(gguf_prefill_matrix_q80_u_streams<true>)
+    gguf_prefill_matrix_q80_u_streams<true>;

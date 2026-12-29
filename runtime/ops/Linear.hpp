@@ -250,8 +250,12 @@ struct LinearScratchSize final {
 enum class LinearInput : uint8_t {
   Plain,    // bf16 [rows][K]
   Table16,  // the register tile's table, sums per 16 and 32 inputs
-  Int8,     // int8 codes, scales per row and 64 inputs
+  Int8,           // int8 codes, scales per row and 64 inputs
   Int8ByRow,      // the same with a row's scales side by side, then what mins multiply
+  Int8TilePairs,    // int8 codes by tiles of 32 rows in gguf_repack_k_words nibble-pair order, 32-input scales (Q4_K)
+  Int8TilePairsOnly, // Int8TilePairs when the bf16 rows are not read
+  Int8TilePairs64,  // the same with 64-input scales and sums (Q4_K_UNIFORM, AF4G64)
+  Int8G32Pairs,     // group-major [g][f][r][y][x] nibble-pair codes, float4 [g][f][y] scales+sums (Q4_K decode)
   // int8 codes by tiles of 32 rows, scales per row and as many inputs as the value says: with terms for 32, for 64 with
   // the codes' sums.
   Int8Tiles = 32,
@@ -259,6 +263,8 @@ enum class LinearInput : uint8_t {
 };
 // How the int8 prefill tile of a segment's kernel format reads its rows.
 [[nodiscard]] LinearInput int8PrefillInput(uint32_t kernelFormat);
+// How the int8 matrix tile of a segment's kernel format reads its rows.
+[[nodiscard]] LinearInput int8MatrixInput(uint32_t kernelFormat);
 // Quantizes bf16 rows into an Int8 layout; `storageRows` are the rows the codes and scales hold, whole 32 by row tiles.
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
@@ -416,6 +422,12 @@ public:
                  PreparedInput normalized = {}) const;
   // The layout the producer of the normalized rows must write.
   [[nodiscard]] LinearInput swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows = 0) const;
+  // The int8 matrix input layout when the projection runs on GgufMatrixInt8 with one code layout, else Plain.
+  [[nodiscard]] LinearInput matrixInt8Input(const Projection &projection, uint32_t rows,
+                                            LinearEpilogue epilogue = LinearEpilogue::None,
+                                            const Projection *gate = nullptr, uint32_t chunkRows = 0) const;
+  [[nodiscard]] LinearInput swiGluMatrixInt8Input(const SwiGluProjections &ffn, uint32_t rows,
+                                                  uint32_t chunkRows = 0) const;
 
 private:
   PreparedInput addPlan(metal::CommandGraph &graph, LinearBuffers buffers, const Projection &projection,

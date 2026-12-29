@@ -879,6 +879,8 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile) {
           " within fp64 and equal to each segment's projection");
 }
 
+std::vector<float> int8Rounded(std::vector<float> x, uint32_t inputs);
+
 // More segments than a fused dispatch runs: within fp64, and the bits of its first three and its last run apart.
 void fourSegments(MetalBackend &backend) {
   constexpr uint32_t K = 2048;
@@ -909,7 +911,10 @@ void fourSegments(MetalBackend &backend) {
         const std::string label = formats + " rows " + std::to_string(rows) + " " + tile + " S=" +
                                   std::to_string(plan.configuration().splits);
         const std::vector<float> x = activations(Inputs::Dense, plan.storageRows(), K);
-        const std::vector<Dot> dots = products(parts, columns, x, rows);
+        const std::vector<Dot> dots = products(
+            parts, columns,
+            plan.configuration().tile == LinearTile::GgufPrefillInt8 ? int8Rounded(x, GGUF_PREFILL_INT8_TILES_GROUP) : x,
+            rows);
         const Outcome out = run(backend, linear, plan, four, nullptr, storageRows(x, K, rows, plan.storageRows()),
                                 {}, kPoisonNaN, covered, label);
         checkValues(out, within(dots, plan.configuration().tile != LinearTile::GgufRegister), {}, {}, wl, rows,
@@ -1545,7 +1550,10 @@ void int8Activations(MetalBackend &backend) {
 }
 
 // ---------------------------------------------------------------- int8 prefill
-uint32_t scaleInputs(uint32_t format) { return int8PrefillInput(format) == LinearInput::Int8Tiles ? 32 : 64; }
+uint32_t scaleInputs(uint32_t format) {
+  const LinearInput layout = int8PrefillInput(format);
+  return layout == LinearInput::Int8Tiles || layout == LinearInput::Int8TilePairs ? 32 : 64;
+}
 // The inputs as the codes of the int8-activation rule (test::int8Block) stand for them, `inputs` under a scale.
 std::vector<float> int8Rounded(std::vector<float> x, uint32_t inputs) {
   for (uint64_t at = 0; at < x.size(); at += inputs) {
@@ -1596,12 +1604,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   const auto checkShapes = [&](const Outcome &o, const Linear &shaped, uint32_t rows, uint32_t K,
                                const std::string &name) {
     for (const Int8Gemm &gemm : o.int8Gemms) {
-      const uint32_t stack = int8PrefillStack(shaped.calibration(), rows, gemm.columns, K, gemm.formatId),
+      const Int8PrefillThreadgroup tg =
+          int8PrefillThreadgroup(shaped.calibration(), rows, gemm.columns, K, gemm.formatId, 1);
+      const uint32_t stack = tg.stack,
                      walk = std::max(int8PrefillWalk(shaped.calibration(), rows, K, gemm.formatId), stack);
-      const bool both = quant_prefill_int8_byte_format(gemm.formatId) ||
-                        (stack == 1 && !quant_prefill_int8_stage_format(gemm.formatId));
-      if (gemm.walk != walk || gemm.stack != stack ||
-          gemm.threads != 32 * stack * (both ? GGUF_PREFILL_INT8_SIMDGROUPS : 1))
+      if (gemm.walk != walk || gemm.stack != stack || gemm.threads != 32 * stack * tg.across)
         fail(name + ": " + gemm.pipeline + " stacks " + std::to_string(gemm.stack) + " row tiles on " +
              std::to_string(gemm.threads) + " threads and walks " + std::to_string(gemm.walk) + ", not " +
              std::to_string(stack) + " and " + std::to_string(walk));
@@ -1629,7 +1636,14 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     std::map<uint32_t, std::vector<Dot>> roundedDots;
     for (const Tensor *t : parts) {
       const uint32_t format = t->segment.kernelFormat(), inputs = scaleInputs(format);
-      formats.insert(format), layouts.insert(int8PrefillInput(format)), scales.insert(scales.end(), t->N, inputs);
+      const LinearInput layout =
+          int8.tile == LinearTile::GgufMatrixInt8
+              ? int8MatrixInput(format)
+              : (int8.tile == LinearTile::GgufPrefillInt8 && linear.calibration().projection.int8Pair4 &&
+                         quant_prefill_int8_pair4_format(format)
+                     ? LinearInput::Int8TilePairs64
+                     : int8PrefillInput(format));
+      formats.insert(format), layouts.insert(layout), scales.insert(scales.end(), t->N, inputs);
       if (!roundedDots.contains(inputs)) roundedDots[inputs] = products(parts, columns, int8Rounded(x, inputs), rows);
     }
     const std::string name = what + " " + epilogueName(epilogue) + " " + std::to_string(rows) + " rows K " +
@@ -1755,7 +1769,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
         for (const uint32_t rows : {224u, 168u, 136u, 65u})
           for (const bool outliers : {false, true}) chunk(p, {&t}, e, rows, outliers, fmtName(f));
       // A step's rows on the matrix tile, in one group of rows and in two.
-      if (quant_prefill_int8_plane_format(f))
+      if (quant_matrix_int8_format(f))
         for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate,
                                        LinearEpilogue::ClampedSquare})
           for (const uint32_t rows : {32u, 17u, 16u, 1u}) chunk(p, {&t}, e, rows, rows % 16 != 0, fmtName(f));
@@ -1824,21 +1838,63 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
           chunk(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, outliers,
                 std::string(fmtName(Fmt(format))) + "+" + fmtName(Fmt(other)) + " fused");
     }
+  // Large d * subgroup_scale (> FP16 max 65504) must stay finite in FP32 scale staging for Q4_K and Q6_K.
+  for (const Fmt f : {Q4K, Q6K}) {
+    if (!testedFormat(f) || !takesFormat(f)) continue;
+    constexpr uint32_t N = 128, K = 512, kRows = 96;
+    std::vector<uint8_t> native = makeNative(f, N, K, rng);
+    const uint16_t bigD = f2h(2048.0f);
+    for (size_t at = 0; at < native.size(); at += kQuantFormats[f].block_bytes) {
+      if (f == Q4K) {
+        const uint16_t hdr[] = {bigD, f2h(1.0f)};
+        std::memcpy(native.data() + at, hdr, sizeof(hdr));
+        std::fill_n(native.data() + at + 4, 4, uint8_t(32));
+        std::fill_n(native.data() + at + 8, 4, uint8_t(1));
+        std::fill_n(native.data() + at + 12, 4, uint8_t(0x10));
+      } else {
+        std::fill_n(native.data() + at + 192, 16, uint8_t(32));
+        std::memcpy(native.data() + at + 208, &bigD, sizeof(bigD));
+      }
+    }
+    const Tensor t = tensor(backend, f, std::move(native), N, K);
+    const Projection p = projection({&t}, N);
+    const LinearPlan plan = Linear::plan({{N, K}, kRows}, kPrefill, FloatOutput::BFloat16);
+    const uint32_t storage = plan.storageRows();
+    std::vector<float> x = activations(Inputs::Dense, storage, K);
+    for (float &v : x) v = bf16ToFloat(floatToBf16(v * 1e-4f));
+    const std::vector<Dot> ref = products({&t}, N, int8Rounded(x, scaleInputs(f)), kRows);
+    const Outcome out = run(backend, linear, plan, p, nullptr, storageRows(x, K, kRows, storage), {}, kPoisonNaN, N,
+                            std::string(fmtName(f)) + " fp32 scale overflow");
+    double err2 = 0, ref2 = 0;
+    for (uint64_t i = 0; i < uint64_t{kRows} * N; ++i) {
+      const double got = bf16ToFloat(out.output[i]), want = ref[i].value;
+      if (!std::isfinite(got)) {
+        fail(std::string(fmtName(f)) + " fp32 scale overflow: non-finite output");
+        break;
+      }
+      err2 += (got - want) * (got - want);
+      ref2 += want * want;
+    }
+    if (std::sqrt(err2 / std::max(ref2, 1e-30)) > kBound)
+      fail(std::string(fmtName(f)) + " fp32 scale overflow: relative error exceeds bound");
+  }
   // A SwiGLU's up takes the codes its gate's plan left in the scratch where it reads their layout, and writes the bits
   // of its plan run alone. A gate of four segments leaves its last dispatch's layout.
+  const LinearInput af4Layout =
+      linear.calibration().projection.int8Pair4 ? LinearInput::Int8TilePairs64 : LinearInput::Int8;
   struct Handoff {
     std::vector<uint32_t> gate;
     uint32_t up;
-    LinearInput left = LinearInput::Int8;
+    LinearInput left;
   };
   for (const auto &[gateFormats, upFormat, left] :
-       {Handoff{{GGUF_FMT_AF4G64}, GGUF_FMT_AF5G64}, {{GGUF_FMT_Q80}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles},
-        {{GGUF_FMT_AF4G64}, GGUF_FMT_Q80}, {{GGUF_FMT_AF8G64}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles64},
+       {Handoff{{GGUF_FMT_AF4G64}, GGUF_FMT_AF5G64, af4Layout}, {{GGUF_FMT_Q80}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles},
+        {{GGUF_FMT_AF4G64}, GGUF_FMT_Q80, af4Layout}, {{GGUF_FMT_AF8G64}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles64},
         {{GGUF_FMT_AF8G64}, GGUF_FMT_AF8G64, LinearInput::Int8Tiles64},
         {{GGUF_FMT_AF8G64}, GGUF_FMT_Q80, LinearInput::Int8Tiles64},
         {{GGUF_FMT_Q80}, GGUF_FMT_IQ3S, LinearInput::Int8Tiles},
         {{GGUF_FMT_IQ3XXS}, GGUF_FMT_Q4K, LinearInput::Int8Tiles},
-        {{GGUF_FMT_IQ3XXS, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64}, GGUF_FMT_AF4G64}}) {
+        {{GGUF_FMT_IQ3XXS, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64}, GGUF_FMT_AF4G64, af4Layout}}) {
     constexpr uint32_t N = 256, K = 1024, kRows = 168;
     std::vector<Tensor> gateTensors;
     std::vector<const Tensor *> gateParts;
@@ -1874,7 +1930,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
                                    [](const ComputeDispatch &d) {
                                      return d.pipelineName.starts_with("gguf_prefill_int8_quantize");
                                    });
-    const bool reads = left == int8PrefillInput(upFormat);
+    const LinearInput upLayout =
+        quant_prefill_int8_pair4_format(upFormat) ? LinearInput::Int8TilePairs64 : int8PrefillInput(upFormat);
+    const bool reads = left == upLayout;
     if (codes.layout != left || again == reads)
       fail(pair + ": the up projection took another layout than its gate left, or quantized the rows again", true);
     if (!takesFormat(upFormat)) continue;
@@ -1884,26 +1942,29 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       fail(pair + ": the up projection on its gate's codes differs from its own");
   }
   // Such a pair as one gate/up plan writes the bits of its two passes, on the matrix tile and past its rows.
-  for (const uint32_t rows : {24u, 64u, 65u, 168u}) {
-    if (!takesFormat(Q4KU)) break;
-    constexpr uint32_t N = 512, K = 1024;
-    const Tensor gateTensor = tensor(backend, Q4KU, N, K), upTensor = tensor(backend, Q4KU, N, K);
-    const Projection gate = projection({&gateTensor}, N), up = projection({&upTensor}, N);
-    const auto pass = [&](LinearEpilogue epilogue) {
-      return Linear::plan({{N, K}, rows, epilogue}, rows <= kMatrixGroupRows ? kMatrix : kPrefill,
-                          FloatOutput::BFloat16);
-    };
-    const LinearPlan pair = pass(LinearEpilogue::GateUp);
-    const std::vector<uint16_t> x =
-        storageRows(activations(Inputs::Dense, pair.storageRows(), K), K, rows, pair.storageRows());
-    const std::string label = "int8 gate/up of " + std::to_string(rows) + " rows";
-    const Outcome alone = run(backend, linear, pass(LinearEpilogue::None), gate, nullptr, x, {}, kPoisonNaN, N, label),
-                  two = run(backend, linear, pass(LinearEpilogue::UpWithGate), up, nullptr, x, alone.output, kPoisonNaN,
-                            N, label),
-                  one = run(backend, teams, pair, up, &gate, x, {}, kPoisonNaN, N, label);
-    if (!sameRows(one.output, 0, two.output, 0, rows, N) ||
-        (rows > kMatrixGroupRows && one.int8Gemms.size() != 1))
-      fail(label + ": differs from its two passes, or takes two past the matrix tile's rows");
+  for (const Fmt f : {Q4KU, fmtNamed("af4g64")}) {
+    if (!takesFormat(f)) continue;
+    for (const uint32_t rows : {24u, 64u, 65u, 168u, 600u}) {
+      constexpr uint32_t N = 512, K = 1024;
+      const Tensor gateTensor = tensor(backend, f, N, K), upTensor = tensor(backend, f, N, K);
+      const Projection gate = projection({&gateTensor}, N), up = projection({&upTensor}, N);
+      const auto pass = [&](LinearEpilogue epilogue) {
+        return Linear::plan({{N, K}, rows, epilogue}, rows <= kMatrixGroupRows ? kMatrix : kPrefill,
+                            FloatOutput::BFloat16);
+      };
+      const LinearPlan pair = pass(LinearEpilogue::GateUp);
+      const std::vector<uint16_t> x =
+          storageRows(activations(Inputs::Dense, pair.storageRows(), K), K, rows, pair.storageRows());
+      const std::string label =
+          std::string(fmtName(f)) + " int8 gate/up of " + std::to_string(rows) + " rows";
+      const Outcome alone = run(backend, linear, pass(LinearEpilogue::None), gate, nullptr, x, {}, kPoisonNaN, N, label),
+                    two = run(backend, linear, pass(LinearEpilogue::UpWithGate), up, nullptr, x, alone.output, kPoisonNaN,
+                              N, label),
+                    one = run(backend, teams, pair, up, &gate, x, {}, kPoisonNaN, N, label);
+      if (!sameRows(one.output, 0, two.output, 0, rows, N) ||
+          (rows > kMatrixGroupRows && one.int8Gemms.size() != 1))
+        fail(label + ": differs from its two passes, or takes two past the matrix tile's rows");
+    }
   }
   // A NaN in one row's inputs and an infinity in another's leave those rows' outputs alone not finite.
   for (const Fmt f : tileFormats(LinearTile::GgufPrefillInt8)) {
@@ -2111,10 +2172,10 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
     check(t, x, kRows, "q80 weight edges K " + std::to_string(K),
           [](uint32_t r, uint32_t c) { return int(c % 4) * 2 + int(r % 2); }, 8, -1);
   }
-  // Q8_0 beside Q6_K stays on the bf16 tile; alone, and beside F32 rows, it takes the int8 tile past 64 rows.
+  // Q8_0 beside Q3_K stays on the bf16 tile; alone, beside Q6_K, and beside F32 rows, it takes the int8 tile past 64 rows.
   {
     constexpr uint32_t K = 1024;
-    const Tensor a = tensor(backend, Q80, 512, K), b = tensor(backend, Q6K, 512, K);
+    const Tensor a = tensor(backend, Q80, 512, K), b = tensor(backend, Q6K, 512, K), c = tensor(backend, Q3K, 512, K);
     std::vector<float> values(uint64_t{64} * K, 0.25f);
     std::vector<uint8_t> bytes(values.size() * 4);
     std::memcpy(bytes.data(), values.data(), bytes.size());
@@ -2122,13 +2183,15 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
     floats.columnOffset = 512;
     BlockWeights withFloats;
     withFloats.segments = {a.segment, floats};
-    const Projection alone = projection({&a}, 512), mixed = projection({&a, &b}, 1024),
-                     besideFloats(576, K, std::move(withFloats));
+    const Projection alone = projection({&a}, 512), withQ6k = projection({&a, &b}, 1024),
+                     withQ3k = projection({&a, &c}, 1024), besideFloats(576, K, std::move(withFloats));
     const auto tileOf = [&](const Projection &p, uint32_t rows) { return linear.plan(p, rows).configuration().tile; };
     if (tileOf(alone, 168) != LinearTile::GgufPrefillInt8 || tileOf(alone, 65) != LinearTile::GgufPrefillInt8)
       fail("planner: Q8_0 alone past 64 rows is not on the int8 tile");
     if (tileOf(alone, 64) == LinearTile::GgufPrefillInt8) fail("planner: Q8_0 at 64 rows is on the int8 tile");
-    if (tileOf(mixed, 168) == LinearTile::GgufPrefillInt8) fail("planner: Q8_0 beside Q6_K is on the int8 tile");
+    if ((tileOf(withQ6k, 168) == LinearTile::GgufPrefillInt8) != linear.calibration().projection.int8Q6k)
+      fail("planner: Q8_0 beside Q6_K did not match int8Q6k");
+    if (tileOf(withQ3k, 168) == LinearTile::GgufPrefillInt8) fail("planner: Q8_0 beside Q3_K is on the int8 tile");
     if (tileOf(besideFloats, 168) != LinearTile::GgufPrefillInt8)
       fail("planner: Q8_0 beside F32 rows is not on the int8 tile");
   }

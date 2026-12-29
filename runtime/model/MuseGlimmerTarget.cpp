@@ -27,6 +27,7 @@ std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGrap
   std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
   for (PrefillStep &step : steps) {
     planAttention(step);
+    if (steps.size() == 1) step.nextScratchEnd = layers.end;
     if (layers.first) step.normalized = ops::PreparedInput{step.buffers.normalized, ops::LinearInput::Plain};
   }
   return addPrefillLayers(std::span(steps), *this, layers);
@@ -63,19 +64,31 @@ void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const
                                             linear.plan(layer.mixer.inputProjection, step.rows).input());
   addPrefillMixer(step, layer.mixer, *normalized, BlockOutput{sublayerOutput, {}});
   const metal::MetalBuffer output = addReadResidual(step, stream, b.hidden[1]);
+  const auto normLayout = [&](const ops::Projection &p, uint32_t rows) {
+    if (width <= SPLASH_STAGED_RESIDUAL_NORM_WIDTH)
+      if (const ops::LinearInput m = linear.matrixInt8Input(p, rows); m != ops::LinearInput::Plain) return m;
+    return linear.plan(p, rows).input();
+  };
+  const ops::SwiGluProjections ffn = layer.ffn.projections();
+  ops::LinearInput ffnLayout = denseFfnInput(step, ffn);
+  if (!step.splitsFfn() && width <= SPLASH_STAGED_RESIDUAL_NORM_WIDTH)
+    if (const ops::LinearInput m = linear.swiGluMatrixInt8Input(ffn, step.outputRows(), step.rows);
+        m != ops::LinearInput::Plain)
+      ffnLayout = m;
   const ops::PreparedInput ffnInput = ops::Normalization::addRmsResidualRms(
       step.graph, sublayerOutput, layer.attentionPostNorm, output, layer.ffnNorm, b.normalized, width,
-      step.outputRows(), b.linearScratch, denseFfnInput(step, layer.ffn.projections()));
+      step.outputRows(), b.linearScratch, ffnLayout);
   ops::PostNorm ffnPostNorm{layer.ffnPostNorm, sublayerOutput};
   if (index + 1 < geometry_.layers)
     ffnPostNorm.next = ops::NextNorm{
         weights_.layers[index + 1].inputNorm, b.normalized, b.linearScratch,
-        step.decode ? linear.plan(weights_.layers[index + 1].mixer.inputProjection, step.rows).input()
-                    : ops::LinearInput::Plain};
+        step.decode || index + 1 < step.nextScratchEnd
+            ? normLayout(weights_.layers[index + 1].mixer.inputProjection, step.rows)
+            : ops::LinearInput::Plain};
   else if (step.decode)
     ffnPostNorm.next = ops::NextNorm{weights_.finalNorm, step.decode->finalHidden, b.linearScratch,
-                                     linear.plan(vocabularyProjection(), step.rows).input()};
-  step.normalized = addPrefillPostNormedFfn(step, index, layer.ffn.projections(), ffnInput, output, ffnPostNorm);
+                                     normLayout(vocabularyProjection(), step.rows)};
+  step.normalized = addPrefillPostNormedFfn(step, index, ffn, ffnInput, output, ffnPostNorm);
 }
 
 void MuseGlimmerTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const {

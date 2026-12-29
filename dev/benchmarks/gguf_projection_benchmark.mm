@@ -255,16 +255,43 @@ int main(int argc, char **argv) {
       }
       std::mt19937 rng(9);
       // One image of the projection's segments, uploaded once per copy of the ring.
-      struct Image { Fmt format; uint32_t N, offset; Packed planes; };
+      struct Image { Fmt format; bool uniform; uint32_t N, offset; Packed planes; };
       std::vector<Image> images;
       uint32_t N = 0;
       uint64_t bytes = 0;
       for (size_t i = 0; i < formats.size(); ++i) {
-        const Fmt f = fmtNamed(formats[i]);
+        const bool uniform = formats[i] == "q4ku";
+        const Fmt parsed = uniform ? Q4KU : fmtNamed(formats[i]);
         const uint32_t n = uint32_t(std::stoul(widths[i]));
-        if (f == FMT_COUNT || !n || n % GGUF_TILE_COLUMNS || !K || K % 64)
+        if (parsed == FMT_COUNT || !n || n % GGUF_TILE_COLUMNS || !K || K % 64 || (uniform && K % 256))
           throw std::invalid_argument("bad segment " + formats[i]);
-        images.push_back({f, n, N, repack(f, makeNative(f, n, K, rng), n, K, nullptr)});
+        const Fmt f = uniform ? Q4K : parsed;
+        std::vector<uint8_t> native = makeNative(f, n, K, rng);
+        if (uniform)
+          for (size_t at = 0; at < native.size(); at += kQuantFormats[Q4K].block_bytes) {
+            uint8_t *scale = native.data() + at + 4;
+            const uint32_t s = 1, m = rng() % 64;
+            uint16_t d[2];
+            std::memcpy(d, native.data() + at, sizeof(d));
+            d[1] = f2h(h2f(d[0]) / 4);
+            std::memcpy(native.data() + at, d, sizeof(d));
+            std::fill_n(scale, 4, s);
+            std::fill_n(scale + 4, 4, m | ((m >> 4) << 6));
+            std::fill_n(scale + 8, 4, (s & 15) | ((m & 15) << 4));
+          }
+        Packed planes = repack(f, native, n, K, nullptr);
+        if (uniform) {
+          std::vector<uint8_t> pairs(planes.meta.size() / 4);
+          for (size_t at = 0; at < planes.meta.size(); at += 16) {
+            uint16_t d[2];
+            std::memcpy(d, planes.meta.data() + at, sizeof(d));
+            const uint16_t pair[] = {d[0],
+                                     f2h(-h2f(d[1]) * (planes.meta[at + 8] & 63) / h2f(d[0]))};
+            std::memcpy(pairs.data() + at / 4, pair, sizeof(pair));
+          }
+          planes.meta = std::move(pairs);
+        }
+        images.push_back({f, uniform, n, N, std::move(planes)});
         N += n;
         for (const std::vector<uint8_t> *plane : {&images.back().planes.w0, &images.back().planes.w1,
                                                   &images.back().planes.meta})
@@ -289,6 +316,7 @@ int main(int argc, char **argv) {
               QuantizedSegment::planes(image.format, image.N, K, upload(backend, p.w0),
                                        kQuantFormats[image.format].plane1_bytes ? upload(backend, p.w1) : MetalBuffer{},
                                        upload(backend, p.meta)));
+          if (image.uniform) weights.segments.back().codes = QuantizedSegment::Codes::Uniform;
           weights.segments.back().columnOffset = image.offset;
         }
         ring.emplace_back(N, K, std::move(weights));
@@ -397,6 +425,13 @@ int main(int argc, char **argv) {
           cases.push_back({line, "matrix S" + std::to_string(splits), Linear::plan(w, matrix, destination),
                            matrix == policy, {}});
         }
+        if (quads && !hyper && !pairGate && rows <= kMatrixGroupRows &&
+            std::all_of(images.begin(), images.end(),
+                        [&](const Image &i) { return quant_matrix_int8_format(i.format) && K % 256 == 0; })) {
+          const LinearConfig int8{.tile = LinearTile::GgufMatrixInt8};
+          cases.push_back({line, "matrix int8", Linear::plan(w, int8, destination), int8 == policy, {}});
+          cases.push_back({line, "matrix int8 codes", Linear::plan(w, int8, destination), false, {}, true});
+        }
         for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
           for (uint32_t splits = 1; splits <= LinearConfig::kMaximumSplits; splits *= 2) {
             const bool registerTile = tile == LinearTile::GgufRegister;
@@ -485,9 +520,26 @@ int main(int argc, char **argv) {
                               .residual = epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix
                                               ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
-                              .prepared = c.codes ? PreparedInput{input, int8PrefillInput(images.back().format)}
-                                          : c.plan.input() == LinearInput::Table16 ? table
-                                                                                   : PreparedInput{}};
+                              .prepared =
+                                  c.codes
+                                                              ? PreparedInput{
+                                                                    input,
+                                                                    c.plan.configuration().tile == LinearTile::GgufMatrixInt8
+                                                                        ? int8MatrixInput(
+                                                                              images.back().uniform ? GGUF_FMT_Q4K_UNIFORM
+                                                                                                    : images.back().format)
+                                                                        : c.plan.configuration().tile == LinearTile::GgufPrefillInt8 &&
+                                                                                  c.plan.configuration().splits == 1 &&
+                                                                                  linear.calibration().projection.int8Pair4 &&
+                                                                                  quant_prefill_int8_pair4_format(
+                                                                                      images.back().uniform ? GGUF_FMT_Q4K_UNIFORM
+                                                                                                            : images.back().format)
+                                                                              ? LinearInput::Int8TilePairs64
+                                                                              : int8PrefillInput(
+                                                                                    images.back().uniform ? GGUF_FMT_Q4K_UNIFORM
+                                                                                                          : images.back().format)}
+                                  : c.plan.input() == LinearInput::Table16 ? table
+                                                                           : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;
         for (uint32_t i = 0; i < copies / step; ++i, next += step) {
           if (c.apart) {
