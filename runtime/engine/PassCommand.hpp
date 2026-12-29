@@ -11,50 +11,28 @@
 
 namespace splash::engine {
 
-// A prefill command between its passes (BatchPlan::passes), the one owner of
-// its life: its progress as planning reads it (PlanInputs::passes), its plan
-// at its next pass, which each pass's completion advances; its items, with
-// the states they capture, and their captures, which every pass runs and the
-// last one commits.
-//
-// A lane of it that ends (`ended`, the engine's Request::pendingEnd) stays
-// in it to its last pass; it is given up whole once every lane of it has
-// ended, or when the engine yields it. The calls that give it up return the
-// lanes of it that ended, for the caller to settle at once, or to leave to
-// Engine::settleEndedBetweenPasses where it may not settle: no lane's end
-// depends on who takes the command.
+// A prefill command between its passes. Ended lanes stay until the last; giving it up returns them to settle.
 class PassCommand final {
 public:
   PassCommand(Scheduler &scheduler, std::function<bool(uint64_t)> ended);
 
   [[nodiscard]] bool active() const noexcept { return command_.has_value(); }
-  // Null without a command.
   [[nodiscard]] const PassProgress *progress() const noexcept;
   [[nodiscard]] bool holds(uint64_t requestId) const noexcept;
   [[nodiscard]] bool anyEnded() const;
-  // The buffers of the states it would capture, which giving it up returns
-  // to the model's pool.
+  // The state buffers that giving it up returns to the model's pool.
   [[nodiscard]] uint32_t captureBuffers() const noexcept;
 
-  // Its first pass, `plan`, at its leader's priority, was submitted with these
-  // items and captures; only without a command. It keeps the items without
-  // their page tables, which moves between its passes rewrite.
+  // Drops the items' page tables, which moves between passes rewrite.
   void start(const BatchPlan &plan, std::vector<ModelBatchItem> items,
              std::vector<std::vector<LaneCapture>> captures);
-  // Its items, without page tables, and captures for its next pass; the
-  // caller cuts each item's page table again.
+  // The items come without page tables, which the caller cuts again.
   void nextPass(std::vector<ModelBatchItem> &items, std::vector<std::vector<LaneCapture>> &captures) const;
-  // Its pass `plan` completed. The last ends it, its lanes that ended ending
-  // with that pass's results, so it returns none; a pass before moves it to
-  // its next pass, or gives it up where every lane of it has ended.
+  // Advances to the next pass or ends the command; returns the ended lanes where it gives it up.
   [[nodiscard]] std::vector<uint64_t> passCompleted(const BatchPlan &plan);
-  // A lane of it ended: where every lane has and no pass of it is in flight,
-  // it is given up; otherwise the lane ends at its last pass.
+  // Gives the command up once every lane has ended and no pass is in flight.
   [[nodiscard]] std::vector<uint64_t> laneEnded(uint64_t requestId, bool passInFlight);
-  // Gives it up: its lanes run its rows again later, nothing of them
-  // committed, and count its passes' time as waited where a prefill of a
-  // higher priority `superseded` it (Scheduler::abandoned, which throws
-  // while a pass of it is in flight). Nothing without a command.
+  // Gives the command up uncommitted, for its lanes to run the rows again.
   [[nodiscard]] std::vector<uint64_t> yield(bool superseded = false);
 
 private:

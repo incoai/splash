@@ -3,17 +3,12 @@
 #include <time.h>
 
 #include <chrono>
+#include <cstdio>
+#include <string>
 
 namespace splash {
 
-// The clock the runtime measures every duration, timeout and keep-alive on:
-// the time the Mac has been awake. The standard library's steady clock reads
-// CLOCK_MONOTONIC_RAW, which keeps counting while the Mac sleeps, so a limit
-// measured on it runs out the moment the Mac wakes from a longer sleep, and a
-// command in flight across the sleep reads as long as the sleep. The server's
-// time.monotonic() reads this same clock, so both sides count alike.
-// Wall-clock instants, such as the wire's Unix deadline and a file's age,
-// stay on system_clock.
+// As the server's time.monotonic(); the standard steady clock counts sleep too.
 struct AwakeClock final {
   using duration = std::chrono::nanoseconds;
   using rep = duration::rep;
@@ -31,12 +26,15 @@ struct AwakeClock final {
   return std::chrono::duration<double, std::milli>(AwakeClock::now() - start).count();
 }
 
-// The awake clock in milliseconds: the native loop's clock
-// (NativeLoopConfig::monotonicMilliseconds) and the SSD cache's write
-// budget's (model::DiskBudget).
 [[nodiscard]] inline double awakeMilliseconds() noexcept {
   return std::chrono::duration<double, std::milli>(AwakeClock::now().time_since_epoch())
       .count();
+}
+
+[[nodiscard]] inline std::string secondsText(AwakeClock::duration duration) {
+  char text[32];
+  std::snprintf(text, sizeof text, "%g", std::chrono::duration<double>(duration).count());
+  return text;
 }
 
 } // namespace splash

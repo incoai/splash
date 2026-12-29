@@ -1,18 +1,8 @@
-// Inkling 2's vision tower's own kernels (ops/InklingVision.cpp): pixel
-// patchify, the position and class rows with the rotary tables, the query,
-// key and value preparation of its axial 2D RoPE, and the merger's input
-// rows. Its projections, LayerNorms and attention are the shared dense
-// operators (shared/dense_linear.metal, shared/normalization.metal,
-// shared/dense_attention.metal), as Qwen's tower's are.
-//
-// Token order: the image's patches first, spatial-merge-block-major as
-// Qwen's tower orders them (each group of four consecutive rows is one 2x2
-// unit, so the merger reads them as one row of four), then its class token
-// at row `patches`. Attention is non-causal and every row carries its own
-// position, so where the class token sits changes nothing but which rows
-// the merger reads.
+// Kernels of Inkling 2's vision tower alone (ops/InklingVision.cpp).
+// Tokens are merge-block-major, four consecutive rows a 2x2 unit, with the class token at row `patches`.
 
 #include "metal/abi/Vision.h"
+#include "metal/kernels/common/merge_blocks.h"
 #include <metal_stdlib>
 
 using namespace metal;
@@ -21,27 +11,13 @@ constant ushort kInklingHeads = 16;
 constant ushort kInklingHeadDim = 64;
 constant ushort kInklingHidden = 1024;
 constant ushort kInklingPatch = 20;
-constant ushort kInklingMerge = 2;
-// A patch's 1200 values [channel, patch-row, patch-col], as the GGUF's patch
-// embedding orders its input, padded with zeros to the GEMM's 1280.
+// [channel, patch-row, patch-col], as the GGUF's patch embedding orders its input, zero-padded to the GEMM's 1280.
 constant ushort kInklingPatchValues = 3 * 20 * 20;
 constant ushort kInklingPatchDim = 1280;
-constant ushort kInklingGridSide = 32; // learned position table is 32 x 32
+constant ushort kInklingGridSide = 32;  // learned position table is 32 x 32
 constant float kInklingRopeTheta = SPLASH_INKLING_VISION_ROPE_THETA;
 
-// Block-major (row, col) of one patch token.
-inline uint2 inkling_patch_position(uint token, uint grid_width) {
-    uint blocks_w = grid_width / kInklingMerge;
-    uint block = token / (kInklingMerge * kInklingMerge);
-    uint inner = token % (kInklingMerge * kInklingMerge);
-    return uint2((block / blocks_w) * kInklingMerge + inner / kInklingMerge,
-                 (block % blocks_w) * kInklingMerge + inner % kInklingMerge);
-}
-
-// Patchify: uint8 RGB pixels (H, W, 3), H and W 20 per patch, into bf16
-// patch rows (patches, 1280) normalized x / 127.5 - 1, the columns past a
-// patch's 1200 values zero, so the patch embedding reads finite rows. A pixel
-// past the image's content is its padding, -1 as its reference pads it.
+// uint8 RGB (H, W, 3) into bf16 patch rows normalized x / 127.5 - 1; a pixel past the image's content is -1.
 kernel void inkling_vision_patchify(
     device const uchar *pixels [[buffer(0)]],
     device bfloat *patches [[buffer(1)]],
@@ -50,7 +26,7 @@ kernel void inkling_vision_patchify(
     uint thread_index [[thread_index_in_threadgroup]])
 {
     device bfloat *row = patches + ulong(token) * kInklingPatchDim;
-    uint2 position = inkling_patch_position(token, params.grid_width);
+    uint2 position = merge_block_position(token, params.grid_width);
     uint image_width = params.grid_width * kInklingPatch;
     for (uint feature = thread_index; feature < kInklingPatchDim;
          feature += 256) {
@@ -69,14 +45,8 @@ kernel void inkling_vision_patchify(
     }
 }
 
-// The fp32 rows the patch embedding adds to: each patch's position, the
-// learned 32x32 table resampled to the grid as bilinear interpolation
-// without aligned corners does (half-pixel centres, edge taps clamped); and
-// the class token's embedding plus its position at row `patches`.
-// And each row's rotary tables, 64 cos and sin per token: a head's first 32
-// values rotate in interleaved pairs by the column, the last 32 by the row,
-// pair i at the frequency theta^(-2i / 32), the class token at (0, 0) and a
-// patch at its 1-based (row, column).
+// The position table resampled bilinearly (half-pixel centres, edge taps clamped), and each row's 64 cos and sin: a
+// head's first 32 values rotate by the column, the last 32 by the row, pair i at theta^(-2i / 32), class token (0, 0).
 
 inline void inkling_bilinear_taps(uint index, uint size, thread uint *tap,
                                   thread float *weight) {
@@ -108,7 +78,7 @@ kernel void inkling_vision_prepare_positions(
             out[dim] = float(class_token[dim]) +
                 float(class_token[kInklingHidden + dim]);
     } else {
-        position = inkling_patch_position(token, params.grid_width);
+        position = merge_block_position(token, params.grid_width);
         uint row_taps[2], col_taps[2];
         float row_weights[2], col_weights[2];
         inkling_bilinear_taps(position.x, params.grid_height, row_taps,
@@ -143,11 +113,8 @@ kernel void inkling_vision_prepare_positions(
     }
 }
 
-// QKV preparation: the rotary embedding of interleaved pairs (x0, x1) ->
-// (x0 cos - x1 sin, x1 cos + x0 sin) on queries and keys, and the scatter of
-// q, k and v (each row's [0, 1024), [1024, 2048), [2048, 3072), head-major)
-// into (heads, padded_tokens, 64). Rows from `tokens` on are zero, so whole
-// 128-key tiles read finite values under the softmax mask.
+// Rotates interleaved pairs of q and k and scatters a row's q, k, v (1024 each, head-major) into (heads, padded_tokens,
+// 64), zero from `tokens` on, so that whole 128-key tiles read finite values.
 kernel void inkling_vision_qkv_prepare(
     device const bfloat *qkv [[buffer(0)]],
     device const float *rope_cos [[buffer(1)]],
@@ -186,9 +153,7 @@ kernel void inkling_vision_qkv_prepare(
     }
 }
 
-// The merger's input: the patch rows of the fp32 residual stream as bf16
-// rows, which it reads as (patches / 4, 4096), one row per merged token,
-// without the class token's row after them.
+// The patch rows as bf16, which the merger reads as (patches / 4, 4096), without the class token's row.
 kernel void inkling_vision_patch_rows(
     device const float *hidden [[buffer(0)]],
     device bfloat *rows [[buffer(1)]],

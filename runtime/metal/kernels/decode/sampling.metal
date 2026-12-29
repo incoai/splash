@@ -1,23 +1,10 @@
 #include "metal/abi/KernelABI.h"
-#include "metal/kernels/common/split_reduce.h"
+#include "metal/kernels/common/logit_key.h"
 
-// The rows of the target policy. A greedy lane takes each row's argmax. A
-// sampled lane draws from each row's min-p/top-k/top-p distribution over the
-// whole vocabulary: a sharded scan sums the row's softmax denominator, one
-// group per row finds the last token the distribution keeps in the order of
-// the logits (logit descending, id ascending) without sorting the
-// vocabulary, and the draw takes one pass over the kept tokens in id order,
-// shared by the row's kVocabularyGroups groups: each sums ranges of the
-// vocabulary, and the one that finishes last (split_arrive_last) draws.
-// Every reduction runs in a fixed order, so a row selects the same token on
-// every run. The same kernels select the first token after a prompt and the
-// verify rows (TargetSamplingParams): each dispatch is a grid of a lane's rows
-// by lanes, and the groups of the other policy's lanes, and those past a
-// lane's rows, return at once.
+// Argmax for greedy lanes, a draw after min-p, top-k and top-p for sampled ones. Every reduction runs in a fixed order,
+// so that a row selects the same token on every run.
 
-// Whether `token` is one of a target's stop tokens (metal/abi/Sampling.h).
-// SPLASH_NO_TOKEN, which pads them, is none, also where acceptance retains
-// it as the selection of a row with no selectable logit.
+// SPLASH_NO_TOKEN, which pads the stop tokens, is none.
 inline bool stop_token(constant uint *stop_tokens, uint token) {
   bool stop = false;
   for (uint place = 0; place < SPLASH_STOP_TOKENS; ++place)
@@ -25,10 +12,8 @@ inline bool stop_token(constant uint *stop_tokens, uint token) {
   return stop && token != SPLASH_NO_TOKEN;
 }
 
-// The row a lane selects from: its logits, the tokens it admits (its
-// constraint mask row, less the stop tokens when the lane ignores
-// end-of-sequence) and, for a sampled row whose maximum is known, their
-// softmax weights.
+// The row a lane selects from: its logits, the tokens it admits and, once its maximum is known, their softmax weights.
+// The logits of a ranked head (ops::HeadRanks) below the row's floor are not all the head's, so none of them counts.
 struct TargetRow {
   device const float *logits;
   device const uint *mask;
@@ -37,9 +22,12 @@ struct TargetRow {
   constant uint *stop_tokens;
   uint vocabulary;
   float temperature;
+  uint floor;
   float maximum;
 
   bool admits(uint token) const {
+    if (floor != kNoKey && logit_key(logits[token]) < floor)
+      return false;
     if (constrained && (mask[token / 32] & (1u << (token % 32))) == 0)
       return false;
     return !exclude_stop || !stop_token(stop_tokens, token);
@@ -49,27 +37,25 @@ struct TargetRow {
   }
 };
 
-// Row `index` of lane `lane` of a dispatch (TargetSamplingParams): whether
-// the lane selects it, one of its rows, and takes the policy the kernel runs
-// (sampled or greedy), and its logits row s, which indexes the workspaces
-// and outputs.
-inline bool selects(constant TargetSamplingParams &params,
-                    device const SplashLaneRows *lane_rows, uint lane, uint index,
-                    bool sampled) {
-  return index < lane_rows[lane].rows &&
-         ((params.flags[lane] & SPLASH_LANE_SAMPLES) != 0) == sampled;
+inline bool samples(constant TargetSamplingParams &params, uint lane) {
+  return (params.flags[lane] & SPLASH_LANE_SAMPLES) != 0;
+}
+// Whether lane `lane` is sampled and has a row `index`; s: the row's index in workspaces and outputs.
+inline bool sampled_row(constant TargetSamplingParams &params,
+                        device const SplashLaneRows *lane_rows, uint lane, uint index) {
+  return index < lane_rows[lane].rows && samples(params, lane);
 }
 inline uint selected_logits_row(device const SplashLaneRows *lane_rows,
                                 uint lane, uint index) {
   return lane_rows[lane].first + index;
 }
 
-// Row `index` of lane `lane` of a dispatch (TargetSamplingParams).
 inline TargetRow selected_row(device const float *logits,
                               device const uint *token_mask,
                               constant TargetSamplingParams &params,
                               device const SplashLaneRows *lane_rows, uint lane,
-                              uint index) {
+                              uint index,
+                              device const GgufRankedRow *ranks = nullptr) {
   return {logits + ulong(selected_logits_row(lane_rows, lane, index)) *
                        params.vocabulary,
           token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
@@ -80,13 +66,30 @@ inline TargetRow selected_row(device const float *logits,
           params.stop_tokens,
           params.vocabulary,
           params.temperature[lane],
+          ranks && params.ranked ? ranks[selected_logits_row(lane_rows, lane, index)].floor : kNoKey,
           0.0f};
 }
 
-// Each lane's lane rows and tree row for the selection of its first token
-// after its prompt (SampleFirstRowsParams), one group a lane: its one row of
-// the logits, a tree's root, which the selection's kernels read as a decode
-// cycle's.
+// The splitmix64 finalizer.
+inline ulong noise_hash(ulong value) {
+  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ul;
+  value = (value ^ (value >> 27)) * 0x94d049bb133111ebul;
+  return value ^ (value >> 31);
+}
+
+// The noise of the position `depth` past the lane's first (SPLASH_NOISE_STRIDE).
+inline ulong noise_key(constant uint (&noise)[2], uint depth) {
+  return noise_hash(as_type<ulong>(uint2(noise[0], noise[1])) + SPLASH_NOISE_STRIDE * depth);
+}
+
+// The standard exponential of `token` under `key`: -log(1 - u), whose small values, the likely draws', keep u's bits.
+inline float noise_exponential(ulong key, uint token) {
+  const uint bits = uint(noise_hash(key ^ 0xd1b54a32d192ed03ul * (ulong(token) + 1)) >> 32);
+  const float u = (float(bits) + 0.5f) * 0x1p-32f;
+  return u < 0x1p-10f ? u + 0.5f * u * u : -log(max(1.0f - u, 0x1p-25f));
+}
+
+// Gives each lane's first selection after its prompt the one-row tree a decode cycle's selection reads.
 kernel void decode_sample_first_rows(
     device SplashLaneRows *lane_rows [[buffer(0)]],
     device SplashTreeRow *tree [[buffer(1)]],
@@ -96,9 +99,7 @@ kernel void decode_sample_first_rows(
   tree[params.row[lane]] = {1u, SPLASH_TREE_ROOT, 0};
 }
 
-// Shares of a row's softmax denominator combined in order: their largest
-// maximum, their sums rescaled to it and their admitted counts. A group
-// combines its simdgroups' shares, and a row's search its shards'.
+// Combines shares of a row's softmax denominator in order, rescaled to their largest maximum.
 template <class Shares>
 inline TargetShardMass merge_masses(Shares shares, uint count,
                                     float temperature) {
@@ -115,10 +116,7 @@ inline TargetShardMass merge_masses(Shares shares, uint count,
   return total;
 }
 
-// One shard's share of a sampled row's softmax denominator: each thread
-// keeps a running maximum and sum of its admitted tokens' weights (an online
-// softmax), combined over the group in a fixed order. The running maximum
-// starts below every finite logit, so a -inf logit weighs nothing.
+// One shard's share of a row's softmax denominator, an online softmax per thread; a -inf logit weighs nothing.
 inline void shard_mass(TargetRow row, uint shard,
                        device TargetShardMass &partial,
                        threadgroup TargetShardMass *group_masses,
@@ -153,62 +151,39 @@ inline void shard_mass(TargetRow row, uint shard,
     partial = merge_masses(group_masses, 8, row.temperature);
 }
 
-// One shard of each selected row of the sampled lanes.
 kernel void decode_sample_mass_sharded(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
     device TargetShardMass *partial_masses [[buffer(2)]],
     device const SplashLaneRows *lane_rows [[buffer(3)]],
-    constant TargetSamplingParams &params [[buffer(4)]],
+    device const GgufRankedRow *ranks [[buffer(4)]],
+    constant TargetSamplingParams &params [[buffer(5)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup TargetShardMass group_masses[8];
   const uint batch = group.y, index = group.x / SPLASH_TARGET_SAMPLING_SHARDS;
-  if (!selects(params, lane_rows, batch, index, true))
+  if (!sampled_row(params, lane_rows, batch, index))
     return;
   const uint shard = group.x % SPLASH_TARGET_SAMPLING_SHARDS;
-  shard_mass(selected_row(logits, token_mask, params, lane_rows, batch, index), shard,
+  shard_mass(selected_row(logits, token_mask, params, lane_rows, batch, index, ranks), shard,
              partial_masses[ulong(selected_logits_row(lane_rows, batch, index)) *
                                 SPLASH_TARGET_SAMPLING_SHARDS +
                             shard],
              group_masses, thread_index, lane, simd_group);
 }
 
-// The groups that search and draw a sampled row.
 constant constexpr uint kVocabularyThreads = SPLASH_TARGET_VOCABULARY_THREADS;
 constant constexpr uint kVocabularySimdgroups = kVocabularyThreads / 32;
-constant constexpr uint kVocabularyGroups = SPLASH_TARGET_VOCABULARY_GROUPS;
-// The draw's ranges of the vocabulary; the last group loads them one per
-// thread.
-constant constexpr uint kVocabularyRanges = SPLASH_TARGET_VOCABULARY_RANGES;
-static_assert(kVocabularyRanges <= kVocabularyThreads,
-              "a group holds one draw range per thread");
-// Pivots per pass: each pass splits a bracket sixteen ways. In logit order
-// kKeyPivots of them split its keys evenly and the others follow the logits'
-// scale (place_pivots).
+// Pivots per pass; in logit order kKeyPivots of them split the keys evenly, the others follow the logits' scale.
 constant constexpr uint kPivots = 15;
 constant constexpr uint kKeyPivots = 4;
 
-// The order of the logits as an unsigned key: a larger logit has a larger
-// key, and -0 and +0, which compare equal, share one. Every logit's key is
-// above kNoKey.
-inline uint logit_key(float value) {
-  uint bits = as_type<uint>(value);
-  bits = (bits << 1) ? bits : 0u;
-  return (bits & 0x80000000u) ? ~bits : bits | 0x80000000u;
-}
-inline float key_logit(uint key) {
-  return as_type<float>((key & 0x80000000u) ? key & 0x7fffffffu : ~key);
-}
-constant constexpr uint kNoKey = 0u;
 // The key of -infinity, at or below that of every admitted logit.
 constant constexpr uint kLowestKey = 0x007fffffu;
 
-// A position in the order of the logits: the tokens at or before it have a
-// larger key, or the same key and an id at most last. {kNoKey, 0} lies
-// after every token.
+// The tokens at or before it have a larger key, or the same key and an id at most last; {kNoKey, 0} lies after all.
 struct OrderBoundary {
   uint key;
   uint last;
@@ -218,9 +193,7 @@ inline bool at_or_before(uint key, uint token, OrderBoundary boundary) {
   return key > boundary.key || (key == boundary.key && token <= boundary.last);
 }
 
-// The orders a search runs in. The logit order is the order of the logits.
-// Among the tokens tied at one logit, the tie order puts a smaller id first;
-// every other token has kNoKey.
+// The tie order puts a smaller id first among the tokens of one logit; every other token has kNoKey.
 struct LogitOrder {
   static constexpr constant bool by_logit = true;
   uint key(float value, uint) const { return logit_key(value); }
@@ -236,10 +209,7 @@ struct TieOrder {
   float logit(uint) const { return key_logit(tied_key); }
 };
 
-// What a search keeps: the tokens in order until their count, or their mass
-// (the sum of their weights), exceeds the target. A count search measures
-// counts alone (top-k, and the tie order's first ids), a mass search counts
-// and masses (top-p).
+// A search keeps the tokens in order until their count or mass exceeds the target.
 struct CountTarget {
   static constexpr constant bool by_mass = false;
   uint count;
@@ -257,9 +227,8 @@ struct MassTarget {
   }
 };
 
-// A key range [lo, hi) and the count and mass of the tokens with at least
-// each end's key: lo's exceed the search target, hi's do not. A count
-// search narrows the counts alone and leaves the masses as they came in.
+// Keys [lo, hi) with the count and mass of the tokens at or above each end: lo's exceed the target, hi's do not.
+// A count search leaves the masses as they came in.
 struct Bracket {
   uint lo;
   uint hi;
@@ -271,9 +240,7 @@ struct Bracket {
   uint tokens() const { return lo_count - hi_count; }
 };
 
-// The last token a search keeps, and the count and mass of the tokens at or
-// before it. A ranked selection leaves those tokens in the scratch keys and
-// ids, in order (resolve).
+// The last token a search keeps, with the count and mass up to it; ranked: the scratch holds those tokens in order.
 struct Selection {
   OrderBoundary last;
   uint count;
@@ -292,29 +259,8 @@ struct VocabularyScratch {
   Selection selection;
 };
 
-struct DrawScratch {
-  uint arrival;
-  // Per range of the draw: the kept weight of its tokens and one past the
-  // last of them with weight.
-  float range_weights[kVocabularyRanges];
-  uint range_last[kVocabularyRanges];
-  uint drawn_range;
-  float drawn_target;
-  uint drawn_token;
-  // Whether the row selected a candidate, and whether its draw excludes its
-  // candidates, which it then holds (vocabulary_draw).
-  bool selected;
-  bool excluding;
-  uint excluded[SPLASH_DRAFT_CANDIDATES];
-};
-
-// Pivots inside [lo, hi) that split the bracket. The tie order splits its
-// keys evenly. In logit order the last kKeyPivots do, so a pass keeps at
-// most a fifth of the bracket's keys, rounded up, and a search ends within
-// fourteen passes whatever the logits, temperature or penalties; the others
-// follow the logits' scale, which ends most searches within a few: geometric
-// distances below the bracket's top, in units of the temperature, while it
-// is open at the bottom, and even steps in logit value once it is not.
+// Pivots inside [lo, hi): the last kKeyPivots split the keys evenly, which bounds the passes whatever the logits;
+// the others step geometrically below the top while the bottom is open, then evenly in logit value.
 template <class Order>
 inline void place_pivots(Order order, Bracket bracket, float temperature,
                          thread uint (&pivots)[kPivots]) {
@@ -339,10 +285,8 @@ inline void place_pivots(Order order, Bracket bracket, float temperature,
         bracket.lo + uint(width * (pivot + 1) / (kKeyPivots + 1));
 }
 
-// The count and, with Masses, the mass of the admitted tokens at or before
-// the floor whose keys are at least each pivot's, summed per thread in token
-// order and then over the group in a fixed order. Counts alone weigh no
-// token.
+// The count and, with Masses, the mass of the admitted tokens at or before the floor with at least each pivot's key,
+// summed per thread in token order, then over the group in a fixed order.
 template <bool Masses, uint Pivots, class Order>
 inline void measure_pivots(TargetRow row, Order order, OrderBoundary floor,
                            thread const uint (&pivots)[Pivots],
@@ -361,7 +305,6 @@ inline void measure_pivots(TargetRow row, Order order, OrderBoundary floor,
        token += kVocabularyThreads) {
     const float value = row.logits[token];
     const uint key = order.key(value, token);
-    // Tokens below every pivot add nothing.
     if (key < lowest || !row.admits(token) ||
         !at_or_before(logit_key(value), token, floor))
       continue;
@@ -403,8 +346,6 @@ inline void measure_pivots(TargetRow row, Order order, OrderBoundary floor,
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// The count and mass of the admitted tokens at or before the floor whose
-// logits' keys are at least key, summed as measure_pivots sums a pivot's.
 struct Measure {
   uint count;
   float mass;
@@ -423,8 +364,7 @@ inline Measure measure_at_or_above(TargetRow row, OrderBoundary floor,
   return measure;
 }
 
-// Narrows the bracket until it holds at most one token per thread or a
-// single key.
+// Narrows the bracket until it holds at most one token per thread or a single key.
 template <class Order, class Target>
 inline Bracket narrow(TargetRow row, Order order, OrderBoundary floor,
                       Bracket bracket, Target target,
@@ -436,10 +376,7 @@ inline Bracket narrow(TargetRow row, Order order, OrderBoundary floor,
     place_pivots(order, bracket, row.temperature, pivots);
     measure_pivots<Target::by_mass>(row, order, floor, pivots, scratch,
                                     thread_index, lane, simd_group);
-    // The highest pivot whose measure exceeds the target and the lowest one
-    // whose measure does not bound the new bracket. A pivot at lo never
-    // becomes hi: lo's measure may come from another sum (the shards' masses,
-    // or the top-k selection's), and rounding must not empty the bracket.
+    // A pivot at lo never becomes hi: lo's measure may come from another sum, and rounding must not empty the bracket.
     for (uint pivot = 0; pivot < kPivots; ++pivot) {
       const uint count = scratch.total_counts[pivot];
       const float mass = Target::by_mass ? scratch.total_masses[pivot] : 0.0f;
@@ -463,13 +400,8 @@ inline Bracket narrow(TargetRow row, Order order, OrderBoundary floor,
   return bracket;
 }
 
-// The last token the target keeps in a bracket of at most one token per
-// thread: its tokens are gathered, put in order by rank, and added to the
-// measure at hi one at a time until it exceeds the target. A count search in
-// logit order measures no masses while it narrows: its gather sums the mass
-// at hi as measure_pivots would have, or, when every token from lo up fits
-// the group, gathers them all and adds them from the first, which leaves the
-// tokens it keeps ranked in the scratch (Selection::ranked).
+// The last token kept in a bracket of at most one token per thread, whose tokens are gathered and ranked;
+// a count search in logit order gathers every token from lo up where they fit, which leaves them ranked.
 template <class Order, class Target>
 inline Selection resolve(TargetRow row, Order order, OrderBoundary floor,
                          Bracket bracket, Target target,
@@ -556,8 +488,6 @@ inline Selection resolve(TargetRow row, Order order, OrderBoundary floor,
   return scratch.selection;
 }
 
-// The last token the target keeps among the admitted tokens at or before
-// the floor, starting from a bracket in logit order.
 template <class Target>
 inline Selection select_last(TargetRow row, OrderBoundary floor,
                              Bracket bracket, Target target,
@@ -568,9 +498,7 @@ inline Selection select_last(TargetRow row, OrderBoundary floor,
   if (bracket.tokens() <= kVocabularyThreads)
     return resolve(row, LogitOrder{}, floor, bracket, target, scratch,
                    thread_index, lane, simd_group);
-  // More tokens tie at one logit than a group gathers: the target keeps its
-  // first ones by id, each of the same weight, after the mass above them,
-  // which a count search measures in one more pass.
+  // More tokens tie at one logit than a group gathers: keep the first ones by id, each of the same weight.
   const uint ties = bracket.tokens();
   const float weight = row.weight(key_logit(bracket.lo));
   float above;
@@ -600,25 +528,17 @@ inline Selection select_last(TargetRow row, OrderBoundary floor,
           above + float(keep) * weight, false};
 }
 
-// The last token of the row's distribution: the tokens that weigh at least
-// min_p of the heaviest, then the top_k of those, then within those the top_p
-// nucleus, whose mass is measured against the mass of what the two cuts
-// before it keep. A top-k selection the scratch holds ranked is walked for
-// the nucleus in that order, with the sums it was selected with; otherwise
-// the nucleus is searched for. A row that keeps every admitted token ends at
-// {kNoKey, 0}.
+// The last token after min_p, then top_k, then top_p of the mass those two keep; the row's floor when all stay.
 inline OrderBoundary distribution_end(TargetRow row, float min_p, uint top_k,
                                       float top_p, float mass, uint admitted,
                                       threadgroup VocabularyScratch &scratch,
                                       uint thread_index, uint lane,
                                       uint simd_group) {
-  OrderBoundary end{kNoKey, 0};
+  OrderBoundary end{row.floor, 0xffffffffu};
   Bracket bracket{kLowestKey, logit_key(row.maximum) + 1, admitted, 0, mass,
                   0.0f};
   if (min_p > 0.0f) {
-    // A token weighs min_p of the heaviest, which weighs 1, at the logit
-    // -temperature * log(min_p) below the maximum. The tokens at or above
-    // that logit stay, the heaviest always.
+    // Tokens at or above maximum + temperature * log(min_p) stay, the heaviest always.
     const uint lowest = logit_key(
         min(row.maximum + row.temperature * log(min_p), row.maximum));
     const Measure kept = measure_at_or_above(row, end, lowest, scratch,
@@ -630,9 +550,8 @@ inline OrderBoundary distribution_end(TargetRow row, float min_p, uint top_k,
       bracket.lo_mass = kept.mass;
     }
   }
-  if (top_k < bracket.lo_count) {
-    // A min_p cut ends on a whole key, which the bracket bounds from below,
-    // so this search needs no floor.
+  if (top_k < row.vocabulary && top_k <= bracket.lo_count) {
+    // A min_p cut ends on a whole key, which the bracket bounds from below, so this search needs no floor.
     const Selection top = select_last(row, {kNoKey, 0}, bracket,
                                       CountTarget{top_k - 1}, scratch,
                                       thread_index, lane, simd_group);
@@ -667,227 +586,6 @@ inline OrderBoundary distribution_end(TargetRow row, float min_p, uint top_k,
   return end;
 }
 
-// A token's weight in the row's distribution: its softmax weight if the
-// row admits it at or before the distribution's end, else 0.
-inline float kept_weight(TargetRow row, OrderBoundary end, uint token) {
-  if (token >= row.vocabulary || !row.admits(token))
-    return 0.0f;
-  const float value = row.logits[token];
-  return at_or_before(logit_key(value), token, end) ? row.weight(value) : 0.0f;
-}
-
-// A sampled verify row's draft children (TargetSamplingParams): the
-// candidates of its next position (ids, kDrawCandidates of them), the draft's
-// probabilities of them there (q), the candidate indices of the children its
-// draft drew, in the order drawn (kNoDraw past them), and a uniform for each
-// child's test. A row without children draws from its whole distribution.
-constant constexpr uint kDrawCandidates = SPLASH_DRAFT_CANDIDATES;
-constant constexpr uchar kNoDraw = 0xff;
-struct DrawChildren {
-  device const uint *ids;
-  device const float *q;
-  device const uchar *draws;
-  device const float *uniforms;
-};
-
-// The row's selection, shared by its groups; returns true in the group that
-// finishes last, with the selected token. Each kept token weighs its softmax
-// weight. Each simdgroup of the row's groups sums one range of the
-// vocabulary; the last group adds the ranges in order, then tests the row's
-// children in the order drawn, recursive rejection sampling without
-// replacement: child i, of probability p_i under the target and q_i under the
-// draft, is selected with probability min(1, p_i / q_i), where after each
-// rejection the target's distribution becomes its residual max(p - q, 0),
-// renormalized, and the draft's loses the rejected child, renormalized. A
-// row that selects none draws from the last residual: from its candidates'
-// residual weights, or past them from the target's own weights of the tokens
-// outside its candidates, whose range it walks with prefix sums. So the
-// selection is a draw from the target's distribution whatever the children,
-// and a child the row rejected only at fp32 rounding: where its residual
-// rounds to nothing, which leaves the draw the target before the child's
-// test, or where the candidates hold all the target keeps and their ranges a
-// remainder of rounding, which a draw past them lands on. A range's weight
-// and its walk add the same token weights, so the range the draw picks always
-// has a token to draw; a row that keeps no token draws past the vocabulary's
-// end, the sentinel of a row with no selectable logit.
-inline bool vocabulary_draw(
-    TargetRow row, OrderBoundary end, float uniform, DrawChildren children,
-    device coherent(device) TargetVocabularyRange *ranges,
-    device atomic_uint *arrivals, uint slice, threadgroup DrawScratch &scratch,
-    uint thread_index, uint lane, uint simd_group, thread uint &drawn) {
-  const uint range_tokens = (row.vocabulary + kVocabularyRanges * 32 - 1) /
-                            (kVocabularyRanges * 32) * 32;
-  const uint own = slice * kVocabularySimdgroups + simd_group;
-  const uint begin = min(own * range_tokens, row.vocabulary);
-  const uint finish = min(begin + range_tokens, row.vocabulary);
-  float kept = 0.0f;
-  uint after = 0;
-  for (uint first = begin; first < finish; first += 32) {
-    const uint token = first + lane;
-    const float weight = token < finish ? kept_weight(row, end, token) : 0.0f;
-    kept += weight;
-    after = weight > 0.0f ? token + 1 : after;
-  }
-  kept = simd_sum(kept);
-  after = simd_max(after);
-  if (lane == 0)
-    ranges[own] = {kept, after};
-  if (!split_arrive_last(arrivals, kVocabularyGroups, thread_index,
-                         &scratch.arrival))
-    return false;
-  if (thread_index < kVocabularyRanges) {
-    const TargetVocabularyRange measured = ranges[thread_index];
-    scratch.range_weights[thread_index] = measured.weight;
-    scratch.range_last[thread_index] = measured.after;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (thread_index == 0) {
-    float total = 0.0f;
-    for (uint range = 0; range < kVocabularyRanges; ++range)
-      total += scratch.range_weights[range];
-    scratch.excluding = false;
-    scratch.selected = false;
-    float target = uniform * total;
-    if (children.ids && children.draws[0] != kNoDraw && total > 0.0f) {
-      // The target's and the draft's probabilities of the candidates, and
-      // the target's mass outside them: what the ranges weigh once the
-      // candidates' weights leave them.
-      float p[kDrawCandidates], q[kDrawCandidates];
-      for (uint i = 0; i < kDrawCandidates; ++i) {
-        const uint id = children.ids[i];
-        const float weight = kept_weight(row, end, id);
-        // A candidate past the vocabulary, as the draft's top 16 lists one
-        // (0xffffffff) for a row of fewer comparable logits, weighs nothing
-        // and lies in no range.
-        if (id < row.vocabulary) {
-          const uint range = id / range_tokens;
-          scratch.range_weights[range] = max(scratch.range_weights[range] - weight, 0.0f);
-        }
-        scratch.excluded[i] = id;
-        p[i] = weight / total;
-        q[i] = children.q[i];
-      }
-      float outside_weight = 0.0f;
-      for (uint range = 0; range < kVocabularyRanges; ++range)
-        outside_weight += scratch.range_weights[range];
-      float outside = outside_weight / total;
-      for (uint child = 0; child < SPLASH_TREE_CHILDREN && !scratch.selected; ++child) {
-        const uint drawn_child = children.draws[child];
-        if (drawn_child == kNoDraw)
-          break;
-        if (children.uniforms[child] * q[drawn_child] < p[drawn_child]) {
-          scratch.selected = true;
-          scratch.drawn_token = children.ids[drawn_child];
-          break;
-        }
-        // The target's residual, and the draft without the rejected child.
-        float residual = outside;
-        for (uint i = 0; i < kDrawCandidates; ++i)
-          residual += max(p[i] - q[i], 0.0f);
-        if (!(residual > 0.0f))
-          break;
-        for (uint i = 0; i < kDrawCandidates; ++i)
-          p[i] = max(p[i] - q[i], 0.0f) / residual;
-        outside /= residual;
-        // The draft's rest, summed: one less a child that holds nearly all of
-        // q_T would cancel to nothing in fp32.
-        q[drawn_child] = 0.0f;
-        float rest = 0.0f;
-        for (uint i = 0; i < kDrawCandidates; ++i)
-          rest += q[i];
-        for (uint i = 0; rest > 0.0f && i < kDrawCandidates; ++i)
-          q[i] /= rest;
-      }
-      if (!scratch.selected) {
-        // The last residual's draw: a candidate, or past them a token of the
-        // target's own weights outside them. Rounding may leave the point
-        // unreached: the last candidate with weight, where none lies outside.
-        float inside = 0.0f;
-        for (uint i = 0; i < kDrawCandidates; ++i)
-          inside += p[i];
-        const float point = uniform * (inside + outside);
-        float cumulative = 0.0f;
-        uint last = kDrawCandidates;
-        for (uint i = 0; i < kDrawCandidates && !(point < cumulative); ++i) {
-          if (p[i] > 0.0f) {
-            last = i;
-            cumulative += p[i];
-          }
-        }
-        if (last < kDrawCandidates && (point < cumulative || !(outside > 0.0f))) {
-          scratch.selected = true;
-          scratch.drawn_token = children.ids[last];
-        } else {
-          scratch.excluding = true;
-          target = (point - inside) / outside * outside_weight;
-        }
-      }
-    }
-    if (!scratch.selected) {
-      float cumulative = 0.0f;
-      uint range_drawn = 0;
-      float range_target = 0.0f;
-      for (uint range = 0; range < kVocabularyRanges; ++range) {
-        const float weight = scratch.range_weights[range];
-        if (!(weight > 0.0f))
-          continue;
-        // Rounding may leave the target unreached: the last range with
-        // weight.
-        range_drawn = range;
-        range_target = target - cumulative;
-        cumulative += weight;
-        if (cumulative > target)
-          break;
-      }
-      scratch.drawn_range = range_drawn;
-      scratch.drawn_target = range_target;
-      // Rounding may leave the target unreached in the range too: its last
-      // token with weight, which the walk finds.
-      scratch.drawn_token = scratch.range_last[range_drawn] - 1;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (simd_group == 0 && !scratch.selected) {
-    const uint walked = scratch.drawn_range;
-    const uint walk_begin = min(walked * range_tokens, row.vocabulary);
-    const uint walk_finish = min(walk_begin + range_tokens, row.vocabulary);
-    const float target = scratch.drawn_target;
-    float cumulative = 0.0f;
-    uint last = 0;
-    bool hit_found = false;
-    for (uint first = walk_begin; first < walk_finish && !hit_found; first += 32) {
-      const uint token = first + lane;
-      bool excluded = false;
-      for (uint i = 0; scratch.excluding && i < kDrawCandidates; ++i)
-        excluded = excluded || scratch.excluded[i] == token;
-      const float weight =
-          token < walk_finish && !excluded ? kept_weight(row, end, token) : 0.0f;
-      last = max(last, simd_max(weight > 0.0f ? token + 1 : 0u));
-      const float prefix = simd_prefix_inclusive_sum(weight);
-      const uint hit =
-          simd_min(weight > 0.0f && cumulative + prefix > target ? lane : 32u);
-      if (hit < 32) {
-        if (lane == 0)
-          scratch.drawn_token = first + hit;
-        hit_found = true;
-      }
-      cumulative += simd_broadcast(prefix, 31);
-    }
-    // Excluding candidates, the range's last token with weight may be one of
-    // them: the last the walk weighed.
-    if (!hit_found && scratch.excluding && lane == 0 && last)
-      scratch.drawn_token = last - 1;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  drawn = scratch.drawn_token;
-  split_release(arrivals, thread_index);
-  return true;
-}
-
-// Where a sampled row's distribution ends: its shards' masses, merged in
-// shard order into the row's largest admitted logit, softmax denominator and
-// admitted count, then the search. The record keeps the maximum and the
-// end, which the draw reads.
 inline void search_row(TargetRow row, device const TargetShardMass *masses,
                        float min_p, uint top_k, float top_p,
                        device TargetVocabularyRow &record,
@@ -903,97 +601,36 @@ inline void search_row(TargetRow row, device const TargetShardMass *masses,
     record = {merged.maximum, end.key, end.last};
 }
 
-// Where the distribution of each selected row of the sampled lanes ends, one
-// group per row.
 kernel void decode_sample_vocabulary_search(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
     device const TargetShardMass *partial_masses [[buffer(2)]],
     device TargetVocabularyRow *vocabulary_rows [[buffer(3)]],
     device const SplashLaneRows *lane_rows [[buffer(4)]],
-    constant TargetSamplingParams &params [[buffer(5)]],
+    device const GgufRankedRow *ranks [[buffer(5)]],
+    constant TargetSamplingParams &params [[buffer(6)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup VocabularyScratch scratch;
   const uint batch = group.y, index = group.x;
-  if (!selects(params, lane_rows, batch, index, true))
+  if (!sampled_row(params, lane_rows, batch, index))
     return;
   const uint s = selected_logits_row(lane_rows, batch, index);
-  search_row(selected_row(logits, token_mask, params, lane_rows, batch, index),
+  search_row(selected_row(logits, token_mask, params, lane_rows, batch, index, ranks),
              partial_masses + ulong(s) * SPLASH_TARGET_SAMPLING_SHARDS,
              params.min_p[batch], params.top_k[batch], params.top_p[batch],
              vocabulary_rows[s], scratch, thread_index, lane, simd_group);
 }
 
-// The selection of each selected row of the sampled lanes, kVocabularyGroups
-// groups per row: row i of a lane draws with the lane's uniform i, and a
-// decode step's verify row (params.trees) tests the children its lane's
-// draft drew there (sources, its row of the lane's tree, whose draws and next
-// position's probabilities the selector wrote, and that position's
-// candidates) with the lane's uniforms SPLASH_TARGET_VERIFY_ROWS +
-// i * SPLASH_TREE_CHILDREN on.
-kernel void decode_sample_vocabulary_draw(
-    device const float *logits [[buffer(0)]],
-    device const uint *token_mask [[buffer(1)]],
-    device const TargetVocabularyRow *vocabulary_rows [[buffer(2)]],
-    device const float *uniforms [[buffer(3)]],
-    device uint *tokens [[buffer(4)]],
-    device coherent(device) TargetVocabularyRange *ranges [[buffer(5)]],
-    device atomic_uint *arrivals [[buffer(6)]],
-    device const SplashLaneRows *lane_rows [[buffer(7)]],
-    device const SplashTreeRow *tree [[buffer(8)]],
-    device const uint *sources [[buffer(9)]],
-    device const uint *candidates [[buffer(10)]],
-    device const uchar *draws [[buffer(11)]],
-    device const float *next [[buffer(12)]],
-    constant TargetSamplingParams &params [[buffer(13)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup DrawScratch scratch;
-  const uint batch = group.y, index = group.x / kVocabularyGroups;
-  if (!selects(params, lane_rows, batch, index, true))
-    return;
-  const uint s = selected_logits_row(lane_rows, batch, index);
-  const TargetVocabularyRow record = vocabulary_rows[s];
-  TargetRow row = selected_row(logits, token_mask, params, lane_rows, batch, index);
-  row.maximum = record.maximum;
-  device const float *lane_uniforms = uniforms + ulong(batch) * SPLASH_SAMPLING_UNIFORMS;
-  DrawChildren children{nullptr, nullptr, nullptr, nullptr};
-  if (params.trees) {
-    const uint source = sources[s], depth = tree[s].depth;
-    if (source != SPLASH_NO_TOKEN && depth < SPLASH_DRAFT_PROPOSAL_TOKENS) {
-      const ulong at = ulong(batch) * SPLASH_TARGET_VERIFY_ROWS + source;
-      children = {candidates + (ulong(batch) * SPLASH_DRAFT_PROPOSAL_TOKENS + depth) * kDrawCandidates,
-                  next + at * kDrawCandidates, draws + at * SPLASH_TREE_CHILDREN,
-                  lane_uniforms + SPLASH_TARGET_VERIFY_ROWS + index * SPLASH_TREE_CHILDREN};
-    }
-  }
-  uint token;
-  if (vocabulary_draw(row, {record.end_key, record.end_last}, lane_uniforms[index], children,
-                      ranges + ulong(s) * kVocabularyRanges, arrivals + s,
-                      group.x % kVocabularyGroups, scratch, thread_index, lane,
-                      simd_group, token) &&
-      thread_index == 0)
-    tokens[s] = token;
-}
-
-// Whether no token can be selected for a logit: NaN has no order and -inf
-// no probability. A bit test, which Metal's fast math keeps.
+// NaN has no order and -inf no probability; a bit test, which Metal's fast math keeps.
 inline bool unselectable_logit(float value) {
   const uint bits = as_type<uint>(value);
   return (bits & 0x7fffffffu) > 0x7f800000u || bits == 0xff800000u;
 }
 
-// The sampling penalties of one logit: repetition divides a positive
-// logit and multiplies a negative one when the prompt or the output holds
-// the token, and presence and frequency lower it by the output's count of
-// the token. The result saturates, so no rewritten logit is infinite; an
-// unselectable logit stays as it is, since saturating would make it
-// selectable.
+// Saturates, so that no rewritten logit is infinite; an unselectable one stays, or it would become selectable.
 inline float penalize_logit(float value, uint count, float repetition,
                             float repetition_inverse, float presence,
                             float frequency) {
@@ -1005,14 +642,8 @@ inline float penalize_logit(float value, uint count, float repetition,
   return clamp(value, -FLT_MAX, FLT_MAX);
 }
 
-// The selected rows of each penalized entry, one thread per vocabulary token
-// and entry, rewritten in place. Their contexts add the entry's draft tokens
-// along their paths: bit r of drafted is set when the entry's verify input
-// row r (from its first row) holds the token, a draft token that the rows
-// below row r in its block's tree add to the output, so a row counts the bits
-// of its ancestors but its anchor (metal/abi/VerifyTree.h) on top of the
-// table's count. A selection of one row (the first token after a prompt) adds
-// none.
+// Rewrites a penalized entry's rows, one thread per token: bit r of drafted is set when verify row r holds the token,
+// and a row counts the bits of its ancestors but its anchor on top of the table's count.
 kernel void decode_sample_penalize(
     device float *logits [[buffer(0)]], device const uint *words [[buffer(1)]],
     device const uint *input_tokens [[buffer(2)]],
@@ -1047,34 +678,14 @@ kernel void decode_sample_penalize(
   }
 }
 
-// Each lane's excluded token (ExcludedTokenParams), one thread a lane: its
-// logit in every row of the lane becomes -inf, a logit no selection takes,
-// after the penalties rewrote the rows.
+// Sets each lane's excluded token to -inf, after the penalties, in the rows whose context ends with the tokens before
+// it: the row's path past its anchor holds the last of them, the lane's tokens the ones before.
 kernel void decode_sample_exclude(
-    device float *logits [[buffer(0)]],
-    device const SplashLaneRows *lane_rows [[buffer(1)]],
-    constant ExcludedTokenParams &params [[buffer(2)]],
-    uint lane [[threadgroup_position_in_grid]]) {
-  const uint token = params.token[lane];
-  if (token >= params.vocabulary)
-    return;
-  const SplashLaneRows rows = lane_rows[lane];
-  for (uint row = 0; row < rows.rows; ++row)
-    logits[ulong(rows.first + row) * params.vocabulary + token] = -INFINITY;
-}
-
-// Each lane's excluded token where its rows' contexts end with the tokens
-// before it (ExcludedAfterParams), one thread a lane, after the penalties
-// rewrote the rows. A row's path past its anchor, its ancestors' verify input
-// rows in ascending order (metal/abi/VerifyTree.h), holds the last tokens of
-// its context, the lane's tokens the ones before them; a first token's row
-// has no path.
-kernel void decode_sample_exclude_after(
     device float *logits [[buffer(0)]],
     device const SplashLaneRows *lane_rows [[buffer(1)]],
     device const uint *input_tokens [[buffer(2)]],
     device const SplashTreeRow *tree [[buffer(3)]],
-    constant ExcludedAfterParams &params [[buffer(4)]],
+    constant ExcludedTokenParams &params [[buffer(4)]],
     uint lane [[threadgroup_position_in_grid]]) {
   const uint token = params.token[lane];
   if (token >= params.vocabulary)
@@ -1085,8 +696,7 @@ kernel void decode_sample_exclude_after(
   for (uint row = 0; row < rows.rows; ++row) {
     const uint path = tree[rows.first + row].ancestors & ~1u;
     const uint depth = popcount(path);
-    // The path holds the last `held` tokens of the context the row's token
-    // must follow, the lane's tokens the rest.
+    // The path holds the last `held` of the tokens to follow.
     const uint held = min(depth, length);
     bool follows = (params.read[lane] >> (length - held)) & 1u;
     uint at = 0;
@@ -1101,8 +711,7 @@ inline bool top_beats(float value, uint token, float other, uint other_token) {
   return value > other || (value == other && token < other_token);
 }
 
-// Register-resident sorted top-16 insert for an entry the caller has already
-// checked against the last slot; the unrolled shift keeps every index static.
+// The caller has checked the entry against the last slot; the unrolled shift keeps every index static.
 inline void top16_insert(thread float (&values)[16], thread uint (&ids)[16],
                          float value, uint token) {
 #pragma clang loop unroll(full)
@@ -1117,7 +726,6 @@ inline void top16_insert(thread float (&values)[16], thread uint (&ids)[16],
   ids[0] = top ? token : ids[0];
 }
 
-// Pops the head of a register-resident sorted list of Count entries.
 template <uint Count>
 inline void top_pop(thread float (&values)[Count], thread uint (&ids)[Count]) {
 #pragma clang loop unroll(full)
@@ -1129,29 +737,21 @@ inline void top_pop(thread float (&values)[Count], thread uint (&ids)[Count]) {
   ids[Count - 1] = 0xffffffffu;
 }
 
-// The simdgroup's best list head: (value desc, id asc), so ties and the
-// empty sentinel (-inf, ~0u) resolve the same way everywhere.
+// (value desc, id asc), so ties and the empty sentinel (-inf, ~0u) resolve the same way everywhere.
 inline void simd_best_head(float value, uint token, thread float &best,
                            thread uint &best_token) {
   best = simd_max(value);
   best_token = simd_min(value == best ? token : 0xffffffffu);
 }
 
-// Inserts a threadgroup's share of `tokens` logits from logits[start] on, of
-// the tokens from `token` on, into its threads' sorted top-16 lists. Threads
-// stream them in 16-byte vectors and keep the chunk in registers. Each
-// simdgroup then finds the 16th largest of its threads' maxima by rank, 32
-// shuffles a thread and no barrier: at least sixteen of the tokens are that
-// large, so nothing below it, nor below the largest such bound of an earlier
-// chunk (`threshold`), can be in the threadgroup's top-16, and the exact
-// sorted insert only runs for the few survivors.
+// Inserts a threadgroup's share of `tokens` logits into its threads' sorted top-16 lists; `threshold`, the 16th largest
+// of the threads' maxima, bounds the top-16 from below, so only the tokens above it are inserted.
 inline void top16_scan(device const float *logits, ulong start, uint token, uint tokens, uint thread_index,
                        thread float (&values)[SPLASH_DRAFT_CANDIDATES], thread uint (&ids)[SPLASH_DRAFT_CANDIDATES],
                        thread float &threshold) {
   constexpr uint K = SPLASH_DRAFT_CANDIDATES;
   constexpr uint VectorTokens = 4, ChunkVectors = 16;
-  // Vector loads require 16-byte alignment. Handle the run's unaligned head
-  // and tail with scalar inserts; the logits binding must also be aligned.
+  // Vector loads need 16-byte alignment, so the run's head and tail are scalar; the logits binding must be aligned too.
   const uint head = min(uint((VectorTokens - start % VectorTokens) % VectorTokens), tokens);
   const uint vectors = (tokens - head) / VectorTokens;
   const uint tail_begin = head + vectors * VectorTokens;
@@ -1180,9 +780,7 @@ inline void top16_scan(device const float *logits, ulong start, uint token, uint
             best = loaded[i][j];
       }
     }
-    // The simdgroup's 16th largest thread maximum: the least of the maxima
-    // that fewer than sixteen of its others exceed (-infinity, no bound,
-    // while fewer than sixteen of its threads hold a token).
+    // The 16th largest thread maximum, -infinity while fewer than sixteen threads hold a token.
     uint above = 0;
     for (ushort other = 0; other < 32; ++other)
       above += simd_shuffle(best, other) > best ? 1u : 0u;
@@ -1203,12 +801,7 @@ inline void top16_scan(device const float *logits, ulong start, uint token, uint
   }
 }
 
-// One of a proposal row's `shards` shards of its lane's tokens
-// (SelectorBatchParams), the runs that hold its place one after another:
-// the group scans its share of each run the shard reaches into (top16_scan),
-// then pops its best sixteen in rank order. The (value desc, id asc) order is
-// total, so the partial is the same set in the same order whatever the
-// thread partition, and a row's top-16 the same whatever its shards and runs.
+// One shard of a proposal row's tokens; the total order makes its top-16 the same whatever the shards and threads.
 kernel void draft_select_top16_sharded(
     device const float *logits [[buffer(0)]],
     device uint *partial_ids [[buffer(1)]],
@@ -1218,11 +811,10 @@ kernel void draft_select_top16_sharded(
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint K = SPLASH_DRAFT_CANDIDATES;
-  const uint shards = params.shards;
-  uint batch = group / (Positions * shards);
-  uint local = group % (Positions * shards);
+  const uint shards = params.shards, positions = params.positions;
+  uint batch = group / (positions * shards);
+  uint local = group % (positions * shards);
   uint position = local / shards;
   uint shard = local % shards;
   const uint place = params.place[batch];
@@ -1245,13 +837,12 @@ kernel void draft_select_top16_sharded(
     constant DraftTokenRun &run = params.run[r];
     const uint from = max(begin, first), to = min(end, first + run.tokens);
     if (from < to)
-      top16_scan(logits, run.logits + (ulong(place) * Positions + position) * run.stride + (from - first),
+      top16_scan(logits, run.logits + (ulong(place) * positions + position) * run.stride + (from - first),
                  run.token + (from - first), to - from, thread_index, values, ids, threshold);
     first += run.tokens;
   }
 
-  // Sixteen rounds pop the group-wide best head; the simdgroup bests
-  // alternate between two slots so one barrier per round suffices.
+  // The simdgroup bests alternate between two slots, so that one barrier per round suffices.
   threadgroup float round_values[2][8];
   threadgroup uint round_ids[2][8];
   for (uint rank = 0; rank < K; ++rank) {
@@ -1285,11 +876,7 @@ kernel void draft_select_top16_sharded(
   }
 }
 
-// Merges the `shards` shard partials of one row (a power of two, 2 to
-// SPLASH_DRAFT_SAMPLING_MOST_SHARDS) into the simdgroup's lanes: each lane
-// holds shards / 2 consecutive entries of one shard's sorted list, the rest
-// of its registers the empty sentinel, and sixteen rounds pop the
-// simdgroup-wide best into rank order, lane `rank` keeping it.
+// Merges the sorted shard partials of one row (a power of two of them) into rank order, lane `rank` keeping its entry.
 inline void top16_merge_shards(device const uint *partial_ids,
                                device const float *partial_values,
                                uint row, uint shards, uint lane,
@@ -1320,11 +907,8 @@ inline void top16_merge_shards(device const uint *partial_ids,
   }
 }
 
-// One group per proposal row. Simdgroup 0 merges its candidates and unary
-// scores; simdgroup 1 merges the preceding row (the anchor for row 0). The
-// remaining simdgroups score the 16 x 16 predecessor/candidate edge table in
-// fixed per-lane reduction order. The table follows room for the most shards'
-// partials in partial-values scratch (SelectorBatchParams).
+// Simdgroup 0 merges the row's candidates, simdgroup 1 the preceding row's (the anchor for row 0), the others score the
+// 16 x 16 edge table, which follows the most shards' partials in the partial-values scratch.
 kernel void draft_select_edges(
     device const uint *partial_ids [[buffer(0)]],
     device float *partial_values [[buffer(1)]],
@@ -1338,12 +922,12 @@ kernel void draft_select_edges(
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
+  const uint positions = params.positions;
   constexpr uint MostShards = SPLASH_DRAFT_SAMPLING_MOST_SHARDS;
   constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
   constexpr uint Rank = SPLASH_DRAFT_SELECTOR_RANK;
-  uint batch = row / Positions;
-  uint position = row % Positions;
+  uint batch = row / positions;
+  uint position = row % positions;
   threadgroup uint successors[Candidates];
   threadgroup uint predecessors[Candidates];
   if (simd_group == 0) {
@@ -1366,21 +950,17 @@ kernel void draft_select_edges(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // One task is one predecessor and eight of the sixteen candidates, so a
-  // simdgroup issues all its codebook loads at once instead of one cold row
-  // per edge.
+  // One task is one predecessor and eight candidates, so that a simdgroup issues its codebook loads at once.
   constexpr uint TaskCandidates = 8, Dims = Rank / 32;
   uint tasks = (position > 0 ? Candidates : 1) * (Candidates / TaskCandidates);
   device float *table = partial_values +
-                        ulong(params.lanes) * Positions * MostShards * Candidates +
+                        ulong(params.lanes) * positions * MostShards * Candidates +
                         ulong(row) * Candidates * Candidates;
-  device const bfloat *row_hidden = hidden + (ulong(params.place[batch]) * Positions + position) * Rank;
+  device const bfloat *row_hidden = hidden + (ulong(params.place[batch]) * positions + position) * Rank;
   for (uint task = simd_group; task < tasks; task += threads / 32) {
     uint predecessor_index = task / (Candidates / TaskCandidates);
     uint first_candidate =
         task % (Candidates / TaskCandidates) * TaskCandidates;
-    // Ids are produced by the top-k selection and are always in range; the
-    // clamp only keeps a corrupted id inside the codebooks.
     uint safe_predecessor =
         min(predecessors[predecessor_index], params.vocabulary - 1u);
     float context[Dims];
@@ -1408,52 +988,41 @@ kernel void draft_select_edges(
   }
 }
 
-// The best-first tree of draft_select_tree (DraftTreeParams). An entry is a
-// step the tree may take, from its parent row to a token one deeper, which
-// grows the tree in the order of its score, the estimate of the path it ends,
-// the earlier entry first among equal ones.
+// An entry is a step the tree may take, from its parent row to a token one deeper, in the order of its estimate.
 constant constexpr uint kTreeChildren = SPLASH_TREE_CHILDREN;
-// A lane's rows, a verify block's at most, each a bit of its descendants'
-// ancestors masks (SplashTreeRow).
 constant constexpr uint kTreeRows = SPLASH_TARGET_VERIFY_ROWS;
 static_assert(kTreeRows <= 32, "a lane's rows fit its ancestors' masks");
-// An entry's info word: whether its token is a host chain's, its parent row,
-// its proposal position (its depth less one) and its candidate's index.
+// An entry's info word: whether its token is a host chain's, its parent row, proposal position and candidate index.
 constant constexpr uint kTreeChain = 1u << 31;
-// A row, the anchor among them, pushes its draft children once, as a draft
-// step makes it or joins it where a chain token made it, and one chain
-// entry, so no more entries than these are ever pushed.
+// A row pushes its draft children once and one chain entry.
 constant constexpr uint kTreeEntries = kTreeRows * (kTreeChildren + 1);
-constant constexpr uchar kNoCandidate = 0xff;
-// The token of a row's host chain child where it has none.
 constant constexpr uint kNoChainToken = 0xffffffffu;
+// The part of a sampled lane's noise its draft weighs in, as its scores stray from the target's.
+constant constexpr float kDraftNoise = 0.5f;
 
-// A lane's draft candidates at each proposal position, the probability of
-// each after each predecessor candidate (the anchor for position 0) and the
-// predecessor's kTreeChildren most likely.
+// A lane's candidates at each position, their probabilities after each predecessor, a sampled lane's weighed by its
+// target's noise, and its most likely ones.
 struct TreeLattice {
-  uint ids[SPLASH_DRAFT_PROPOSAL_TOKENS][SPLASH_DRAFT_CANDIDATES];
-  float probability[SPLASH_DRAFT_PROPOSAL_TOKENS][SPLASH_DRAFT_CANDIDATES]
+  uint positions;
+  uint ids[SPLASH_DRAFT_MOST_PROPOSAL_TOKENS][SPLASH_DRAFT_CANDIDATES];
+  float probability[SPLASH_DRAFT_MOST_PROPOSAL_TOKENS][SPLASH_DRAFT_CANDIDATES]
                    [SPLASH_DRAFT_CANDIDATES];
-  uchar likeliest[SPLASH_DRAFT_PROPOSAL_TOKENS][SPLASH_DRAFT_CANDIDATES]
+  uchar likeliest[SPLASH_DRAFT_MOST_PROPOSAL_TOKENS][SPLASH_DRAFT_CANDIDATES]
                  [kTreeChildren];
 };
 
-// The tree's entries in the order pushed. A taken entry's score is
-// -infinity: every open one's, an estimate, is at least 0.
+// In the order pushed; a taken entry's score is -infinity. q and cap: a draft step's probability and its estimate's
+// bound, -1 and 1 of a chain's.
 struct TreeEntries {
   float score[kTreeEntries];
+  float q[kTreeEntries];
+  float cap[kTreeEntries];
   uint info[kTreeEntries];
   uint size;
   uint open;
 };
 
-// A lane's tree as it grows: its rows' tokens, ancestors' masks, parents,
-// depths, whether each lies on its host chain's path (its tokens from the
-// anchor are the chain's first ones), draft probabilities, estimates, caps
-// and keys, and of each row the children its draft drew (their candidate
-// indices, in order; kNoCandidate past them) with each one's cap, and its
-// next position's probabilities (DraftTreeParams).
+// A lane's tree as it grows. on_chain: the row's tokens from the anchor are the host chain's first ones.
 struct TreeRows {
   uint token[kTreeRows];
   uint ancestors[kTreeRows];
@@ -1463,33 +1032,19 @@ struct TreeRows {
   float q[kTreeRows];
   float estimate[kTreeRows];
   float cap[kTreeRows];
-  ulong key[kTreeRows];
-  uchar draw[kTreeRows][kTreeChildren];
-  float left[kTreeRows][kTreeChildren];
-  float next[kTreeRows][SPLASH_DRAFT_CANDIDATES];
   uint made;
 };
 
-// A new row's record of its children: none yet. The growing simdgroup's lane
-// i clears its entries (draft_select_tree).
-inline void tree_row_clear(threadgroup TreeRows &rows, uint row, uint simd_lane) {
-  if (simd_lane < kTreeChildren)
-    rows.draw[row][simd_lane] = kNoCandidate;
-  if (simd_lane < SPLASH_DRAFT_CANDIDATES)
-    rows.next[row][simd_lane] = 0.0f;
-}
-
-// Lane 0 of the growing simdgroup appends an entry.
-inline void tree_push(threadgroup TreeEntries &entries, float score, uint info) {
+inline void tree_push(threadgroup TreeEntries &entries, float score, uint info, float q = -1.0f, float cap = 1.0f) {
   const uint at = entries.size++;
   entries.score[at] = score;
+  entries.q[at] = q;
+  entries.cap[at] = cap;
   entries.info[at] = info;
   ++entries.open;
 }
 
-// The open entry the tree takes next, every lane of the growing simdgroup
-// alike: the largest score, the earliest pushed among equal ones. Lane i
-// looks at entries i, i + 32 and i + 64.
+// The open entry of the largest score, the earliest pushed among equal ones; lane i looks at every 32nd from i.
 inline uint tree_next_entry(threadgroup TreeEntries &entries, uint simd_lane) {
   float best = -INFINITY;
   uint at = kTreeEntries;
@@ -1506,22 +1061,19 @@ inline uint tree_info(bool chain, uint parent, uint position, uint index) {
   return (chain ? kTreeChain : 0u) | parent << 16 | position << 8 | index;
 }
 
-// The estimate of lane l's draft step of probability q at proposal position
-// p (DraftTreeParams), q kept off 0 and 1 for its logit.
+// The calibrated estimate of a draft step of probability q, which is kept off 0 and 1 for its logit.
 inline float tree_draft_estimate(constant DraftTreeParams &params, uint lane,
                                  float q, uint position) {
   q = clamp(q, 1.0e-6f, 1.0f - 1.0e-6f);
   const float z = params.slope[lane] * log(q / (1.0f - q)) +
-                  params.intercept[lane][position];
+                  params.intercept[lane][min(position, SPLASH_DRAFT_PROPOSAL_TOKENS - 1u)];
   return 1.0f / (1.0f + exp(-z));
 }
 
-// A host chain token's agreement with the draft at its depth (0-based):
-// the draft's most likely candidate there, another of its candidates, none,
-// or past its positions.
+// 0: the draft's likeliest candidate at its depth, 1: another, 2: none, 3: past its positions.
 inline uint tree_agreement(threadgroup TreeLattice &lattice, uint token,
                            uint depth) {
-  if (depth >= SPLASH_DRAFT_PROPOSAL_TOKENS)
+  if (depth >= lattice.positions)
     return 3;
   if (token == lattice.ids[depth][0])
     return 0;
@@ -1531,8 +1083,6 @@ inline uint tree_agreement(threadgroup TreeLattice &lattice, uint token,
   return 2;
 }
 
-// The rate of a lane's host chain token at depth `depth` (0-based), by its
-// agreement with the draft there.
 inline float tree_chain_rate(threadgroup TreeLattice &lattice,
                              device const uint *chain,
                              device const float *rates, uint depth) {
@@ -1540,134 +1090,30 @@ inline float tree_chain_rate(threadgroup TreeLattice &lattice,
                tree_agreement(lattice, chain[depth], depth)];
 }
 
-// The splitmix64 finalizer.
-inline ulong tree_hash(ulong value) {
-  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ul;
-  value = (value ^ (value >> 27)) * 0x94d049bb133111ebul;
-  return value ^ (value >> 31);
-}
-
-// A row's key from its parent's and its token (DraftTreeParams).
-inline ulong tree_key(ulong parent, uint token) {
-  return tree_hash(parent + 0x9e3779b97f4a7c15ul * (ulong(token) + 1));
-}
-
-// The standard Gumbel of candidate token `token` under a row of key `key`:
-// of a uniform from the top 23 bits k of a hash of the two, (k + 0.5) / 2^23,
-// which fp32 holds exactly, inside (0, 1): with 24 bits the largest rounds to
-// 1, a Gumbel of infinity.
-inline float tree_gumbel(ulong key, uint token) {
-  const ulong value = tree_hash(key ^ 0xd1b54a32d192ed03ul * (ulong(token) + 1));
-  const float uniform = (float(value >> 41) + 0.5f) * 0x1p-23f;
-  return -log(-log(uniform));
-}
-
-// A draft row's entries for its children at the next position, and its
-// record of them (TreeRows): a greedy lane's most likely candidates, q at
-// temperature 1; a sampled lane's draws without replacement from q_T,
-// proportional to q^(1/T), its Gumbel-top-k with the row's key. q_T weighs
-// each candidate against the most likely, exp((log q - log q_max) / T), so
-// that its mass is at least 1 at any temperature, and the draws take its
-// stored values, which the target's tests read: a candidate whose weight
-// underflows is never drawn. The target selects one token after the row, so
-// its children's estimates sum to at most its own: each child's own estimate
-// is at most its cap, what the row's host chain child (`chain_token` at
-// `chain_rate`; none at a rate of 0) and the children drawn before it left of
-// 1 (DraftTreeParams), and the child is estimated at most as the one before
-// it, so that the tree takes a row's children in the order drawn and a cycle
-// verifies a first few of them. A drawn child of the chain's token is the
-// chain's child: its cap is what the others left, and it takes the more of
-// its own estimate and the chain's rate. The rate is the host's, from before
-// any draw, so no row is admitted by its own draws. Before the chain's child
-// counted, on Qwen3.6-35B-A3B's 31K-token code prompts at one and two lanes,
-// a chain's first rows of rate 0.9 or more were estimated 0.983 and 0.984 and
-// retained 0.954 and 0.985 of the time (108 and 328 rows), and the draft rows
-// beside them were estimated 0.202 and 0.193 and retained 0.088 and 0.018 (34
-// and 56 rows): the anchor's children summed to 1.14 to 1.16.
-// One simdgroup expands the row: lane i takes candidate i, the scalars stay
-// uniform across its lanes, and lane 0 alone writes the row's record and its
-// entries (draft_select_tree).
+// Pushes a row's children, its likeliest candidates, whose estimates sum to at most the row's own, the chain's child
+// included. Lane 0 alone calls it.
 inline void tree_expand(threadgroup TreeLattice &lattice,
-                        threadgroup TreeEntries &entries, threadgroup TreeRows &rows,
-                        constant DraftTreeParams &params, uint lane,
-                        uint children, uint row, uint position,
-                        uint predecessor, float score, uint chain_token,
-                        float chain_rate, uint simd_lane) {
-  constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
-  static_assert(Candidates <= 32, "a candidate a lane");
-  threadgroup const float *q = lattice.probability[position][predecessor];
-  const float temperature = params.temperature[lane];
-  const bool candidate = simd_lane < Candidates;
-  const float own_q = candidate ? q[simd_lane] : 0.0f;
-  const float top = simd_max(own_q);
-  const float weight = !candidate                                 ? 0.0f
-                       : temperature == 0.0f || !(own_q > 0.0f) ? own_q
-                                                                 : exp((log(own_q) - log(top)) / temperature);
-  const float probability = weight / simd_sum(weight);
-  if (candidate)
-    rows.next[row][simd_lane] = probability;
-  const float key = candidate && temperature > 0.0f && probability > 0.0f
-                        ? log(probability) + tree_gumbel(rows.key[row], lattice.ids[position][simd_lane])
-                        : -INFINITY;
-  uint taken = 0;
-  float bound = score, left = 1.0f - chain_rate, reserved = chain_rate;
-  for (uint child = 0; child < children; ++child) {
-    uint drawn = Candidates;
-    if (temperature == 0.0f) {
-      const uint likeliest = lattice.likeliest[position][predecessor][child];
-      drawn = q[likeliest] > 0.0f ? likeliest : drawn;
-    } else {
-      // The largest key of the candidates not drawn yet, the lowest index
-      // among equal ones.
-      const float open = taken & (1u << simd_lane) ? -INFINITY : key;
-      const float best = simd_max(open);
-      drawn = best > -INFINITY ? simd_min(open == best ? simd_lane : Candidates) : Candidates;
-    }
-    if (drawn == Candidates)
+                        threadgroup TreeEntries &entries,
+                        constant DraftTreeParams &params, uint lane, uint row,
+                        uint position, uint predecessor, float score,
+                        uint chain_token, float chain_rate) {
+  float left = 1.0f - chain_rate, reserved = chain_rate;
+  for (uint child = 0; child < params.children[lane]; ++child) {
+    const uint index = lattice.likeliest[position][predecessor][child];
+    const float q = lattice.probability[position][predecessor][index];
+    if (!(q > 0.0f))
       return;
-    taken |= 1u << drawn;
-    const bool joins_chain = lattice.ids[position][drawn] == chain_token;
+    const bool joins_chain = lattice.ids[position][index] == chain_token;
     const float cap = joins_chain ? left + reserved : left;
-    const float own = min(tree_draft_estimate(params, lane, simd_shuffle(probability, ushort(drawn)), position), cap);
+    const float own = min(tree_draft_estimate(params, lane, q, position), cap);
     left = joins_chain ? cap - max(own, reserved) : left - own;
     reserved = joins_chain ? 0.0f : reserved;
-    bound = min(bound, score * own);
-    if (simd_lane == 0) {
-      rows.draw[row][child] = uchar(drawn);
-      rows.left[row][child] = cap;
-      tree_push(entries, bound, tree_info(false, row, position, drawn));
-    }
+    tree_push(entries, score * own, tree_info(false, row, position, index), q, cap);
   }
 }
 
-// The cap of the step row `parent` drew to its candidate `index`
-// (tree_expand).
-inline float tree_cap(threadgroup TreeRows &rows, uint parent, uint index) {
-  for (uint child = 0; child < kTreeChildren; ++child)
-    if (rows.draw[parent][child] == index)
-      return rows.left[parent][child];
-  return 1.0f;
-}
-
-// One group per lane builds its tree (DraftTreeParams). Its threads first
-// take, for every proposal position and predecessor candidate (the anchor
-// for position 0), the probabilities of the position's candidates (the
-// softmax at temperature 1 of their unary scores plus the edges from the
-// predecessor, the table draft_select_edges left in the partial-values
-// scratch, each sum softcapped where the draft takes its head's softcap) and
-// the predecessor's most likely, the lowest index first among
-// equal scores, as the chain walk chose; thread 0 then grows the tree. Rows
-// are written in the order the tree takes them, lane l's from row l *
-// SPLASH_TARGET_VERIFY_ROWS, so a row's parent comes before it and its
-// estimate is at most its parent's; sizes holds each lane's rows. A row's
-// draft probability (scores' x) is that of the draft step that made it, or
-// joined it where a lookup chain's token made it, its token's among the
-// candidates after its parent's; -1 for a chain row no draft step joined;
-// its estimate is scores' y, and the cap of that draft step its caps entry
-// (1 for a row it has no draft probability of). Of each row it also writes the candidate indices of the
-// children it drew, in order (draws, kNoCandidate past them), and its next
-// position's probabilities (next), which a sampled verify row's selection
-// tests (decode_sample_vocabulary_draw).
+// Grows a lane's tree (DraftTreeParams), its rows from row l * SPLASH_TARGET_VERIFY_ROWS, parents before children.
+// scores holds a row's draft probability (-1 for a chain row no draft step joined) and its estimate.
 kernel void draft_select_tree(
     device const uint *candidates [[buffer(0)]],
     device const float *unary [[buffer(1)]],
@@ -1678,23 +1124,23 @@ kernel void draft_select_tree(
     device SplashTreeRow *tree [[buffer(6)]],
     device float2 *scores [[buffer(7)]],
     device uint *sizes [[buffer(8)]],
-    device uchar *draws [[buffer(9)]],
-    device float *next [[buffer(10)]],
-    device float *caps [[buffer(11)]],
-    constant DraftTreeParams &params [[buffer(12)]],
+    device float *caps [[buffer(9)]],
+    constant DraftTreeParams &params [[buffer(10)]],
     uint lane [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
+  const uint positions = params.positions;
   constexpr uint MostShards = SPLASH_DRAFT_SAMPLING_MOST_SHARDS;
   constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
   threadgroup TreeLattice lattice;
   threadgroup TreeEntries entries;
   threadgroup TreeRows rows;
 
-  const ulong origin = ulong(lane) * Positions * Candidates;
-  if (thread_index < Positions * Candidates) {
+  if (thread_index == 0)
+    lattice.positions = positions;
+  const ulong origin = ulong(lane) * positions * Candidates;
+  if (thread_index < positions * Candidates) {
     const uint position = thread_index / Candidates;
     const uint predecessor = thread_index % Candidates;
     lattice.ids[position][predecessor] = candidates[origin + thread_index];
@@ -1702,17 +1148,19 @@ kernel void draft_select_tree(
     if (position > 0 || predecessor == 0) {
       device const float *edges =
           partial_values +
-          ulong(params.lanes) * Positions * MostShards * Candidates +
-          ((ulong(lane) * Positions + position) * Candidates + predecessor) *
+          ulong(params.lanes) * positions * MostShards * Candidates +
+          ((ulong(lane) * positions + position) * Candidates + predecessor) *
               Candidates;
-      // A softcapped head's draft takes the softcap on each sum, its tanh the
-      // precise one, as the reference computes it, and a candidate of no
-      // logit (-inf) stays none (DraftTreeParams).
-      const float softcap = params.softcap;
+      // The precise tanh, as the reference computes it; a candidate of no logit (-inf) stays none.
+      const float softcap = params.softcap, temperature = params.temperature[lane];
+      const ulong key = noise_key(params.noise[lane], position);
       float score[Candidates];
       for (uint i = 0; i < Candidates; ++i) {
-        const float sum = unary[origin + position * Candidates + i] + edges[i];
+        const ulong candidate = origin + position * Candidates + i;
+        const float sum = unary[candidate] + edges[i];
         score[i] = softcap > 0.0f && sum > -INFINITY ? softcap * precise::tanh(sum / softcap) : sum;
+        if (temperature > 0.0f)
+          score[i] = score[i] / temperature - kDraftNoise * log(noise_exponential(key, candidates[candidate]));
       }
       float best = score[0];
       for (uint i = 1; i < Candidates; ++i)
@@ -1741,17 +1189,13 @@ kernel void draft_select_tree(
 
   constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
   static_assert(Rows <= 32, "a made row a lane");
-  // The first simdgroup grows the tree: its lanes find the next entry
-  // together (tree_next_entry) and take a candidate or a made row of each
-  // step's work, and lane 0 alone writes the entries and a row's scalars,
-  // each write seen by the others past the simdgroup barrier after it.
+  // The first simdgroup grows the tree; lane 0 alone writes, seen by the others past the simdgroup barrier.
   if (simd_group == 0) {
     device const uint *chain =
         chain_tokens + ulong(lane) * SPLASH_TREE_CHAIN_TOKENS;
     device const float *rates = chain_rates + ulong(lane) *
                                                   SPLASH_TREE_CHAIN_TOKENS *
                                                   SPLASH_TREE_AGREEMENTS;
-    const uint children = params.children[lane];
     const uint deepest = params.depth[lane], chained = params.chain[lane];
     if (simd_lane == 0) {
       entries.size = 0;
@@ -1765,20 +1209,16 @@ kernel void draft_select_tree(
       rows.q[0] = 1.0f;
       rows.estimate[0] = 1.0f;
       rows.cap[0] = 1.0f;
-      rows.key[0] = ulong(params.noise[lane][1]) << 32 | params.noise[lane][0];
+      if (deepest > 0) {
+        const float rate =
+            chained ? tree_chain_rate(lattice, chain, rates, 0) : 0.0f;
+        tree_expand(lattice, entries, params, lane, 0, 0, 0, 1.0f,
+                    chained ? chain[0] : kNoChainToken, rate);
+        if (chained)
+          tree_push(entries, rate, tree_info(true, 0, 0, 0));
+      }
     }
-    tree_row_clear(rows, 0, simd_lane);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (deepest > 0) {
-      const float rate =
-          chained ? tree_chain_rate(lattice, chain, rates, 0) : 0.0f;
-      tree_expand(lattice, entries, rows, params, lane, children, 0, 0, 0, 1.0f,
-                  chained ? chain[0] : kNoChainToken, rate, simd_lane);
-      if (chained && simd_lane == 0)
-        tree_push(entries, rate, tree_info(true, 0, 0, 0));
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    // No more rows than the tokens a walk of the tree may retain.
     const uint most = min(Rows, deepest + 1);
     while (entries.open && rows.made < most) {
       const uint taken = tree_next_entry(entries, simd_lane);
@@ -1795,21 +1235,17 @@ kernel void draft_select_tree(
       const uint position = (info >> 8) & 0xffu, index = info & 0xffu;
       const uint token =
           from_chain ? chain[position] : lattice.ids[position][index];
-      // A greedy lane takes no row of a stop token, which would add no token
-      // (DraftTreeParams).
-      const bool stop = stop_token(params.stop_tokens, token);
-      if (stop && params.temperature[lane] == 0.0f)
+      // A row of a stop token would add no token.
+      if (stop_token(params.stop_tokens, token))
         continue;
-      // A token path the tree holds already gains no row: lane i looks at
-      // made row i + 1.
+      // A token path the tree holds already gains no row: lane i looks at made row i + 1.
       const uint made = rows.made, other = simd_lane + 1;
       const uint same = simd_min(other < made && rows.parent[other] == parent && rows.token[other] == token
                                      ? other
                                      : Rows);
-      uint row = same < Rows ? same : 0;
-      if (!row) {
-        row = made;
-        if (simd_lane == 0) {
+      if (simd_lane == 0) {
+        const uint row = same < Rows ? same : made;
+        if (row == made) {
           rows.made = made + 1;
           rows.token[row] = token;
           rows.ancestors[row] = rows.ancestors[parent] | (1u << row);
@@ -1817,41 +1253,24 @@ kernel void draft_select_tree(
           rows.depth[row] = ushort(position + 1);
           rows.on_chain[row] = rows.on_chain[parent] && position < chained &&
                                token == chain[position];
-          // A row a host chain token made is no draft step: its estimate is
-          // the chain's, and it has no draft probability.
-          rows.q[row] = from_chain ? -1.0f : rows.next[parent][index];
           rows.estimate[row] = score;
-          rows.cap[row] = from_chain ? 1.0f : tree_cap(rows, parent, index);
-          rows.key[row] = tree_key(rows.key[parent], token);
         }
-        tree_row_clear(rows, row, simd_lane);
-      } else if (!from_chain && rows.q[row] < 0.0f && simd_lane == 0) {
-        // A draft step that joins a lookup chain's row labels the draft's
-        // calibration like any draft row: such rows, which the draft's top
-        // candidate often is, the target accepted 97-100% of the time in
-        // decode traces (model::LookupAcceptance::kPrior), and the fit
-        // without them learns from the draft's other rows alone.
-        rows.q[row] = rows.next[parent][index];
-        rows.cap[row] = tree_cap(rows, parent, index);
+        // A draft step that joins a chain's row labels the draft's calibration like any draft row.
+        if (row == made || rows.q[row] < 0.0f) {
+          rows.q[row] = entries.q[taken];
+          rows.cap[row] = entries.cap[taken];
+        }
+        const uint next = position + 1;
+        if (next < deepest) {
+          const bool chain_child = rows.on_chain[row] && next < chained;
+          const float rate = chain_child ? tree_chain_rate(lattice, chain, rates, next) : 0.0f;
+          if (!from_chain && next < positions)
+            tree_expand(lattice, entries, params, lane, row, next, index, score,
+                        chain_child ? chain[next] : kNoChainToken, rate);
+          else if (from_chain && next < chained)
+            tree_push(entries, score * rate, tree_info(true, row, next, 0));
+        }
       }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      // The row's children lie a step deeper, and none past a stop.
-      if (stop || position + 1 >= deepest)
-        continue;
-      // A row on the chain's path has the chain's next token for a child.
-      const bool chain_child = rows.on_chain[row] && position + 1 < chained;
-      if (!from_chain && position + 1 < Positions)
-        tree_expand(lattice, entries, rows, params, lane, children, row,
-                    position + 1, index, score,
-                    chain_child ? chain[position + 1] : kNoChainToken,
-                    chain_child ? tree_chain_rate(lattice, chain, rates,
-                                                  position + 1)
-                                : 0.0f,
-                    simd_lane);
-      else if (from_chain && position + 1 < chained && simd_lane == 0)
-        tree_push(entries,
-                  score * tree_chain_rate(lattice, chain, rates, position + 1),
-                  tree_info(true, row, position + 1, 0));
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (simd_lane == 0)
@@ -1865,27 +1284,11 @@ kernel void draft_select_tree(
                 rows.depth[thread_index]};
     scores[at] = float2(rows.q[thread_index], rows.estimate[thread_index]);
     caps[at] = rows.cap[thread_index];
-    for (uint child = 0; child < kTreeChildren; ++child)
-      draws[at * kTreeChildren + child] = rows.draw[thread_index][child];
-    for (uint i = 0; i < Candidates; ++i)
-      next[at * Candidates + i] = rows.next[thread_index][i];
   }
 }
 
-// One threadgroup lays out a decode cycle's rows (VerifyRowsParams) from the
-// trees the selector grew, lane l's sizes[l] rows from row l *
-// SPLASH_TARGET_VERIFY_ROWS of tree_tokens, trees and scores: each lane's
-// rows, and its rows' tokens, tree rows and sources (the row of its lane's
-// tree each is), packed in lane order, and after them the rows of no lane,
-// each lane 0's anchor and no source (SPLASH_NO_TOKEN). A lane's rows are
-// numbered in preorder, the earlier-taken (likelier) child first, so that
-// the likeliest path of its tree lies on its first rows. A thread for each
-// of its lanes' verify block rows, so that every candidate row (a lane's rows
-// past its anchor) and every row of the step has one: every candidate row
-// ranks itself among the others in a thread of its own, the cap and floor
-// walk the ranks in one thread, and each row of the step is written in one;
-// one thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
-// Its arrays hold the most lanes'.
+// Packs the trees' best rows into a decode cycle's rows (VerifyRowsParams), each lane's in preorder, the likelier child
+// first, then the rows of no lane; a thread for each candidate row.
 kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               device const SplashTreeRow *trees [[buffer(1)]],
                               device const float2 *scores [[buffer(2)]],
@@ -1893,8 +1296,7 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               device uint *tokens [[buffer(4)]],
                               device SplashTreeRow *tree [[buffer(5)]],
                               device SplashLaneRows *lane_rows [[buffer(6)]],
-                              device uint *sources [[buffer(7)]],
-                              constant VerifyRowsParams &params [[buffer(8)]],
+                              constant VerifyRowsParams &params [[buffer(7)]],
                               uint index [[thread_position_in_threadgroup]]) {
   constexpr uint Lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
@@ -1904,7 +1306,6 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   threadgroup float ranked[Candidates];
   threadgroup uint owner_of[Candidates];
   threadgroup uint rows[Lanes], first_row[Lanes + 1];
-  // Every lane's rows past its anchor, lane by lane in tree order.
   if (index == 0) {
     first_candidate[0] = 0;
     for (uint lane = 0; lane < params.lanes; ++lane)
@@ -1929,8 +1330,6 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
     owner_of[rank] = own_lane;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // The best of them that the cycle's rows and the lanes' cap hold, none
-  // below the floor: they fall, so the first below it ends them.
   if (index == 0) {
     for (uint lane = 0; lane < params.lanes; ++lane)
       rows[lane] = 1;
@@ -1948,14 +1347,8 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
       first_row[lane + 1] = first_row[lane] + rows[lane];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Preorder: a row's children follow it, each with its subtree, in the
-  // order the tree took them. A thread a lane's row finds its place: the rows
-  // before it are its ancestors and, below its deepest common ancestor with
-  // another, the other's branch where that one's child of the ancestor was
-  // taken first. A row's ancestors' mask holds it and every row on its path,
-  // each taken after its parent, so the deepest common ancestor is the masks'
-  // highest common row and a branch's child of it the branch's lowest row
-  // past it.
+  // Preorder: the rows before a row are its ancestors and the branches taken first below their deepest common ancestor,
+  // the highest common row of the two ancestors' masks.
   threadgroup uint placed[Lanes][Rows];
   const uint lane = index / Rows, row = index % Rows;
   const bool laid = row < rows[lane];
@@ -1986,43 +1379,42 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
     const uint up = row ? placed[lane][lane_tree[row].parent] : uint(SPLASH_TREE_ROOT);
     tokens[first + at] = tree_tokens[lane * Rows + row];
     tree[first + at] = {ancestors, ushort(up), ushort(popcount(path) - 1)};
-    sources[first + at] = row;
     if (!row)
       lane_rows[lane] = {first, rows[lane]};
   }
-  // The rows of no lane (VerifyRowsParams), which the embedding gathers by
-  // their token, on no path and of no parent: none of an earlier cycle's.
+  // The rows of no lane, whose tokens the embedding still gathers.
   if (index >= first_row[params.lanes] && index < params.rows) {
     tokens[index] = tree_tokens[0];
     tree[index] = {0u, ushort(SPLASH_TREE_ROOT), ushort(0)};
-    sources[index] = SPLASH_NO_TOKEN;
   }
 }
 
-// One shard of a greedy row: its admitted token with the largest selectable
-// logit, the lowest id among ties, per thread in token order and then over
-// the group. A row with no selectable logit keeps the sentinel id. Each shard
-// scans its own slice, a whole number of float4s long, with float4 loads from
-// the slice's first 16-byte boundary; the tokens before that boundary and
-// after the last whole float4 are taken one per thread.
-inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
-                         device uint &partial_index,
+// The admitted token of the largest selectable logit or, Sampled, of the largest weight over its noise at or before
+// `end`: the lowest id among ties, the sentinel without one. float4 loads start at the slice's first 16-byte boundary.
+template <bool Sampled>
+inline void argmax_shard(TargetRow row, OrderBoundary end, ulong key, uint shard,
+                         device float &partial_value, device uint &partial_index,
                          threadgroup float *group_values,
                          threadgroup uint *group_indices, uint thread_index) {
   constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
   const uint slice = ((row.vocabulary + Shards - 1) / Shards + 3) & ~3u;
   const uint begin = min(shard * slice, row.vocabulary);
-  const uint end = min(begin + slice, row.vocabulary);
+  const uint finish = min(begin + slice, row.vocabulary);
   const ulong address = reinterpret_cast<ulong>(row.logits + begin);
-  const uint head = min(uint(-address & 15) / 4, end - begin);
+  const uint head = min(uint(-address & 15) / 4, finish - begin);
   const uint first = begin + head;
-  const uint quads = (end - first) / 4;
+  const uint quads = (finish - first) / 4;
   const uint tail = first + quads * 4;
   float best = -INFINITY;
   uint best_index = 0xffffffffu;
   const auto consider = [&](uint token, float value) {
     if (unselectable_logit(value) || !row.admits(token))
       return;
+    if constexpr (Sampled) {
+      if (!at_or_before(logit_key(value), token, end))
+        return;
+      value = row.weight(value) / noise_exponential(key, token);
+    }
     if (value > best || (value == best && token < best_index)) {
       best = value;
       best_index = token;
@@ -2037,7 +1429,7 @@ inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
     for (uint k = 0; k < 4; ++k)
       consider(first + 4 * q + k, values[k]);
   }
-  if (thread_index < end - tail)
+  if (thread_index < finish - tail)
     consider(tail + thread_index, row.logits[tail + thread_index]);
   uint lane = thread_index & 31;
   uint simd_group = thread_index >> 5;
@@ -2061,32 +1453,37 @@ inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
   }
 }
 
-// One shard of each selected row of the greedy lanes.
 kernel void decode_sample_argmax_sharded(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
-    device float *partial_values [[buffer(2)]],
-    device uint *partial_indices [[buffer(3)]],
-    device const SplashLaneRows *lane_rows [[buffer(4)]],
-    constant TargetSamplingParams &params [[buffer(5)]],
+    device const TargetVocabularyRow *vocabulary_rows [[buffer(2)]],
+    device float *partial_values [[buffer(3)]],
+    device uint *partial_indices [[buffer(4)]],
+    device const SplashLaneRows *lane_rows [[buffer(5)]],
+    device const SplashTreeRow *tree [[buffer(6)]],
+    constant TargetSamplingParams &params [[buffer(7)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
   threadgroup float group_values[8];
   threadgroup uint group_indices[8];
   const uint batch = group.y, index = group.x / SPLASH_TARGET_SAMPLING_SHARDS;
-  if (!selects(params, lane_rows, batch, index, false))
+  if (index >= lane_rows[batch].rows)
     return;
   const uint shard = group.x % SPLASH_TARGET_SAMPLING_SHARDS;
-  const ulong partial =
-      ulong(selected_logits_row(lane_rows, batch, index)) *
-          SPLASH_TARGET_SAMPLING_SHARDS +
-      shard;
-  argmax_shard(selected_row(logits, token_mask, params, lane_rows, batch, index), shard,
-               partial_values[partial], partial_indices[partial],
-               group_values, group_indices, thread_index);
+  const uint s = selected_logits_row(lane_rows, batch, index);
+  const ulong partial = ulong(s) * SPLASH_TARGET_SAMPLING_SHARDS + shard;
+  TargetRow row = selected_row(logits, token_mask, params, lane_rows, batch, index);
+  if (samples(params, batch)) {
+    const TargetVocabularyRow record = vocabulary_rows[s];
+    row.maximum = record.maximum;
+    argmax_shard<true>(row, {record.end_key, record.end_last}, noise_key(params.noise[batch], tree[s].depth), shard,
+                       partial_values[partial], partial_indices[partial], group_values, group_indices, thread_index);
+  } else {
+    argmax_shard<false>(row, {kNoKey, 0}, 0, shard, partial_values[partial], partial_indices[partial], group_values,
+                        group_indices, thread_index);
+  }
 }
 
-// A greedy row's token from its shards' partials.
 inline uint argmax_reduce(device const float *partial_values,
                           device const uint *partial_indices, uint row,
                           uint lane) {
@@ -2099,17 +1496,15 @@ inline uint argmax_reduce(device const float *partial_values,
   return simd_min(index);
 }
 
-// The token of each selected row of the greedy lanes.
 kernel void decode_sample_argmax_reduce(
     device const float *partial_values [[buffer(0)]],
     device const uint *partial_indices [[buffer(1)]],
     device uint *tokens [[buffer(2)]],
     device const SplashLaneRows *lane_rows [[buffer(3)]],
-    constant TargetSamplingParams &params [[buffer(4)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint batch = group.y, index = group.x;
-  if (!selects(params, lane_rows, batch, index, false))
+  if (index >= lane_rows[batch].rows)
     return;
   const uint s = selected_logits_row(lane_rows, batch, index);
   const uint token = argmax_reduce(partial_values, partial_indices, s, lane);
@@ -2117,12 +1512,8 @@ kernel void decode_sample_argmax_reduce(
     tokens[s] = token;
 }
 
-// After the selection, the thinking cutoff of each lane that has one
-// (ThinkingCutoffParams): each row whose path reaches the path's cut, its row
-// at the depth of the lane's row or, where the lane's end waits for its mask,
-// the first from there whose mask admits the end's first token, selects the
-// end token of its depth past the cut. A row's path up to its cut, its anchor
-// excepted, holds the draft tokens before the cut.
+// Past its thinking cutoff, a lane's row selects the end token of its depth past the cut (ThinkingCutoffParams);
+// a lane that waits for its mask cuts at the first row whose mask admits the end's first token.
 kernel void decode_sample_thinking_cutoff(
     device const uint *input_tokens [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
@@ -2144,8 +1535,7 @@ kernel void decode_sample_thinking_cutoff(
   for (uint at = 0; at < rows; ++at) {
     const uint path = tree[first + at].ancestors;
     const uint depth = tree[first + at].depth;
-    // The path's rows ascend from its anchor, one a depth; one past the
-    // row's depth where the path holds no cut.
+    // The path's rows ascend from its anchor, one a depth.
     uint cut = 0;
     for (uint walk = path; walk; walk &= walk - 1, ++cut)
       if (cut >= params.row[lane] &&
@@ -2167,9 +1557,7 @@ kernel void decode_sample_thinking_cutoff(
   }
 }
 
-// Each lane's acceptance (AcceptBatchParams), one thread a lane. Its retained
-// tokens, the selections of the path's rows, go to the output tokens from its
-// first row, each read before an earlier path row's is written there.
+// The path rows' selections move to the lane's first output tokens, each read before it is overwritten.
 kernel void decode_accept_tree(
     device const uint *input_tokens [[buffer(0)]],
     device const SplashTreeRow *tree [[buffer(1)]],
@@ -2206,8 +1594,7 @@ kernel void decode_accept_tree(
          (token == params.thinking_close[batch] || token == params.thinking_also_ends[batch])))
       kept = i + 1;
   }
-  // Where the lane's cap, a stop token or the end of strict thinking cuts its
-  // path, every token it retains is a proposal it accepted.
+  // Where a cap, a stop token or the end of strict thinking cuts the path, all retained tokens are accepted proposals.
   accepted_count[batch] = min(accepted, kept);
   retained[batch] = kept;
   retained_rows[batch] = nodes[path[kept - 1]].ancestors;

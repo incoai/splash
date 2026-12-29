@@ -15,11 +15,7 @@ from dev.tests import agent_real, smoke_real
 
 ROOT = Path(__file__).resolve().parents[3]
 
-# A base interpreter that passes the Makefile's version checks and creates
-# environments whose python logs each pip install, and each program it is
-# asked to run, beside the environment, so the rules run without a real
-# interpreter, index or program. A program run while the environment's lock
-# is held is logged in locked.log too.
+# Creates environments whose python logs each run, in locked.log under the lock.
 BOOTSTRAP = """#!/bin/sh
 here=$(cd "$(dirname "$0")" && pwd)
 case "$1" in
@@ -43,9 +39,7 @@ case "$1 $2 $3" in
 esac
 """
 
-# make install builds the engine first, as the installer checks a model's
-# configuration with it; no installer runs under the fake interpreter, so
-# these tests take the engine as built.
+# The installer checks a model with the engine: these tests take it as built.
 ENGINE_BUILT = ("-o", "build/splash")
 
 
@@ -119,8 +113,7 @@ class MakefileTests(unittest.TestCase):
             # A current environment installs nothing.
             self.assertEqual(self.make(*arguments).returncode, 0)
             self.assertEqual(len((directory / "pip.log").read_text().splitlines()), 4)
-            # Development requirements that break the environment fail the
-            # install and leave no stamp, so the next run installs again.
+            # They leave no stamp, so the next run installs again.
             stamp = environment / ".dev-requirements-installed"
             stamp.write_text("old\n")
             (environment / "conflict").touch()
@@ -168,8 +161,7 @@ class MakefileTests(unittest.TestCase):
         self.assertIn("LANGUAGE_ONLY is 1 (text only) or 0", result.stderr)
 
     def test_the_model_installs_without_the_environments_lock(self):
-        # Another setup of the environment, such as splash serve's, need not
-        # wait for the download.
+        # Another setup of the environment need not wait for the download.
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             result = self.make(
@@ -223,8 +215,7 @@ class MakefileTests(unittest.TestCase):
             self.assertTrue((environment / "pyvenv.cfg").exists())
 
     def test_architecture_check_runs_on_the_environments_python(self):
-        # It parses the server's sources, which python3, possibly Xcode's
-        # 3.9, cannot.
+        # It parses the server's sources, which Xcode's python3 (3.9) cannot.
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             result = self.make(
@@ -239,17 +230,11 @@ class MakefileTests(unittest.TestCase):
             )
 
     def test_the_real_model_scripts_take_the_arguments_make_passes(self):
-        # Only a release runs these scripts, on a model. Each parses the
-        # command lines make -n prints for its target, for a selection with
-        # every source option and its installation in MODEL_ROOT. Both
-        # verify-models' weight-digests and backend_regression's take
-        # WEIGHT_DIGESTS_ARGS.
+        # Each script parses the command lines make -n prints for its target.
         streamed = ["--expert-memory", "7G", "--ple-memory", "2G"]
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            # backend_regression requires the installation, and builds in
-            # BASELINE and in this checkout, its candidate, each with the
-            # benchmark, the library and weight-digests.
+            # It requires the installation, and builds in BASELINE and in this checkout.
             model_root = directory / "model"
             model_root.mkdir()
             (model_root / "model.json").touch()
@@ -308,9 +293,7 @@ class MakefileTests(unittest.TestCase):
                         if script == "dev.benchmarks.backend_regression":
                             self.assertEqual(arguments.ane_ffn_share, 0.0)
                             self.assertEqual(arguments.weight_digest_options, streamed)
-            # One family's release-check also runs the persistent cache's
-            # smoke with exact cached states (EXACT_STATES_MODEL), the others
-            # none.
+            # EXACT_STATES_MODEL's release-check also smokes exact states.
             for exact, count in (("owner/repo", 1), ("other/repo", 0)):
                 with mock.patch.object(backend_regression, "ROOT", candidate):
                     result = self.make(

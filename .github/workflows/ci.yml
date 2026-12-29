@@ -117,10 +117,9 @@ jobs:
         uses: ./.github/actions/metal-toolchain
       - name: Install Python and fish for the completion tests
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@${{ matrix.python-version }} fish
-      # The test modules four at a time, a process each (dev/tools/python_tests.py).
       - name: Run the Python tests and source checks
         run: |
-          make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_TEST_JOBS=4 PYTHON_CANDIDATES="$(brew --prefix python@${{ matrix.python-version }})/bin/python${{ matrix.python-version }}"
+          make -j"$(sysctl -n hw.ncpu)" check-python PYTHON_CANDIDATES="$(brew --prefix python@${{ matrix.python-version }})/bin/python${{ matrix.python-version }}"
           actual=$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
           test "$actual" = "${{ matrix.python-version }}"
 
