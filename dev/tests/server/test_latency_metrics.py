@@ -3,7 +3,7 @@ import time
 import unittest
 from unittest import mock
 
-from dev.tests.server_fixtures import FakeRuntime, HarnessTestCase, Plan, chat_body
+from dev.tests.server_fixtures import FakeRuntime, HarnessTestCase, Plan
 from server.latency import BUCKETS, LatencyMetrics, RequestLatency, prometheus_latency
 from server.metrics import prometheus_metrics
 
@@ -67,10 +67,7 @@ class LatencyTests(HarnessTestCase):
 
     def test_latency_histograms_cover_http_preparation_and_token_batches(self):
         harness = self.harness(FakeRuntime(Plan([[4, 4], [4]], delay=0.01)))
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body(reasoning_effort="none")
-        )
-        self.assertEqual(status, 200, payload)
+        harness.chat(reasoning_effort="none")
         # The response may arrive just before the handler records its final timer.
         until = time.monotonic() + 1
         while time.monotonic() < until:

@@ -584,6 +584,13 @@ void scaledNorm(const uint8_t *values, uint64_t count, uint32_t type, double fac
   }
 }
 
+void logistic(const uint8_t *values, uint64_t count, uint32_t type, double offset, double factor, uint8_t *to) {
+  for (uint64_t i = 0; i < count; ++i) {
+    const auto value = static_cast<float>(offset + factor / (1.0 + std::exp(-double{floatValue(values, i, type)})));
+    std::memcpy(to + 4 * i, &value, 4);
+  }
+}
+
 // Writes float(-exp(double(A_log))) as F32; throws on a non-finite decay.
 void gdnDecay(const uint8_t *values, uint64_t count, uint32_t type, uint8_t *to) {
   for (uint64_t i = 0; i < count; ++i) {
@@ -620,11 +627,11 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
   const uint64_t batch = std::max<uint64_t>(1, kLoadStepBytes / rows.rowBytes);
   for (uint64_t first = 0; first < rows.rows; first += batch) {
     const uint64_t count = std::min(batch, rows.rows - first);
-    uint8_t *to = image + copy.destination + copiedBytes(copy, first * rows.rowBytes);
+    uint8_t *to = image + copy.destination + copiedBytes(copy, first * rows.imageRowBytes());
     tasks.push_back([&copy, first, count, to] {
       const gguf::TensorRows &rows = copy.source;
       if (copy.conversion == gguf::Conversion::None) return readRows(rows, first, count, to);
-      std::vector<uint8_t> staging(count * rows.rowBytes);
+      std::vector<uint8_t> staging(count * rows.imageRowBytes());
       readRows(rows, first, count, staging.data());
       const uint64_t values = staging.size() / floatBytes(rows.type);
       switch (copy.conversion) {
@@ -634,6 +641,8 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
         return widenToFloat32(staging.data(), values, rows.type == ggml::kF16, to);
       case gguf::Conversion::CenteredNorm: return centeredNorm(staging.data(), values, rows.type, to);
       case gguf::Conversion::ScaledNorm: return scaledNorm(staging.data(), values, rows.type, copy.factor, to);
+      case gguf::Conversion::Logistic:
+        return logistic(staging.data(), values, rows.type, copy.offset, copy.factor, to);
       case gguf::Conversion::Decay: return gdnDecay(staging.data(), values, rows.type, to);
       case gguf::Conversion::DequantizeToFloat32: // decoded on the GPU (addDecodedChunks)
       case gguf::Conversion::TransposeToFloat32:  // one task of its own (above)
@@ -941,15 +950,15 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   if (destination.size() != plan.bytes) throw GgufError("GGUF image size differs from its plan");
   std::vector<std::pair<uint64_t, uint64_t>> extents;
   for (const gguf::Fill &fill : plan.fills) extents.emplace_back(fill.offset, fill.bytes.size());
-  // The CPU converts these copies, the GPU decodes the rest; only a transposed copy reads a column window of its rows.
+  // The CPU converts these copies, the GPU decodes the rest, whole rows alone.
   std::vector<const gguf::Copy *> decoded;
   uint64_t staging = 0, ids = 0;
   for (const gguf::Copy &copy : plan.copies) {
     const bool decodes = copy.conversion == gguf::Conversion::DequantizeToFloat32;
     if (!copy.source.rows || !copy.source.rowBytes || !validWindow(copy.source) ||
-        (copy.source.windows != 1 && copy.conversion != gguf::Conversion::TransposeToFloat32) ||
+        (copy.source.windows != 1 && decodes) ||
         (copy.conversion != gguf::Conversion::None && !decodes &&
-         copy.source.rowBytes % floatBytes(copy.source.type)))
+         copy.source.imageRowBytes() % floatBytes(copy.source.type)))
       throw GgufError("invalid prepared weight copy");
     extents.emplace_back(copy.destination, copyBytes(copy));
     if (!decodes) continue;

@@ -217,7 +217,11 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
     for (const auto &[path, prefix] : shards) {
       @autoreleasepool {
         auto file = std::make_unique<WeightSource>(path);
-        indexShard(*file, prefix, impl_->tensors, metadataBytes, contents);
+        try {
+          indexShard(*file, prefix, impl_->tensors, metadataBytes, contents);
+        } catch (const WeightStoreError &error) {
+          throw WeightStoreError(std::string(error.what()) + ": " + path.string());
+        }
         impl_->files.push_back(std::move(file));
       }
     }

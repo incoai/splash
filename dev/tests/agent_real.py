@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise installed coding clients using the production launcher adapter.
-
-No model aliases, replacement prompts, tool filters, synthetic assistant turns,
-or client upgrades. Reports retain failures and each client's native history.
-"""
+"""Exercise installed coding clients through the launcher, as their users run them."""
 
 from __future__ import annotations
 
@@ -35,15 +31,12 @@ from server import serve_options  # noqa: E402
 CLIENTS = tuple(clients.INSTALL_URLS)
 # The server this harness starts or finds, on the default port.
 BASE_URL = launcher._base_url(serve_options.DEFAULT_PORT)
-# The project's tests: the prompts give their command with python3, and the
-# harness reruns them with its own Python.
+# The prompts name python3; the harness reruns them with its own Python.
 TEST_ARGUMENTS = ("-m", "unittest", "-v")
 TEST_COMMAND = " ".join(("python3", *TEST_ARGUMENTS))
-# A successful command running the unittest module: the prompt names python3,
-# but an agent may run the tests with its own interpreter or its full path.
+# An agent may run the tests with its own interpreter or its full path.
 RAN_TESTS = re.compile(r"\bpython[\d.]*\s+-m\s+unittest\b")
-# The test_clients.py classes that test a client as installed, with no model,
-# each taking its executable from SPLASH_<NAME>_BINARY.
+# The test_clients.py classes that take a client from SPLASH_<NAME>_BINARY.
 INSTALLED_CLIENT_TESTS = {
     "opencode": "InstalledOpenCodeTests",
     "codex": "InstalledCodexTests",
@@ -56,9 +49,7 @@ class AgentFailure(RuntimeError):
 
 
 def current_build_id():
-    # The make gate verifies these against the current production sources.
-    # Also verify the on-disk binary here, so a stale/missing stamp cannot
-    # authorize reuse of a server from another native build.
+    # A stale stamp must not authorize a server of another native build.
     directory = ROOT / "build/engine"
     stamp = directory / "build-identity.json"
     try:
@@ -100,8 +91,7 @@ def validate_server_configuration(initial, model, context, identity):
 
 
 def run_installed_client_tests(versions):
-    """Runs test_clients.py's tests of the clients versions located that it
-    has tests for, each client at the path located."""
+    """Runs test_clients.py's tests of the clients located that it has tests for."""
     environment, tests = dict(os.environ), []
     for name, test in INSTALLED_CLIENT_TESTS.items():
         if name in versions:
@@ -208,16 +198,11 @@ def pi_completed(parsed):
 
 
 def opencode_session(history, version):
-    """OpenCode's session export, the same record for both major versions:
-    the turns, each the assistant steps that answer a user message, as how
-    the last step finished, their text and the shell commands that
-    succeeded; and the automatic compactions, as the messages holding them."""
+    """OpenCode's session export as turns and automatic compactions."""
     turns, compactions = [], []
     for message in history["messages"]:
         if version >= 2:
-            # 2.x keeps a message's role as its type and an assistant's parts
-            # in content, names its bash tool shell, and records a compaction
-            # as an entry of its own; an idle entry ends each turn.
+            # 2.x keeps parts in content, and ends each turn with an idle entry.
             role, finish = message["type"], message.get("finish")
             parts = message.get("content") or []
             shells = [
@@ -230,9 +215,7 @@ def opencode_session(history, version):
             ):
                 compactions.append({"message_id": message["id"]})
         else:
-            # 1.x keeps a message's role and finish in its info, and marks the
-            # user message that asks for a compaction with an automatic
-            # compaction part.
+            # 1.x marks the user message that asks for a compaction.
             info, parts = message["info"], message.get("parts") or []
             role, finish = info["role"], info.get("finish")
             shells = [
@@ -261,15 +244,11 @@ def opencode_session(history, version):
 
 
 def opencode_completed(turns):
-    """OpenCode answered a phase, given the turns it added: there is one, and
-    the last ended on a stopped assistant step and has text."""
+    """One turn was added, and it ended on a stopped assistant step with text."""
     return bool(turns and turns[-1]["finish"] == "stop" and turns[-1]["text"].strip())
 
 
-# The engine's own critical verdict drops every evictable cache entry and
-# answers new requests 503 until host availability recovers; a request that is
-# already running continues. A caller that tolerates it receives the fresh
-# snapshot with ready=false and bounds how long the window may last.
+# Critical memory answers new requests 503 while running ones go on.
 ENGINE_CRITICAL_GRACE_SECONDS = 60
 
 
@@ -294,10 +273,7 @@ def status(*, wait_for_fresh=True, tolerate_critical=False):
         if tolerate_critical and engine_critical(value):
             return value
         transport = (value or {}).get("transport", {})
-        # Busy GPU work may outlast the HTTP status snapshot's 50 ms refresh.
-        # Wait for a fresh ready snapshot; never treat stale telemetry as pass.
-        # A stale snapshot keeps the last pressure verdict; under tolerance it is
-        # handled as stale, not as a dead server.
+        # Busy GPU work may outlast the snapshot's refresh: stale is never a pass.
         if (
             not transport.get("status_stale")
             or (
@@ -318,8 +294,7 @@ def status(*, wait_for_fresh=True, tolerate_critical=False):
 
 
 def idle_status():
-    # Up to 60 s: a phase boundary may fall inside the engine's critical
-    # window, which clears once macOS has registered the memory it shed.
+    # A phase boundary may fall inside the engine's critical window.
     for _ in range(240):
         value = status(tolerate_critical=True)
         if not value.get("ready"):
@@ -347,8 +322,7 @@ def idle_status():
 
 
 def prefix_reuse(before, after):
-    """What a phase's requests reused of the cache, from the idle status
-    before and after it."""
+    """What a phase's requests reused of the cache."""
 
     def delta(section, key):
         return after[section][key] - before[section][key]
@@ -363,10 +337,7 @@ def prefix_reuse(before, after):
 
 
 def pressure_stop_level():
-    """macOS pressure level at which a client workflow stops: 1 normal, 2
-    warning, 4 critical. The default stops at any warning; set
-    SPLASH_TEST_PRESSURE_STOP=4 to observe how the engine sheds cache under
-    warning pressure and stop only when the OS reports critical."""
+    """The pressure level a run stops at: 2 warning (default), 4 critical."""
     return int(os.environ.get("SPLASH_TEST_PRESSURE_STOP", "2"))
 
 
@@ -480,9 +451,7 @@ print('independent oracle passed')
         )
     if not (workspace / "test_ledger.py").is_file():
         raise AgentFailure("client did not create the requested unit tests")
-    # Rerun the client's tests as its test command does, with the harness's
-    # Python like the oracle above: the python3 first on PATH can be a shim
-    # that refuses to run, as Xcode's does until its license is accepted.
+    # The python3 first on PATH can be a shim that refuses to run.
     result = subprocess.run(
         [sys.executable, *TEST_ARGUMENTS],
         cwd=workspace,
@@ -504,13 +473,7 @@ print('independent oracle passed')
     }
 
 
-# The bug-fix phase's project (dev/tests/fixtures/agent_bugfix/project): a
-# shop package whose money.to_cents reads "8.5" as 805 cents. Its own money
-# tests use two-digit fractions and pass; three cart tests fail on totals, so
-# the cause is found only by running the tests and following the cart into
-# shop/money.py, and the fix is one line there. Unlike the ledger it is
-# existing code: the client must read it, edit a line inside a file and keep
-# everything else, driven by what its tool results say.
+# Its money tests pass; three cart tests fail on totals, as "8.5" reads as 805 cents.
 BUGFIX_FIXTURE = ROOT / "dev/tests/fixtures/agent_bugfix"
 BUGFIX_SOURCE = "shop/money.py"
 BUGFIX_PROMPT = (
@@ -519,8 +482,7 @@ BUGFIX_PROMPT = (
     f"the tests. Run {TEST_COMMAND} again to confirm, and report the cause in "
     "one sentence."
 )
-# Amounts the fixture's tests do not use, with their cents: a fix that
-# special-cases the tests' prices fails them.
+# A fix that special-cases the tests' prices fails these.
 BUGFIX_ORACLE = {
     "0.5": 50,
     "-3.1": -310,
@@ -563,10 +525,7 @@ def bugfix_changes(workspace):
 
 
 def check_bugfix(workspace, executed):
-    """Fails unless the client ran the tests, changed shop/money.py alone,
-    and the fixture's tests and the held-out amounts pass: a fix of any size
-    that reads every amount right passes, and one that special-cases the
-    tests' prices fails the held-out amounts."""
+    """The client ran the tests, changed shop/money.py alone and passes."""
     if not any(RAN_TESTS.search(command) for command in executed):
         raise AgentFailure(
             "client did not successfully execute the project test command"
@@ -583,8 +542,7 @@ for text, cents in json.load(sys.stdin).items():
 """
 
     def run(name, arguments, seconds, given=None):
-        """Python with `arguments` in the workspace; one that fails, or runs
-        past `seconds` as a fix that loops does, fails the client."""
+        """Python in the workspace; a failure or a loop fails the client."""
         try:
             result = subprocess.run(
                 [sys.executable, *arguments],
@@ -621,8 +579,7 @@ class ClientRun:
         self.model, self.context, self.timeout = model, context, timeout
         # What the served model accepts, as /v1/models reports it.
         self.input_modalities = input_modalities
-        # The client's major version, on which only OpenCode's launch depends,
-        # as for splash.
+        # Only OpenCode's launch depends on its major version.
         self.version = version
         self.workspace = (folder / "project").resolve()
         self.session = None
@@ -630,10 +587,7 @@ class ClientRun:
         self.codex_home = (folder / "codex-home").resolve()
         self.pi_home = (folder / "pi-agent").resolve()
         self.opencode_data = (folder / "opencode-data").resolve()
-        # A profile of the developer's own Hermes root: Hermes takes any other
-        # home for a root of its own, where it would install its tools and to
-        # which it would point the developer's hermes command. finish_hermes
-        # moves it into this folder.
+        # Hermes would take any other home for a root, and install its tools there.
         self.hermes_profile = f"splash-test-{secrets.token_hex(4)}"
         self.hermes_home = clients.hermes_profile_home(os.environ, self.hermes_profile)
         self.hermes_profiles_existed = self.hermes_home.parent.is_dir()
@@ -644,9 +598,7 @@ class ClientRun:
 
     def argv(self):
         if self.name == "claude":
-            # Normal edit authorization and one explicit project test command;
-            # --allowedTools grants permission, unlike --tools it does not filter
-            # the registered tool inventory. Production still defaults to default.
+            # --allowedTools grants permission; unlike --tools it filters nothing.
             arguments = [
                 "--print",
                 "--output-format",
@@ -685,12 +637,7 @@ class ClientRun:
         return self.command(arguments)
 
     def command(self, arguments):
-        """The client's command, as `splash NAME -- ARGUMENTS` runs it, with
-        the client's own state in this run's folder, leaving the developer's
-        untouched: Pi's agent directory (providers, sessions, settings and
-        extensions), Codex's home, and OpenCode's data directory, whose
-        session database OpenCode 2 migrates to a schema OpenCode 1 cannot
-        open. Hermes runs in this run's own profile."""
+        """The client's command as splash runs it, its state in this run's folder."""
         environment = dict(os.environ)
         match self.name:
             case "pi":
@@ -712,8 +659,7 @@ class ClientRun:
             client_version=self.version,
             hermes_profile=self.hermes_profile,
         )
-        # subprocess(cwd=...) does not update inherited PWD. Keep both views
-        # consistent, just as a user shell entering the project would.
+        # subprocess(cwd=...) does not update an inherited PWD.
         env["PWD"] = str(self.workspace)
         return argv, env
 
@@ -768,18 +714,14 @@ class ClientRun:
                     elapsed = time.monotonic() - started
                     sample = {"elapsed": elapsed, **memory_sample()}
                     samples.append(sample)
-                    # Readiness is required before/after a phase. During work,
-                    # unavailable fresh telemetry is not a failed user request;
-                    # the client deadline, the OS pressure guard and the bounded
-                    # engine-critical window still apply.
+                    # During work, unavailable telemetry is not a failed user request.
                     current = status(wait_for_fresh=False, tolerate_critical=True)
                     sample["status_stale"] = current is None
                     sample["engine_critical"] = current is not None and not current.get(
                         "ready"
                     )
                     if current is not None:
-                        # Enough engine telemetry per second to explain a stall
-                        # or a readiness change after the fact.
+                        # Enough telemetry to explain a stall after the fact.
                         governor = current.get("memory_governor", {})
                         scheduler = current.get("scheduler", {})
                         sample["engine"] = {
@@ -901,9 +843,7 @@ class ClientRun:
         ):
             raise AgentFailure("native request failed or timed out")
         reuse = row["reuse"]
-        # Running work takes the replay points unfinished requests hold after
-        # everything else; at a tight --max-memory that is legitimate, so it
-        # is recorded, not gated.
+        # At a tight --max-memory that is legitimate: recorded, not gated.
         if reuse["in_use_evictions"]:
             print(
                 f"{self.name}/{label}: warning: {reuse['in_use_evictions']} replay "
@@ -919,9 +859,7 @@ class ClientRun:
         else:
             if process.returncode:
                 raise AgentFailure(f"client exited {process.returncode}; see {log}")
-            # Clients may cancel their own auxiliary title/summary requests
-            # at exit. Count those in before/after telemetry, but judge the
-            # user turn by its native completion event and artifact checks.
+            # Clients may cancel their own auxiliary requests at exit.
             if after["requests"]["completed"] <= before["requests"]["completed"]:
                 raise AgentFailure("no successful real model request")
             if self.name == "hermes":
@@ -952,14 +890,12 @@ class ClientRun:
             else:
                 if any(e.get("type") == "error" for e in parsed):
                     raise AgentFailure("OpenCode reported a request error")
-                # Its session records how the turn ended; OpenCode 2 prints no
-                # final step_finish to say so.
+                # OpenCode 2 prints no final step_finish.
                 if not opencode_completed(turns):
                     raise AgentFailure(
                         "OpenCode did not finish its user turn with assistant text"
                     )
-            # A phase that may compact is judged once its caller knows
-            # whether it did.
+            # A phase that may compact is judged once its caller knows whether it did.
             if not may_compact:
                 self.require_reuse()
         print(
@@ -968,10 +904,7 @@ class ClientRun:
         return parsed
 
     def require_reuse(self):
-        """Fails the last phase when two or more of its requests completed and
-        none reused a cached prompt token. Every request after a phase's
-        first resends the conversation, so a working replay point always
-        reuses some of it."""
+        """Fails the last phase when its requests reused no cached prompt token."""
         reuse = self.phases[-1]["reuse"]
         if reuse["completed"] >= 2 and not reuse["reused_tokens"]:
             raise AgentFailure(
@@ -1015,12 +948,10 @@ class ClientRun:
         ]
 
     def opencode_history(self):
-        """OpenCode's own record of the session, which OpenCode 2 exports
-        with its session command."""
+        """OpenCode's own record of the session."""
         export = ["session", "export"] if self.version >= 2 else ["export"]
         argv, env = self.command([*export, self.session])
-        # A regular file avoids losing buffered pipe output when the CLI
-        # exits immediately after printing a large session export.
+        # A pipe would lose buffered output when the CLI exits after a large export.
         with tempfile.TemporaryFile(mode="w+") as output:
             result = subprocess.run(
                 argv,
@@ -1041,8 +972,7 @@ class ClientRun:
         return history
 
     def finish_hermes(self):
-        """Move this run's Hermes profile, with its native history, into the
-        run's folder, leaving the developer's Hermes root as it was."""
+        """Move this run's Hermes profile into the run's folder."""
         if self.hermes_home.exists():
             shutil.move(self.hermes_home, self.folder / "hermes-profile")
         if not self.hermes_profiles_existed:
@@ -1094,9 +1024,7 @@ class ClientRun:
                 may_compact=True,
             )
             compact = self.compaction()
-            # The wave that compacts resends no conversation: its summary
-            # request and the request after it share only the system prompt
-            # and tools.
+            # The wave that compacts resends no conversation.
             if not compact:
                 self.require_reuse()
         if not compact:
@@ -1124,9 +1052,7 @@ class ClientRun:
 
 
 def engine_deltas(row):
-    """What the engine's /status says changed over a phase, as a failure
-    reports it: requests completed and failed, restarts, cached prompt
-    tokens reused and replay points lost."""
+    """What the engine's /status says changed over a phase, for a failure's report."""
     before, after = row.get("before"), row.get("after")
     if before is None or after is None:
         return {"status": row.get("error") or "no engine status"}
@@ -1141,10 +1067,7 @@ def engine_deltas(row):
 
 
 def run_bugfix(name, client, folder, model, context, timeout, modalities):
-    """One bug fix in a fresh project and session: it passes when
-    check_bugfix does. A failure prints what the engine's /status says
-    changed over the phase, which tells an engine fault from the model's
-    answer."""
+    """One bug fix in a fresh project and session, which passes check_bugfix."""
     runner = ClientRun(
         name,
         client["path"],
@@ -1187,7 +1110,6 @@ def run_bugfix(name, client, folder, model, context, timeout, modalities):
 
 
 def reference_fixture(tokenizer_path, context):
-    # Size data with the installed model tokenizer, without loading weights.
     # The client's native history, not this size estimate, proves compaction.
     from tokenizers import Tokenizer
 
@@ -1227,8 +1149,7 @@ def parse_args(argv=None):
         type=serve_options.parse_model_id,
         required=True,
     )
-    # The installation's source options, which splash serve is given, and
-    # its selection link (install/models.py link), which they name by default.
+    # The installation's source options and its selection link.
     parser.add_argument("--revision")
     parser.add_argument(
         "--draft-model", type=launcher.model_artifacts.parse_draft_model
@@ -1258,15 +1179,12 @@ def parse_args(argv=None):
     return args
 
 
-# How many times a client's --version is run before its failure stands, a
-# second apart: in the seconds after a large server exits, macOS killed one
-# (codex, rc 137) that answered at once when run again (2 of 4 starts).
+# After a large server exits, macOS has killed a client that then answered at once.
 VERSION_PROBES = 3
 
 
 def client_version(path):
-    """The client at path's answer to --version, run again after a failure
-    up to VERSION_PROBES times."""
+    """The client's answer to --version, asked up to VERSION_PROBES times."""
     for probe in range(VERSION_PROBES):
         if probe:
             time.sleep(1)
@@ -1297,9 +1215,7 @@ def main(argv=None):
             "path": path,
             "version": (result.stdout or result.stderr).strip(),
         }
-        # OpenCode's launch depends on its major version, read as splash reads
-        # it. The launcher starts a version it cannot read as OpenCode 1,
-        # which would run OpenCode 2 through its background service.
+        # A version the launcher cannot read would start as OpenCode 1.
         if name == "opencode":
             major = clients.major_version(result.stdout)
             if major is None:
@@ -1360,8 +1276,7 @@ def main(argv=None):
                     )
                 time.sleep(0.5)
         initial = idle_status()
-        # Clients get the first entry, the name responses report, as with
-        # splash <client>; /status names the loaded model.
+        # Clients get the first entry; /status names the loaded model.
         served = launcher._request_json("/v1/models")["data"][0]
         model = served["id"]
         context = initial["maximum_context_tokens"]
@@ -1448,9 +1363,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    # A shell starts a background job with SIGINT ignored, and the clients
-    # would inherit that: stop_process could not interrupt them, and this
-    # run could not be interrupted either. Handled here, the signal is back
-    # to its default in every program the run starts.
+    # A background job's SIGINT is ignored, and the clients would inherit that.
     signal.signal(signal.SIGINT, signal.default_int_handler)
     raise SystemExit(main())

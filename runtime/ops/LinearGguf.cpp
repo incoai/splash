@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -55,18 +56,20 @@ char epilogueSuffix(LinearEpilogue epilogue) noexcept {
          : epilogue == LinearEpilogue::Residual ? 'r'
          : epilogue == LinearEpilogue::HyperLow ? 'l'
          : epilogue == LinearEpilogue::HyperMix ? 'u'
-                                                : 'g';
+         : epilogue == LinearEpilogue::ClampedSquare ? 'c'
+                                                     : 'g';
 }
 // Applies to the graph's last dispatch: tells its pipeline what to store of its sums.
 void specializeEpilogue(metal::CommandGraph &graph, char suffix, FloatOutput destination) {
   graph.specialize({{GGUF_CONSTANT_DECODE_EPILOGUE, destination == FloatOutput::Float32 ? GGUF_DECODE_FLOAT32
                                                     : suffix == 'r'                     ? GGUF_DECODE_RESIDUAL
                                                     : suffix == 'g'                     ? GGUF_DECODE_UP_WITH_GATE
+                                                    : suffix == 'c'                     ? GGUF_DECODE_CLAMPED_SQUARE
                                                                                         : GGUF_DECODE_PLAIN}});
 }
 const metal::MetalBuffer &epilogueInput(const LinearBuffers &b, LinearEpilogue epilogue) noexcept {
   if (epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix) return b.residual;
-  return epilogue == LinearEpilogue::None || epilogue == LinearEpilogue::HyperLow ? b.output : b.gateScratch;
+  return epilogue == LinearEpilogue::UpWithGate || epilogue == LinearEpilogue::GateUp ? b.gateScratch : b.output;
 }
 
 // In dispatch order.
@@ -130,7 +133,7 @@ SegmentOrder heaviestFirst(const std::vector<QuantizedSegment> &segments) {
   return order;
 }
 
-// One prefill dispatch: all segments of one kernel format, run as a single grid over their column tiles.
+// One prefill dispatch: all segments of one kernel format `takes` accepts, run as a single grid over their column tiles.
 struct PrefillSegments {
   uint32_t kernelFormat;
   std::string format;
@@ -138,11 +141,14 @@ struct PrefillSegments {
   metal::InlineVector<metal::MetalBuffer, 3 * kFusedSegments> planes;
   uint32_t columns;
 };
-metal::InlineVector<PrefillSegments, kFusedSegments> prefillSegments(const Projection &p, const LinearWorkload &w) {
+template <class Takes>
+metal::InlineVector<PrefillSegments, kFusedSegments> prefillSegments(const Projection &p, const LinearWorkload &w,
+                                                                     const Takes &takes) {
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   metal::InlineVector<uint32_t, kFusedSegments> formats;
   for (const QuantizedSegment &s : segments)
-    if (std::find(formats.begin(), formats.end(), s.kernelFormat()) == formats.end()) formats.push_back(s.kernelFormat());
+    if (takes(s) && std::find(formats.begin(), formats.end(), s.kernelFormat()) == formats.end())
+      formats.push_back(s.kernelFormat());
   metal::InlineVector<PrefillSegments, kFusedSegments> dispatches;
   for (const uint32_t format : formats) {
     SegmentOrder group;
@@ -359,15 +365,15 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
       !unitFormats(std::array<const Projection *, 2>{&p, gate}).decodeInt8Takes())
     throw std::invalid_argument("only a rotated PQ2_0 projection takes int8 activations");
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  if (std::any_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); })) {
-    // The quantized segments, which precede the float ones, run the plan's tiles.
+  if (std::ranges::any_of(segments, &QuantizedSegment::isFloat)) {
+    // The quantized segments, which precede the float ones, run the plan's tiles, beside those: each segment writes
+    // columns of its own.
     addGgufFloatSegments(graph, b, p, plan);
-    BlockWeights weights{segments};
-    std::erase_if(weights.segments, [](const QuantizedSegment &s) { return s.isFloat(); });
-    if (weights.segments.empty()) return b.prepared;
-    Projection quantized(p.outputSize, p.inputSize, std::move(weights));
-    quantized.rotation = p.rotation;
-    return addGguf(graph, b, quantized, plan, gate);
+    const Projection quantized = p.segmentsThat(std::not_fn(&QuantizedSegment::isFloat));
+    PreparedInput prepared = b.prepared;
+    if (!quantized.blocks().segments.empty())
+      graph.beside([&] { prepared = addGguf(graph, b, quantized, plan, gate); });
+    return prepared;
   }
   if (trellis) {
     // Rotate each block into the scratch once, with each block's sum; the tiles read it as their input.
@@ -419,10 +425,15 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
     return {};
   }
   if (segments.size() > kFusedSegments) {
-    // Each part reads the scratch table the one before it left.
+    // Each part reads the scratch table the one before it left; those of plain rows run beside each other.
     LinearBuffers part = b;
-    for (size_t first = 0; first < segments.size(); first += kFusedSegments)
+    const auto add = [&](size_t first) {
       part.prepared = addGguf(graph, part, p.segmentView(first, kFusedSegments), plan, nullptr);
+    };
+    add(0);
+    for (size_t first = kFusedSegments; first < segments.size(); first += kFusedSegments)
+      if (plan.input() == LinearInput::Plain && !plan.scratchSize().input) graph.beside([&] { add(first); });
+      else add(first);
     return part.prepared;
   }
   switch (plan.configuration().tile) {
@@ -498,7 +509,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   for (const QuantizedSegment &s : segments) addDecodeTensor(b, w.epilogue, s, gate, tensor);
 }
 
-// One dispatch per format, or one for all formats if the plain rows are bf16.
+// One dispatch per format, or one for all formats of a few plain bf16 rows.
 void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
                             const Projection &p, const LinearPlan &plan, const Projection *gate) const {
   const LinearWorkload w = plan.workload();
@@ -529,14 +540,15 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
               grid(n, wholeGroups), {GGUF_STAGED_THREADS, 1, 1});
     return;
   }
-  const auto dispatches = prefillSegments(p, w);
+  const auto dispatches = prefillSegments(p, w, [](const QuantizedSegment &) { return true; });
   const auto shares = [&](const PrefillSegments &d) {
     return prefillSharesStage(calibration_, d.kernelFormat, w.rows, d.columns, k);
   };
   // A graph that only prepares pipelines names every kernel that fewer rows could choose.
   const bool several = calibration_.projection.prefillFused && dispatches.size() > 1 &&
                        w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16;
-  const bool fused = several && std::none_of(dispatches.begin(), dispatches.end(), shares);
+  const bool fused = several && w.rows <= kWholeProjectionRows &&
+                     std::none_of(dispatches.begin(), dispatches.end(), shares);
   if (fused || (several && graph.preparesAlternates())) {
     // The first segment's weights ask the most of the memory, so its format chooses the walk.
     const SegmentOrder order = heaviestFirst(p.blocks().segments);
@@ -590,15 +602,21 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
   const uint32_t k = w.matrix.inputSize, storage = plan.storageRows(),
                  rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   const auto layoutOf = [](const PrefillSegments &d) { return int8PrefillInput(d.kernelFormat); };
+  const auto addBf16 = [&](const Projection &segments) {
+    addGgufPrefill(graph, b, segments, Linear::plan(w, {.tile = LinearTile::GgufPrefill}, plan.destination()), nullptr);
+  };
+  // By segment, those the tile does not take run in bf16.
+  const auto takes = [&](const QuantizedSegment &s) { return !p.int8BySegment || int8PrefillTakes(calibration_, s); };
+  const bool apart = !std::ranges::all_of(p.blocks().segments, takes);
   for (const QuantizedSegment &s : p.blocks().segments)
-    if (!quant_prefill_int8_inputs(s.kernelFormat()))
+    if (takes(s) && !quant_prefill_int8_inputs(s.kernelFormat()))
       throw std::invalid_argument(std::string("the int8 prefill tile does not take ") + s.name() + " weights");
   const std::string epilogue(1, epilogueSuffix(pair ? LinearEpilogue::None : w.epilogue));
   // Fewer rows run the bf16 tile, whose kernels a graph that never runs names too.
-  if (graph.preparesAlternates() && p.shape().formats.prefillLookups)
-    addGgufPrefill(graph, b, p, Linear::plan(w, {.tile = LinearTile::GgufPrefill}, plan.destination()), nullptr);
+  if (graph.preparesAlternates() && (apart || p.shape().formats.prefillLookups)) addBf16(p);
+  if (apart) addBf16(p.segmentsThat(std::not_fn(takes)));
   LinearInput held = b.prepared.source.sameView(b.input) ? b.prepared.layout : LinearInput::Plain;
-  metal::InlineVector<PrefillSegments, kFusedSegments> dispatches = prefillSegments(p, w);
+  metal::InlineVector<PrefillSegments, kFusedSegments> dispatches = prefillSegments(p, w, takes);
   std::ranges::stable_sort(dispatches, {}, layoutOf);
   for (const PrefillSegments &d : dispatches) {
     if (const LinearInput layout = layoutOf(d); layout != held) {
@@ -756,7 +774,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
       add("gguf_column_r", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual}, s);
       continue;
     }
-    add(w.epilogue == LinearEpilogue::HyperLow ? "gguf_column_l" : kernelInstance("gguf_column_a", plan.destination()),
+    add(kernelInstance(std::string("gguf_column_") + epilogueSuffix(w.epilogue), plan.destination()),
         {b.input, s.plane0, s.plane1Slot(), s.meta, b.output}, s);
   }
 }
@@ -836,11 +854,9 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
     metal::BufferList bindings{b.input, s.plane0, s.plane1Slot(), s.meta, output};
-    if (epilogue != 'a' && epilogue != 'l') bindings.push_back(aux);
+    if (epilogue == 'r' || epilogue == 'g') bindings.push_back(aux);
     bindings.insert(bindings.end(), {partials, counters});
-    graph.add((epilogue == 'a' ? kernelInstance("gguf_matrix_a", plan.destination())
-                               : std::string("gguf_matrix_") + epilogue) +
-                  rows,
+    graph.add(kernelInstance(std::string("gguf_matrix_") + epilogue, plan.destination()) + rows,
               std::move(bindings),
               GgufMatrixParams{
                   {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits}, walk},
@@ -953,13 +969,16 @@ LinearInput int8PrefillInput(uint32_t kernelFormat) {
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
                                 uint32_t rows, uint32_t storageRows, LinearInput layout) {
-  constexpr uint32_t kInputs = 2 * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * GGUF_PREFILL_INT8_GROUP;
-  graph.add(layout == LinearInput::Int8        ? "gguf_prefill_int8_quantize"
+  // By row tiles a threadgroup holds one tile's rows of a simdgroup's 32 groups.
+  const bool tiles = layout != LinearInput::Int8 && layout != LinearInput::Int8ByRow;
+  const uint32_t inputs = tiles ? 32 * GGUF_PREFILL_INT8_TILES_GROUP
+                                : 2 * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * GGUF_PREFILL_INT8_GROUP,
+                 height = tiles ? GGUF_PREFILL_INT8_ROWS : GGUF_PREFILL_INT8_QUANTIZE_ROWS;
+  graph.add(tiles                              ? "gguf_prefill_int8_quantize_tiles"
             : layout == LinearInput::Int8ByRow ? "gguf_prefill_int8_quantize_by_row"
-                                               : "gguf_prefill_int8_quantize_tiles",
+                                               : "gguf_prefill_int8_quantize",
             {input, codes, scales}, GgufPrefillInt8QuantizeParams{inputSize, rows, storageRows, uint32_t(layout)},
-            {(inputSize + kInputs - 1) / kInputs,
-             (rows + GGUF_PREFILL_INT8_QUANTIZE_ROWS - 1) / GGUF_PREFILL_INT8_QUANTIZE_ROWS, 1},
+            {(inputSize + inputs - 1) / inputs, (rows + height - 1) / height, 1},
             {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
 }
 

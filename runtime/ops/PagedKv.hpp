@@ -36,12 +36,14 @@ struct FormatFacts final {
   uint32_t blockScaleBytes = 0;
   // A format trained on the full layers alone can leave windowed layers unquantized.
   std::optional<Format> windowFormat = std::nullopt;
-  bool tokenMajorInBlocks = false;
+  // Of token-major values where rows select blocks, if they then lie otherwise.
+  std::string_view storageInBlocks = "";
 };
 inline constexpr std::array kFormatFacts{
     FormatFacts{Format::Int8, "int8", "q8", 8, sizeof(float), 0, "symmetric_int8", "float32",
-                "q8s8_f32_scale_per_token_head_blocks_of_4_tokens_by_32_dimensions",
-                "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major", 0, std::nullopt, true},
+                "q8s8_f32_scale_per_token_head_k_token_major_v_token_major",
+                "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major", 0, std::nullopt,
+                "q8s8_f32_scale_per_token_head_blocks_of_4_tokens_by_32_dimensions"},
     FormatFacts{Format::BFloat16, "bf16", "bf16", 16, 0, 0, "none", "none", "bf16_k_token_major_v_token_major",
                 "bf16_k_token_major_v_dimension_major"},
     FormatFacts{Format::Nvfp4, "nvfp4", "nvfp4", 4, 0, 16, "e2m1_block16", "float8_e4m3",
@@ -90,13 +92,6 @@ inline constexpr Formats kAllFormats = [] {
   for (size_t i = 0; i < names.size(); ++i)
     choices += std::string(i == 0 ? "" : i + 1 == names.size() ? " or " : ", ") + std::string(names[i]);
   return choices;
-}
-
-[[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
-  const FormatFacts *facts = formatFacts(format);
-  if (!facts) return "invalid";
-  const auto name = valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor;
-  return name.empty() ? "invalid" : name;
 }
 
 // An Index page holds its block's index alone, its K/V being in the page's tier copy. All pages of an extent have one
@@ -182,10 +177,10 @@ namespace detail {
 
 } // namespace detail
 
-// How an attention reads a layout's pages: all of its rows' history, or the blocks a block index selects.
-enum class Reads : uint8_t { EveryPage, SelectedBlocks };
-// Only token-major values make a block of tokens contiguous for a gather.
-[[nodiscard]] constexpr bool valuesTokenMajorFor(Reads reads) noexcept { return reads == Reads::SelectedBlocks; }
+// How an attention reads a layout's pages: all of its rows' history, or the blocks or single tokens an index selects.
+enum class Reads : uint8_t { EveryPage, SelectedBlocks, SelectedTokens };
+// Only token-major values make a token or a block of them contiguous for a gather.
+[[nodiscard]] constexpr bool valuesTokenMajorFor(Reads reads) noexcept { return reads != Reads::EveryPage; }
 
 // Physical KV geometry of a target's Page32 pages.
 struct Layout final {
@@ -193,8 +188,9 @@ struct Layout final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   Format format = Format::Int8;
-  // Values of each pooled key of the block index (bf16 [block][dimension] per layer), 0 without one. Only a
-  // complete block has one in a page; the sequence's owner keeps its open block's keys.
+  // Values of each key of a layer's index, 0 without one: bf16, pooled of a block's indexTokens tokens, or a token's own
+  // in INT8, then an fp32 scale each. Only a complete block has one in a page; the sequence's owner keeps its open
+  // block's keys.
   uint32_t indexDimension = 0;
   // [token][dimension] rather than [dimension][token].
   bool valuesTokenMajor = false;
@@ -203,23 +199,31 @@ struct Layout final {
   uint32_t windowTokens = 0;
   uint64_t windowedLayers = 0;
   Reads reads = Reads::EveryPage;
+  uint32_t indexTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 
   // A block index lives in a block's one page, so a windowed layout has none.
   [[nodiscard]] constexpr bool valid() const noexcept {
     const FormatFacts *facts = formatFacts(format);
-    return attentionLayers && kvHeads && headDimension && facts &&
-           !(valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor).empty() &&
+    return attentionLayers && kvHeads && headDimension && facts && !storageName().empty() &&
            (!facts->scaleBlock || headDimension % facts->scaleBlock == 0) &&
            !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
            (!windowedLayers || (!indexDimension && windowSlots())) &&
-           (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
-           (!indexDimension || reads == Reads::SelectedBlocks);
+           (reads == Reads::EveryPage || valuesTokenMajor) && (!indexDimension || reads != Reads::EveryPage) &&
+           indexTokens && kPageTokens % indexTokens == 0;
   }
   [[nodiscard]] constexpr bool inBlocks() const noexcept {
     const FormatFacts *facts = formatFacts(format);
-    return valuesTokenMajor && facts && facts->tokenMajorInBlocks;
+    return valuesTokenMajor && reads != Reads::SelectedTokens && facts && !facts->storageInBlocks.empty();
+  }
+  // Empty for an order that the format does not have.
+  [[nodiscard]] constexpr std::string_view storageName() const noexcept {
+    const FormatFacts *facts = formatFacts(format);
+    return !facts             ? ""
+           : inBlocks()       ? facts->storageInBlocks
+           : valuesTokenMajor ? facts->storageTokenMajor
+                              : facts->storageDimensionMajor;
   }
   [[nodiscard]] constexpr bool windowed(uint32_t layer) const noexcept {
     return layer < 64 && (windowedLayers >> layer & 1);
@@ -307,8 +311,12 @@ struct Layout final {
   [[nodiscard]] constexpr uint64_t bytesPerLayerPage() const noexcept {
     return 2 * (dataBytesPerLayerPage() + scaleBytesPerLayerPage());
   }
+  [[nodiscard]] constexpr std::string_view indexName() const noexcept {
+    return reads == Reads::SelectedTokens ? "int8 token" : "bf16 block";
+  }
   [[nodiscard]] constexpr uint64_t indexBytesPerLayerPage() const noexcept {
-    return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;
+    const uint64_t key = reads == Reads::SelectedTokens ? indexDimension + sizeof(float) : 2 * uint64_t{indexDimension};
+    return indexDimension ? kPageTokens / indexTokens * key : 0;
   }
   // A block's K/V in every layer, without the index.
   [[nodiscard]] constexpr uint64_t kvBytesPerModelPage() const noexcept {

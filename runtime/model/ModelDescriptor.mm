@@ -191,6 +191,19 @@ void requireStatedBooleans(NSDictionary *object, std::string_view where,
       requireBooleans(object, where, {{key, expected}});
 }
 
+// Where the object states them, compared as F32, as a GGUF holds them.
+void requireStatedFloats(NSDictionary *object, std::string_view source, std::string_view where,
+                         std::initializer_list<std::pair<const char *, float>> fields) {
+  for (const auto &[key, expected] : fields) {
+    if (!object[@(key)]) continue;
+    const std::string label = std::string(where) + " " + key;
+    NSNumber *number = requireNumber(object[@(key)], label);
+    if (number.floatValue != expected)
+      throw std::invalid_argument(label + " mismatch: " + std::string(source) + " " + number.description.UTF8String +
+                                  ", runtime " + @(expected).description.UTF8String);
+  }
+}
+
 template <class Expected>
 void requireLayerTypes(NSArray *types, uint32_t layers, Expected expected, std::string_view source,
                        std::string_view label) {
@@ -235,6 +248,7 @@ std::string_view sourceName(TargetSource source) {
 // Families that the README lists under another model's name, which errors also give.
 constexpr std::pair<std::string_view, std::string_view> kListedModels[]{
     {"Qwen3.5-122B-A10B", "Ornith-1.5-122B"},
+    {"NemoChonk-Nano-95B-A7B", "Mistral 5 Nano"},
 };
 
 template <class Layout> bool readsModelType(const Layout &layout, std::string_view type) {
@@ -462,15 +476,8 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
                                        ExpectedNumber{"eos_token_id", target.stopTokens.ids[0]},
                                        ExpectedNumber{"rms_norm_eps", target.rmsEpsilon}})
     if (text[@(stated.key)]) requireNumbers(text, name, "text config", {stated});
-  for (const auto &[key, expected] : {std::pair{"qk_l2_clip_threshold", target.queryClip},
-                                      std::pair{"log_scaling_alpha", target.logScalingAlpha}}) {
-    if (!text[@(key)]) continue;
-    const std::string label = std::string("text config ") + key;
-    NSNumber *number = requireNumber(text[@(key)], label);
-    if (number.floatValue != expected)
-      throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " + number.description.UTF8String +
-                                  ", runtime " + @(expected).description.UTF8String);
-  }
+  requireStatedFloats(text, name, "text config",
+                      {{"qk_l2_clip_threshold", target.queryClip}, {"log_scaling_alpha", target.logScalingAlpha}});
   for (const auto &[key, expected] : {std::pair{"use_value_norm_no_gamma", true},
                                       std::pair{"attn_res_normalize_values", true},
                                       std::pair{"use_gate_bias", true}, std::pair{"q_bias", false},
@@ -506,23 +513,68 @@ void validateTextConfig(NSDictionary *text, const MuseGlimmerLayout &target, Tar
       requireEqual(requireString(rope, @"rope_type", "text config rope_parameters rope_type"), "default", name,
                    "text config rope_parameters rope_type");
   }
-  for (const auto &[key, expected] : {std::pair{"rms_norm_eps", static_cast<float>(target.rmsEpsilon)},
-                                      std::pair{"post_norm_eps", static_cast<float>(target.postNormEpsilon)},
-                                      std::pair{"qk_scale_factor", MuseGlimmerLayout::queryScale},
-                                      std::pair{"output_multiplier", static_cast<float>(target.logitMultiplier)}}) {
-    if (!text[@(key)]) continue;
-    const std::string label = std::string("text config ") + key;
-    NSNumber *number = requireNumber(text[@(key)], label);
-    if (number.floatValue != expected)
-      throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " + number.description.UTF8String +
-                                  ", runtime " + @(expected).description.UTF8String);
-  }
+  requireStatedFloats(text, name, "text config",
+                      {{"rms_norm_eps", static_cast<float>(target.rmsEpsilon)},
+                       {"post_norm_eps", static_cast<float>(target.postNormEpsilon)},
+                       {"qk_scale_factor", MuseGlimmerLayout::queryScale},
+                       {"output_multiplier", static_cast<float>(target.logitMultiplier)}});
   if (text[@"final_logit_softcapping"])
     requireNumbers(text, name, "text config", {{"final_logit_softcapping", target.logitSoftcap}});
   if (text[@"hidden_activation"])
     requireEqual(requireString(text, @"hidden_activation", "text config hidden_activation"), "silu", name,
                  "text config hidden_activation");
   requireStatedBooleans(text, "text config", {{"attention_bias", false}, {"tie_word_embeddings", false}});
+}
+
+// Keys that only some configs state are checked where present.
+void validateTextConfig(NSDictionary *text, const NemoChonkLayout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  const auto requireText = [&](NSString *key, std::string_view expected) {
+    const std::string label = std::string("text config ") + key.UTF8String;
+    requireEqual(requireString(text, key, label), expected, name, label);
+  };
+  std::string pattern;
+  for (uint32_t block = 0; block < target.layers; ++block)
+    pattern += std::string(target.isFullAttentionLayer(block) ? "*" : "M") +
+               (target.mixes(block) ? "E" : target.dense(block) ? "-" : "");
+  requireText(@"hybrid_layer_pattern", pattern);
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize},
+                  {"num_residual_streams", target.residualStreams},
+                  {"linear_num_key_heads", target.deltaProduct.heads},
+                  {"linear_key_head_dim", DELTA_PRODUCT_KEY},
+                  {"linear_value_head_dim", DELTA_PRODUCT_VALUE},
+                  {"linear_conv_kernel_dim", kGdnConvolutionTaps},
+                  {"n_routed_experts", target.experts},
+                  {"num_experts_per_tok", target.expertsPerToken},
+                  {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"moe_latent_size", target.expertInputSize},
+                  {"n_shared_experts", 1},
+                  {"index_topk", target.indexerTopBlocks},
+                  {"index_n_heads", target.indexerHeads},
+                  {"index_head_dim", target.indexerHeadDimension}});
+  for (const ExpectedNumber &number : {ExpectedNumber{"linear_num_value_heads", target.deltaProduct.heads},
+                                       ExpectedNumber{"linear_num_householder", DELTA_PRODUCT_UPDATES},
+                                       ExpectedNumber{"eos_token_id", target.stopTokens.ids[0]}})
+    if (text[@(number.key)]) requireNumbers(text, name, "text config", {number});
+  requireStatedFloats(text, name, "text config",
+                      {{"rms_norm_eps", static_cast<float>(target.rmsEpsilon)},
+                       {"indexer_norm_eps", TOKEN_INDEXER_EPSILON},
+                       {"routed_scaling_factor", target.expertRoutedScale},
+                       {"activation_tanh_clamp_scale", 16.0F},
+                       {"wide_residual_max_forget", 0.1F}});
+  // Which the selection adds the bias to: a score, not a logit.
+  requireText(@"router_bias_space", "score");
+  requireText(@"scoring_func", "sigmoid");
+  requireBooleans(text, "text config", {{"norm_topk_prob", true}});
+  requireStatedBooleans(text, "text config", {{"tie_word_embeddings", false}});
+  if (stated(text, @"linear_decay_lower_bound"))
+    throw std::invalid_argument("text config linear_decay_lower_bound is unsupported: the decay has no limit");
+  // Each attending block has an indexer of its own.
+  if (text[@"index_topk_pattern"])
+    for (id indexer in requireArray(text, @"index_topk_pattern", "text config index_topk_pattern"))
+      if (![@[ @"F", @"D" ] containsObject:indexer])
+        throw std::invalid_argument("text config index_topk_pattern shares an indexer, which is unsupported");
 }
 
 uint32_t draftMaskToken(NSDictionary *draft, const QwenTargetDimensions &target) {
@@ -939,7 +991,7 @@ void requireQuantization(NSDictionary *config, std::vector<gguf::IntegerScheme> 
 }
 
 // Values that describe the target may be absent, and then are the target's; stated ones must match it.
-DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
+template <class Layout> DFlashDraftLayout readDraftLayout(NSDictionary *draft, const Layout &target) {
   NSArray *architectures =
       requireArray(draft, @"architectures", "draft architectures");
   if (architectures.count != 1 ||
@@ -949,8 +1001,11 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                  {{"hidden_size", target.hiddenSize},
                   {"vocab_size", target.vocabularySize},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
-                  {"sliding_window", ExecutionLimits::draftContextTokens},
-                  {"rms_norm_eps", target.rmsEpsilon}});
+                  {"sliding_window", ExecutionLimits::draftContextTokens}});
+  // Its own or its target's; every draft attention is compiled for the first.
+  const double epsilon = requireNumber(draft[@"rms_norm_eps"], "draft config rms_norm_eps").doubleValue;
+  if (epsilon != SPLASH_RMS_EPSILON)
+    requireNumbers(draft, "checkpoint", "draft config", {{"rms_norm_eps", target.rmsEpsilon}});
   DraftAttentionHeads heads{
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
       .kv = requireWhole(draft[@"num_key_value_heads"], "draft config num_key_value_heads"),
@@ -970,7 +1025,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
     requireNumbers(draft, "checkpoint", "draft config", {{"draft_vocab_size", target.vocabularySize}});
   // A draft that numbers its target's layers by another count would read other rows.
   if (stated(draft, @"num_target_layers"))
-    requireNumbers(draft, "checkpoint", "draft config", {{"num_target_layers", target.layers}});
+    requireNumbers(draft, "checkpoint", "draft config", {{"num_target_layers", target.draftLayers()}});
   requireEqual(requireString(draft, @"hidden_act", "draft config hidden_act"),
                "silu", "checkpoint", "draft config hidden_act");
   NSDictionary *rope =
@@ -986,7 +1041,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   NSDictionary *flash =
       requireObject(draft, @"dflash_config", "draft config dflash_config");
   if (stated(flash, @"num_target_layers"))
-    requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"num_target_layers", target.layers}});
+    requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"num_target_layers", target.draftLayers()}});
   requireStatedBooleans(flash, "draft config dflash_config", {{"attention_sink_bias", false}});
   if (stated(flash, @"attention_mode"))
     requireEqual(requireString(flash, @"attention_mode", "draft config dflash_config attention_mode"), "gqa",
@@ -999,8 +1054,14 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                  {{"conv_group_size", SPLASH_DRAFT_CONVOLUTION_GROUP},
                   {"conv_kernel_size", SPLASH_DRAFT_CONVOLUTION_TAPS},
                   {"selector_rank", SPLASH_DRAFT_SELECTOR_RANK},
-                  {"selector_top_k", SPLASH_DRAFT_CANDIDATES},
                   {"mask_token_id", target.maskToken}});
+  // The best of the candidates it was trained to rank.
+  if (requireWhole(flash[@"selector_top_k"], "draft config dflash_config selector_top_k") < SPLASH_DRAFT_CANDIDATES)
+    throw std::invalid_argument("draft config dflash_config selector_top_k is less than the " +
+                                std::to_string(SPLASH_DRAFT_CANDIDATES) + " candidates the selector keeps");
+  if (target.draftReads == DraftReads::MixerInputs && stated(flash, @"tap_mode"))
+    requireEqual(requireString(flash, @"tap_mode", "draft config dflash_config tap_mode"), "readout", "checkpoint",
+                 "draft config dflash_config tap_mode");
   // The draft kernels apply neither scale.
   for (const char *scale : {"output_multiplier", "input_embedding_scale"})
     if (stated(flash, @(scale))) requireNumbers(flash, "checkpoint", "draft config dflash_config", {{scale, 1.0}});
@@ -1012,7 +1073,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   if (trainedRows >= SPLASH_DRAFT_LONG_QUERY_ROWS) heads.longestBlock = SPLASH_DRAFT_LONG_QUERY_ROWS;
   // How a target layer's output becomes the hidden values that the draft reads; it must be as the draft was trained.
   const std::string_view reduction =
-      !target.hyperConnected() ? "none" : target.draftReadsNextMix ? "next_layer_mix" : "stream_mean";
+      !target.hyperConnected() ? "none" : target.draftReads == DraftReads::NextMix ? "next_layer_mix" : "stream_mean";
   if (stated(flash, @"target_hidden_reduction"))
     requireEqual(requireString(flash, @"target_hidden_reduction", "draft config target_hidden_reduction"),
                  reduction, "checkpoint", "draft config dflash_config target_hidden_reduction");
@@ -1035,14 +1096,18 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   }
   if (stated(flash, @"valid_vocab_size"))
     requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"valid_vocab_size", target.tokens()}});
-  // With draftReadsLayerInputs an id names the rows into a layer, the id past the last layer the final norm's rows.
+  // Where an id names the rows into a layer, the id past the last layer is the final norm's rows.
   NSArray *ids = requireArray(flash, @"target_layer_ids", "draft config target_layer_ids");
   std::vector<uint32_t> targetLayers;
   for (id value : ids) {
-    targetLayers.push_back(
-        requireWhole(value, "draft config target_layer_ids " + std::to_string(targetLayers.size())));
-    if (targetLayers.back() >= target.draftReadableLayers())
-      throw std::invalid_argument(target.draftReadsNextMix
+    const uint32_t id = requireWhole(value, "draft config target_layer_ids " + std::to_string(targetLayers.size()));
+    const std::optional<uint32_t> layer = target.draftLayer(id);
+    if (!layer)
+      throw std::invalid_argument("draft config target_layer_ids " + std::to_string(id) +
+                                  " names no mixer of the target's");
+    targetLayers.push_back(*layer);
+    if (*layer >= target.draftReadableLayers())
+      throw std::invalid_argument(target.draftReads == DraftReads::NextMix
                                       ? "draft config target_layer_ids names the target's last layer or past it, "
                                         "which no next layer's mix follows"
                                       : "draft config target_layer_ids names a layer past the target's");
@@ -1055,7 +1120,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
-                  targetLayers, heads, target.rmsEpsilon);
+                  targetLayers, heads, epsilon);
   // A full layer read as sliding would draft from keys it was not trained on.
   requireLayerTypes(requireArray(draft, @"layer_types", "draft config layer_types"), layout.layers,
                     [](uint32_t) { return @"sliding_attention"; }, "checkpoint", "draft config layer_types");
@@ -1091,8 +1156,34 @@ void validateMuseGlimmerVisionConfig(NSDictionary *vision, const ops::VisionLayo
                    "vision config rope_parameters", {{"rope_theta", SPLASH_MUSE_GLIMMER_VISION_ROPE_THETA}});
 }
 
-void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
-                          TargetSource source) {
+// The projector's keys stand beside the vision config.
+void validatePixtralVisionConfig(NSDictionary *config, NSDictionary *vision, const ops::VisionLayout &layout,
+                                 TargetSource source) {
+  requireEqual(requireString(vision, @"model_type", "vision config model_type"), "pixtral", sourceName(source),
+               "vision config model_type");
+  requireNumbers(vision, sourceName(source), "vision config",
+                 {{"num_hidden_layers", layout.depth},
+                  {"hidden_size", layout.hiddenSize},
+                  {"num_attention_heads", layout.heads},
+                  {"intermediate_size", layout.intermediateSize},
+                  {"patch_size", layout.patchSize},
+                  {"rope_theta", SPLASH_PIXTRAL_VISION_ROPE_THETA}});
+  if (stated(vision, @"rms_norm_eps"))
+    requireNumbers(vision, sourceName(source), "vision config", {{"rms_norm_eps", SPLASH_RMS_EPSILON_E5}});
+  requireEqual(requireString(vision, @"hidden_act", "vision config hidden_act"), "silu", sourceName(source),
+               "vision config hidden_act");
+  requireNumbers(config, sourceName(source), "config", {{"spatial_merge_size", layout.spatialMerge}});
+  requireBooleans(config, "config",
+                  {{"projector_gelu_tanh_approximate", true}, {"add_pre_mm_projector_layer_norm", true},
+                   {"adapter_bias", false}});
+}
+
+void validateVisionConfig(NSDictionary *config, const ops::VisionLayout &layout, TargetSource source) {
+  NSDictionary *vision = requireObject(config, @"vision_config", "vision config");
+  if (layout.tower == ops::VisionTower::Pixtral) {
+    validatePixtralVisionConfig(config, vision, layout, source);
+    return;
+  }
   if (layout.tower == ops::VisionTower::MuseGlimmer) {
     validateMuseGlimmerVisionConfig(vision, layout, source);
     return;
@@ -1163,10 +1254,17 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // A flat config holds the text model's keys at its top level.
   bool flat = false;
   forEachFamily([&](const auto &layout) {
-    flat = flat || (layout.flatConfig && [config[@"model_type"] isEqual:@(std::string(layout.modelType).c_str())]);
+    for (const std::string_view type : layout.flatModelTypes)
+      flat = flat || [config[@"model_type"] isEqual:@(std::string(type).c_str())];
   });
   NSDictionary *text = flat ? config : config[@"text_config"];
-  if (![text isKindOfClass:[NSDictionary class]]) throw unsupportedModel("its config has no text_config");
+  if (![text isKindOfClass:[NSDictionary class]]) {
+    NSString *named = config[@"model_type"];
+    throw unsupportedModel("its config has no text_config" +
+                           ([named isKindOfClass:[NSString class]]
+                                ? " and is of model type " + std::string(named.UTF8String ?: "")
+                                : std::string()));
+  }
   // A text_config may name no model type; it is then the config's own with _text after it.
   const std::string type = text[@"model_type"] ? requireString(text, @"model_type", "text model type")
                                                : requireString(config, @"model_type", "model type") + "_text";
@@ -1185,7 +1283,8 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   std::optional<TargetLayout> target;
   std::optional<SizeDifference> nearest;
   forEachFamily([&](auto layout) {
-    if (!readsModelType(layout, type) || layout.flatConfig != flat || target) return;
+    const bool readsFlat = std::ranges::find(layout.flatModelTypes, type) != layout.flatModelTypes.end();
+    if (!readsModelType(layout, type) || readsFlat != flat || target) return;
     // Muse Glimmer's two text windows share the same layers and RoPE.
     // Keep the shorter checkpoint's limit through admission and serving.
     if constexpr (std::is_same_v<decltype(layout), MuseGlimmerLayout>) {
@@ -1235,8 +1334,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   result.integerSchemes = std::move(schemes);
   if (targetSource == TargetSource::Safetensors) result.oqh = readOqh(config, *target);
   if (result.hasVision())
-    validateVisionConfig(requireObject(config, @"vision_config", "vision config"), result.vision,
-                         result.targetSource);
+    validateVisionConfig(config, result.vision, result.targetSource);
   return result;
 }
 
@@ -1265,7 +1363,7 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   std::visit(
       [&](const auto &layout) {
         result.capabilities = {layout.vocabularySize, layout.nativeContextTokens, sparseKvShape(layout),
-                               vision.patchSize, vision.videoPool};
+                               vision.patchSize, vision.videoPool, vision.rowBreaks};
         result.targetKvLayout = layout.kvLayout();
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
@@ -1296,6 +1394,7 @@ bool ModelDescriptor::valid() const noexcept {
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
+               capabilities.imageRowBreaks == vision.rowBreaks &&
                layout.hiddenSize == draft.hiddenSize &&
                draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
                draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
@@ -1380,7 +1479,7 @@ std::vector<FamilyFacts> familyFacts() {
     facts.push_back({.family = layout.family,
                      .experts = layout.ffnKind == QwenFfnKind::SparseMoe,
                      .recurrentState = layout.gdnStateLayout().layers > 0,
-                     .pleTable = layout.pleNgram > 0,
+                     .streamedTable = layout.pleNgram > 0 || layout.streamsTokenTable,
                      .sparseKv = sparseKvShape(layout).has_value(),
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,

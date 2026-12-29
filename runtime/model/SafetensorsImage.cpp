@@ -509,14 +509,16 @@ public:
   void embedding(const std::string &module) {
     const uint64_t vocabulary = geometry_.vocabularySize, hidden = geometry_.hiddenSize;
     if (checkpoint_.ternaryPack()) return scaled(module, 3, vocabulary, hidden);
-    if (const std::optional<TensorRows> source = quantized(module, vocabulary, hidden)) {
-      image_.descriptor(source->type, vocabulary, hidden, {}, {vocabulary * source->rowBytes, 0, 0}, module);
-      image_.copy(*source);
-      return;
-    }
-    const SourceTensor &table = require(module + ".weight", {"BF16", "F16"}, {vocabulary, hidden});
-    image_.descriptor(floatType(table), vocabulary, hidden, {}, {table.bytes, 0, 0}, module);
-    image_.copy(rows(module + ".weight", table, floatType(table), vocabulary, table.bytes / vocabulary));
+    const TensorRows source = [&] {
+      if (const std::optional<TensorRows> codes = quantized(module, vocabulary, hidden)) return *codes;
+      const SourceTensor &table = require(module + ".weight", {"BF16", "F16"}, {vocabulary, hidden});
+      return rows(module + ".weight", table, floatType(table), vocabulary, table.bytes / vocabulary);
+    }();
+    image_.descriptor(source.type, vocabulary, hidden, {}, {vocabulary * source.rowBytes, 0, 0}, module);
+    image_.copy(source);
+    if (options_.streamTable && geometry_.streamsTokenTable)
+      streamedRows_ = gguf::StreamedRows{module, 0, 0, vocabulary, static_cast<uint32_t>(source.rowBytes),
+                                         gguf_format_of(source.type), hidden};
   }
 
   // One section of a family's image, from the sources that hold it.
@@ -524,11 +526,13 @@ public:
     using Kind = gguf::Section::Kind;
     // No source holds these weights.
     if (section.kind == Kind::Ones) return image_.values(std::vector<float>(section.rows, 1.0F));
-    const bool gathers = section.kind == Kind::Values || section.kind == Kind::Quantized;
-    if (section.kind == Kind::RoutedExperts ? sources.size() != 3
+    const bool gathers = section.kind == Kind::Values || section.kind == Kind::ExactBfloat16 ||
+                         section.kind == Kind::Quantized || section.kind == Kind::FloatTensor;
+    if (section.kind == Kind::RoutedExperts ? sources.size() != (geometry_.moeBlockShape().gated() ? 3 : 2)
                                             : sources.empty() || (sources.size() > 1 && !gathers))
       throw WeightStoreError("no source of the checkpoint holds " + section.name);
-    const SectionSource &source = sources.front();
+    SectionSource source = sources.front();
+    source.widened |= section.widened;
     // The model's code states this norm's value; compute in double, so that the product is rounded once.
     if (section.kind == Kind::Norm && source.value)
       return image_.values(std::vector<float>(section.rows, float(double{*source.value} * section.factor)));
@@ -536,9 +540,11 @@ public:
     const bool tensor = checkpoint_.find(source.name) != nullptr;
     switch (section.kind) {
     case Kind::Norm:
-    case Kind::Values: return sectionValues(section, sources);
+    case Kind::Values:
+    case Kind::ExactBfloat16: return sectionValues(section, sources);
     case Kind::Quantized: return sectionProjection(sources, section.rows, section.columns);
     case Kind::FloatTensor:
+      if (sources.size() > 1) return gatheredFloatTensor(sources, section.rows, section.columns);
       return tensor ? sectionFloatTensor(source, section.rows, section.columns)
                     : moduleFloatTensor(source, section.rows, section.columns);
     case Kind::SmallProjection:
@@ -559,35 +565,34 @@ public:
   }
 
 private:
-  // A Norm or Values section: its sources' values in order, as F32 unless norms are kept as stored. A transposed,
-  // scaled or centered section takes exactly one source.
+  // A Norm, Values or ExactBfloat16 section: its sources' values in order. A transposed, scaled or centered section
+  // takes exactly one source.
   void sectionValues(const gguf::Section &section, const std::vector<SectionSource> &sources) {
     const SectionSource &first = sources.front();
     const bool norm = section.kind == gguf::Section::Kind::Norm, scaled = section.factor != 1.0;
     // Convert straight from the stored type, so that the checkpoint's values are rounded once.
     if (scaled || first.centered) {
-      if (!norm || (scaled && first.centered) || sources.size() != 1 || first.transposed || first.reversed ||
+      if (!norm || (scaled && first.centered) || sources.size() != 1 || first.transposed || !first.order.asStored() ||
           first.windows != 1 || first.window || first.first || first.rows)
         throw WeightStoreError("source tensor type or shape does not match: " + first.name);
       return normWeight(first.name, section.rows, scaled ? Conversion::ScaledNorm : Conversion::CenteredNorm,
                         section.factor);
     }
-    std::vector<TensorRows> parts;
+    const uint32_t type = section.kind == gguf::Section::Kind::ExactBfloat16 ? ggml::kBF16 : ggml::kF32;
+    std::vector<gguf::Copy> copies;
     uint64_t values = 0;
     for (const SectionSource &source : sources) {
-      parts.push_back(floatSourceRows(source));
-      values += parts.back().rows * parts.back().imageRowBytes() / valueBytes(parts.back());
+      gguf::Copy &copy = copies.emplace_back(gguf::Copy{.source = floatSourceRows(source)});
+      values += copy.source.rows * copy.source.imageRowBytes() / valueBytes(copy.source);
+      copy.conversion = source.transposed ? Conversion::TransposeToFloat32
+                        : source.decay    ? Conversion::Decay
+                        : source.logistic ? Conversion::Logistic
+                                          : gguf::valueConversion(copy.source.type, type);
+      if (source.logistic) copy.offset = source.logistic->offset, copy.factor = source.logistic->factor;
     }
-    const bool transposed = first.transposed, bfloat16 = parts.front().type == ggml::kBF16;
-    if (values != section.rows || (transposed && sources.size() > 1) ||
-        std::ranges::any_of(parts, [&](const TensorRows &part) { return part.type != parts.front().type; }) ||
-        std::ranges::any_of(sources, [&](const SectionSource &part) { return !transposed && part.windows != 1; }))
+    if (values != section.rows || (first.transposed && sources.size() > 1))
       throw WeightStoreError("source tensor type or shape does not match: " + first.name);
-    image_.gather(parts,
-                  transposed ? Conversion::TransposeToFloat32
-                  : !bfloat16 ? Conversion::None
-                  : norm      ? norms_
-                              : Conversion::WidenToFloat32);
+    image_.gather(std::move(copies));
   }
 
   // The planes of the sources' rows, one source's after another's.
@@ -634,6 +639,37 @@ private:
     sectionFloatTensor(weight, rows, columns);
   }
 
+  // Several modules' rows as one float tensor: BF16 where all are, else F32.
+  void gatheredFloatTensor(const std::vector<SectionSource> &sources, uint64_t rows, uint64_t columns) {
+    const std::string &name = sources.front().name;
+    std::vector<gguf::Copy> copies;
+    uint64_t gathered = 0;
+    uint32_t type = ggml::kBF16;
+    for (SectionSource source : sources) {
+      gguf::Copy &copy = copies.emplace_back();
+      if (const std::optional<TensorRows> module = quantized(source.name, moduleRows(source), columns)) {
+        copy = {.source = moduleRows(source, source.rows, columns, *module),
+                .conversion = Conversion::DequantizeToFloat32};
+        type = ggml::kF32;
+      } else {
+        source.name += ".weight";
+        copy.source = floatSourceRows(source);
+        const TensorRows &part = copy.source;
+        if (part.imageRowBytes() / valueBytes(part) != columns)
+          throw WeightStoreError("source tensor type or shape does not match: " + name);
+        if (gguf::floatKernelType(part.type, options_, *part.file, part.offset + part.first * part.rowBytes,
+                                  part.rows * columns) != ggml::kBF16)
+          type = ggml::kF32;
+      }
+      gathered += copy.source.rows;
+    }
+    if (gathered != rows) throw WeightStoreError("source tensor type or shape does not match: " + name);
+    for (gguf::Copy &copy : copies)
+      if (copy.conversion == Conversion::None) copy.conversion = gguf::valueConversion(copy.source.type, type);
+    image_.descriptor(type, rows, columns, {}, {rows * columns * (type == ggml::kBF16 ? 2 : 4), 0, 0}, name);
+    image_.gather(std::move(copies));
+  }
+
   // Fewer rows than a plane tile: planes padded with zero rows to a whole tile, or a float tensor.
   void sectionSmallProjection(const SectionSource &source, uint64_t rows, uint64_t columns) {
     if (const std::optional<TensorRows> quantizedRows = quantized(source.name, moduleRows(source), columns)) {
@@ -648,12 +684,17 @@ private:
     sectionFloatTensor(weight, rows, columns);
   }
 
-  // `sources` are gate, up and down; one tensor may interleave gate and up as column windows.
+  // `sources` are gate, if the experts have one, up and down; one tensor may interleave gate and up as column windows.
   void sectionExperts(const std::vector<SectionSource> &sources, uint64_t experts, uint64_t width) {
-    const uint64_t hidden = geometry_.hiddenSize;
+    const uint64_t hidden = geometry_.moeBlockShape().hiddenSize;
     std::array<gguf::ImageBuilder::ExpertScales, 3> scales;
-    for (size_t projection = 0; projection < sources.size(); ++projection) {
-      const SectionSource &source = sources[projection];
+    const size_t first = scales.size() - sources.size();
+    if (first) {
+      image_.expertRepack({});
+      scales.front() = std::vector<float>(experts, 1.0F);
+    }
+    for (size_t projection = first; projection < scales.size(); ++projection) {
+      const SectionSource &source = sources[projection - first];
       const uint64_t rows = projection == 2 ? hidden : width, columns = projection == 2 ? width : hidden;
       TensorRows part = projectionRows(source.name, source.windows * rows, columns, experts, 0, true);
       if (part.scale.rowsPerValue % source.windows || !source.windows || source.window >= source.windows)
@@ -687,7 +728,7 @@ private:
       throw WeightStoreError("source tensor type or shape does not match: " + source.name);
     TensorRows result = this->rows(source.name, tensor, type, rows, rowBytes);
     result.first = source.first;
-    result.order.reversed = source.reversed;
+    result.order = source.order;
     result.windows = source.windows;
     result.window = source.window;
     return result;
@@ -708,6 +749,7 @@ private:
       throw WeightStoreError("source tensor type or shape does not match: " + source.name);
     all.first = source.first;
     all.rows = rows;
+    all.order = source.order;
     return all;
   }
 

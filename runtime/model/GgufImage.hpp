@@ -116,8 +116,8 @@ struct Fill {
   uint64_t offset = 0;
   std::vector<uint8_t> bytes;
 };
-// Each rounded once to F32: Decay is -exp(A_log), CenteredNorm 1 + w, ScaledNorm w * factor. TransposeToFloat32 takes
-// every row in one step.
+// Each rounded once to F32: Decay is -exp(A_log), CenteredNorm 1 + w, ScaledNorm w * factor, Logistic
+// offset + factor / (1 + exp(-x)). TransposeToFloat32 takes every row in one step.
 enum class Conversion : uint8_t {
   None,
   NarrowToBfloat16,
@@ -126,13 +126,14 @@ enum class Conversion : uint8_t {
   DequantizeToFloat32,
   CenteredNorm,
   ScaledNorm,
+  Logistic,
   TransposeToFloat32
 };
 struct Copy {
   uint64_t destination = 0;
   TensorRows source;
   Conversion conversion = Conversion::None;
-  double factor = 1.0;
+  double factor = 1.0, offset = 0.0;
 };
 // The sources' rows in order, then zero rows up to `rows`.
 struct Repack {
@@ -151,7 +152,7 @@ struct Repack {
 };
 // Repacks of no image section, whose rows the store reads an expert at a time.
 struct StreamedExperts {
-  std::array<Repack, 3> projections; // gate, up, down
+  std::array<Repack, 3> projections; // gate, of no rows where the experts have none, up, down
   // oQh has no GGUF repack. Gate and up are slices of one source.
   std::array<OqhSection, 3> trellis{};
 };
@@ -227,7 +228,7 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 // An E8M0 exponent then 32 E4M3 bytes; false, `block` unspecified, when a value is not exact in it.
 [[nodiscard]] bool mxfp8Block(std::span<const float, 32> values, std::span<uint8_t, 33> block) noexcept;
 
-// In layer order; throws unless every layer streams its experts.
+// In layer order, of the layers that have routed experts.
 [[nodiscard]] std::vector<StreamedExperts> streamedExperts(std::span<const Image> layers);
 // None for a table whose rows stream.
 [[nodiscard]] uint64_t loadedBytes(const Image &image);
@@ -257,6 +258,12 @@ template <class Images> [[nodiscard]] WeightModes weightModes(const Images &imag
   return modes;
 }
 
+// F32 or BF16 `loaded` values of F32, BF16 or F16 ones; narrowing throws for a value that BF16 does not hold.
+[[nodiscard]] constexpr Conversion valueConversion(uint32_t stored, uint32_t loaded) noexcept {
+  return stored == loaded        ? Conversion::None
+         : loaded == ggml::kBF16 ? Conversion::NarrowToBfloat16
+                                 : Conversion::WidenToFloat32;
+}
 [[nodiscard]] uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_t sourceBytes);
 // The values of each row of a copy decoded to F32; throws for rows that are not whole native blocks.
 [[nodiscard]] uint64_t decodedColumns(const TensorRows &rows);
@@ -272,7 +279,8 @@ public:
   // A section of `bytes` bytes after the last one; returns its offset.
   [[nodiscard]] uint64_t section(uint64_t bytes);
   void copy(TensorRows source, Conversion conversion = Conversion::None, double factor = 1.0);
-  void gather(const std::vector<TensorRows> &sources, Conversion conversion = Conversion::None);
+  // One section of the copies' values back to back; it sets their destinations.
+  void gather(std::vector<Copy> copies);
   // Copies to `destination`, inside a section already laid out.
   void copyAt(uint64_t destination, TensorRows source, Conversion conversion, double factor = 1.0);
   // A section of F32 values that no tensor holds.
@@ -287,7 +295,8 @@ public:
   void scaled(ScaledSection part);
   void trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
                bool routed = false);
-  // Gate, up and down in this order, each of experts * N rows; a repack of no image section when experts stream.
+  // Gate, up and down in this order, each of experts * N rows, an empty one for experts without a gate; a repack of no
+  // image section when experts stream.
   [[nodiscard]] Repack expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name);
   void expertRepack(Repack repack);
   // A section of F32 [3][experts], the scales of the experts' gate, up and down products.
@@ -324,14 +333,19 @@ private:
 };
 
 // One tensor of an image: FloatTensor and SmallProjection run unquantized, the latter padded to a whole tile; Ones are
-// the weights of a norm without weights; `gathered` takes rows of other tensors instead.
+// the weights of a norm without weights; Values load as F32, ExactBfloat16 as BF16, which must hold them; `gathered`
+// takes rows of other tensors instead.
 struct Section final {
-  enum class Kind : uint8_t { Norm, Values, Quantized, FloatTensor, SmallProjection, Router, RoutedExperts, Ones };
+  enum class Kind : uint8_t {
+    Norm, Values, ExactBfloat16, Quantized, FloatTensor, SmallProjection, Router, RoutedExperts, Ones
+  };
+  // Of values, column window `window` of `windows` equal ones.
   struct Rows final {
     std::string tensor;
     uint64_t first = 0;
     uint64_t count = 0;
     RowOrder order{};
+    uint32_t windows = 1, window = 0;
   };
   Kind kind;
   std::string name;

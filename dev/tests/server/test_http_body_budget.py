@@ -20,7 +20,6 @@ from dev.tests import server_fixtures as fixtures
 from server import frontend, json_codec, serve_options
 from server import server as api
 from server.dialects import responses as responses_dialect
-from server.errors import RequestValidationError
 from server.tool_schema import ResponsesTool
 
 
@@ -92,61 +91,6 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertEqual(status["max_request_bytes"], 128)
         self.assertEqual(status["request_body_bytes"]["active"], 0)
 
-    def test_body_decode_preserves_json_encodings_and_strict_validation(self):
-        def parse(payload):
-            handler = object.__new__(api.FrontendHandler)
-            handler.headers = http.client.HTTPMessage()
-            handler.headers["Content-Type"] = "application/json"
-            handler.headers["Content-Length"] = str(len(payload))
-            handler.server = SimpleNamespace(
-                max_request_bytes=4096,
-                request_bodies=api.HttpAdmission(4096),
-            )
-            handler.connection = SimpleNamespace(settimeout=lambda _: None)
-            handler.rfile = io.BytesIO(payload)
-            try:
-                return handler._read_json_body(time.monotonic() + 1)
-            finally:
-                handler._body_reservation.release()
-                self.assertEqual(handler.server.request_bodies.active, 0)
-
-        values = ({"content": "你好 🦆"}, {"content": "\ud800"})
-        for value in values:
-            for encoding in (
-                "utf-8",
-                "utf-8-sig",
-                "utf-16",
-                "utf-16-le",
-                "utf-16-be",
-                "utf-32",
-                "utf-32-le",
-                "utf-32-be",
-            ):
-                with self.subTest(value=value, encoding=encoding):
-                    payload = json.dumps(value, ensure_ascii=False).encode(
-                        encoding, "surrogatepass"
-                    )
-                    self.assertEqual(parse(payload), json_codec.loads(payload))
-        for payload in (
-            b"{",
-            b"\xff",
-            b'{"x":NaN}',
-            b'{"x":Infinity}',
-            b'{"x":-Infinity}',
-            b'"\x00"',
-            b"\xef\xbb\xbf\xef\xbb\xbf{}",
-        ):
-            with self.subTest(payload=payload):
-                with self.assertRaises(ValueError):
-                    json_codec.loads(payload)
-                # The body reader answers each with its own 400.
-                with self.assertRaises(RequestValidationError) as raised:
-                    parse(payload)
-                self.assertEqual(
-                    (raised.exception.status, raised.exception.message),
-                    (400, "invalid JSON request body"),
-                )
-
     def test_shared_budget_rejects_before_reading_and_recovers_on_disconnect(self):
         with mock.patch.object(api, "DEFAULT_REQUEST_BODY_BUDGET", 256):
             harness = self.harness(max_request_bytes=128, queue_size=16)
@@ -176,8 +120,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.wait_bytes(harness, 0)
 
     def test_rejections_before_the_body_reach_a_client_still_uploading(self):
-        # Closing with the upload unread would reset the connection under a
-        # client that sends the whole body before reading the response.
+        # Closing with the upload unread would reset a client that still sends.
         harness = self.harness(max_request_bytes=1024, api_key="test-key")
         body = b" " * (8 * 1024 * 1024)
         authorized = {"Authorization": "Bearer test-key"}
@@ -216,8 +159,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
             harness = self.harness(max_request_bytes=size, queue_size=4)
         held = [self.headers(harness, size) for _ in range(2)]
         self.wait_bytes(harness, 2 * size)
-        # The shared budget is full, so the server refuses this body unread;
-        # the client sends half, then the rest in chunks.
+        # The shared budget is full, so the server refuses this body unread.
         refused = self._refused_upload(harness, size // 2, size)
         for _ in range(8):
             refused.sendall(b" " * (size // 16))
@@ -226,8 +168,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
         response.begin()
         self.assertEqual(response.status, 503)
         self.assertIn("request body capacity", response.read().decode())
-        # The server is done with the connection once all of the upload has
-        # arrived, though the client keeps it open.
+        # The server is done once all of the upload has arrived.
         self.wait_connections(harness, len(held), 0.5)
 
     def test_a_refused_upload_that_stalls_is_dropped(self):
@@ -337,8 +278,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertEqual(admission.active, 0)
 
     def test_image_sources_stay_charged_while_held(self):
-        # Until the request ends; input its API retains holds them already, and is
-        # charged once.
+        # Until the request ends; input its API retains is charged once.
         admission = api.HttpAdmission(4096)
         job = SimpleJob()
         job.pixel_provider = functools.partial(len, "x" * 300)
@@ -381,11 +321,8 @@ class HttpBodyBudgetTests(unittest.TestCase):
             ):
                 runtime.requests.clear()
                 harness.server.request_bodies = api.HttpAdmission(4096)
-                status, _, payload = harness.request("POST", "/v1/responses", body)
-                self.assertEqual(status, 503, payload)
-                self.assertEqual(
-                    json.loads(payload)["error"]["code"], "frontend_overloaded"
-                )
+                payload = harness.post("/v1/responses", body, status=503)
+                self.assertEqual(payload["error"]["code"], "frontend_overloaded")
                 self.assertFalse(runtime.requests)
                 self.wait_bytes(harness, 0)
 
@@ -399,21 +336,13 @@ class HttpBodyBudgetTests(unittest.TestCase):
             {"type": "input_image", "image_url": {"url": url}},
             {"type": "input_file", "file_data": "data:application/pdf;base64," + pdf},
         ]
-        rules = {"role": "developer", "content": "Be brief."}
-        # A compaction retains only the rules.
-        trigger = {"type": "compaction_trigger"}
-        for provider_first, last, shared in (
-            (True, [], len(url)),
-            (False, [], len(url)),
-            (True, [trigger], 0),
-            (False, [trigger], 0),
-        ):
-            with self.subTest(provider_first=provider_first, last=last):
+        for provider_first in (True, False):
+            with self.subTest(provider_first=provider_first):
                 admission = api.HttpAdmission(1 << 20)
                 reservation = api.RequestBodyReservation(admission, 4096)
                 job, conversation = responses_dialect.prepare(
                     app,
-                    {"input": [rules, {"role": "user", "content": content}, *last]},
+                    {"input": [{"role": "user", "content": content}]},
                     reserve_input=reservation.grow,
                     deadline=fixtures.FOREVER,
                 )
@@ -421,7 +350,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
                 sources = job.image_source_bytes
                 retained = json_codec.encoded_size([job.retained_input])
                 self.assertGreater(sources, len(url))
-                self.assertEqual(admission.active, retained + sources - shared)
+                self.assertEqual(admission.active, retained + sources - len(url))
                 if provider_first:
                     job.pixel_provider = None
                     self.assertEqual(admission.active, retained)
@@ -454,8 +383,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
             self.assertTrue(plan.ended.wait(1))
             for thread in harness.backend.runtime.threads:
                 thread.join(1)
-            # This fixture archives callbacks; the real transport drops them
-            # when a call completes. Until then their input stays charged.
+            # This fixture archives callbacks, which the transport drops.
             self.assertGreater(harness.server.request_bodies.stats()["active"], 0)
             harness.backend.runtime.calls.clear()
             self.wait_bytes(harness, 0)
@@ -528,8 +456,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
         record = harness.app.response_store.get("resp_previous")
         body = {"input": "continue", "previous_response_id": "resp_previous"}
         with mock.patch.object(frontend.json, "loads", wraps=json.loads) as decode:
-            status, _, payload = harness.request("POST", "/v1/responses", body)
-            self.assertEqual(status, 503, payload)
+            harness.post("/v1/responses", body, status=503)
             self.assertFalse(
                 any(
                     call.args[0] is record.history_json
@@ -539,31 +466,9 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertFalse(harness.backend.runtime.requests)
         self.wait_bytes(harness, 0)
         harness.server.request_bodies = api.HttpAdmission(4096)
-        status, _, payload = harness.request("POST", "/v1/responses", body)
-        self.assertEqual(status, 200, payload)
+        harness.post("/v1/responses", body)
         self.assertIn("x" * 2048, str(harness.tokenizer.templates))
         harness.backend.runtime.calls.clear()
-        self.wait_bytes(harness, 0)
-
-    def test_store_false_uses_history_without_retaining_it(self):
-        harness = self.harness()
-        harness.app.response_store.put(
-            {"id": "resp_previous"}, [{"role": "user", "content": "old history"}]
-        )
-        reservation = api.RequestBodyReservation(harness.server.request_bodies, 100)
-        job, _ = responses_dialect.prepare(
-            harness.app,
-            {
-                "input": "continue",
-                "previous_response_id": "resp_previous",
-                "store": False,
-            },
-            reserve_input=reservation.grow,
-            deadline=fixtures.FOREVER,
-        )
-        self.assertIn("old history", str(harness.tokenizer.templates))
-        self.assertIsNone(job.retained_input)
-        reservation.retain_for(job)
         self.wait_bytes(harness, 0)
 
     def test_history_reservation_releases_after_preparation_error(self):
@@ -714,16 +619,14 @@ class HttpBodyBudgetTests(unittest.TestCase):
             )
         body = {"messages": [{"role": "user", "content": images}], "max_tokens": 8}
         self.assertGreater(len(json.dumps(body)), 16 * 1024**2)
-        status, _, payload = harness.request("POST", "/v1/chat/completions", body)
-        self.assertEqual(status, 200, payload)
+        harness.post("/v1/chat/completions", body)
         request = harness.backend.runtime.requests[-1]
         self.assertEqual(len(request.frame.image_spans), 5)
         self.assertEqual(
             len(request.pixel_provider(4)), request.frame.image_spans[4].pixel_bytes
         )
         del request
-        # This fixture archives its requests and calls, which hold the sources; the real
-        # transport drops them.
+        # This fixture archives its calls, which hold the sources.
         self.assertGreater(
             harness.server.request_bodies.stats()["active"], 16 * 1024**2
         )

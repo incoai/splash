@@ -119,8 +119,7 @@ class ResponseLifecycleTests(unittest.TestCase):
         self.assertEqual(json.loads(record.history_json), [question, answer])
 
     def test_stored_history_is_the_input_as_posted(self):
-        # Preparation renders the PDF and decodes the image of the items the
-        # record stores, and leaves them as they were posted.
+        # Preparation leaves the stored items as they were posted.
         harness = self.harness(
             tokenizer=fixtures.ImagePadTokenizer(), max_context=65536
         )
@@ -142,11 +141,11 @@ class ResponseLifecycleTests(unittest.TestCase):
                 ],
             }
         ]
-        status, _, payload = harness.request(
-            "POST", "/v1/responses", {"input": posted, "max_output_tokens": 16}
+        record = harness.app.response_store.get(
+            harness.post("/v1/responses", {"input": posted, "max_output_tokens": 16})[
+                "id"
+            ]
         )
-        self.assertEqual(status, 200, payload)
-        record = harness.app.response_store.get(json.loads(payload)["id"])
         self.assertEqual(json.loads(record.history_json)[: len(posted)], posted)
 
     def test_completion_before_submit_returns_releases_job_without_gc(self):
@@ -174,10 +173,7 @@ class ResponseLifecycleTests(unittest.TestCase):
                 mock.patch.object(harness.backend.runtime, "submit", completed),
                 mock.patch.object(harness.backend, "submit", track),
             ):
-                status, _, payload = harness.request(
-                    "POST", "/v1/responses", {"input": "history " * 100}
-                )
-                self.assertEqual(status, 200, payload)
+                harness.post("/v1/responses", {"input": "history " * 100})
             for thread in harness.backend.runtime.threads:
                 thread.join(1)
             harness.backend.runtime.calls.clear()
