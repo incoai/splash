@@ -41,8 +41,10 @@ size_t LookupIndex::locate(uint32_t parent, uint32_t pos) const noexcept {
   }
 }
 
-void LookupIndex::grow() {
-  std::vector<Edge> old(table_.size() * 2);
+void LookupIndex::grow(size_t appended) {
+  // A restored prompt may arrive in one append. Skip intermediate rehashes, reserving at most
+  // one slot (8 bytes) per token beyond what doubling would allocate.
+  std::vector<Edge> old(std::max(table_.size() * 2, std::bit_floor(appended)));
   table_.swap(old);
   for (auto e : old)
     if (e.child)
@@ -50,9 +52,6 @@ void LookupIndex::grow() {
 }
 
 void LookupIndex::extend(uint32_t pos) {
-  // A token adds at most one table entry.
-  if ((occupied_ + 1) * 4 > table_.size() * 3)
-    grow();
   match_ = {};
   uint32_t parent = 0;
   for (;;) {
@@ -101,8 +100,12 @@ void LookupIndex::append(std::span<const uint32_t> tokens) {
     throw std::length_error("a lookup index holds at most 2^31 tokens");
   const auto begin = static_cast<uint32_t>(tokens_.size());
   tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
-  for (uint32_t pos = std::max(begin, kMinimumMatch - 1); pos < tokens_.size(); ++pos)
+  for (uint32_t pos = std::max(begin, kMinimumMatch - 1); pos < tokens_.size(); ++pos) {
+    // A token adds at most one table entry.
+    if ((occupied_ + 1) * 4 > table_.size() * 3)
+      grow(tokens.size());
     extend(pos);
+  }
 }
 
 std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept {

@@ -201,6 +201,23 @@ void appendsAtOnceOrApart() {
           "appending at once and in chunks disagreed");
 }
 
+void restoredPrompt() {
+  std::vector<uint32_t> tokens;
+  for (uint32_t i = 0; i < 16384; ++i)
+    tokens.insert(tokens.end(), {10 + i, 1, 2, 3});
+  const std::span<const uint32_t> prompt(tokens);
+  LookupIndex index;
+  index.append(prompt.first(1024));
+  index.append(prompt.subspan(1024));
+  // The output copies a stretch before, across and after the chunk boundary.
+  for (const size_t start : {0U, 1022U, 32768U}) {
+    index.append(prompt.subspan(start, 16));
+    require(index.match() == searched(index.tokens()) &&
+                std::ranges::equal(index.proposals(kChain), prompt.subspan(start + 16, kChain)),
+            "a large append lost a prompt match or its continuation");
+  }
+}
+
 // The fixture's header says how the trace was made.
 void replaysTheTrace(const std::string &path) {
   std::ifstream file(path);
@@ -449,6 +466,7 @@ int main(int argc, char **argv) {
     countedUpToTheLongest();
     acrossThePromptsEnd();
     appendsAtOnceOrApart();
+    restoredPrompt();
     replaysTheTrace(argv[1]);
     priorTable();
     learnsFromOutcomes();
