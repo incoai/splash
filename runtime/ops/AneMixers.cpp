@@ -75,10 +75,12 @@ std::string AneMixers::calibrationKey(std::span<const Projection *const> layers)
   return key;
 }
 
-// The first program's half is the larger, in whole tiles.
+// The first program's half is the larger. Both are whole tiles of the weights where the columns are: on an M1 Max with
+// macOS 26.7, halves of an odd number of ANE_FFN_TILE columns made a prompt of 4,096 tokens take 35% longer.
 AneMixers::Part AneMixers::partOf(const Projection &projection, uint32_t program) noexcept {
   const uint32_t channels = filled(projection);
-  const uint32_t first = (channels / ANE_FFN_TILE + kPrograms - 1) / kPrograms * ANE_FFN_TILE;
+  const uint32_t tile = channels < kPrograms * QUANT_TILE_ROWS ? ANE_FFN_TILE : QUANT_TILE_ROWS;
+  const uint32_t first = (channels + kPrograms * tile - 1) / (kPrograms * tile) * tile;
   return program ? Part{first, channels - first} : Part{0, first};
 }
 
