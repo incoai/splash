@@ -2203,25 +2203,35 @@ void streamedAlternates(MetalBackend &backend) {
   };
   std::mt19937 rng(281);
   const Model m = makeModel(backend, kShape, 0, false, rng);
-  const MoePlan plan = MoE::plan(kShape, SPLASH_DRAFT_QUERY_ROWS, {.chainedPasses = kShape.gated()});
-  Buffers b;
-  b.moe.input = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-input");
-  allocate(backend, b, plan);
-  for (const bool whole : {false, true}) {
-    const Stream stream(whole);
-    BlockMoeWeights weights = m.weights;
-    weights.stream = &stream;
-    weights.loadSlotTable = weights.slotTable;
-    CommandGraph graph;
-    graph.prepareAlternates();
-    MoE::addExpertOutputs(graph, b.moe, weights, plan);
-    for (const std::string_view pass : {kShape.gated() ? "_chained" : "_up", "_up", "_down"})
-      require(std::ranges::any_of(graph.dispatches(),
-                                  [&](const ComputeDispatch &d) {
-                                    return std::string_view(d.pipelineName).find(pass) != std::string_view::npos;
-                                  }),
-              std::string(whole ? "a whole" : "a loading") + " store does not prepare its block's " +
-                  std::string(pass) + " pass");
+  for (const bool chained : {false, true}) {
+    if (chained && !kShape.gated()) continue;
+    const MoePlan plan = MoE::plan(kShape, SPLASH_DRAFT_QUERY_ROWS, {.chainedPasses = chained});
+    Buffers b;
+    b.moe.input = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-input");
+    allocate(backend, b, plan);
+    for (const bool whole : {false, true}) {
+      const Stream stream(whole);
+      BlockMoeWeights weights = m.weights;
+      weights.stream = &stream;
+      weights.loadSlotTable = weights.slotTable;
+      CommandGraph graph;
+      graph.prepareAlternates();
+      MoE::addExpertOutputs(graph, b.moe, weights, plan);
+      const auto has = [&](std::string_view pass) {
+        return std::ranges::any_of(graph.dispatches(), [&](const ComputeDispatch &d) {
+          return std::string_view(d.pipelineName).find(pass) != std::string_view::npos;
+        });
+      };
+      if (chained) {
+        require(has("_chained"),
+                std::string(whole ? "a whole" : "a loading") + " store does not prepare its block's _chained pass");
+      } else {
+        for (const std::string_view pass : {"_up", "_down"})
+          require(has(pass),
+                  std::string(whole ? "a whole" : "a loading") + " store does not prepare its block's " +
+                      std::string(pass) + " pass");
+      }
+    }
   }
 }
 

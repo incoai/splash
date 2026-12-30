@@ -152,7 +152,7 @@ Int8Runs int8Runs(const MoePlan &plan, const BlockMoeWeights &weights) {
 
 // What the passes over the tiles `range` (MOE_TILES_*) names launch and read.
 struct PassTiles final {
-  metal::IndirectGrid gateUp, down;
+  metal::IndirectGrid gateUp, down, chained;
   std::shared_ptr<const std::vector<metal::MetalBuffer>> planes;
 };
 PassTiles passTiles(const MoeScratch &scratch, const BlockMoeWeights &weights, uint32_t range) {
@@ -165,6 +165,8 @@ PassTiles passTiles(const MoeScratch &scratch, const BlockMoeWeights &weights, u
                offsetof(MoeTileCount, loaded_gate_up_grid)),
           grid(offsetof(MoeTileCount, down_grid), offsetof(MoeTileCount, resident_down_grid),
                offsetof(MoeTileCount, loaded_down_grid)),
+          grid(offsetof(MoeTileCount, chained_grid), offsetof(MoeTileCount, resident_chained_grid),
+               offsetof(MoeTileCount, loaded_chained_grid)),
           range == MOE_TILES_LOADED ? weights.chunks.loadPlanes() : weights.chunks.planes()};
 }
 
@@ -178,7 +180,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                                  ? "moe_expert_gguf_matrix"
                                  : "moe_expert_gguf_m" + std::to_string(plan.tileRows());
   const std::string slices(compiledRouting(shape).slicesSuffix);
-  const auto [gateUpGrid, downGrid, planes] = passTiles(scratch, weights, range);
+  const auto [gateUpGrid, downGrid, chainedGrid, planes] = passTiles(scratch, weights, range);
   const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
   const uint32_t hidden = shape.hiddenSize;
   const uint32_t intermediate = shape.expertIntermediateSize;
@@ -207,7 +209,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
       passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
   const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
   // The grouping zeroed the chained passes' counters, which lie past the tile count.
-  if (group.chained && range == MOE_TILES_ALL) {
+  if (group.chained) {
     graph.add(kernel + (mixed ? "_chained_mixed" : "_chained") + slices + activation,
               {plan.readsInPlace() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
                gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
@@ -216,7 +218,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                down.shared.plane0, down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput},
               MoeGgufChainedParams{gateUpParams, downParams, MOE_CHAINED_POLLS},
               {(uint64_t{group.gate_up_columns} + group.down_columns) * tiles, 1, 1},
-              metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, chained_grid)},
+              chainedGrid,
               {GGUF_STAGED_THREADS, 1, 1});
     graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
                       {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]},
@@ -383,7 +385,8 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
                        const metal::MetalBuffer &slots, const MoePlan &plan, uint32_t range) {
   const MoeShape shape = plan.shape();
   const MoeScratch &scratch = buffers.scratch;
-  const auto [gateUpGrid, downGrid, planes] = passTiles(scratch, weights, range);
+  const auto [gateUpGrid, downGrid, chainedGrid, planes] = passTiles(scratch, weights, range);
+  static_cast<void>(chainedGrid);
   const uint32_t tiles = plan.maximumTiles(), tileRows = plan.tileRows();
   const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
   const uint64_t rows = trellisGroupedRows(shape, plan.rows(), tileRows);

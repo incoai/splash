@@ -98,10 +98,12 @@ struct MoeTileCount {
   uint32_t loaded_gate_up_grid[3];
   uint32_t loaded_down_grid[3];
   uint32_t chained_grid[3];
+  uint32_t resident_chained_grid[3];
+  uint32_t loaded_chained_grid[3];
 };
 
-static_assert(sizeof(MoeTileCount) == 92,
-              "the MoE tile count is 92 bytes on both sides");
+static_assert(sizeof(MoeTileCount) == 116,
+              "the MoE tile count is 116 bytes on both sides");
 
 // A chained pass's counters of a tile: its gate/up arrivals, then a word per down column tile.
 #define MOE_CHAINED_MAX_DOWN_COLUMNS 64u
