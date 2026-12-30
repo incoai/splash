@@ -644,6 +644,33 @@ def coding_client(args):
     ):
         raise LauncherError("Could not identify the local Splash server")
     model, context = models[0].get("id"), models[0]["context_length"]
+    if args.command == "opencode" and getattr(args, "gui", False):
+        # The desktop app's background service reads the global config file,
+        # not OPENCODE_CONFIG_CONTENT, so write the splash provider there
+        # (with the live model's limits) and launch the app detached.
+        gui_path, config_path = clients.configure_opencode_gui(
+            None,
+            _base_url(args.port),
+            model,
+            context,
+            input_modalities=models[0].get("input_modalities"),
+            reasoning=models[0].get("reasoning"),
+        )
+        diagnostics.print_line(
+            f"Starting OpenCode GUI: {model} · {context:,} context tokens "
+            f"(config: {config_path})"
+        )
+        _flush_console()
+        subprocess.Popen(
+            [gui_path],
+            env=dict(os.environ),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return
     # opencode's launch defaults differ between its first two major versions.
     client_version = (
         clients.probe_major_version(path) if args.command == "opencode" else None
@@ -827,6 +854,14 @@ def parse_args(argv=None):
             client,
             f"server port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
         )
+        if name == "opencode":
+            client.add_argument(
+                "--gui",
+                action="store_true",
+                help="launch the OpenCode desktop app instead of the terminal "
+                "client, writing the splash provider (with the served model's "
+                "limits) into the global OpenCode config it reads",
+            )
     if is_client:
         # Only --port belongs to Splash; the agent takes the rest, --help included.
         args, client_args = parser.parse_known_args(argv)
