@@ -299,7 +299,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     throw std::invalid_argument("a prompt chunk's parts are not this GPU family's: they need the quads matmul lanes");
   const uint32_t headGroup = queryHeads / layout.kvHeads;
   const bool mayPair = inParts && variant.selectedBlocks && (kernel.pairFormats & kv::formatBit(layout.format));
-  const bool mayInt8 = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8;
+  const bool mayInt8 = int8Activations != Int8Activations::Off && layout.format == kv::Format::Int8;
   const AttentionWorkspace slot = inParts ? chunkWorkspace(1, sparse, headGroup, layout.headDimension)
                                           : attentionWorkspace(slotRows(queryHeads), layout.headDimension);
   const uint64_t slots = std::min(capacity.partialsBytes / slot.partialsBytes,
