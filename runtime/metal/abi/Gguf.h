@@ -258,6 +258,14 @@ struct GgufDecodeParams {
 };
 static_assert(sizeof(GgufDecodeParams) == 16, "GGUF decode parameters are 16 bytes on both sides");
 
+// The hyper-connection down projection's epilogue: the kernel also writes the low step's Table16 tile and sums of
+// silu(low / streams) for the up projection.
+struct GgufDecodeLow16Params {
+  GgufDecodeParams decode;
+  uint32_t streams;
+};
+static_assert(sizeof(GgufDecodeLow16Params) == 20, "GGUF decode low parameters are 20 bytes on both sides");
+
 // Up to three column segments of any formats in one dispatch, tiles in segment order.
 struct GgufDecodeFusedParams {
   uint32_t input_size;  // K

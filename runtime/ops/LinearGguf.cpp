@@ -697,6 +697,14 @@ PreparedInput Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBu
     const auto size = plan.scratchSize();
     if (!b.input.overlaps(b.output, bytes, tableBytes(n, plan.storageRows())) &&
         !b.input.overlaps(partials, bytes, size.partials) && !b.input.overlaps(counters, bytes, size.counters)) {
+      if (b.hyperStreams) {
+        graph.add("gguf_decode_sg_q80_rows_low16",
+                  {b.input, single->plane0, single->plane1Slot(), single->meta, b.output, partials, counters,
+                   b.scratch.input, b.scratch.sums},
+                  GgufDecodeLow16Params{GgufDecodeParams{k, config.splits, n, 0}, b.hyperStreams},
+                  {single->outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+        return {b.output, LinearInput::Table16};
+      }
       graph.add("gguf_decode_sg_q80_rows", {b.input, single->plane0, single->plane1Slot(), single->meta,
                                             b.output, partials, counters},
                 GgufDecodeParams{k, config.splits, n, 0}, {single->outputSize / GGUF_TILE_COLUMNS, config.splits, 1},

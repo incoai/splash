@@ -333,6 +333,9 @@ struct LinearBuffers final {
   LinearScratch scratch{};
   // A plan that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
+  // With the hyper-connection's streams, a Q8_0 rows plan's rows also write the low step's Table16 tile and sums
+  // (silu(low / streams)) into the scratch for its up projection.
+  uint32_t hyperStreams = 0;
 };
 
 // A selection among each row's `most` greatest logits of a head's first `tokens`.

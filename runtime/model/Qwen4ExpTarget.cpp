@@ -305,17 +305,27 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, std::move(weights),
                                 hs, rows, branches,
                                 {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(rows));
-  // The down projection runs the low step as its epilogue where it can, which saves a dispatch.
+  // The down projection runs the low step as its epilogue where it can, which saves a dispatch. A narrow Q8_0 down
+  // projection and an unsplit Q6_K up projection go further: the down kernel writes the up's Table16 tile of
+  // silu(low / streams), which saves the low_table16 dispatch.
   const ops::LinearPlan downPlan = linear.plan(hyper.down, rows), upPlan = linear.plan(hyper.up, rows);
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
-  linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
-             lowInDown ? linear.plan(hyper.down, rows, ops::LinearEpilogue::HyperLow) : downPlan);
-  ops::PreparedInput prepared =
-      lowInDown ? ops::PreparedInput{}
-                : ops::HyperConnection::addLow(step.graph, h.low, hs, rows, scratch, upPlan.input());
   const std::optional<ops::LinearPlan> mixPlan =
       next == ops::LinearInput::Plain ? linear.hyperMixPlan(hyper.up, rows) : std::nullopt;
+  const bool lowTableInDown =
+      !lowInDown && !mixPlan &&
+      ops::HyperConnection::takesLowTableInDown(downPlan, hyper.down, upPlan, hyper.up, rows);
+  const ops::PreparedInput downPrepared =
+      linear.add(step.graph,
+                 {.input = h.normalized, .output = h.low, .scratch = scratch,
+                  .hyperStreams = lowTableInDown ? hs.streams : 0u},
+                 hyper.down,
+                 lowInDown ? linear.plan(hyper.down, rows, ops::LinearEpilogue::HyperLow) : downPlan);
+  ops::PreparedInput prepared =
+      lowInDown ? ops::PreparedInput{}
+                : (lowTableInDown ? downPrepared
+                                  : ops::HyperConnection::addLow(step.graph, h.low, hs, rows, scratch, upPlan.input()));
   if (mixPlan) {
     linear.add(step.graph,
                {.input = h.low, .output = std::move(output), .residual = h.normalized, .scratch = scratch,

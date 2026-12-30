@@ -3,6 +3,7 @@
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_segments.h"
+#include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/quant_formats.h"
@@ -133,13 +134,14 @@ inline vec<bfloat, 8> row_fragment(device const bfloat *x, uint width, uint span
 
 // A threadgroup decodes GGUF_TILE_COLUMNS columns of one segment and K partition tg.y for L request lanes of eight
 // rows, into bf16 rows or, for the epilogue GGUF_DECODE_FLOAT32, fp32 ones.
-template <class F, uint L, bool Rows = false>
+template <class F, uint L, bool Rows = false, bool kLow16 = false>
 inline void decode(device const bfloat *table, device const float *sums, device uchar *w0,
                    device uchar *w1, device uchar *meta, device bfloat *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
                    device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg, uint tid, uint sg,
                    uint lane, threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs,
-                   threadgroup uint *arrival) {
+                   threadgroup uint *arrival, device bfloat *low_table = nullptr, device float *low_sums = nullptr,
+                   uint32_t low_streams = 0, threadgroup bfloat *low_stage = nullptr) {
   typedef Shape<F> S;
   typedef Coef<F> C;
   static_assert(!Rows || (L == 1 && !S::HasMin && !S::Seeded), "plain rows supply no sums");
@@ -263,6 +265,20 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   const uint column0 = p.out_offset + tg.x * GGUF_TILE_COLUMNS, stride = p.out_stride;
   const auto store = [&](uint row, uint column, float v) {
     gguf_decode_store(out, v, aux, ulong(row) * stride + column0 + column, epilogue);
+    // The hyper-connection low step: the rounded low value's silu, for the up projection's Table16 tile.
+    if constexpr (kLow16)
+      low_stage[row * GGUF_TILE_COLUMNS + column] = bfloat(splash_silu(float(bfloat(v)) / low_streams));
+  };
+  // One simdgroup writes a span of a row: the tile's Rows rows, span tg.x, lanes hold pairs 2 lane, 2 lane + 1, as
+  // hyper_connection_low_table16 writes them.
+  const auto store_low_table = [&]() __attribute__((always_inline)) {
+    if constexpr (kLow16) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint row = sg; row < GGUF_TABLE16_ROWS; row += GGUF_REGISTER_THREADS / 32)
+        gguf_sg::write_input(low_table, low_sums, stride, tg.x, row, lane,
+                             low_stage[row * GGUF_TILE_COLUMNS + 2 * lane],
+                             low_stage[row * GGUF_TILE_COLUMNS + 2 * lane + 1]);
+    }
   };
   // Partials [lane][split][8 rows][columns], a counter per tile of destination columns: segments never share one.
   const auto partial = [&](uint s, uint row, uint column) {
@@ -278,6 +294,7 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   };
   if (splits == 1) {
     each(store);
+    store_low_table();
     return;
   }
   each([&](uint row, uint column, float v) { *partial(tg.y, row, column) = v; });
@@ -285,6 +302,7 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   if (!split_arrive_last(counter, splits, tid, arrival)) return;
   split_add<GGUF_TILE_COLUMNS, L * 8, GGUF_REGISTER_THREADS>(
       splits, L * 8, tid, [&](uint s, uint row, uint column, uint) { return partial(s, row, column); }, store);
+  store_low_table();
   split_release(counter, tid);
 }
 
@@ -340,6 +358,24 @@ kernel void gguf_decode_sg_q80_rows(
   threadgroup uint arrival;
   gguf_sg::decode<FmtQ80, 1, true>(x, nullptr, w0, w1, meta, out, partials, counters, nullptr, p,
                                   GGUF_DECODE_PLAIN, tg, tid, sg, lane, nullptr, coefs, &arrival);
+}
+
+// gguf_decode_sg_q80_rows with the hyper-connection low epilogue: the last-arriving threadgroup of each column
+// tile also writes the Table16 tile and its sums of silu(low / streams) for the up projection.
+kernel void gguf_decode_sg_q80_rows_low16(
+    device const bfloat *x [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],
+    device uchar *meta [[buffer(3)]], device bfloat *out [[buffer(4)]],
+    device coherent(device) float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],
+    device bfloat *table [[buffer(7)]], device float *sums [[buffer(8)]],
+    constant GgufDecodeLow16Params &params [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup gguf_sg::Coef<FmtQ80> coefs[gguf_sg::kCoefs<FmtQ80>];
+  threadgroup uint arrival;
+  alignas(16) threadgroup bfloat stage[GGUF_TABLE16_ROWS * GGUF_TILE_COLUMNS];
+  gguf_sg::decode<FmtQ80, 1, true, true>(x, nullptr, w0, w1, meta, out, partials, counters, nullptr, params.decode,
+                                         GGUF_DECODE_PLAIN, tg, tid, sg, lane, nullptr, coefs, &arrival, table, sums,
+                                         params.streams, stage);
 }
 
 // At one Q6_K unit (256 inputs), each lane loads its two columns' scales once.
