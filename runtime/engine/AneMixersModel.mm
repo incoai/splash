@@ -34,7 +34,8 @@ AneMixersModel aneMixersModel(metal::MetalBackend &backend, const model::LoadedM
   model.time = [runtime](uint32_t rows, uint32_t timed, ops::AneMixers *split) {
     return runtime->timePrefill(rows, timed, split);
   };
-  const std::string key = ops::AneMixers::calibrationKey(layers) + " device " + backend.capabilities().deviceName +
+  const std::string key = ops::AneMixers::calibrationKey(layers, operators.linear()) + " device " +
+                          backend.capabilities().deviceName +
                           " macos " + [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String +
                           " build " + std::string(buildId);
   model.recall = [key]() -> std::optional<ops::ane_ffn::Calibration> {

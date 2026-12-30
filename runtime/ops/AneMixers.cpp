@@ -64,7 +64,7 @@ const char *AneMixers::unsupported(std::span<const Projection *const> layers) {
   return nullptr;
 }
 
-std::string AneMixers::calibrationKey(std::span<const Projection *const> layers) {
+std::string AneMixers::calibrationKey(std::span<const Projection *const> layers, const Linear &linear) {
   if (const char *reason = unsupported(layers)) throw std::invalid_argument(reason);
   std::string key = "ane-mixers calibration";
   for (const Projection *projection : layers) {
@@ -72,7 +72,7 @@ std::string AneMixers::calibrationKey(std::span<const Projection *const> layers)
     for (const QuantizedSegment &segment : projection->blocks().segments)
       key += ":g" + std::to_string(segment.kernelFormat());
   }
-  return key;
+  return key + " int8-activations " + (linear.int8Activations() == Int8Activations::Off ? "off" : "on");
 }
 
 // The first program's half is the larger. Both are whole tiles of the weights where the columns are: on an M1 Max with

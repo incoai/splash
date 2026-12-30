@@ -333,8 +333,12 @@ void takes(MetalBackend &backend) {
   section("takes: commands of its least rows to two chunks, in halves of whole tiles");
 
   const std::vector<const Projection *> first{&model.projections[0]};
-  if (AneMixers::calibrationKey(model.layers()) == AneMixers::calibrationKey(first))
+  const Linear on(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
+      off(backend.capabilities(), Int8Activations::Off, StepKind::Prefill);
+  if (AneMixers::calibrationKey(model.layers(), on) == AneMixers::calibrationKey(first, on))
     fail("two models share a calibration");
+  if (AneMixers::calibrationKey(model.layers(), on) == AneMixers::calibrationKey(model.layers(), off))
+    fail("int8 activations on and off share a calibration key");
   CommandGraph graph;
   const MetalBuffer rows = normalizedRows(backend, 512);
   static_cast<void>(split->begin(1024));

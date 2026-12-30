@@ -40,8 +40,8 @@ public:
   // Why the split does not take the mixers' input projections `layers`, or null when it does.
   [[nodiscard]] static const char *unsupported(std::span<const Projection *const> layers);
   [[nodiscard]] static uint64_t plannedBytes(std::span<const Projection *const> layers);
-  // Tells calibrations apart by the projections' shapes and formats.
-  [[nodiscard]] static std::string calibrationKey(std::span<const Projection *const> layers);
+  // Tells calibrations apart by the projections' shapes and formats and by the Int8Activations of `linear`.
+  [[nodiscard]] static std::string calibrationKey(std::span<const Projection *const> layers, const Linear &linear);
 
   [[nodiscard]] double largestShare() const noexcept override { return 1.0; }
   [[nodiscard]] uint32_t minimumRows() const noexcept override { return minimumRows_; }
