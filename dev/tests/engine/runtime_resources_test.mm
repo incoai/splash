@@ -2606,8 +2606,8 @@ void testDenseRuntimeBoundary(const char *metallibPath) {
           "a chunk's work is not its attention layer's pairs over the target's layers");
   require(poolNames(*runtime) == std::vector<std::string>{"vision_arena", "embeddings"},
           "a model that serves vision does not have its vision arena and embeddings as pools");
-  require(runtime->pools()[0]->state().rebuildOnly && runtime->pools()[1]->state().rebuildOnly,
-          "the vision arena or the embeddings is not a pool whose units cost only their rebuild");
+  require(runtime->pools()[0]->state().rebuildOnly && !runtime->pools()[1]->state().rebuildOnly,
+          "the vision arena is not rebuild-only, or the cached image embeddings are treated as rebuild-only");
 }
 
 // A group's experts run in pairs of chunks where the GPU has matmul quads and the plan has room.
@@ -2638,8 +2638,8 @@ void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
   require(poolNames(*runtime) == std::vector<std::string>{"experts", "vision_arena", "embeddings"},
           "a streamed MoE runtime's pools are not its store's and its vision's");
   require(!runtime->pools()[0]->state().rebuildOnly && runtime->pools()[1]->state().rebuildOnly &&
-              runtime->pools()[2]->state().rebuildOnly,
-          "the store, which the lanes in service read through, is a pool a start may take, or its vision's are not");
+              !runtime->pools()[2]->state().rebuildOnly,
+          "experts and cached image embeddings must not be rebuild-only, while the vision arena must be");
   // The store starts at its floor: a unit it takes, then gives back.
   model::ElasticPool &experts = *runtime->pools()[0];
   metal::MetalBackend &backend = resources->backend();

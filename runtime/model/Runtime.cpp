@@ -524,12 +524,14 @@ struct Runtime::Impl {
         if (entry.use_count() > 1) held += bytes;
         else unit = bytes;
       }
+      // Cached image embeddings cost a full vision-tower encode to recompute (~1 s for a 1280 px image),
+      // so treat them like cached work rather than a disposable scratch arena under warning pressure.
       return {.name = "embeddings",
               .floorBytes = held,
               .currentBytes = runtime_.embeddingCacheBytes,
               .capBytes = runtime_.embeddingCacheBytes,
               .releaseUnitBytes = unit,
-              .rebuildOnly = true};
+              .rebuildOnly = false};
     }
     uint64_t release(uint64_t bytes) override {
       uint64_t released = 0;
