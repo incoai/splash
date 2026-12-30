@@ -606,14 +606,15 @@ with TypeSafeClient(
     print(result.choices["department"].choice)
 ```
 
-- Required: `model`, the served model's ID and not a hosted Jev model's; `state`, a
-  string, object or array; and `questions`, up to 64 and 1M prompt tokens in all.
+- Required: `model`, the served model's ID; `state`, a string, object or array;
+  and `questions`, up to 64 and 1M prompt tokens in all. Send `model` in the
+  request body or the query string. If sent in both, the names must match.
   Also taken: `timeout`, `priority`, `cache_salt`, and `temperature`, which has no
   effect.
 - A question has a `type`, `instructions`, which may be left out, and `criteria`:
-  `true` and `false` or none for `noul`, 1 to 255 entries for `choice` and
-  `score`, and none for `box`. Each of `state`, `instructions` and `criteria`
-  may nest objects and arrays up to 64 levels deep.
+  `true` and `false` or none for `noul`, 1 to 255 options for `choice`,
+  1 to 10 levels for `score`, and none for `box`. Each of `state`, `instructions`
+  and `criteria` may nest objects and arrays up to 64 levels deep.
 - `noul` returns the probability of true. `choice` returns the most likely label;
   `score` returns the mean level weighted by probability. Their
   [confidence](https://docs.typesafe.ai/confidence.md) measures concentration:
@@ -623,7 +624,9 @@ with TypeSafeClient(
   at zero. A sole label or level has confidence 1 and needs no inference.
 - All questions are checked before the first runs. They run one after another
   under one deadline. The response holds `model`, `answers` and `usage`, and an
-  `x-typesafe-request-id` header. Prompts longer than the context are refused.
+  `x-typesafe-request-id` header. The context limit is the served model's,
+  with or without `TypeSafe-Danger-Zone-Long-Context`. Splash has no hosted
+  account rate limits; a full queue returns 529 with `Retry-After`.
 
 ### System One images and boxes
 
@@ -645,7 +648,8 @@ curl http://127.0.0.1:8000/v1/systemone \
   -F 'photo=@parcel.jpg;type=image/jpeg'
 ```
 
-The first part is `request`. Each file part belongs to one asset. For JSON,
+The first part is `request`. Each file part belongs to one asset. Omit `assets`
+when there are no images; if present it must be a nonempty map. For JSON,
 replace `"part": "photo"` with `"format": "jpg", "data_base64": "…"` using
 the file's base64 without a data URL prefix. A `part` takes precedence. Use a
 unique reference such as a UUID. Every reference in a string value inserts the

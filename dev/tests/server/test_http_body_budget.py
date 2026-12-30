@@ -116,6 +116,47 @@ class HttpBodyBudgetTests(unittest.TestCase):
                 self.wait_bytes(harness, 0)
         self.assertEqual(harness.frames, [])
 
+    def test_systemone_http_errors_include_a_request_id(self):
+        origin = "https://client.example"
+        harness = self.harness(
+            api_key="secret", max_request_bytes=64 << 20, allowed_origins=(origin,)
+        )
+        auth = {"Authorization": "Bearer secret"}
+        ids = set()
+        for status, headers in (
+            (401, {}),
+            (401, {"Authorization": "Bearer wrong"}),
+            (413, auth | {"Content-Length": str((32 << 20) + 1)}),
+            (415, auth | {"Content-Encoding": "deflate"}),
+            (415, auth | {"Content-Encoding": "gzip, zstd"}),
+        ):
+            with self.subTest(status=status, headers=headers):
+                connection = harness.connection()
+                self.addCleanup(connection.close)
+                connection.request(
+                    "POST",
+                    "/v1/systemone",
+                    b"{}",
+                    {"Content-Type": "application/json", "Origin": origin, **headers},
+                )
+                response = connection.getresponse()
+                data = json.loads(response.read())
+                self.assertEqual(response.status, status, data)
+                self.assertEqual(response.getheader("Content-Type"), "application/json")
+                self.assertTrue(data["error"]["message"])
+                if status == 401:
+                    self.assertEqual(response.getheader("WWW-Authenticate"), "Bearer")
+                request_id = response.getheader("x-typesafe-request-id")
+                self.assertTrue(request_id)
+                self.assertIn(
+                    "x-typesafe-request-id",
+                    response.getheader("Access-Control-Expose-Headers").lower(),
+                )
+                self.assertNotIn(request_id, ids)
+                ids.add(request_id)
+                self.wait_bytes(harness, 0)
+        self.assertEqual(harness.frames, [])
+
     def test_config_and_exact_body_boundary(self):
         for value in ("128M", "128MB", "128MiB", "134217728"):
             self.assertEqual(serve_options.parse_request_size(value), 128 * 1024**2)

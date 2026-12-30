@@ -253,7 +253,8 @@ class SystemOneVisionTests(HarnessTestCase):
         )
         error = self.post(body, status=400)
         self.assertIn("image", error["detail"]["message"])
-        self.post(body | {"questions": {"location": box}, "assets": None}, status=400)
+        del body["assets"]
+        self.post(body | {"questions": {"location": box}}, status=400)
         self.assertEqual(runtime.requests, [])
 
     def test_bad_or_unused_images_reject_the_whole_batch_before_inference(self):

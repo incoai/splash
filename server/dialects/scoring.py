@@ -64,6 +64,7 @@ PROBABILITY_STATUS = "conditional option score; uncalibrated as decision confide
 # A batch prepares all of its questions before the first inference and shares one deadline, so it has caps of its own.
 MAX_SYSTEMONE_QUESTIONS = 64
 MAX_SYSTEMONE_TOTAL_TOKENS = 1 << 20
+_MAX_SCORE_LEVELS = 10
 _MAX_INPUT_DEPTH = 64
 _MAX_ERROR_MESSAGE = 1024
 # A cached state must be on a complete page (KvCache::pageTokens).
@@ -304,7 +305,7 @@ def _question_spec(qid, question):
     loc = ["questions", qid]
     if not isinstance(question, dict):
         return None, [field_error(loc, "question must be an object", "model_type")]
-    # As at the top level, a field set to null is one left out.
+    # Some clients send null for every unset field.
     question = {key: value for key, value in question.items() if value is not None}
     details = _unsupported_fields(loc, question, _QUESTION_FIELDS)
 
@@ -368,8 +369,8 @@ def _question_spec(qid, question):
                 "criteria",
                 "score criteria must be a nonempty array of level descriptions",
             )
-        elif len(criteria) > MAX_SCORE_TOKENS:
-            refuse("criteria", f"score supports at most {MAX_SCORE_TOKENS} levels")
+        elif len(criteria) > _MAX_SCORE_LEVELS:
+            refuse("criteria", f"score supports at most {_MAX_SCORE_LEVELS} levels")
         elif not all(isinstance(value, (str, dict, list)) for value in criteria):
             refuse("criteria", "score descriptions must be strings, objects, or arrays")
         else:
@@ -394,6 +395,9 @@ def validate_systemone(body):
         details.append(
             field_error(["state"], "state must be a string, object, or array")
         )
+    assets = body.get("assets")
+    if "assets" in body and (not isinstance(assets, dict) or not assets):
+        details.append(field_error(["assets"], "assets must be a nonempty object"))
     questions = body.get("questions")
     specs = []
     if questions is None:
@@ -758,7 +762,7 @@ def prepare_systemone(
     checkpoint = _preparation_checkpoint(deadline, disconnected)
     assets = None
     with app.preparation(deadline) as without_slot:
-        if body.get("assets") not in (None, {}) or files:
+        if "assets" in body or files:
             from ..systemone_images import Assets
 
             if not app.vision:

@@ -356,6 +356,44 @@ class JudgmentTests(HarnessTestCase):
                 )
         self.assertEqual(runtime.requests, [])
 
+    def test_systemone_limits_score_levels_separately_from_choice_options(self):
+        runtime = FakeRuntime(Plan(logits=(0.0,) * 10), Plan(logits=(0.0,) * 11))
+        harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
+        levels = [str(i) for i in range(11)]
+        path = "/v1/systemone"
+        body = {"model": "test-model", "state": "evidence"}
+        questions = {
+            "rating": {"type": "score", "criteria": levels[:10]},
+            "team": {"type": "choice", "criteria": dict.fromkeys(levels)},
+        }
+        result = harness.post(path, body | {"questions": questions})
+        self.assertEqual(len(result["answers"]["rating"]["legend"]), 10)
+        self.assertEqual(len(result["answers"]["team"]["probabilities"]), 11)
+        questions["rating"]["criteria"] = levels
+        [error] = harness.post(path, body | {"questions": questions}, status=422)[
+            "detail"
+        ]
+        self.assertEqual(error["loc"], ["body", "questions", "rating", "criteria"])
+        self.assertIn("10", error["msg"])
+        self.assertEqual(len(runtime.requests), 2)
+
+    def test_systemone_assets_must_be_a_nonempty_map_when_supplied(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        body = {
+            "model": "test-model",
+            "state": {},
+            "questions": {"q": {"type": "choice", "criteria": {"one": None}}},
+        }
+        for assets in ({}, [], "file", None):
+            with self.subTest(assets=assets):
+                payload = harness.post(
+                    "/v1/systemone", body | {"assets": assets}, status=422
+                )
+                [error] = payload["detail"]
+                self.assertEqual(error["loc"], ["body", "assets"])
+        self.assertEqual(runtime.requests, [])
+
     def test_systemone_refuses_a_field_it_does_not_read(self):
         runtime = FakeRuntime(*(Plan(logits=(1.0, 0.0)) for _ in range(9)))
         harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)

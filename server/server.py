@@ -328,9 +328,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", self._allow_origin)
             if self._allow_origin != ANY_ORIGIN:
                 self.send_header("Vary", "Origin")
-            self.send_header(
-                "Access-Control-Expose-Headers", "Retry-After, WWW-Authenticate"
-            )
+            exposed = "Retry-After, WWW-Authenticate"
+            if self.errors is dialects.scoring.ERRORS:
+                exposed += ", " + dialects.scoring.REQUEST_ID_HEADER
+            self.send_header("Access-Control-Expose-Headers", exposed)
         super().end_headers()
 
     def _send(self, status, data, content_type, retry_after=1):
@@ -495,7 +496,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         box = isinstance(questions, dict) and any(
             isinstance(q, dict) and q.get("type") == "box" for q in questions.values()
         )
-        if files or body.get("assets") or box:
+        assets = body.get("assets")
+        if files or (isinstance(assets, dict) and assets) or box:
             header = "TypeSafe-Danger-Zone-Images"
             if self.headers.get_all(header, []) != ["true"]:
                 raise APIError(400, f"images and box require {header}: true")
