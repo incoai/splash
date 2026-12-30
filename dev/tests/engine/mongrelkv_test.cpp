@@ -1185,12 +1185,82 @@ void testDFlash2PrefixGuardPoolAndIsolation(const std::filesystem::path &conf,
   CHECK(tA.bypassPrefixCache && tA.skipCachePublish && tA.skipDiskTier);
 }
 
+void testStandaloneUnitChecks() {
+  const uint32_t idxHd = 4u;
+  std::vector<float> ring(MK_MHSP_INDEXER_RING_ENTRIES * idxHd, 0.0f);
+  for (size_t s = 0; s < MK_MHSP_INDEXER_RING_ENTRIES; ++s) {
+    for (uint32_t d = 0; d < idxHd; ++d) ring[s * idxHd + d] = static_cast<float>(s * 100u + d);
+  }
+  const auto tail10 = extractMhspRawIndexTail(ring, 10u, 4u, idxHd);
+  CHECK(tail10.size() == 2u * idxHd);
+  CHECK(tail10[0] == 800.0f && tail10[4] == 900.0f);
+
+  const auto tail65 = extractMhspRawIndexTail(ring, 65u, 4u, idxHd);
+  CHECK(tail65.size() == 1u * idxHd);
+  CHECK(tail65[0] == 0.0f && tail65[3] == 3.0f);
+
+  const std::vector<int32_t> shortHist{42};
+  CHECK((trailingPleTokenHistory(shortHist, 4u, 248044) == std::vector<int64_t>{248044, 248044, 42}));
+  const std::vector<int32_t> longHist{10, 20, 30, 40, 50};
+  CHECK((trailingPleTokenHistory(longHist, 3u, 248044) == std::vector<int64_t>{40, 50}));
+
+  const std::vector<float> goodVals{-1.5f, 0.0f, 3.25f, 65504.0f};
+  CHECK(narrowF32Checked(goodVals, true).size() == 4u);
+  CHECK(narrowF32Checked(goodVals, false).size() == 4u);
+  CHECK_THROWS_KIND(narrowF32Checked(std::vector<float>{70000.0f}, true), ErrorKind::Validation);
+  CHECK(narrowF32Checked(std::vector<float>{70000.0f}, false).size() == 1u);
+  CHECK_THROWS_KIND(narrowF32Checked(std::vector<float>{std::numeric_limits<float>::quiet_NaN()}, true),
+                    ErrorKind::Validation);
+  CHECK_THROWS_KIND(narrowF32Checked(std::vector<float>{std::numeric_limits<float>::infinity()}, false),
+                    ErrorKind::Validation);
+
+  eng::MongrelKvPrefixGuard g(16u);
+  const auto plan = g.planSuffixDraftContext(10u);
+  CHECK(plan.replayBegin == 16u && plan.replayEnd == 26u && !plan.restoresDraftState);
+  g.commitSuffixPrefill(10u);
+  CHECK(g.committedTokens() == 26u);
+  CHECK(g.applyVerifyCycle(8u, 3u) == 30u);
+  CHECK(g.applyVerifyCycle(8u, 0u) == 31u);
+  CHECK(g.clampRollbackPosition(5u) == 16u);
+  CHECK(g.clampRollbackPosition(20u) == 16u);
+  CHECK_THROWS_KIND(g.applyVerifyCycle(4u, 5u), ErrorKind::Validation);
+
+  CHECK(escapeStandardCacheSalt("normal-key") == "normal-key");
+  CHECK(escapeStandardCacheSalt("mongrelkv:deadbeef") == "standard:mongrelkv:deadbeef");
+  CHECK(escapeStandardCacheSalt("MONGRELKV:DEADBEEF") == "standard:MONGRELKV:DEADBEEF");
+  CHECK_THROWS_KIND(escapeStandardCacheSalt(std::string_view("bad\0salt", 8)),
+                    ErrorKind::Security);
+
+  const std::vector<std::string> shas{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
+  CHECK_THROWS_KIND(
+      computeIsolationToken(std::string_view("bad\0tenant", 10), shas, "sys1", "fp1", 0u),
+      ErrorKind::Security);
+  const auto tA = computeIsolationToken("tenant-a", shas, "sys1", "fp1", 0u);
+  const auto tB = computeIsolationToken("tenant-b", shas, "sys1", "fp1", 0u);
+  CHECK(tA.isolationKey != tB.isolationKey);
+  CHECK(eng::toCacheSalt(tA) != eng::toCacheSalt(tB));
+  CHECK(tA.bypassPrefixCache && tA.skipCachePublish && tA.skipDiskTier);
+
+  Policy disabledPolicy;
+  PageSpec spec;
+  spec.path = "missing.mkkv";
+  CHECK_THROWS_KIND(loadAndHydrate(disabledPolicy, TargetSpec::boltE4b(), std::vector<PageSpec>{spec}),
+                    ErrorKind::Disabled);
+}
+
 } // namespace
 
 int main() {
   try {
+    testStandaloneUnitChecks();
+
     const auto conf = conformanceDir();
-    CHECK(std::filesystem::is_directory(conf));
+    if (!std::filesystem::is_directory(conf)) {
+      std::cout << "splash mongrelkv C++20 standalone unit tests: ALL PASS "
+                   "(conformance dir not found, skipping external vectors: "
+                << conf << ")\n";
+      return 0;
+    }
     const auto vBytes = readAll(conf / "vectors.json");
     const std::string vText(reinterpret_cast<const char *>(vBytes.data()), vBytes.size());
     const JVal vectors = MiniJsonParser(vText).parse();

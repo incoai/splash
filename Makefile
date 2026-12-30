@@ -410,7 +410,7 @@ $(MONGRELKV_VENDORED_HEADER):
 	@mkdir -p $(dir $@)
 	curl -fsSL https://raw.githubusercontent.com/visorcraft/MongrelKV/v1.0.0/c/mongrelkv.h -o $@.tmp && mv $@.tmp $@
 
-$(ENGINE_BUILD)/MongrelKvCodec.o: | $(MONGRELKV_HEADER_DEP)
+$(filter %.o,$(PRODUCTION_CONFIG_TARGETS)): | $(MONGRELKV_HEADER_DEP)
 
 $(ENGINE_BUILD)/%.o: runtime/%.cpp
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@

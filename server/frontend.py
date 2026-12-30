@@ -1213,7 +1213,14 @@ class Frontend:
                 if "max_completion_tokens" in body
                 else "max_tokens"
             )
-        max_new = self._output_budget(requested, prompt_tokens, output_field)
+        prefix_tokens = (
+            prepared_mongrel_kv.start_pos + prepared_mongrel_kv.total_tokens
+            if prepared_mongrel_kv is not None
+            else 0
+        )
+        max_new = self._output_budget(
+            requested, prompt_tokens, output_field, prefix_tokens=prefix_tokens
+        )
         # A grammar decides itself when thinking ends, and ignore_eos has no stop token to hold back.
         if (
             thinking
@@ -1366,11 +1373,12 @@ class Frontend:
             )
         return None if budget == -1 else budget
 
-    def _output_budget(self, requested, prompt_tokens, field):
+    def _output_budget(self, requested, prompt_tokens, field, *, prefix_tokens=0):
         """The output limit, lowered to what the prompt leaves of the context; `field` names it in errors."""
-        if len(prompt_tokens) >= self.max_context:
-            raise ContextLengthError(len(prompt_tokens), self.max_context - 1)
-        remaining = self.max_context - len(prompt_tokens)
+        used = len(prompt_tokens) + prefix_tokens
+        if used >= self.max_context:
+            raise ContextLengthError(used, self.max_context - 1)
+        remaining = self.max_context - used
         max_new = remaining if requested is None else requested
         if not isinstance(max_new, int) or isinstance(max_new, bool) or max_new <= 0:
             raise APIError(400, f"{field} must be a positive integer")

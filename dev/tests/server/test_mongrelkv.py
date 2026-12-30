@@ -153,6 +153,122 @@ class MongrelKvServeOptionsTests(unittest.TestCase):
             request_fields.cache_salt_from_key(internal_key),
         )
 
+    def test_output_budget_accounts_for_hydrated_mongrel_kv_prefix(self):
+        import ctypes
+        import itertools
+
+        orig_cdll = ctypes.CDLL
+
+        def linux_cdll(path, *args, **kwargs):
+            if "libproc" in str(path):
+                return mock.MagicMock()
+            return orig_cdll(path, *args, **kwargs)
+
+        with mock.patch.object(ctypes, "CDLL", side_effect=linux_cdll):
+            from server import frontend as frontend_mod
+            from server.errors import ContextLengthError
+
+            fe = object.__new__(frontend_mod.Frontend)
+            fe.sampling_defaults = {}
+            fe.default_thinking_token_budget = None
+            fe.strict_thinking = "off"
+            fe.model_family = "Bolt-E4B"
+            fe.reasoning_effort = None
+            fe.default_reasoning_effort = None
+            fe.mongrel_kv_config = mongrelkv.MongrelKvConfig()
+            fe.chat_format = SimpleNamespace(think_header_ids=(), budget_start_ids=())
+            fe.call_opening = None
+            fe.ids = itertools.count(1)
+            fe.backend = SimpleNamespace(
+                runtime=SimpleNamespace(
+                    capabilities=SimpleNamespace(max_context_tokens=256)
+                ),
+                supports_mongrel_kv_injection=True,
+            )
+
+            # Standard request (prefix_tokens=0) is unaffected.
+            self.assertEqual(fe._output_budget(500, [1] * 16, "max_tokens"), 240)
+            # Hydrated prefix reduces remaining budget and clamps requested max_tokens.
+            self.assertEqual(
+                fe._output_budget(500, [1] * 16, "max_tokens", prefix_tokens=200), 40
+            )
+            self.assertEqual(
+                fe._output_budget(None, [1] * 16, "max_tokens", prefix_tokens=200), 40
+            )
+            # Hydrated prefix + suffix >= max_context fails with ContextLengthError.
+            with self.assertRaises(ContextLengthError):
+                fe._output_budget(16, [1] * 56, "max_tokens", prefix_tokens=200)
+
+            # End-to-end chat_job wires prepared_mongrel_kv.start_pos + total_tokens.
+            prepared_mk = mongrelkv.PreparedMongrelKvPrefix(
+                format="MKKV",
+                total_tokens=180,
+                start_pos=20,
+                isolation_key="mongrelkv:" + "a" * 64,
+                cache_salt_u128=12345,
+                page_sha256s=("a" * 64,),
+            )
+            fake_prompt = SimpleNamespace(
+                tools=None,
+                tool_policy=None,
+                response_schema=None,
+                response_validator=None,
+                constrained=False,
+                sent_effort=None,
+                reasoning_effort=None,
+                enable_thinking=False,
+                preserve_thinking=False,
+                template_effort=None,
+                template_kwargs={},
+            )
+            fake_rendered = SimpleNamespace(
+                tokens=[1] * 16,
+                images=(),
+                image_positions=(),
+                videos=(),
+                video_positions=(),
+                image_urls=(),
+                video_urls=(),
+                thinking=False,
+                turn=None,
+                generation_prompt_tokens=0,
+                head_tokens=4,
+            )
+            with (
+                mock.patch.object(
+                    mongrelkv, "prepare_mongrel_kv_prefix", return_value=prepared_mk
+                ),
+                mock.patch.object(fe, "_prepare_prompt", return_value=fake_prompt),
+                mock.patch.object(fe, "_render_prompt", return_value=fake_rendered),
+            ):
+                job = fe.chat_job(
+                    {
+                        "model": "owner/repo",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 500,
+                        "mongrel_kv_page": "stub.mkkv",
+                    },
+                    deadline=1e12,
+                    without_slot=lambda: None,
+                )
+                self.assertEqual(job.max_new_tokens, 40)
+
+                overflow_rendered = SimpleNamespace(**{**fake_rendered.__dict__, "tokens": [1] * 56})
+                with (
+                    mock.patch.object(fe, "_render_prompt", return_value=overflow_rendered),
+                    self.assertRaises(ContextLengthError),
+                ):
+                    fe.chat_job(
+                        {
+                            "model": "owner/repo",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 16,
+                            "mongrel_kv_page": "stub.mkkv",
+                        },
+                        deadline=1e12,
+                        without_slot=lambda: None,
+                    )
+
 
 class MongrelKvConformanceAndSecurityTests(unittest.TestCase):
     def setUp(self):
