@@ -715,6 +715,42 @@ template <class F, bool Whole> struct FmtSplit {
     return k;
   }
 };
+template <bool Whole> struct FmtSplit<FmtQ6K, Whole> {
+  enum : uint { Id = FmtQ6K::Id | (Whole ? GGUF_FMT_SPLIT : GGUF_FMT_LEADING), P0 = 16, P1 = 8,
+                MetaBytes = FmtQ6K::MetaBytes };
+  enum : ushort { MetaGroups = FmtQ6K::MetaGroups, Zero = Whole ? 32 : 0, Group = FmtQ6K::Group };
+  static constexpr constant QuantKind Kind = QuantLinear;
+  static constexpr constant bool ScaleInChunk = false, OwnScales = false;
+  typedef FmtQ6K::Meta Meta; typedef FmtSplit<FmtQ6K, false> Leading;
+  struct Payload { uint4 a; uint2 b; }; typedef uint2 Chunk;
+  static Meta loadMeta(device uchar *m) { return FmtQ6K::loadMeta(m); }
+  static Payload load(device uchar *p0, device uchar *p1) {
+    Payload w{*((device uint4 *)p0), {}};
+    if constexpr (Whole) w.b = *((device uint2 *)p1);
+    return w;
+  }
+  static Chunk chunk(Payload w, ushort c) {
+    return uint2(w.a[c], Whole ? quant_spread2(w.b[c >> 1] >> (16 * (c & 1))) : 0u);
+  }
+  static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) {
+    return uint2(*((device uint *)(p0 + 4 * c)), Whole ? quant_spread2(*((device ushort *)(p1 + 2 * c))) : 0u);
+  }
+  static uint4 codes(Chunk q) {
+    const uint4 hi = quant_nibble_pairs(q.x);
+    if constexpr (Whole) return (hi << 2) | ((uint4(q.y) >> uint4(0, 4, 8, 12)) & 0x00030003u);
+    else return hi;
+  }
+  static QuantCoef coef(Meta mt, ushort j) {
+    QuantCoef k = FmtQ6K::coef(mt, j);
+    if constexpr (!Whole) k = {k.s * 4.0f, k.s * -30.5f};
+    return k;
+  }
+  static QuantCoef coefAt(device uchar *m, ushort j) {
+    QuantCoef k = FmtQ6K::coefAt(m, j);
+    if constexpr (!Whole) k = {k.s * 4.0f, k.s * -30.5f};
+    return k;
+  }
+};
 template <class F> using FmtSplitWhole = FmtSplit<F, true>;
 template <class F> using FmtSplitLeading = FmtSplit<F, false>;
 
@@ -771,7 +807,7 @@ inline void quant_register_format_switch(uint format, Body body) {
 }
 #undef QUANT_FORMAT_CASE
 #define QUANT_SPLIT_FORMATS(X)                                                                                      \
-  X(FmtQ80, q80) X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtZP8G32, zp8g32)             \
+  X(FmtQ6K, q6k) X(FmtQ80, q80) X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtZP8G32, zp8g32) \
   X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)
 struct head_quant_format {
   template <class Body> __attribute__((always_inline)) static void run(uint format, Body body) {

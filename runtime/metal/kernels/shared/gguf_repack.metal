@@ -159,6 +159,20 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
     return;
   }
   if (layout != fmt) {
+    if (fmt == GGUF_FMT_Q6K) {
+      uchar lo[32], hi[32];
+      const uint hb = j / 4, quarter = j % 4;
+      for (uint e = 0; e < 32; ++e) {
+        const uint q = ((blk[64 * hb + 32 * (quarter & 1) + e] >> (4 * (quarter >> 1))) & 15) |
+                       (((blk[128 + 32 * hb + e] >> (2 * quarter)) & 3) << 4);
+        lo[quant_slot(e)] = q >> 2;
+        hi[quant_slot(e)] = q & 3;
+      }
+      gguf_store_pairs(lo, out0);
+      gguf_store_bits(hi, 2, out1);
+      if (j == 0) { for (uint i = 0; i < 16; ++i) meta[i] = blk[192 + i]; meta[16] = blk[208]; meta[17] = blk[209]; meta[18] = 0; meta[19] = 0; }
+      return;
+    }
     const uint unit = f.block_bytes - f.block_elements;   // the codes follow the meta unit
     gguf_repack_split(blk + unit + 32 * j, fmt == GGUF_FMT_Q80 ? 128 : 0,
                       plane0 + quant_tile_index(n, g, G) * QUANT_LEADING_BYTES,

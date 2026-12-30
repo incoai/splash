@@ -232,8 +232,8 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 [[nodiscard]] uint64_t loadedBytes(const Image &image);
 // Each tensor and the format it loads in, one sorted line each, which keeps persistent caches of other formats apart.
 [[nodiscard]] std::string imageFormats(const Image &image);
-// Splits the planes of a head image's last repack, the head, where its codes are 8-bit integers.
-void splitHead(Image &image);
+// Splits the planes of a head image's last repack, the head, where its format is ranked on the device.
+void splitHead(Image &image, bool quads = true);
 
 // The bytes of a target's first `weightImages` images by --weights, and whether any tensor's format differs.
 struct WeightModes final {

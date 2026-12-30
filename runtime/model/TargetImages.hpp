@@ -33,10 +33,10 @@ public:
   TargetImages(const TargetImages &) = delete;
   TargetImages &operator=(const TargetImages &) = delete;
 
-  // Opens the head in split planes where the device has the matrix tile, which ranks it (ops::Linear::addRankedHead).
+  // Opens the head in split planes where the device ranks it (ops::Linear::addRankedHead).
   void splitHead() {
-    if (ops::KernelCalibration::of(backend_.capabilities()).matmulLanes == ops::MatmulLanes::Quads)
-      gguf::splitHead((*images_)[layers_]);
+    gguf::splitHead((*images_)[layers_],
+                    ops::KernelCalibration::of(backend_.capabilities()).matmulLanes == ops::MatmulLanes::Quads);
   }
 
   [[nodiscard]] WeightFile layer(uint32_t index) {

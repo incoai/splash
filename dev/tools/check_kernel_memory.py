@@ -84,6 +84,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "ranked (unfenced)",
         "a floor another threadgroup has raised since is a floor still; the norms are of the dispatch before",
     ),
+    (
+        "gguf_decode_sg_*_ranked_*",
+        "ranked (unfenced)",
+        "a floor another threadgroup has raised since is a floor still; the norms are of the dispatch before",
+    ),
     ("logit_finish", "ranks", "one thread rewrites its row's floor"),
     (
         "decode_accept_tree decode_sample_thinking_cutoff",

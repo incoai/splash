@@ -2587,8 +2587,13 @@ void splitHeads(MetalBackend &backend) {
   slowMemory.memoryBytesPerSecond = 1'000'000'000;
   const Linear shared(slowMemory, Int8Activations::Off, StepKind::Prefill);
   const auto key = [](float v) { return std::signbit(v) ? ~std::bit_cast<uint32_t>(v) : std::bit_cast<uint32_t>(v) | 0x80000000U; };
-  for (const Fmt f : {Q80, fmtNamed("af8g64"), fmtNamed("zp8g32")})
+  const bool quads = matrixRuns(linear);
+  const LinearTile decodeTile = quads ? LinearTile::GgufMatrix : LinearTile::GgufRegister;
+  const std::vector<Fmt> formats = quads ? std::vector<Fmt>{Q6K, Q80, fmtNamed("af8g64"), fmtNamed("zp8g32")}
+                                         : std::vector<Fmt>{Q6K};
+  for (const Fmt f : formats)
     for (const bool bound : {false, true}) {
+      if (bound && f == Q6K) continue;
       Tensor whole = tensor(backend, f, N, K);
       const uint64_t row = rowBytes(f, K);
       if (bound) {
@@ -2608,9 +2613,12 @@ void splitHeads(MetalBackend &backend) {
         whole = tensor(backend, f, std::move(native), N, K);
       }
       const uint32_t format = f | GGUF_FMT_SPLIT;
-      const uint64_t groups = uint64_t{N} * K / 32, leading = groups * QUANT_LEADING_BYTES, codes = groups * 32;
+      const QuantFormat splitFmt = quant_planes(format);
+      const uint64_t groups = uint64_t{N} * K / 32, leading = groups * splitFmt.plane0_bytes,
+                     trailing = groups * splitFmt.plane1_bytes, codes = leading + trailing;
       const MetalBuffer image = test::sharedBuffer(backend, codes + whole.segment.meta.sizeBytes());
-      QuantizedSegment split = QuantizedSegment::planes(f, N, K, backend.view(image, 0, leading), backend.view(image, leading, codes - leading),
+      QuantizedSegment split = QuantizedSegment::planes(f, N, K, backend.view(image, 0, leading),
+                                                        backend.view(image, leading, trailing),
                                                         backend.view(image, codes, whole.segment.meta.sizeBytes()));
       split.codes = QuantizedSegment::Codes::Split;
       split.norms = test::sharedBuffer(backend, N * sizeof(float));
@@ -2623,17 +2631,18 @@ void splitHeads(MetalBackend &backend) {
       static_cast<void>(backend.submitCommandAsync(load.dispatches()).wait());
       Projection plain = projection({&whole}, N), head(N, K, BlockWeights{{split}});
       plain.destination = head.destination = FloatOutput::Float32;
-      for (const uint32_t rows : {1u, 9u, 20u, 70u}) {
+      for (const uint32_t rows : {1u, 9u, 20u, 32u, 70u}) {
         const uint32_t storage = prefillStorageRows(rows);
         std::vector<float> values = activations(Inputs::Dense, rows, K);
         for (size_t k = 0; bound && k < values.size(); ++k) values[k] = k % 2 ? 1 : -1;
         const std::vector<uint16_t> x = storageRows(values, K, rows, storage);
         const MetalBuffer input = test::sharedBuffer(backend, x.size() * 2), ranks = test::sharedBuffer(backend, rows * sizeof(GgufRankedRow));
         std::memcpy(input.contents(), x.data(), x.size() * 2);
+        const Scratch scratch(backend, linear.scratchSize({N, K}, rows));
         const auto logits = [&](auto add) {
           const MetalBuffer output = test::sharedBuffer(backend, uint64_t{storage} * N * sizeof(float));
           CommandGraph graph;
-          add(graph, LinearBuffers{.input = input, .output = output});
+          add(graph, LinearBuffers{.input = input, .output = output, .scratch = scratch.bindings()});
           static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
           const auto *values = static_cast<const float *>(output.contents());
           return std::vector<float>(values, values + uint64_t{rows} * N);
@@ -2644,15 +2653,19 @@ void splitHeads(MetalBackend &backend) {
           });
         };
         const std::string label = std::string("split ") + kQuantFormats[f].name + (bound ? " head at the bound, " : " head, ") + std::to_string(rows) + " rows";
-        for (const auto &[on, tile] : {std::pair{&linear, LinearTile::GgufMatrix}, {&linear, LinearTile::GgufPrefill},
+        for (const auto &[on, tile] : {std::pair{&linear, decodeTile}, {&linear, LinearTile::GgufPrefill},
                                        {&shared, LinearTile::GgufPrefill}}) {
+          if (tile == LinearTile::GgufRegister && rows > kMaximumDecodeTileRows) continue;
           const std::vector<float> own = read(*on, tile, plain);
           if (std::memcmp(own.data(), read(*on, tile, head).data(), own.size() * sizeof(float)))
             fail(label + ": other bits than its whole planes");
         }
         const LinearTile tile = linear.plan(head, rows).configuration().tile;
-        if (tile != (rows > GGUF_COLUMN_ROWS ? linear.plan(plain, rows).configuration().tile : LinearTile::GgufMatrix) ||
-            head.ranks(rows) != (rows <= kMatrixGroupRows))
+        const LinearTile expectedTile =
+            rows <= GGUF_COLUMN_ROWS ? decodeTile
+            : (!quads && rows > kMaximumDecodeTileRows) ? LinearTile::GgufPrefill
+            : linear.plan(plain, rows).configuration().tile;
+        if (tile != expectedTile || head.ranks(rows) != (rows <= kMatrixGroupRows))
           fail(label + ": another tile than its whole planes, or ranked past one row group");
         const std::vector<float> whole = read(linear, tile, plain), leading = read(linear, tile, head.leadingBits());
         for (uint32_t r = 0; r < rows; ++r) {
@@ -2664,7 +2677,7 @@ void splitHeads(MetalBackend &backend) {
               fail(label + ": the leading bits of output " + std::to_string(n) + " lie past its norm");
         }
         if (!head.ranks(rows)) continue;
-        const std::vector<float> all = read(linear, LinearTile::GgufMatrix, plain);
+        const std::vector<float> all = read(linear, decodeTile, plain);
         for (const uint32_t most : {1u, 20u, GGUF_RANKED_TOKENS}) {
           const std::vector<float> ranked = logits([&](CommandGraph &graph, const LinearBuffers &buffers) {
             linear.addRankedHead(graph, buffers, head, rows, {ranks, most, N});
@@ -2803,7 +2816,7 @@ int main(int argc, char **argv) {
           decodeTile(backend, linear, LinearTile::GgufMatrix, K, groups128);
       }
       if (wants("uniform") && testedFormat(Q4K)) uniformQ4K(backend, linear);
-      if (wants("split") && matrixRuns(linear)) splitHeads(backend);
+      if (wants("split")) splitHeads(backend);
       if (wants("gather")) {
         tokenGather(backend);
         stagedGather(backend);

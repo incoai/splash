@@ -217,7 +217,7 @@ inline constexpr bool quant_zero_point_format(uint32_t format) {
 // Serves zero-point formats too: both types hold the bits alike.
 inline constexpr uint32_t quant_affine_bits(uint32_t format) { return (kQuantFormats[format].ggml_type >> 8) & 0xFF; }
 inline constexpr bool quant_splits(uint32_t format) {
-  return format == GGUF_FMT_Q80 ||
+  return format == GGUF_FMT_Q80 || format == GGUF_FMT_Q6K ||
          ((quant_affine_format(format) || quant_zero_point_format(format)) && quant_affine_bits(format) == 8);
 }
 // Whether the words of a block_q4_K's header after d and dmin give all eight subgroups the scale d and one min.
@@ -231,8 +231,14 @@ inline constexpr QuantFormat quant_planes(uint32_t id) {
   QuantFormat format = kQuantFormats[id & (GGUF_FMT_Q4K_UNIFORM - 1)];
   if (id == GGUF_FMT_Q4K_UNIFORM) format.meta_bytes = QUANT_UNIFORM_META_BYTES;
   if (id & (GGUF_FMT_SPLIT | GGUF_FMT_LEADING)) {
-    format.plane0_bytes = QUANT_LEADING_BYTES;
-    format.plane1_bytes = id & GGUF_FMT_SPLIT ? QUANT_TRAILING_BYTES : 0;
+    const uint32_t base = id & (GGUF_FMT_Q4K_UNIFORM - 1);
+    if (base == GGUF_FMT_Q6K) {
+      format.plane0_bytes = 16;
+      format.plane1_bytes = id & GGUF_FMT_SPLIT ? 8 : 0;
+    } else {
+      format.plane0_bytes = QUANT_LEADING_BYTES;
+      format.plane1_bytes = id & GGUF_FMT_SPLIT ? QUANT_TRAILING_BYTES : 0;
+    }
   }
   return format;
 }
@@ -349,7 +355,7 @@ inline constexpr uint32_t quant_register_unit(uint32_t format) {
 // The bytes of a group of 32 weights in the planes, or in the leading ones of an id with GGUF_FMT_LEADING.
 inline constexpr uint32_t quant_plane_bytes(uint32_t id) {
   const uint32_t format = id & (GGUF_FMT_Q4K_UNIFORM - 1);
-  return id & GGUF_FMT_LEADING ? QUANT_LEADING_BYTES
+  return id & GGUF_FMT_LEADING ? (format == GGUF_FMT_Q6K ? 16u : QUANT_LEADING_BYTES)
                                : kQuantFormats[format].plane0_bytes + kQuantFormats[format].plane1_bytes;
 }
 inline constexpr bool quant_wide_format(uint32_t format) { return quant_plane_bytes(format) >= 32u; }
