@@ -209,6 +209,15 @@ engine's logits compare the same way.
 the profiled cycles with their GPU time. With `--verify-rows all` two builds take the
 same steps, cycle by cycle; `--step-rows T` gives every step T rows.
 
+`--census on --widths 1` also reports logical weight MiB per retained token over
+the extra `--census-cycles` steps. Each dispatch counts its distinct bound
+weight views in the target layers, the head (including its use by the draft)
+and the draft. Routed experts count one slot per distinct expert at each
+layer visit. This estimates the weights involved, without measuring DRAM or SSD
+traffic. A ranked head can skip part of a bound plane. Sparse token tables,
+selector codebooks and other weights reached only by address are omitted.
+Use one width per run because replay writes the state again.
+
 **Against another engine's numerics.** `make teacher-logits MODEL=...
 TEACHER_LOGITS_ARGS='TOKENS OUTPUT --window END:ROWS ...'` writes the logits of the
 true next tokens for the uint32 token IDs in `TOKENS`. `END` is the index of the last
