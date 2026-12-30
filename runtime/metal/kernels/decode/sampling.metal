@@ -12,6 +12,12 @@ inline bool stop_token(constant uint *stop_tokens, uint token) {
   return stop && token != SPLASH_NO_TOKEN;
 }
 
+// NaN has no order and -inf no probability; a bit test, which Metal's fast math keeps.
+inline bool unselectable_logit(float value) {
+  const uint bits = as_type<uint>(value);
+  return (bits & 0x7fffffffu) > 0x7f800000u || bits == 0xff800000u;
+}
+
 // The row a lane selects from: its logits, the tokens it admits and, once its maximum is known, their softmax weights.
 // The logits of a ranked head (ops::HeadRanks) below the row's floor are not all the head's, so none of them counts.
 struct TargetRow {
@@ -27,6 +33,13 @@ struct TargetRow {
 
   bool admits(uint token) const {
     if (floor != kNoKey && logit_key(logits[token]) < floor)
+      return false;
+    if (constrained && (mask[token / 32] & (1u << (token % 32))) == 0)
+      return false;
+    return !exclude_stop || !stop_token(stop_tokens, token);
+  }
+  bool admits_value(uint token, float value) const {
+    if (floor != kNoKey && logit_key(value) < floor)
       return false;
     if (constrained && (mask[token / 32] & (1u << (token % 32))) == 0)
       return false;
@@ -116,45 +129,133 @@ inline TargetShardMass merge_masses(Shares shares, uint count,
   return total;
 }
 
-// One shard's share of a row's softmax denominator, an online softmax per thread; a -inf logit weighs nothing.
-inline void shard_mass(TargetRow row, uint shard,
-                       device TargetShardMass &partial,
+// Monotonic logit_key histogram map: uniform quarter-logit interior bins with coarse tail bins so bin order matches key order.
+constant constexpr uint kSampleHistLoKey = 0x3E7FFFFFu; // logit_key(-16.0f)
+constant constexpr uint kSampleHistHiKey = 0xC2200000u; // logit_key(40.0f)
+
+inline uint sample_hist_bin(float value, uint key) {
+  if (key < kSampleHistLoKey)
+    return key >> 26;
+  if (key >= kSampleHistHiKey)
+    return 240u + ((key - kSampleHistHiKey) >> 26);
+  int bin = int(floor(value * 4.0f)) + 80;
+  // Subnormals may flush to zero under fast math; pin to the sign boundary at 0x80000000.
+  if (key < 0x80000000u && bin >= 80)
+    bin = 79;
+  else if (key >= 0x80000000u && bin < 80)
+    bin = 80;
+  return uint(clamp(bin, 16, 239));
+}
+
+inline uint sample_hist_bin_key(uint key) {
+  if (key < kSampleHistLoKey)
+    return key >> 26;
+  if (key >= kSampleHistHiKey)
+    return 240u + ((key - kSampleHistHiKey) >> 26);
+  return sample_hist_bin(key_logit(key), key);
+}
+
+inline uint sample_hist_lo_key(uint bin) {
+  if (bin < 16u)
+    return bin << 26;
+  if (bin >= 240u)
+    return kSampleHistHiKey + ((bin - 240u) << 26);
+  return logit_key(float(int(bin) - 80) * 0.25f);
+}
+
+// One shard's softmax share and logit_key histogram; skips exp() when the full-vocabulary denominator is unused.
+inline void shard_mass(TargetRow row, uint shard, bool need_mass,
+                       device TargetSamplingRowScratch &row_scratch,
                        threadgroup TargetShardMass *group_masses,
+                       threadgroup atomic_uint (&local_hist)[4][SPLASH_SAMPLE_HIST_BINS],
                        uint thread_index, uint lane, uint simd_group) {
   constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
-  TargetShardMass mass{-FLT_MAX, 0.0f, 0};
-  for (uint token = shard * 256 + thread_index; token < row.vocabulary;
-       token += Shards * 256) {
-    if (!row.admits(token))
-      continue;
-    const float value = row.logits[token];
-    if (value > mass.maximum) {
-      mass.sum =
-          mass.sum * exp((mass.maximum - value) / row.temperature) + 1.0f;
-      mass.maximum = value;
-    } else {
-      mass.sum += exp((value - mass.maximum) / row.temperature);
-    }
-    ++mass.admitted;
-  }
-  const float simd_maximum = simd_max(mass.maximum);
-  const float scaled =
-      mass.sum > 0.0f
-          ? mass.sum * exp((mass.maximum - simd_maximum) / row.temperature)
-          : 0.0f;
-  const float simd_total = simd_sum(scaled);
-  const uint simd_admitted = simd_sum(mass.admitted);
-  if (lane == 0)
-    group_masses[simd_group] = {simd_maximum, simd_total, simd_admitted};
+#pragma unroll
+  for (uint bank = 0; bank < 4; ++bank)
+    atomic_store_explicit(&local_hist[bank][thread_index], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (thread_index == 0)
-    partial = merge_masses(group_masses, 8, row.temperature);
+
+  const uint bank = simd_group & 3u;
+  TargetShardMass mass{-FLT_MAX, 0.0f, 0};
+  if (!need_mass) {
+    const uint slice = ((row.vocabulary + Shards - 1) / Shards + 3) & ~3u;
+    const uint begin = min(shard * slice, row.vocabulary);
+    const uint finish = min(begin + slice, row.vocabulary);
+    const ulong address = reinterpret_cast<ulong>(row.logits + begin);
+    const uint head = min(uint(-address & 15) / 4, finish - begin);
+    const uint first = begin + head;
+    const uint quads = (finish - first) / 4;
+    const uint tail = first + quads * 4;
+    const auto visit = [&](uint token, float value) {
+      if (!row.admits_value(token, value))
+        return;
+      const uint key = logit_key(value);
+      atomic_fetch_add_explicit(&local_hist[bank][sample_hist_bin(value, key)], 1u, memory_order_relaxed);
+      if (value > mass.maximum)
+        mass.maximum = value;
+      ++mass.admitted;
+    };
+    if (thread_index < head)
+      visit(begin + thread_index, row.logits[begin + thread_index]);
+    device const float4 *body = reinterpret_cast<device const float4 *>(row.logits + first);
+    for (uint q = thread_index; q < quads; q += 256) {
+      const float4 values = body[q];
+      const uint base = first + 4 * q;
+#pragma unroll
+      for (uint c = 0; c < 4; ++c)
+        visit(base + c, values[c]);
+    }
+    if (thread_index < finish - tail)
+      visit(tail + thread_index, row.logits[tail + thread_index]);
+    const float simd_maximum = simd_max(mass.maximum);
+    const uint simd_admitted = simd_sum(mass.admitted);
+    if (lane == 0)
+      group_masses[simd_group] = {simd_maximum, 0.0f, simd_admitted};
+  } else {
+    for (uint token = shard * 256 + thread_index; token < row.vocabulary;
+         token += Shards * 256) {
+      const float value = row.logits[token];
+      if (!row.admits_value(token, value))
+        continue;
+      const uint key = logit_key(value);
+      atomic_fetch_add_explicit(&local_hist[bank][sample_hist_bin(value, key)], 1u, memory_order_relaxed);
+      if (value > mass.maximum) {
+        mass.sum =
+            mass.sum * exp((mass.maximum - value) / row.temperature) + 1.0f;
+        mass.maximum = value;
+      } else {
+        mass.sum += exp((value - mass.maximum) / row.temperature);
+      }
+      ++mass.admitted;
+    }
+    const float simd_maximum = simd_max(mass.maximum);
+    const float scaled =
+        mass.sum > 0.0f
+            ? mass.sum * exp((mass.maximum - simd_maximum) / row.temperature)
+            : 0.0f;
+    const float simd_total = simd_sum(scaled);
+    const uint simd_admitted = simd_sum(mass.admitted);
+    if (lane == 0)
+      group_masses[simd_group] = {simd_maximum, simd_total, simd_admitted};
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint bin_count = 0;
+#pragma unroll
+  for (uint b = 0; b < 4; ++b)
+    bin_count += atomic_load_explicit(&local_hist[b][thread_index], memory_order_relaxed);
+  // Saturated to uint16: parallel gather only tests counts against SPLASH_TARGET_VOCABULARY_THREADS (1024).
+  row_scratch.shard_hists[shard][thread_index] = ushort(min(bin_count, 65535u));
+  if (thread_index == 0) {
+    row_scratch.masses[shard] = merge_masses(group_masses, 8, row.temperature);
+    if (shard == 0)
+      row_scratch.gathered_count = 0u;
+  }
 }
 
 kernel void decode_sample_mass_sharded(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
-    device TargetShardMass *partial_masses [[buffer(2)]],
+    device TargetSamplingRowScratch *partial_masses [[buffer(2)]],
     device const SplashLaneRows *lane_rows [[buffer(3)]],
     device const GgufRankedRow *ranks [[buffer(4)]],
     constant TargetSamplingParams &params [[buffer(5)]],
@@ -163,15 +264,20 @@ kernel void decode_sample_mass_sharded(
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup TargetShardMass group_masses[8];
+  threadgroup atomic_uint local_hist[4][SPLASH_SAMPLE_HIST_BINS];
   const uint batch = group.y, index = group.x / SPLASH_TARGET_SAMPLING_SHARDS;
   if (!sampled_row(params, lane_rows, batch, index))
     return;
   const uint shard = group.x % SPLASH_TARGET_SAMPLING_SHARDS;
-  shard_mass(selected_row(logits, token_mask, params, lane_rows, batch, index, ranks), shard,
-             partial_masses[ulong(selected_logits_row(lane_rows, batch, index)) *
-                                SPLASH_TARGET_SAMPLING_SHARDS +
-                            shard],
-             group_masses, thread_index, lane, simd_group);
+  const uint s = selected_logits_row(lane_rows, batch, index);
+  const TargetRow row = selected_row(logits, token_mask, params, lane_rows, batch, index, ranks);
+  const bool need_mass =
+      (params.top_p[batch] < 1.0f) &&
+      (row.constrained || row.floor != kNoKey ||
+       row.vocabulary <= SPLASH_STOP_TOKENS ||
+       params.top_k[batch] >= row.vocabulary - SPLASH_STOP_TOKENS);
+  shard_mass(row, shard, need_mass, partial_masses[s], group_masses, local_hist,
+             thread_index, lane, simd_group);
 }
 
 constant constexpr uint kVocabularyThreads = SPLASH_TARGET_VOCABULARY_THREADS;
@@ -601,10 +707,413 @@ inline void search_row(TargetRow row, device const TargetShardMass *masses,
     record = {merged.maximum, end.key, end.last};
 }
 
+// Merges shard histograms in threadgroup memory and picks the tightest suffix within kVocabularyThreads.
+inline TargetGatherState sample_gather_state(
+    device const TargetSamplingRowScratch &row_scratch,
+    constant TargetSamplingParams &params, uint batch,
+    threadgroup uint *hist, threadgroup uint *suffix,
+    threadgroup uint *sg_totals, threadgroup TargetGatherState &shared_state,
+    uint thread_index, uint lane, uint simd_group) {
+  uint sum = 0;
+#pragma unroll
+  for (uint sh = 0; sh < SPLASH_TARGET_SAMPLING_SHARDS; ++sh)
+    sum += uint(row_scratch.shard_hists[sh][thread_index]);
+  hist[thread_index] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint b_rev = (SPLASH_SAMPLE_HIST_BINS - 1u) - thread_index;
+  const uint sg_pre = simd_prefix_inclusive_sum(hist[b_rev]);
+  if (lane == 31u)
+    sg_totals[simd_group] = sg_pre;
+  suffix[b_rev] = sg_pre;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint offset = 0;
+  for (uint g = 0; g < simd_group; ++g)
+    offset += sg_totals[g];
+  suffix[b_rev] += offset;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (thread_index == 0) {
+    const float temp = params.temperature[batch];
+    const TargetShardMass merged =
+        merge_masses(row_scratch.masses, SPLASH_TARGET_SAMPLING_SHARDS, temp);
+    const float min_p = params.min_p[batch];
+    const float top_p = params.top_p[batch];
+    const uint top_k = params.top_k[batch];
+    uint min_p_lowest = kLowestKey;
+    uint min_p_active = 0;
+    uint b_min = 0;
+    uint fallback = 0;
+    uint threshold_key = kLowestKey;
+    // Delegate non-finite rows, extreme upper-bin (+inf/NaN) values, and unfiltered full-vocab sampling to stock.
+    if (hist[SPLASH_SAMPLE_HIST_BINS - 1u] > 0u || !isfinite(merged.maximum) ||
+        !isfinite(merged.sum) || merged.maximum == -FLT_MAX || merged.admitted == 0u ||
+        (min_p == 0.0f && top_k >= params.vocabulary && top_p >= 1.0f)) {
+      fallback = 1u;
+    } else {
+      if (min_p > 0.0f) {
+        min_p_lowest = logit_key(min(merged.maximum + temp * log(min_p), merged.maximum));
+        b_min = sample_hist_bin_key(min_p_lowest);
+        const bool subsumed =
+            (top_k < params.vocabulary && b_min < SPLASH_SAMPLE_HIST_BINS - 1u &&
+             suffix[b_min + 1u] >= top_k);
+        if (!subsumed)
+          min_p_active = 1u;
+      }
+      if (top_k < params.vocabulary && top_k <= kVocabularyThreads && !min_p_active) {
+        uint b_lo = SPLASH_SAMPLE_HIST_BINS;
+        for (uint b = SPLASH_SAMPLE_HIST_BINS; b-- > 0;) {
+          if (suffix[b] >= top_k) {
+            b_lo = b;
+            break;
+          }
+        }
+        if (b_lo < SPLASH_SAMPLE_HIST_BINS && suffix[b_lo] <= kVocabularyThreads)
+          threshold_key = sample_hist_lo_key(b_lo);
+        else
+          fallback = 1u;
+      } else if (min_p_active && suffix[b_min] <= kVocabularyThreads) {
+        threshold_key = min_p_lowest;
+      } else {
+        uint b_cut = SPLASH_SAMPLE_HIST_BINS;
+        for (uint b = 0; b < SPLASH_SAMPLE_HIST_BINS; ++b) {
+          if (suffix[b] <= kVocabularyThreads) {
+            b_cut = b;
+            break;
+          }
+        }
+        if (b_cut >= SPLASH_SAMPLE_HIST_BINS || suffix[b_cut] == 0u) {
+          fallback = 1u;
+        } else {
+          threshold_key = sample_hist_lo_key(b_cut);
+          if (min_p_active && min_p_lowest > threshold_key)
+            threshold_key = min_p_lowest;
+          if (top_k < params.vocabulary && top_k > suffix[b_cut])
+            fallback = 1u;
+        }
+      }
+    }
+    shared_state = {threshold_key, min_p_lowest, min_p_active, fallback,
+                    merged.maximum, merged.sum, merged.admitted,
+                    SPLASH_SAMPLE_FALLBACK_TOKEN};
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return shared_state;
+}
+
+// Gathers candidates across every shard in parallel; falls back when more than kVocabularyThreads survive.
+kernel void decode_sample_gather_sharded(
+    device const float *logits [[buffer(0)]],
+    device const uint *token_mask [[buffer(1)]],
+    device TargetSamplingRowScratch *partial_masses [[buffer(2)]],
+    device const SplashLaneRows *lane_rows [[buffer(3)]],
+    device const GgufRankedRow *ranks [[buffer(4)]],
+    constant TargetSamplingParams &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint hist[SPLASH_SAMPLE_HIST_BINS];
+  threadgroup uint suffix[SPLASH_SAMPLE_HIST_BINS];
+  threadgroup uint sg_totals[8];
+  threadgroup TargetGatherState shared_state;
+  threadgroup uint sg_counts[8];
+  threadgroup float sg_masses[8];
+  const uint batch = group.y, index = group.x / SPLASH_TARGET_SAMPLING_SHARDS;
+  if (!sampled_row(params, lane_rows, batch, index))
+    return;
+  const uint shard = group.x % SPLASH_TARGET_SAMPLING_SHARDS;
+  const uint s = selected_logits_row(lane_rows, batch, index);
+  device TargetSamplingRowScratch &row_scratch = partial_masses[s];
+  const TargetGatherState st = sample_gather_state(
+      row_scratch, params, batch, hist, suffix, sg_totals, shared_state,
+      thread_index, lane, simd_group);
+  if (shard == 0 && thread_index == 0)
+    row_scratch.state = st;
+  if (st.fallback)
+    return;
+
+  const uint threshold_key = st.threshold_key;
+  const uint min_p_lowest = st.min_p_lowest;
+  const bool min_p_active = st.min_p_active != 0u;
+  TargetRow row = selected_row(logits, token_mask, params, lane_rows, batch, index, ranks);
+  row.maximum = st.maximum;
+
+  constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
+  const uint slice = ((row.vocabulary + Shards - 1) / Shards + 3) & ~3u;
+  const uint begin = min(shard * slice, row.vocabulary);
+  const uint finish = min(begin + slice, row.vocabulary);
+  const ulong address = reinterpret_cast<ulong>(row.logits + begin);
+  const uint head = min(uint(-address & 15) / 4, finish - begin);
+  const uint first = begin + head;
+  const uint quads = (finish - first) / 4;
+  const uint tail = first + quads * 4;
+
+  device atomic_uint *count_ptr = reinterpret_cast<device atomic_uint *>(&row_scratch.gathered_count);
+  uint local_minp_count = 0;
+  float local_minp_mass = 0.0f;
+
+  const auto visit = [&](uint token, float value) {
+    const uint key = logit_key(value);
+    const bool above_gather = key >= threshold_key;
+    const bool above_minp = min_p_active && key >= min_p_lowest;
+    if (!above_gather && !above_minp)
+      return;
+    if (!row.admits_value(token, value))
+      return;
+    if (above_minp) {
+      ++local_minp_count;
+      local_minp_mass += row.weight(value);
+    }
+    if (above_gather) {
+      const uint slot = atomic_fetch_add_explicit(count_ptr, 1u, memory_order_relaxed);
+      if (slot < kVocabularyThreads) {
+        row_scratch.gathered_keys[slot] = key;
+        row_scratch.gathered_ids[slot] = token;
+      }
+    }
+  };
+  if (thread_index < head)
+    visit(begin + thread_index, row.logits[begin + thread_index]);
+  device const float4 *body = reinterpret_cast<device const float4 *>(row.logits + first);
+  for (uint q = thread_index; q < quads; q += 256) {
+    const float4 values = body[q];
+    const uint base = first + 4 * q;
+#pragma unroll
+    for (uint c = 0; c < 4; ++c)
+      visit(base + c, values[c]);
+  }
+  if (thread_index < finish - tail)
+    visit(tail + thread_index, row.logits[tail + thread_index]);
+
+  if (min_p_active) {
+    const uint sc = simd_sum(local_minp_count);
+    const float sm = simd_sum(local_minp_mass);
+    if (lane == 0) {
+      sg_counts[simd_group] = sc;
+      sg_masses[simd_group] = sm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index == 0) {
+      uint tc = 0;
+      float tm = 0.0f;
+      for (uint g = 0; g < 8; ++g) {
+        tc += sg_counts[g];
+        tm += sg_masses[g];
+      }
+      row_scratch.min_p_shards[shard] = {tc, tm};
+    }
+  }
+}
+
+// Parallel threadgroup bitonic sort in descending (key, -id) order for up to 1024 gathered candidates.
+inline void sample_bitonic_sort_desc(threadgroup uint *keys, threadgroup uint *ids,
+                                     uint gathered, uint tid) {
+  uint n = 1u;
+  while (n < gathered)
+    n <<= 1;
+  if (tid >= gathered && tid < n) {
+    keys[tid] = kNoKey;
+    ids[tid] = SPLASH_NO_TOKEN;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint size = 2u; size <= n; size <<= 1) {
+    const bool ascending = (tid & size) != 0u;
+    for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+      const uint partner = tid ^ stride;
+      if (tid < n && partner > tid) {
+        const uint k0 = keys[tid], i0 = ids[tid];
+        const uint k1 = keys[partner], i1 = ids[partner];
+        const bool k0_better = (k0 > k1) || (k0 == k1 && i0 < i1);
+        if (ascending ? k0_better : !k0_better) {
+          keys[tid] = k1;
+          ids[tid] = i1;
+          keys[partner] = k0;
+          ids[partner] = i0;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+struct FinalizeScratch {
+  uint keys[kVocabularyThreads];
+  uint ids[kVocabularyThreads];
+  float sg_best[kVocabularySimdgroups];
+  uint sg_idx[kVocabularySimdgroups];
+  OrderBoundary end;
+  uint keep_count;
+  uint fallback;
+};
+
+// Sorts the <= 1024 gathered candidates in threadgroup memory, applies exact min-p/top-k/top-p, and draws directly.
+kernel void decode_sample_finalize_draw(
+    device const float *logits [[buffer(0)]],
+    device TargetSamplingRowScratch *partial_masses [[buffer(1)]],
+    device TargetVocabularyRow *vocabulary_rows [[buffer(2)]],
+    device const SplashLaneRows *lane_rows [[buffer(3)]],
+    device const SplashTreeRow *tree [[buffer(4)]],
+    device const GgufRankedRow *ranks [[buffer(5)]],
+    constant TargetSamplingParams &params [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup FinalizeScratch scratch;
+  const uint batch = group.y, index = group.x;
+  if (!sampled_row(params, lane_rows, batch, index))
+    return;
+  const uint s = selected_logits_row(lane_rows, batch, index);
+  device TargetSamplingRowScratch &row_scratch = partial_masses[s];
+  const TargetGatherState st = row_scratch.state;
+  const uint gathered = row_scratch.gathered_count;
+  if (st.fallback || gathered == 0u || gathered > kVocabularyThreads) {
+    if (thread_index == 0) {
+      row_scratch.state.fallback = 1u;
+      row_scratch.state.direct_token = SPLASH_SAMPLE_FALLBACK_TOKEN;
+    }
+    return;
+  }
+
+  if (thread_index < gathered) {
+    scratch.keys[thread_index] = row_scratch.gathered_keys[thread_index];
+    scratch.ids[thread_index] = row_scratch.gathered_ids[thread_index];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (gathered <= 64u) {
+    uint key = 0, id = 0, rank = 0;
+    if (thread_index < gathered) {
+      key = scratch.keys[thread_index];
+      id = scratch.ids[thread_index];
+      for (uint other = 0; other < gathered; ++other) {
+        const uint other_key = scratch.keys[other];
+        rank += other_key > key || (other_key == key && scratch.ids[other] < id) ? 1u : 0u;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index < gathered) {
+      scratch.keys[rank] = key;
+      scratch.ids[rank] = id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    sample_bitonic_sort_desc(scratch.keys, scratch.ids, gathered, thread_index);
+  }
+
+  const float temp = params.temperature[batch];
+  const float top_p = params.top_p[batch];
+  const uint top_k = params.top_k[batch];
+  const uint floor = ranks && params.ranked ? ranks[s].floor : kNoKey;
+  if (thread_index == 0) {
+    uint avail_count = st.total_admitted;
+    float avail_mass = st.total_mass;
+    OrderBoundary end{floor, SPLASH_NO_TOKEN};
+    if (st.min_p_active) {
+      uint mc = 0;
+      float mm = 0.0f;
+      for (uint sh = 0; sh < SPLASH_TARGET_SAMPLING_SHARDS; ++sh) {
+        mc += row_scratch.min_p_shards[sh].count;
+        mm += row_scratch.min_p_shards[sh].mass;
+      }
+      if (mc < st.total_admitted) {
+        avail_count = mc;
+        avail_mass = mm;
+        end = {st.min_p_lowest, SPLASH_NO_TOKEN};
+      }
+    }
+    uint fb = 0;
+    uint keep = gathered;
+    if (top_k < params.vocabulary && top_k <= avail_count) {
+      if (top_k > gathered) {
+        fb = 1u;
+      } else {
+        float top_mass = 0.0f;
+        for (uint i = 0; i < top_k; ++i)
+          top_mass += exp((key_logit(scratch.keys[i]) - st.maximum) / temp);
+        end = {scratch.keys[top_k - 1u], scratch.ids[top_k - 1u]};
+        keep = top_k;
+        if (top_p < 1.0f) {
+          const float nucleus = top_p * top_mass;
+          float walked = 0.0f;
+          for (uint i = 0; i < top_k; ++i) {
+            walked += exp((key_logit(scratch.keys[i]) - st.maximum) / temp);
+            if (walked > nucleus) {
+              end = {scratch.keys[i], scratch.ids[i]};
+              keep = i + 1u;
+              break;
+            }
+          }
+        }
+      }
+    } else if (top_p < 1.0f) {
+      const float nucleus = top_p * avail_mass;
+      float walked = 0.0f;
+      bool reached = false;
+      for (uint i = 0; i < gathered; ++i) {
+        walked += exp((key_logit(scratch.keys[i]) - st.maximum) / temp);
+        end = {scratch.keys[i], scratch.ids[i]};
+        keep = i + 1u;
+        if (walked > nucleus) {
+          reached = true;
+          break;
+        }
+      }
+      if (!reached && gathered < avail_count)
+        fb = 1u;
+    } else if (gathered < avail_count) {
+      fb = 1u;
+    }
+    scratch.end = end;
+    scratch.keep_count = keep;
+    scratch.fallback = fb;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (scratch.fallback) {
+    if (thread_index == 0) {
+      row_scratch.state.fallback = 1u;
+      row_scratch.state.direct_token = SPLASH_SAMPLE_FALLBACK_TOKEN;
+    }
+    return;
+  }
+
+  const uint keep = scratch.keep_count;
+  const ulong nkey = noise_key(params.noise[batch], tree[s].depth);
+  device const float *row_logits = logits + ulong(s) * params.vocabulary;
+  float best = -INFINITY;
+  uint best_idx = SPLASH_NO_TOKEN;
+  if (thread_index < keep) {
+    const uint tok = scratch.ids[thread_index];
+    const float raw = row_logits[tok];
+    if (!unselectable_logit(raw)) {
+      best = exp((raw - st.maximum) / temp) / noise_exponential(nkey, tok);
+      best_idx = tok;
+    }
+  }
+  const float sg_best = simd_max(best);
+  const uint sg_idx = simd_min(best == sg_best ? best_idx : SPLASH_NO_TOKEN);
+  if (lane == 0) {
+    scratch.sg_best[simd_group] = sg_best;
+    scratch.sg_idx[simd_group] = sg_idx;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_group == 0) {
+    const float value = scratch.sg_best[lane];
+    const float group_best = simd_max(value);
+    const uint group_idx = simd_min(value == group_best ? scratch.sg_idx[lane] : SPLASH_NO_TOKEN);
+    if (lane == 0) {
+      vocabulary_rows[s] = {st.maximum, scratch.end.key, scratch.end.last};
+      row_scratch.state.fallback = 0u;
+      row_scratch.state.direct_token = group_idx;
+    }
+  }
+}
+
 kernel void decode_sample_vocabulary_search(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
-    device const TargetShardMass *partial_masses [[buffer(2)]],
+    device const TargetSamplingRowScratch *partial_masses [[buffer(2)]],
     device TargetVocabularyRow *vocabulary_rows [[buffer(3)]],
     device const SplashLaneRows *lane_rows [[buffer(4)]],
     device const GgufRankedRow *ranks [[buffer(5)]],
@@ -618,16 +1127,12 @@ kernel void decode_sample_vocabulary_search(
   if (!sampled_row(params, lane_rows, batch, index))
     return;
   const uint s = selected_logits_row(lane_rows, batch, index);
+  if (!partial_masses[s].state.fallback)
+    return;
   search_row(selected_row(logits, token_mask, params, lane_rows, batch, index, ranks),
-             partial_masses + ulong(s) * SPLASH_TARGET_SAMPLING_SHARDS,
+             partial_masses[s].masses,
              params.min_p[batch], params.top_k[batch], params.top_p[batch],
              vocabulary_rows[s], scratch, thread_index, lane, simd_group);
-}
-
-// NaN has no order and -inf no probability; a bit test, which Metal's fast math keeps.
-inline bool unselectable_logit(float value) {
-  const uint bits = as_type<uint>(value);
-  return (bits & 0x7fffffffu) > 0x7f800000u || bits == 0xff800000u;
 }
 
 // Saturates, so that no rewritten logit is infinite; an unselectable one stays, or it would become selectable.
@@ -1461,7 +1966,8 @@ kernel void decode_sample_argmax_sharded(
     device uint *partial_indices [[buffer(4)]],
     device const SplashLaneRows *lane_rows [[buffer(5)]],
     device const SplashTreeRow *tree [[buffer(6)]],
-    constant TargetSamplingParams &params [[buffer(7)]],
+    device const TargetSamplingRowScratch *partial_masses [[buffer(7)]],
+    constant TargetSamplingParams &params [[buffer(8)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]]) {
   threadgroup float group_values[8];
@@ -1472,13 +1978,22 @@ kernel void decode_sample_argmax_sharded(
   const uint shard = group.x % SPLASH_TARGET_SAMPLING_SHARDS;
   const uint s = selected_logits_row(lane_rows, batch, index);
   const ulong partial = ulong(s) * SPLASH_TARGET_SAMPLING_SHARDS + shard;
-  TargetRow row = selected_row(logits, token_mask, params, lane_rows, batch, index);
   if (samples(params, batch)) {
+    const uint direct = partial_masses[s].state.direct_token;
+    if (direct != SPLASH_SAMPLE_FALLBACK_TOKEN) {
+      if (thread_index == 0) {
+        partial_values[partial] = shard == 0 ? 1.0f : -INFINITY;
+        partial_indices[partial] = shard == 0 ? direct : SPLASH_NO_TOKEN;
+      }
+      return;
+    }
+    TargetRow row = selected_row(logits, token_mask, params, lane_rows, batch, index);
     const TargetVocabularyRow record = vocabulary_rows[s];
     row.maximum = record.maximum;
     argmax_shard<true>(row, {record.end_key, record.end_last}, noise_key(params.noise[batch], tree[s].depth), shard,
                        partial_values[partial], partial_indices[partial], group_values, group_indices, thread_index);
   } else {
+    TargetRow row = selected_row(logits, token_mask, params, lane_rows, batch, index);
     argmax_shard<false>(row, {kNoKey, 0}, 0, shard, partial_values[partial], partial_indices[partial], group_values,
                         group_indices, thread_index);
   }

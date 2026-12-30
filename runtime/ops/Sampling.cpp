@@ -92,7 +92,7 @@ SamplingWorkspace Sampling::workspace(uint32_t rows) {
   const uint64_t shards = uint64_t{rows} * kTargetShards;
   return {shards * sizeof(float),
           shards * sizeof(uint32_t),
-          shards * sizeof(TargetShardMass),
+          uint64_t{rows} * sizeof(TargetSamplingRowScratch),
           uint64_t{rows} * sizeof(TargetVocabularyRow)};
 }
 
@@ -293,11 +293,19 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
   }
   // Each kernel runs over every lane; its groups past a lane's rows, and a draw's of a greedy lane, return at once.
   const uint32_t most = rows.laneCap;
+  const metal::MetalBuffer &partialMasses = buffers.partialMasses ? buffers.partialMasses : buffers.laneRows;
   if (std::ranges::any_of(policies, &SamplingPolicy::samples)) {
     const metal::MetalBuffer &ranks = buffers.ranks ? buffers.ranks : buffers.laneRows;
     graph.add("decode_sample_mass_sharded",
               {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.laneRows, ranks}, params,
               {most * kTargetShards, lanes, 1});
+    graph.add("decode_sample_gather_sharded",
+              {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.laneRows, ranks}, params,
+              {most * kTargetShards, lanes, 1});
+    graph.add("decode_sample_finalize_draw",
+              {buffers.logits, buffers.partialMasses, buffers.vocabularyRows, buffers.laneRows, buffers.treeRows,
+               ranks},
+              params, {most, lanes, 1}, {kVocabularyThreads, 1, 1});
     graph.add("decode_sample_vocabulary_search",
               {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.vocabularyRows,
                buffers.laneRows, ranks},
@@ -305,7 +313,7 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
   }
   graph.add("decode_sample_argmax_sharded",
             {buffers.logits, buffers.constraintMasks, buffers.vocabularyRows, buffers.argmaxValues,
-             buffers.argmaxIndices, buffers.laneRows, buffers.treeRows},
+             buffers.argmaxIndices, buffers.laneRows, buffers.treeRows, partialMasses},
             params, {most * kTargetShards, lanes, 1});
   graph.add("decode_sample_argmax_reduce",
             {buffers.argmaxValues, buffers.argmaxIndices, buffers.outputTokens, buffers.laneRows}, {most, lanes, 1},

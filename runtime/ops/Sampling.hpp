@@ -94,7 +94,7 @@ struct SamplingWorkspace final {
 struct SamplingBuffers final {
   // fp32 [rows][vocabulary].
   metal::MetalBuffer logits;
-  // Per shard of a sampled row (TargetShardMass).
+  // Per sampled row workspace (TargetSamplingRowScratch).
   metal::MetalBuffer partialMasses;
   // Per sampled row (TargetVocabularyRow).
   metal::MetalBuffer vocabularyRows;

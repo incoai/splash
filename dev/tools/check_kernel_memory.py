@@ -80,6 +80,12 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread rewrites its own token's",
     ),
     (
+        "decode_sample_gather_sharded decode_sample_finalize_draw",
+        "partial_masses",
+        "a pass reads what the dispatch before it left of its row and writes beside"
+        " it, the shards of a row at places that an atomic count gives them",
+    ),
+    (
         "gguf_matrix_ranked_*",
         "ranked (unfenced)",
         "a floor another threadgroup has raised since is a floor still; the norms are of the dispatch before",

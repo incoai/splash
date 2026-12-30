@@ -60,6 +60,48 @@ struct TargetShardMass {
 static_assert(sizeof(TargetShardMass) == 12,
               "Target shard masses are 12 bytes on both sides");
 
+// Per-shard min-p count and softmax mass accumulated during parallel candidate gather.
+struct TargetShardMinP {
+  uint32_t count;
+  float mass;
+};
+
+static_assert(sizeof(TargetShardMinP) == 8,
+              "Target min-p shards are 8 bytes on both sides");
+
+#define SPLASH_SAMPLE_HIST_BINS 256u
+#define SPLASH_SAMPLE_FALLBACK_TOKEN 0xFFFFFFFEu
+
+// Per-row gather state; direct_token holds SPLASH_SAMPLE_FALLBACK_TOKEN when argmax_sharded must scan.
+struct TargetGatherState {
+  uint32_t threshold_key;
+  uint32_t min_p_lowest;
+  uint32_t min_p_active;
+  uint32_t fallback;
+  float maximum;
+  float total_mass;
+  uint32_t total_admitted;
+  uint32_t direct_token;
+};
+
+static_assert(sizeof(TargetGatherState) == 32,
+              "Target gather states are 32 bytes on both sides");
+
+// Per sampled row workspace in partialMasses: shard masses, gather state, shard histograms, and candidates.
+struct TargetSamplingRowScratch {
+  TargetShardMass masses[SPLASH_TARGET_SAMPLING_SHARDS];
+  TargetShardMinP min_p_shards[SPLASH_TARGET_SAMPLING_SHARDS];
+  TargetGatherState state;
+  uint32_t gathered_count;
+  uint32_t pad[3];
+  uint16_t shard_hists[SPLASH_TARGET_SAMPLING_SHARDS][SPLASH_SAMPLE_HIST_BINS];
+  uint32_t gathered_keys[SPLASH_TARGET_VOCABULARY_THREADS];
+  uint32_t gathered_ids[SPLASH_TARGET_VOCABULARY_THREADS];
+};
+
+static_assert(sizeof(TargetSamplingRowScratch) == 16752,
+              "Target sampling row scratch is 16752 bytes on both sides");
+
 // end_key and end_last are the key and id of the last token in the row's min-p/top-k/top-p distribution.
 struct TargetVocabularyRow {
   float maximum;
