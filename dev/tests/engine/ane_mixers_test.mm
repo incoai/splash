@@ -190,18 +190,28 @@ uint32_t filledColumns(const Projection &projection) {
   const QuantizedSegment &last = projection.blocks().segments.back();
   return last.columnOffset + last.outputSize;
 }
-// Of the columns before `columns`, the engine's.
+// Of the columns from `first` on and before `columns`; 0 for none.
 double difference(const Model &model, uint32_t layer, const std::vector<uint16_t> &expected,
-                  const std::vector<uint16_t> &got, uint32_t columns) {
+                  const std::vector<uint16_t> &got, uint32_t columns, uint32_t first = 0) {
   const uint32_t stride = model.projections[layer].outputSize;
   double apart = 0.0, whole = 0.0;
   for (uint64_t at = 0; at < expected.size(); ++at) {
-    if (at % stride >= columns) continue;
+    if (at % stride < first || at % stride >= columns) continue;
     const double exact = bf16ToFloat(expected[at]), value = bf16ToFloat(got[at]);
     apart += (value - exact) * (value - exact);
     whole += exact * exact;
   }
-  return std::sqrt(apart / whole);
+  return whole ? std::sqrt(apart / whole) : 0.0;
+}
+// The GPU's part of each layer at `share`, by itself; a layer the engine takes whole stays whole.
+Model restOf(MetalBackend &backend, const Model &model, double share) {
+  Model rest;
+  for (const Projection &projection : model.projections) {
+    const uint32_t columns = AneMixers::columnsOf(projection, share);
+    rest.projections.push_back(columns < filledColumns(projection) ? projection.columnsFrom(backend, columns)
+                                                                   : projection);
+  }
+  return rest;
 }
 
 std::unique_ptr<AneMixers> splitOf(MetalBackend &backend, const Model &model,
@@ -253,16 +263,20 @@ void weights(MetalBackend &backend) {
   section("weights: every format's values times a factor in fp16, from any row and input");
 }
 
-// A row of the split comes out as the GPU projects it, whatever its chunk's rows, its place and its company.
+// A row of the split comes out as the GPU projects it, whatever its chunk's rows, its place and its company. The GPU's
+// own columns take the tile that suits their number and the chunk's rows, so their bits are those of the same columns
+// projected alone in as many rows.
 void computes(MetalBackend &backend, const Linear &linear, const Model &model, double share) {
   const auto split = splitOf(backend, model, AneMixers::kMinimumRows, {}, share);
   const std::string of = "projections at " + percent(share) + ": ";
   const std::array<MetalBuffer, 2> inputs{normalizedRows(backend, kChunkRows), normalizedRows(backend, kChunkRows)};
+  const Model rest = restOf(backend, model, share);
   std::array<std::vector<uint16_t>, kLayers> whole;
   for (const std::array<uint32_t, 2> rows :
        {std::array{2048u, 2048u}, {256u, 256u}, {1056u, 1024u}, {704u, 673u}, {2048u, 9u}}) {
     const std::string label = std::to_string(rows[0]) + " and " + std::to_string(rows[1]) + " rows";
     const Forward gpu = forward(backend, linear, model, nullptr, inputs, rows);
+    const Forward own = forward(backend, linear, rest, nullptr, inputs, rows);
     const Forward got = forward(backend, linear, model, split.get(), inputs, rows);
     if (!got.usable) fail(label + ": unusable: " + split->reason());
     for (uint32_t layer = 0; layer < kLayers; ++layer)
@@ -270,21 +284,29 @@ void computes(MetalBackend &backend, const Linear &linear, const Model &model, d
         const std::vector<uint16_t> &output = got.outputs[layer][chunk];
         const uint32_t stride = model.projections[layer].outputSize,
                        columns = AneMixers::columnsOf(model.projections[layer], share);
-        const double error = difference(model, layer, gpu.outputs[layer][chunk], output, columns);
-        if (!(error <= kMaximumError))
-          fail(label + ", layer " + std::to_string(layer) + ": " + std::to_string(100.0 * error) + "% from the GPU");
-        // The GPU's columns are its own bits, and those past the segments nobody's.
+        for (const auto &[first, last] : {std::pair{0u, columns}, {columns, filledColumns(model.projections[layer])}})
+          if (const double error = difference(model, layer, gpu.outputs[layer][chunk], output, last, first);
+              !(error <= kMaximumError))
+            fail(label + ", layer " + std::to_string(layer) + ": columns from " + std::to_string(first) + " are " +
+                 std::to_string(100.0 * error) + "% from the GPU");
+        // Those past the segments are nobody's. The first layer is the GPU's.
+        if (!layer) continue;
         for (uint64_t at = 0; at < output.size(); ++at)
-          if (at % stride >= columns && output[at] != gpu.outputs[layer][chunk][at])
-            return fail(label + ", layer " + std::to_string(layer) + ": column " + std::to_string(at % stride) +
-                        " of the GPU's " + std::to_string(stride - columns) + " differs from the GPU alone's");
-        if (chunk || !layer) continue;
+          if (at % stride >= columns && output[at] != own.outputs[layer][chunk][at]) {
+            fail(label + ", layer " + std::to_string(layer) + ": column " + std::to_string(at % stride) + " of the GPU's " +
+                 std::to_string(stride - columns) + " differs from the same columns projected alone");
+            break;
+          }
+        if (chunk) continue;
         if (whole[layer].empty()) whole[layer] = output;
-        if (!std::equal(output.begin(), output.end(), whole[layer].begin()))
-          fail(label + ", layer " + std::to_string(layer) + ": a row's bits follow its chunk's rows");
+        for (uint64_t at = 0; at < output.size(); ++at)
+          if (at % stride < columns && output[at] != whole[layer][at]) {
+            fail(label + ", layer " + std::to_string(layer) + ": a row's bits follow its chunk's rows");
+            break;
+          }
       }
   }
-  section(of + "within 1% of the GPU's in both chunks, the same bits in chunks of any rows");
+  section(of + "within 1% of the GPU's in both chunks, the engine's the same bits in chunks of any rows");
 
   // The same rows as the other chunk, beside other rows.
   const Forward turned = forward(backend, linear, model, split.get(), {inputs[1], inputs[0]}, {2048, 2048});

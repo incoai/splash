@@ -72,12 +72,14 @@ struct AneMixersModel final {
   std::string unsupported;
   std::function<std::optional<std::string>()> unavailable;
   uint64_t plannedBytes = 0;
-  std::function<AneMixersPrepared()> prepare;
+  // With `share` of each input projection's columns, and the output projections too where asked and supported.
+  std::function<AneMixersPrepared(double share, bool outputs)> prepare;
   // The GPU's milliseconds over a command of `rows` rows in the first `layers` layers.
   std::function<double(uint32_t rows, uint32_t layers, ops::AneMixers *split, AneMixersForm form)> time;
   // Leaves the split `share` of each input projection's columns, and the GPU the rest.
-  // With `trial` layers, only for timing the pair of chunks in that many first ones; 0 serves.
-  std::function<void(ops::AneMixers *split, double share, uint32_t trial)> give;
+  // With `trial` layers, only for timing the pair of chunks in that many first ones; 0 serves, checked as prepare()
+  // checks, and returns its error.
+  std::function<double(ops::AneMixers *split, double share, uint32_t trial)> give;
   std::function<std::optional<ops::ane_ffn::Calibration>()> recall;
   std::function<bool(const ops::ane_ffn::Calibration &calibration)> remember;
   std::function<bool()> healthy;

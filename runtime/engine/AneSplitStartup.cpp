@@ -28,10 +28,11 @@ constexpr uint32_t kCalibratedUnits = 2;
 constexpr uint32_t kTimedLayers = 5;
 // The least part of the GPU alone's time that the mixers' split must save.
 constexpr double kMinimumMixersGain = 0.05;
-// The most shares a start tries past the half, each of which macOS compiles.
+// The most shares a start tries past each of its first two, each of which macOS compiles.
 constexpr uint32_t kTriedShares = 4;
-// Of which the middle one counts: near the best share a command's time varies by up to 2.5%, as much as shares differ.
-constexpr uint32_t kShareTimings = 5;
+// Of which the middle one counts: near the best share a command's time varies by up to 2.5%, as much as shares differ,
+// and one that a Mac's other work slows by half may not decide.
+constexpr uint32_t kTimings = 5;
 
 std::string grouped(uint32_t tokens) {
   std::string digits = std::to_string(tokens);
@@ -518,25 +519,30 @@ AneSplitStart startAneMixers(const AneMixersModel &model, const AneSplitSetting 
 //
 // Two lines bound a command: the GPU's own work, which shrinks with the share, and the Neural Engine's, which grows.
 // They meet at the best share. Half a job is timed for the first line. The second is not straight, as the kinds of
-// layers wait from different shares on, so it is drawn through the last two shares until one is no quicker.
+// layers wait from different shares on, so it is drawn through the last two shares until one is no quicker. Where none
+// far past the half is quicker than it, the GPU may wait there too, and the search goes on below, from the least share.
 double quickestShare(double gpu, double whole, const std::function<double(double share)> &time) {
-  constexpr double half = 0.5;
-  const double saved = (gpu - time(half)) / half;
-  if (saved <= 0.0) return 1.0;
+  constexpr double half = 0.5, nearby = 1.2;
   struct Point final {
     double share, milliseconds;
   };
   Point last{1.0, whole}, best = last;
-  if (gpu - saved * half < best.milliseconds) best = {half, gpu - saved * half};
-  // As much Neural Engine time as GPU time, were the whole job's all the Neural Engine's.
-  double share = gpu / (whole + saved);
-  for (uint32_t tried = 0; tried < kTriedShares && share > half && share < last.share; ++tried) {
-    const Point next{share, time(share)};
-    if (next.milliseconds < best.milliseconds) best = next;
-    if (next.milliseconds >= last.milliseconds) break;
-    const double waits = (last.milliseconds - next.milliseconds) / (last.share - next.share);
-    share = (gpu - next.milliseconds + waits * next.share) / (waits + saved);
-    last = next;
+  for (const double least : {half, ops::AneMixers::kLeastShare}) {
+    const Point low{least, time(least)};
+    if (low.milliseconds < best.milliseconds) best = low;
+    const double saved = (gpu - low.milliseconds) / least;
+    // As if all of the last share's time were the Neural Engine's.
+    double share = saved > 0.0 ? gpu / (last.milliseconds / last.share + saved) : 0.0;
+    for (uint32_t tried = 0; tried < kTriedShares && share > least && share < last.share; ++tried) {
+      const Point next{share, time(share)};
+      if (next.milliseconds < best.milliseconds) best = next;
+      if (next.milliseconds >= last.milliseconds) break;
+      const double waits = (last.milliseconds - next.milliseconds) / (last.share - next.share);
+      share = (gpu - next.milliseconds + waits * next.share) / (waits + saved);
+      last = next;
+    }
+    if (best.share > nearby * least) break;
+    last = low;
   }
   return best.share;
 }
@@ -571,7 +577,7 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
   const auto errorOf = [&] { return percent(prepared.error) + "% from the GPU's projections"; };
   if (start.givenRows) {
     if (const std::optional<std::string> reason =
-            failed(model.healthy, cancelled, [&] { prepared = model.prepare(); }, refused))
+            failed(model.healthy, cancelled, [&] { prepared = model.prepare(1.0, true); }, refused))
       return finished(Kind::Unavailable, *reason);
     if (prepared.split) prepared.split->setMinimumRows(*start.givenRows);
     return finished(Kind::Split, "for commands of " + std::to_string(*start.givenRows) + " rows or more, as given: " +
@@ -585,6 +591,23 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
   const auto time = [&](uint32_t rows, Form form) {
     return ane_ffn::usable(model.time(rows, layers, prepared.split.get(), form));
   };
+  // The middle of kTimings of each form, in turns there and back, so that a Mac that slows down meanwhile favors none.
+  // A form's first command wakes the Neural Engine and touches surfaces no other has, so it is not timed.
+  const auto middle = [&](uint32_t rows, std::initializer_list<Form> forms) {
+    std::vector<std::array<double, kTimings>> timings(forms.size());
+    for (const Form form : forms) static_cast<void>(time(rows, form));
+    for (uint32_t turn = 0; turn < kTimings; ++turn)
+      for (size_t i = 0; i < forms.size(); ++i) {
+        const size_t form = turn % 2 ? forms.size() - 1 - i : i;
+        timings[form][turn] = time(rows, forms.begin()[form]);
+      }
+    std::vector<double> middles;
+    for (std::array<double, kTimings> &of : timings) {
+      std::ranges::nth_element(of, of.begin() + kTimings / 2);
+      middles.push_back(of[kTimings / 2]);
+    }
+    return middles;
+  };
   const auto calibrate = [&] {
     // The milliseconds of `rows` rows on the GPU alone, with the inputs on the Neural Engine and with the outputs too.
     struct Timed final {
@@ -595,64 +618,54 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
     bool both = prepared.outputs;
     const auto measure = [&](uint32_t rows) {
       both = both && rows >= ops::AneMixers::kLeastOutputRows;
-      Timed size{.rows = rows};
-      size.gpu = time(rows, Form::Alone);
-      size.inputs = time(rows, Form::Inputs);
-      if (both) size.outputs = time(rows, Form::Outputs);
-      return size;
+      const std::vector<double> took = both ? middle(rows, {Form::Alone, Form::Inputs, Form::Outputs})
+                                            : middle(rows, {Form::Alone, Form::Inputs});
+      return Timed{rows, took[0], took[1], both ? took[2] : 0.0};
     };
-    // A form's first command wakes the Neural Engine and touches surfaces no other has, so it is not timed.
-    const auto timeWarm = [&](uint32_t rows, Form form) {
-      static_cast<void>(time(rows, form));
-      return time(rows, form);
-    };
-    // The size that decides, there and back, so that a Mac that slows down meanwhile favors no form.
-    Timed half{.rows = pair};
-    if (both) half.outputs = timeWarm(pair, Form::Outputs);
-    half.inputs = both ? time(pair, Form::Inputs) : timeWarm(pair, Form::Inputs);
-    half.gpu = (time(pair, Form::Alone) + time(pair, Form::Alone)) / 2.0;
-    half.inputs = (half.inputs + time(pair, Form::Inputs)) / 2.0;
-    if (both) half.outputs = (half.outputs + time(pair, Form::Outputs)) / 2.0;
-    // Whether the outputs save at least as much more as the inputs alone do when these serve. The first layer's inputs
-    // stay on the GPU, as no layer runs before it: one of the few timed, but of all the target's then. By the timed
-    // layers as they are, an M3 Ultra took the outputs of Qwen3.6-35B-A3B's prompts of 3,300 tokens, which then ran 6 to
-    // 16% longer.
-    const auto outputsGain = [&](const Timed &at) {
+    // What the inputs alone save when they serve. The first layer's stay on the GPU, as no layer runs before it: one of
+    // the few timed, but of all the target's then.
+    const auto inputsSave = [&](double gpu, double inputs) {
       const double timedPart = (layers - 1.0) / layers, servedPart = (model.layers - 1.0) / model.layers;
-      return at.gpu - at.outputs >= (layers == 1 ? 1.0 : servedPart / timedPart) * (at.gpu - at.inputs);
+      return (layers == 1 ? 1.0 : servedPart / timedPart) * (gpu - inputs);
     };
+    const auto saves = [&](double gpu, double split, bool outputs) {
+      return (outputs ? gpu - split : inputsSave(gpu, split)) >= kMinimumMixersGain * gpu;
+    };
+    // Whether the outputs save at least as much more as the inputs alone do. By the timed layers as they are, an M3 Ultra
+    // took the outputs of Qwen3.6-35B-A3B's prompts of 3,300 tokens, which then ran 6 to 16% longer.
+    const auto outputsGain = [&](const Timed &at) {
+      return at.gpu - at.outputs >= inputsSave(at.gpu, at.inputs);
+    };
+    Timed half = measure(pair);
     // Where a third chunk costs that size more than the outputs save, they may pay in the longest command, which
     // without them is two of half its rows and takes as long.
     Timed top = half;
     if (both && !outputsGain(half))
-      top = {longest, 2.0 * half.gpu, 2.0 * half.inputs, timeWarm(longest, Form::Outputs)};
+      top = {longest, 2.0 * half.gpu, 2.0 * half.inputs, middle(longest, {Form::Outputs})[0]};
     // Outputs that gain nothing show a Neural Engine without time left. It may be short of it for the inputs too.
     double share = 1.0;
-    if (!both || !outputsGain(top)) {
+    if (!both || !outputsGain(top) || !saves(top.gpu, top.outputs, true)) {
       both = false;
       top = half;
       if (prepared.split) prepared.split->dropOutputs();
       share = quickestShare(half.gpu, half.inputs, [&](double tried) {
-        model.give(prepared.split.get(), tried, layers);
-        std::array<double, kShareTimings> timings{timeWarm(pair, Form::Inputs)};
-        std::generate(timings.begin() + 1, timings.end(), [&] { return time(pair, Form::Inputs); });
-        std::ranges::nth_element(timings, timings.begin() + kShareTimings / 2);
-        return timings[kShareTimings / 2];
+        static_cast<void>(model.give(prepared.split.get(), tried, layers));
+        return middle(pair, {Form::Inputs})[0];
       });
-      model.give(prepared.split.get(), share, 0);
+      prepared.error = model.give(prepared.split.get(), share, 0);
       // Timed again, as the quickest of several is also the luckiest.
-      if (share < 1.0) top.inputs = half.inputs = timeWarm(pair, Form::Inputs);
+      if (share < 1.0) top.inputs = half.inputs = middle(pair, {Form::Inputs})[0];
     }
     // The least rows from which every longer command gains, and those from which it gains most with the outputs.
     uint32_t least = 0, outputs = 0;
     const auto gains = [&](const Timed &at) {
       both = both && outputsGain(at);
-      if ((both ? at.outputs : at.inputs) > (1.0 - kMinimumMixersGain) * at.gpu) return false;
+      if (!saves(at.gpu, both ? at.outputs : at.inputs, both)) return false;
       least = at.rows;
       if (both) outputs = std::min(at.rows, pair + 1);
       return true;
     };
-    timed = fixed((both && outputsGain(top) ? top.outputs : top.inputs) / layers) + " ms per " +
+    timed = fixed((both ? std::min(top.inputs, top.outputs) : top.inputs) / layers) + " ms per " +
             std::to_string(top.rows) + "-row layer against " + fixed(top.gpu / layers) + " on the GPU alone";
     Timed last = top;
     while (gains(last) && last.rows > ops::AneMixers::kMinimumRows)
@@ -672,12 +685,11 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
   if (const std::optional<std::string> reason = failed(
           model.healthy, cancelled,
           [&] {
-            prepared = model.prepare();
+            prepared = recalled ? model.prepare(record->share, record->outputRows > 0) : model.prepare(1.0, true);
             if (!recalled) {
               record.reset();
               calibrate();
             } else {
-              if (record->share < 1.0) model.give(prepared.split.get(), record->share, 0);
               // The start's last warmup runs a chunk, which this split may run in another form or not at all: the
               // pipelines of its longest command are created here.
               static_cast<void>(record->outputRows ? time(longest, Form::Outputs) : time(pair, Form::Inputs));

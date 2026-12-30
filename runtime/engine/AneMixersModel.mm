@@ -23,19 +23,25 @@ AneMixersModel aneMixersModel(metal::MetalBackend &backend, const model::LoadedM
   model.unavailable = [] { return ane::unavailable(); };
   const std::vector<const ops::Projection *> outputs = model::aneMixerOutputs(loaded);
   model.plannedBytes = ops::AneMixers::plannedBytes(layers, outputs);
-  model.prepare = [&backend, &operators, layers, outputs, cancelled, runtime] {
-    AneMixersPrepared prepared{
-        std::make_unique<ops::AneMixers>(backend, layers, ops::AneMixers::kMinimumRows, cancelled, outputs)};
+  // Checks every program of the split against the GPU, and returns the largest error.
+  const auto check = [&operators, runtime](ops::AneMixers &split) {
+    double error = 0.0;
     runtime->withPrefillMixer([&](const metal::MetalBuffer &normalized, const metal::MetalBuffer &projected,
                                   const ops::LinearScratch &scratch) {
-      prepared.error = prepared.split->verify(operators.linear(), normalized, projected, scratch);
-      prepared.outputs = prepared.split->takesOutputs();
+      error = split.verify(operators.linear(), normalized, projected, scratch);
       // An output projection's rows go the other way.
-      if (prepared.outputs)
-        prepared.error =
-            std::max(prepared.error, prepared.split->verify(operators.linear(), projected, normalized, scratch,
-                                                            ops::AneMixers::Side::Output));
+      if (split.takesOutputs())
+        error = std::max(error, split.verify(operators.linear(), projected, normalized, scratch,
+                                             ops::AneMixers::Side::Output));
     });
+    return error;
+  };
+  model.prepare = [&backend, layers, outputs, cancelled, check](double share, bool withOutputs) {
+    AneMixersPrepared prepared{std::make_unique<ops::AneMixers>(
+        backend, layers, ops::AneMixers::kMinimumRows, cancelled,
+        withOutputs ? std::span(outputs) : std::span<const ops::Projection *const>{}, ops::AneMixers::Shares{share})};
+    prepared.error = check(*prepared.split);
+    prepared.outputs = prepared.split->takesOutputs();
     return prepared;
   };
   model.time = [runtime](uint32_t rows, uint32_t timed, ops::AneMixers *split, AneMixersForm form) {
@@ -46,12 +52,14 @@ AneMixersModel aneMixersModel(metal::MetalBackend &backend, const model::LoadedM
     split->setOutputRows(outputRows);
     return milliseconds;
   };
-  model.give = [cancelled = std::move(cancelled)](ops::AneMixers *split, double share, uint32_t trial) {
+  model.give = [cancelled = std::move(cancelled), check](ops::AneMixers *split, double share, uint32_t trial) {
     const ops::AneMixers::Shares shares{.inputs = share, .outputs = split->shares().outputs};
-    if (trial)
+    if (trial) {
       split->tryShares(shares, trial, cancelled);
-    else
-      split->setShares(shares, cancelled);
+      return 0.0;
+    }
+    split->setShares(shares, cancelled);
+    return check(*split);
   };
   const std::string key = ops::AneMixers::calibrationKey(layers, operators.linear(), outputs) + " device " +
                           backend.capabilities().deviceName +

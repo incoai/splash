@@ -1709,6 +1709,8 @@ struct FakeMixers {
   // With the outputs too; unset for a split that takes none.
   std::function<double(uint32_t)> both;
   std::function<AneMixersPrepared()> prepare = [] { return AneMixersPrepared{nullptr, 0.0012}; };
+  // The error a part's own check finds.
+  double partError = 0.0012;
   // With a part of the inputs' columns; unset for a split whose time the share does not change.
   std::function<double(uint32_t, double)> shared;
   double share = 1.0;
@@ -1726,10 +1728,11 @@ struct FakeMixers {
     result.unsupported = unsupported;
     result.unavailable = [this] { return unavailable; };
     result.plannedBytes = bytes;
-    result.prepare = [this] {
+    result.prepare = [this](double part, bool outputs) {
       ++prepared;
+      share = part;
       AneMixersPrepared made = prepare();
-      made.outputs = bool(both);
+      made.outputs = outputs && both;
       return made;
     };
     result.time = [this](uint32_t rows, uint32_t, ops::AneMixers *, AneMixersForm form) {
@@ -1742,6 +1745,7 @@ struct FakeMixers {
     result.give = [this](ops::AneMixers *, double part, uint32_t trial) {
       given.push_back(share = part);
       trials.push_back(trial);
+      return trial ? 0.0 : partError;
     };
     result.recall = [this] { return stored; };
     result.remember = [this](const Calibration &calibration) {
@@ -1878,8 +1882,8 @@ TEST(MixersShare) {
   require(std::ranges::count(fake.trials, 0u) == 1 && !fake.trials.back(), "a build for a trial serves");
   require(fake.given.size() <= 6, "the start tried " + std::to_string(fake.given.size()) + " shares");
   static_cast<void>(run(fake));
-  require(fake.timed.size() == 1 && fake.given.size() == 1 && near(fake.share, best),
-          "a remembered start does not serve with its share");
+  require(fake.timed.size() == 1 && fake.prepared == 1 && fake.given.empty() && near(fake.share, best),
+          "a remembered start builds more than its share");
   // Two timings of five that something else slows down move no share.
   fake.stored.reset();
   uint32_t timing = 0;
@@ -1890,6 +1894,39 @@ TEST(MixersShare) {
   const MixersRun noisy = run(fake);
   require(fake.stored && near(fake.stored->share, best),
           "slowed timings move the share to " + std::to_string(fake.stored ? fake.stored->share : 0.0) + noisy.log);
+  // Nor do two of five of any form and share, of the whole inputs' too, that take half as long again.
+  fake.stored.reset();
+  std::vector<std::pair<double, uint32_t>> ran;
+  fake.shared = [&ran](uint32_t rows, double share) {
+    auto of = std::ranges::find(ran, rows + share, &std::pair<double, uint32_t>::first);
+    if (of == ran.end()) of = ran.insert(of, {rows + share, 0});
+    const double slowed = of->second++ % 6 == 1 || of->second % 6 == 4 ? 1.5 : 1.0;
+    return slowed * rows / 32.0 * std::max(1.0 - 0.2 * share, 0.3 + 0.9 * share);
+  };
+  const MixersRun jumpy = run(fake);
+  require(fake.stored && near(fake.stored->share, best),
+          "a slow timing of the whole inputs moves the share to " +
+              std::to_string(fake.stored ? fake.stored->share : 0.0) + jumpy.log);
+  // Outputs that lose to the GPU alone leave the search on, even where whole inputs lose more.
+  fake = {};
+  fake.shared = [](uint32_t rows, double share) { return rows / 32.0 * std::max(1.0 - 0.2 * share, 0.6 + 0.9 * share); };
+  fake.both = [](uint32_t rows) { return rows / 32.0 * 1.3; };
+  const MixersRun lost = run(fake);
+  require(fake.stored && near(fake.stored->share, 0.4 / 1.1),
+          "outputs quicker than whole inputs alone end the search: " + lost.log);
+  fake = {};
+  // The best share may be less than half, whether half a job gains there or not.
+  for (const double waits : {0.55, 0.7}) {
+    fake.stored.reset();
+    fake.shared = [waits](uint32_t rows, double share) {
+      return rows / 32.0 * std::max(1.0 - 0.3 * share, waits + 0.8 * share);
+    };
+    const MixersRun below = run(fake);
+    const double lines = (1.0 - waits) / 1.1;
+    require(fake.stored && fake.shared(4096, fake.stored->share) < 1.01 * fake.shared(4096, lines),
+            "another share than " + std::to_string(lines) + " serves: " +
+                std::to_string(fake.stored ? fake.stored->share : 0.0) + below.log);
+  }
   // Two kinds of layers, of which one starts to wait from a smaller share on.
   fake.stored.reset();
   fake.shared = [](uint32_t rows, double share) {
@@ -1914,6 +1951,28 @@ TEST(MixersShare) {
   fake.shared = [](uint32_t rows, double share) { return rows / 32.0 * (1.0 + share); };
   const MixersRun none = run(fake);
   require(none.finished.outcome.kind == Kind::NoGain, "a split that only loses serves: " + none.log);
+}
+
+// What serves is checked itself: a part's error is its own programs'.
+TEST(MixersShareChecked) {
+  FakeMixers fake;
+  fake.partError = 0.0034;
+  fake.shared = [](uint32_t rows, double share) { return rows / 32.0 * std::max(1.0 - 0.2 * share, 0.3 + 0.9 * share); };
+  const MixersRun part = run(fake);
+  require(part.finished.outcome.reason.find("0.34% from the GPU's projections") != std::string::npos,
+          "the start gives the error of programs that do not serve: " + part.finished.outcome.reason);
+}
+
+// Of the timed layers one saves nothing, and of the target's one of many: a target of 40 layers that saves 5.2% saves
+// 4.3% in the five timed.
+TEST(MixersGainOfEveryLayer) {
+  for (const auto &[saved, serves] : {std::pair{0.043, true}, {0.040, false}}) {
+    FakeMixers fake;
+    fake.with = [saved](uint32_t rows) { return rows / 32.0 * (1.0 - saved); };
+    const MixersRun result = run(fake);
+    require((result.finished.outcome.kind == Kind::Split) == serves,
+            "five layers that save " + std::to_string(100.0 * saved) + "%: " + result.log);
+  }
 }
 
 // A share given, as each round of a benchmark gives it, serves from the rows given beside it: untimed, whatever this Mac
