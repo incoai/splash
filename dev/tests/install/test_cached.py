@@ -341,6 +341,28 @@ class CachedTest(unittest.TestCase):
             [models.Selection.of(app, m).link for m in (MODEL, "owner/one:Q2_0")],
         )
 
+    def test_cached_dotted_ggufs_keep_their_variant_ids(self):
+        for stem in ("Nano", "Qwen4-35B-A3B", "Qwen3.8"):
+            repo = f"owner/{stem.lower()}-GGUF"
+            files = {f"{stem}.{quant}.gguf" for quant in ("Q4_K_M", "Q8_0")}
+            for quants in (("Q4_K_M", "Q8_0"), ("Q8_0",)):
+                present = {f"{stem}.{q}.gguf" for q in quants}
+                with self.subTest(stem=stem, present=sorted(present)):
+                    ids = cached.candidates(repo, present, {})
+                    self.assertEqual(ids, [f"{repo}:{q}" for q in quants])
+                    for model in ids:
+                        variant = models.split_model_id(model)[1]
+                        self.assertEqual(
+                            upstream.select_gguf(files, variant)[0],
+                            [f"{stem}.{variant}.gguf"],
+                        )
+        # The dash ending wins: the dotted file keeps its longer working ID.
+        files = {"Qwen4-35B.Q8_0.gguf", "Qwen4-35B-Q8_0.gguf"}
+        self.assertEqual(
+            cached.candidates("owner/Qwen4-35B-GGUF", files, {}),
+            ["owner/Qwen4-35B-GGUF:Q8_0", "owner/Qwen4-35B-GGUF:35B.Q8_0"],
+        )
+
     def test_candidates_follow_the_installer_s_names(self):
         suggested = {"owner/m-GGUF": ["owner/m-GGUF:UD-Q4_K_M", "owner/m-GGUF:IQ1_S"]}
         root_split = {"m-Q2_0-00001-of-00002.gguf", "m-Q2_0-00002-of-00002.gguf"}

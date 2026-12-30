@@ -38,16 +38,21 @@ def candidates(name, files, suggested_models):
             return False
         return sorted(chosen[0]) == sorted(target.files)
 
-    model = name.split("/")[1].lower().removesuffix("-gguf").split("-")
-    targets = [(f"{name}:{t.name}", t) for t in upstream.folder_targets(files)]
+    stem = name.split("/")[1].lower().removesuffix("-gguf")
+    model = stem.split("-")
+    targets = [(t, [f"{name}:{t.name}"]) for t in upstream.folder_targets(files)]
     for target in upstream.root_targets(files):
         words = target.name.split("-")
         shared = os.path.commonprefix([[w.lower() for w in words], model])
         variant = "-".join(words[max(len(shared), 1) :])
-        targets.append((f"{name}:{variant}" if variant else name, target))
+        aliases = [f"{name}:{variant}" if variant else name]
+        if target.name.lower().startswith(stem + "."):
+            # MODEL.Q4_K_M uses the same short ID as MODEL-Q4_K_M when unambiguous.
+            aliases.insert(0, f"{name}:{target.name[len(stem) + 1 :]}")
+        targets.append((target, aliases))
     ids = []
-    for own, target in targets:
-        for model_id in (*suggested_models.get(name, ()), own):
+    for target, aliases in targets:
+        for model_id in (*suggested_models.get(name, ()), *aliases):
             if selects(model_id, target):
                 ids.append(model_id)
                 break
