@@ -230,8 +230,6 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
     return start;
   };
 
-  // Use one step for the given rows, two at the same share from kTwoStepRows, or from kLeastStagedRows when short
-  // commands get their own share.
   if (given) {
     logLine("Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).");
     const auto started = AwakeClock::now();
@@ -246,8 +244,9 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
     const auto rows = [&] {
       const uint32_t least = setting.given->minimumRows;
       if (!twoSteps) return ops::AneFfn::Rows{least, 0};
-      const bool staged = ops::AneFfn::withStages(shares(), model.units, model.end).stages[0].units;
-      return ops::AneFfn::Rows{least, staged ? std::max(ops::AneFfn::kLeastStagedRows, least + 1) : ops::AneFfn::kTwoStepRows};
+      const uint32_t threshold = model.steps > 2 ? std::max(ops::AneFfn::kLeastStagedRows, least + 1)
+                                                 : ops::AneFfn::kTwoStepRows;
+      return ops::AneFfn::Rows{least, threshold};
     };
     AneFfnPrepared prepared;
     bool refused = false;
@@ -274,14 +273,14 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
 
 } // namespace
 
-AneFfnSetting AneFfnSetting::throughLayers(std::filesystem::path directory) {
+AneFfnSetting AneFfnSetting::throughLayers(std::filesystem::path directory, bool matrixSupported) {
   constexpr double kUnits = 39;
   return {.given = Given{.share = kLayerUnits / kUnits,
                          .minimumRows = ops::AneFfn::kLeastCommandRows,
                          .shortShare = 21 / kUnits},
-          .cpuUnits = 3,
+          .cpuUnits = matrixSupported ? 3u : 0u,
           .layers = std::move(directory),
-          .history = 0.24};
+          .history = matrixSupported ? 0.24 : 0.0};
 }
 
 AneFfnSetting AneFfnSetting::fromGiven(std::optional<double> share, std::optional<uint32_t> minimumRows) {

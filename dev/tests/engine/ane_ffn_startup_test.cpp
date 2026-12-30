@@ -1674,7 +1674,8 @@ void testLentUnits() {
 // The programs of a layer each take the shares and rows measured with them; a command of more than two steps needs a
 // given share, whose least rows may then lie below those of two.
 void testThroughLayers() {
-  const AneFfnSetting setting = AneFfnSetting::throughLayers("/a/directory");
+  const AneFfnSetting setting = AneFfnSetting::throughLayers("/a/directory", true);
+  require(setting.cpuUnits == 3 && setting.history == 0.24, "matrix share changed");
   require(setting.enabled && setting.layers == "/a/directory" && setting.layerUnits == 36 && setting.given,
           "programs of a layer each are not taken as given");
   Fake fake;
@@ -1698,6 +1699,16 @@ void testThroughLayers() {
   preparedThree.steps = AneFfn::kLayerSteps - 1;
   test::rejects([&] { static_cast<void>(run(preparedThree, setting)); }, "at least 4 steps",
                 "prepared layers ran on a three-step command");
+  Fake withoutMatrix = fake;
+  withoutMatrix.preparations.clear();
+  const auto noMatrix = AneFfnSetting::throughLayers("/a/directory", false);
+  require(!noMatrix.cpuUnits && !noMatrix.history, "CPU work assigned without matrix support");
+  withoutMatrix.cpuUnits = noMatrix.cpuUnits;
+  const Ran gpuAndAne = run(withoutMatrix, noMatrix);
+  require(gpuAndAne.outcome().kind == Kind::Split &&
+              withoutMatrix.preparations ==
+                  std::vector<Preparation>{{21, 36, AneFfn::kLeastCommandRows, AneFfn::kLeastStagedRows}},
+          "six steps without CPU matrix units chose invalid rows: " + text(withoutMatrix.preparations));
   Fake preparedFour = fake;
   preparedFour.preparations.clear();
   preparedFour.steps = AneFfn::kLayerSteps;
@@ -1751,8 +1762,6 @@ void testApplyAneLayers() {
           "layer setting modified a layout without split steps");
 }
 
-// Short commands take two steps from kLeastStagedRows where they have shares of their own, else from kTwoStepRows, and
-// never within one step's rows.
 void testShortCommandsOfTwoSteps() {
   const auto from = [](AneFfn::End end, double share, uint32_t least) {
     Fake fake;
@@ -1767,8 +1776,8 @@ void testShortCommandsOfTwoSteps() {
   require(from(kPost, 0.9, 65) == kStaged && from(kPost, 0.9, kStaged - 1) == kStaged,
           "short commands did not take two steps");
   require(from(kPost, 0.9, kStaged + 27) == kStaged + 28, "two steps began within the one step's rows");
-  require(from(kPost, 0.8, 65) == AneFfn::kTwoStepRows && from(AneFfn::End::Residual, 0.9, 65) == AneFfn::kTwoStepRows,
-          "a split without short commands' shares took them in two steps");
+  require(from(kPost, 0.8, 65) == kStaged && from(AneFfn::End::Residual, 0.9, 65) == kStaged,
+          "six steps exceeded the one-step program capacity without staged shares");
 }
 
 void testMatchedPrefillRowsCalibration() {

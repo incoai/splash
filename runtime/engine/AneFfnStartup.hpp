@@ -43,7 +43,8 @@ struct AneFfnSetting final {
 
   // Choose the fastest split through `directory`'s programs for Muse Glimmer 1.5 30B prompts: 39 units per layer on a
   // 20-GPU-core M4 Pro.
-  [[nodiscard]] static AneFfnSetting throughLayers(std::filesystem::path directory);
+  [[nodiscard]] static AneFfnSetting throughLayers(std::filesystem::path directory,
+                                                   bool matrixSupported = cpu::MatrixFfn::supported());
 
   // Throws for least rows without a share; a share of 0 runs the GPU alone.
   [[nodiscard]] static AneFfnSetting fromGiven(std::optional<double> share, std::optional<uint32_t> minimumRows);
