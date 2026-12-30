@@ -3,6 +3,7 @@ import base64
 import concurrent.futures
 import functools
 import gc
+import gzip
 import http.client
 import io
 import json
@@ -54,6 +55,41 @@ class HttpBodyBudgetTests(unittest.TestCase):
         connection.putheader("Content-Length", str(length))
         connection.endheaders()
         return connection
+
+    def test_shared_images_stay_charged_until_the_last_pixel_read(self):
+        budget = api.HttpAdmission(500)
+        body = api.RequestBodyReservation(budget, 100)
+        body.grow(300)
+        providers = [functools.partial(bytes, n) for n in (1, 2, 3)]
+        body.share_images(300, providers)
+        del providers[1]
+        self.assertEqual(budget.active, 400)
+        body.release()
+        del providers[0]
+        self.assertEqual(budget.active, 300)
+        providers.clear()
+        self.assertEqual(budget.active, 0)
+
+    def test_systemone_checks_expanded_body_against_server_limit(self):
+        harness = self.harness(max_request_bytes=256)
+        for size, expected in ((256, 200), (257, 413)):
+            body = {
+                "state": "example",
+                "questions": {"q": {"type": "choice", "criteria": {"one": None}}},
+            }
+            compressed = gzip.compress(json.dumps(body).encode().ljust(size))
+            connection = harness.connection()
+            self.addCleanup(connection.close)
+            connection.request(
+                "POST",
+                "/v1/systemone?model=test-model",
+                compressed,
+                {"Content-Type": "application/json", "Content-Encoding": "gzip"},
+            )
+            response = connection.getresponse()
+            self.assertEqual(response.status, expected, response.read())
+            self.wait_bytes(harness, 0)
+        self.assertEqual(harness.frames, [])
 
     def test_config_and_exact_body_boundary(self):
         for value in ("128M", "128MB", "128MiB", "134217728"):

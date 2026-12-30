@@ -392,8 +392,45 @@ class JudgmentTests(HarnessTestCase):
         )
         self.assertEqual(response["answers"]["choice"]["probabilities"], {"only": 1.0})
         self.assertEqual(response["answers"]["score"]["score"], 0.0)
+        for answer in response["answers"].values():
+            self.assertEqual(answer["confidence"], 1.0)
         self.assertEqual(response["usage"], {"input_tokens": 0, "output_tokens": 0})
         self.assertEqual(runtime.requests, [])
+
+    def test_systemone_confidence_uses_the_peak_and_ordered_level_distances(self):
+        def scores(*weights):
+            return Plan(logits=tuple(map(math.log, weights)))
+
+        runtime = FakeRuntime(
+            scores(1, 3),
+            scores(2, 1, 1),
+            scores(1, 8, 1),
+            scores(6, 1, 1, 2),
+            scores(1, 1, 1, 1),
+        )
+        harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
+        result = harness.post(
+            "/v1/systemone",
+            {
+                "model": "test-model",
+                "state": "evidence",
+                "questions": {
+                    "present": {"type": "noul"},
+                    "team": {"type": "choice", "criteria": dict.fromkeys("abc")},
+                    "middle": {"type": "score", "criteria": list("abc")},
+                    "edge": {"type": "score", "criteria": list("abcd")},
+                    "flat": {"type": "score", "criteria": list("abcd")},
+                },
+            },
+        )
+        answers = result["answers"]
+        self.assertNotIn("confidence", answers["present"])
+        self.assertAlmostEqual(answers["team"]["confidence"], 0.25)
+        self.assertAlmostEqual(answers["middle"]["confidence"], 0.7)
+        self.assertAlmostEqual(answers["edge"]["confidence"], 0.1)
+        self.assertAlmostEqual(answers["edge"]["score"], 0.9)
+        self.assertEqual(answers["flat"]["confidence"], 0.0)
+        self.assertEqual(result["usage"]["output_tokens"], 0)
 
     def test_systemone_render_failure_is_a_request_error(self):
         class QuestionRenderFails(CharTokenizer):
