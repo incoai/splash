@@ -654,11 +654,13 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
   const uint32_t start = item.promptOffset;
   const uint32_t end = start + item.tokenCount;
   const std::vector<Request::StateBoundary> &boundaries = active.stateBoundaries;
+  // The state captured last; a refused tail checkpoint is dropped instead.
+  Request::StateBoundary last;
   // False when refused. Only the first state follows the lane's checkpoint: one passed is no recovery point.
   const auto reserve = [&](size_t index) {
     const Request::StateBoundary boundary = boundaries[index];
     const uint32_t tokens = boundary.tokens;
-    if (keepsCheckpoint(active, boundary) && !states.empty() && boundaries[index - 1].disposable) {
+    if (keepsCheckpoint(active, boundary) && !states.empty() && last.disposable) {
       // These two keep the checkpoint before them; refused, they take its buffers after the command.
       if (Reservation taken = reserveState(active, boundary, supersedes, Refusal::SettledOnce); taken.buffers) {
         states.push_back({tokens, std::move(taken.buffers)});
@@ -667,19 +669,26 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
         states.back().tokens = tokens;
         captures.back().tokens = tokens;
       }
+      last = boundary;
       return true;
     }
     // The recovery point until a completed command retires it: a refused state ends its command, then takes them.
     const bool predecessorPinned = boundary.disposable && states.empty() && checkpointPinned(active);
     const bool fromLane = predecessorPinned || checkpointReclaimable(active);
-    Reservation taken = reserveState(active, boundary, supersedes, fromLane ? Refusal::SettledOnce : Refusal::Settled);
+    // A tail only tries: its loss costs no more than a turn that trims it, so no other conversation pays for it.
+    Reservation taken = reserveState(active, boundary, supersedes,
+                                     fromLane || boundary.tail ? Refusal::SettledOnce : Refusal::Settled);
     if (!taken.buffers) {
+      // Lost, a tail costs only a turn that trims it; a cut costs every refused prompt a command boundary.
+      if (boundary.tail && (tokens != end || !fromLane))
+        return true;
       if (fromLane)
         captures.push_back({tokens, false, true});
       return false;
     }
     states.push_back({tokens, std::move(taken.buffers)});
     captures.push_back({tokens, taken.recycled});
+    last = boundary;
     return true;
   };
   for (size_t index = active.stateBoundaryCursor;
@@ -688,7 +697,7 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     // A checkpoint on the way to a state that retires it is not captured.
     const bool passed = boundaries[index].disposable && index + 1 < boundaries.size() &&
                         boundaries[index + 1].tokens <= end &&
-                        !keepsCheckpoint(active, boundaries[index + 1]);
+                        !keepsCheckpoint(active, boundaries[index + 1]) && !boundaries[index + 1].tail;
     if (!passed && !reserve(index))
       return tokens - start;
     if (tokens == end)
