@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #import "MetalBackend.hpp"
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
@@ -1386,9 +1387,20 @@ struct MetalBackend::Impl {
                     item.pipeline =
                         pipelines.find(PipelineKeyView{item.source->pipelineName, item.source->constants})->second;
         }
-        for (const PreparedDispatch &item : dispatches)
-            if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup)
+        for (PreparedDispatch &item : dispatches) {
+            const uint64_t limit = item.pipeline.maxTotalThreadsPerThreadgroup;
+            const auto widths = item.source->rowWidths;
+            if (widths.simd) {
+                const uint32_t width = widths.resolve(item.threads.width, item.pipeline.threadExecutionWidth,
+                                                       std::min(limit, capabilities.maxThreadgroupWidth));
+                if (!width || item.threads.height != 1 || item.threads.depth != 1 ||
+                    item.groups.height != 1 || item.groups.depth != 1)
+                    throw MetalBackendError("unsupported row kernel geometry");
+                item.threads.width = item.threadCount = width;
+            }
+            if (item.threadCount > limit)
                 throw MetalBackendError("threadsPerThreadgroup exceeds pipeline capability");
+        }
     }
 
     // None of `keys` may be cached. Caches each pipeline created, then throws the first failure.

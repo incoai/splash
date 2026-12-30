@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 # The native tests, benchmarks and tools, built in $T. Each is named once in a list and once with its inputs; how it
 # compiles, and that a test runs, follows from the list.
 T := $(BUILD)/engine-tests
@@ -136,7 +137,7 @@ endef
 METAL_TEST_INPUTS := $(sort $(filter $(BUILD)/%,$(subst $(newline), ,$(METAL_TEST_RUNS)))) \
 	$(HOST_STEP_LIB) $T/host-step.metallib
 # Benchmarks, tools and the tests of a real model, which no suite runs.
-TOOLS := model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
+TOOLS := steering-bench model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
 	gguf-projection-benchmark gguf-moe-benchmark vision-tower-benchmark dense-linear-benchmark \
 	message-gate-benchmark weight-digests write-test-clip
 
@@ -261,6 +262,7 @@ $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
 $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)
 $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)
+$T/steering-bench: dev/benchmarks/steering_bench.mm $(LIB)
 $T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/muse-glimmer-target: dev/tests/engine/muse_glimmer_target_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
 	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)

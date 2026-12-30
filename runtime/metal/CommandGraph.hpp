@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "MetalBackend.hpp"
@@ -65,6 +66,9 @@ public:
     push(std::move(pipeline), std::move(buffers), params, groups, threads)
         .indirectThreadgroups = std::move(grid);
   }
+
+  // Only for kernels that own a full row, with the same grid at both widths.
+  void rowWidths(RowWidths widths) { last().rowWidths = widths; }
 
   // Binds at the index after the last dispatch's bindings so far.
   void alsoBind(MetalBuffer buffer) {
