@@ -99,7 +99,7 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
     pages.push_back(readPages(uint64_t{chunk.committed_tokens} + chunk.chunk_tokens, variant.windowTokens));
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, splits.value_or(1)};
   }
-  const uint32_t int8FromPages = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8
+  const uint32_t int8FromPages = int8Activations != Int8Activations::Off && layout.format == kv::Format::Int8
                                      ? calibration.int8QueriesFromPages
                                      : kNever;
   // INT8 queries are compiled in the quads layout alone.
