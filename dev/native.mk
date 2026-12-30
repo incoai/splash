@@ -188,7 +188,7 @@ $T/native-engine-loop: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/native
 $T/native-fd-transport: dev/tests/engine/metal_stand_in.cpp dev/tests/engine/ProtocolPeer.cpp \
 	dev/tests/engine/native_fd_transport_test.cpp
 $T/ane-ffn-calibration: dev/tests/engine/ane_ffn_calibration_test.cpp
-$T/mongrelkv: dev/tests/engine/mongrelkv_test.cpp
+$T/mongrelkv: dev/tests/engine/mongrelkv_test.cpp | $(MONGRELKV_HEADER_DEP)
 $T/cache-property: dev/tests/engine/cache_property_test.cpp
 $T/engine-sim: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/TimingProfile.cpp \
 	dev/tests/engine/engine_sim_test.cpp

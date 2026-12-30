@@ -64,7 +64,14 @@ MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
 PROD_METALFLAGS := -std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime \
 	$(MACOS_TARGET_FLAG)
 MONGRELKV_INCLUDE_DIR ?= ../mongrelkv/c
-MONGRELKV_INCLUDE_FLAG := $(if $(wildcard $(MONGRELKV_INCLUDE_DIR)/mongrelkv.h),-isystem $(MONGRELKV_INCLUDE_DIR))
+MONGRELKV_VENDORED_HEADER := $(BUILD)/mongrelkv/c/mongrelkv.h
+ifeq ($(wildcard $(MONGRELKV_INCLUDE_DIR)/mongrelkv.h),)
+MONGRELKV_HEADER_DEP := $(MONGRELKV_VENDORED_HEADER)
+MONGRELKV_INCLUDE_FLAG := -isystem $(BUILD)/mongrelkv/c
+else
+MONGRELKV_HEADER_DEP :=
+MONGRELKV_INCLUDE_FLAG := -isystem $(MONGRELKV_INCLUDE_DIR)
+endif
 ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime $(MONGRELKV_INCLUDE_FLAG) \
 	$(MACOS_TARGET_FLAG)
 ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
@@ -398,6 +405,12 @@ $(BUILD_ID_STAMP): force-build-identity
 
 $(BUILD_ID_HEADER): $(BUILD_ID_STAMP)
 	@:
+
+$(MONGRELKV_VENDORED_HEADER):
+	@mkdir -p $(dir $@)
+	curl -fsSL https://raw.githubusercontent.com/visorcraft/MongrelKV/v1.0.0/c/mongrelkv.h -o $@.tmp && mv $@.tmp $@
+
+$(ENGINE_BUILD)/MongrelKvCodec.o: | $(MONGRELKV_HEADER_DEP)
 
 $(ENGINE_BUILD)/%.o: runtime/%.cpp
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
