@@ -7,9 +7,12 @@
 #include "engine/Engine.hpp"
 #include "engine/RuntimeMetrics.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -62,6 +65,80 @@ void testLatencyWindowAndThroughput() {
               close(snapshot.draftAcceptanceRate, 1.0 / 7.0) &&
               snapshot.capacityFailures == 1 && snapshot.metalFailures == 1,
           "lifetime runtime counters are incorrect");
+}
+
+// The sort-based nearest-rank formula the selection must reproduce exactly.
+double sortedPercentile(std::vector<double> samples, double fraction) {
+  std::sort(samples.begin(), samples.end());
+  return samples[static_cast<size_t>(std::ceil(fraction * samples.size())) - 1];
+}
+
+// Records one TTFT and one ITL sample with the given latencies.
+void recordLatencies(RuntimeMetrics &metrics, double ttft, double itl) {
+  metrics.tokens(0.0, std::nullopt, 1, ttft);
+  metrics.tokens(0.0, 0.0, 1, itl);
+}
+
+// Quarter-millisecond steps over a narrow range, so windows carry ties.
+double randomLatency(std::mt19937 &generator) {
+  std::uniform_int_distribution<int> quarters(0, 400);
+  return double(quarters(generator)) / 4.0;
+}
+
+// Whether a snapshot's percentiles equal the sorted reference over the
+// samples its window holds.
+bool matchesSortedPercentiles(const RuntimeMetricsSnapshot &snapshot,
+                              const std::vector<double> &ttft,
+                              const std::vector<double> &itl) {
+  return snapshot.ttftP50Milliseconds == sortedPercentile(ttft, 0.50) &&
+         snapshot.ttftP95Milliseconds == sortedPercentile(ttft, 0.95) &&
+         snapshot.itlP50Milliseconds == sortedPercentile(itl, 0.50) &&
+         snapshot.itlP95Milliseconds == sortedPercentile(itl, 0.95);
+}
+
+void testSelectionMatchesSortedPercentiles() {
+  for (const uint32_t seed : {20261019u, 1u, 77u}) {
+    std::mt19937 generator(seed);
+    for (const size_t size : {size_t(1), size_t(2), size_t(3), size_t(19), size_t(20),
+                              size_t(RuntimeMetrics::kLatencyWindow)}) {
+      RuntimeMetrics metrics;
+      std::vector<double> ttft;
+      std::vector<double> itl;
+      for (size_t sample = 0; sample < size; ++sample) {
+        ttft.push_back(randomLatency(generator));
+        itl.push_back(randomLatency(generator));
+        recordLatencies(metrics, ttft.back(), itl.back());
+      }
+      require(matchesSortedPercentiles(metrics.snapshot(), ttft, itl),
+              "selected percentiles differ from the sorted reference");
+    }
+  }
+}
+
+// Once the window is full each sample drops the oldest; the selection must
+// follow the samples the window still holds, and no poll may allocate.
+void testSelectionFollowsTheWrappedWindow() {
+  std::mt19937 generator(5);
+  RuntimeMetrics metrics;
+  const size_t reserved = metrics.percentileScratchCapacity();
+  require(reserved >= RuntimeMetrics::kLatencyWindow,
+          "the percentile scratch is not reserved to the window");
+  std::vector<double> ttft;
+  std::vector<double> itl;
+  for (size_t sample = 0; sample < RuntimeMetrics::kLatencyWindow + 64; ++sample) {
+    ttft.push_back(randomLatency(generator));
+    itl.push_back(randomLatency(generator));
+    recordLatencies(metrics, ttft.back(), itl.back());
+    if (ttft.size() > RuntimeMetrics::kLatencyWindow) {
+      ttft.erase(ttft.begin());
+      itl.erase(itl.begin());
+    }
+    if (sample % 512 == 0 || sample >= RuntimeMetrics::kLatencyWindow - 1)
+      require(matchesSortedPercentiles(metrics.snapshot(), ttft, itl),
+              "selected percentiles differ after the window wrapped");
+    require(metrics.percentileScratchCapacity() == reserved,
+            "a percentile poll reallocated the scratch");
+  }
 }
 
 // A request's gap between two token events is the whole interval, however
@@ -119,6 +196,8 @@ void testValidation() {
 int main() {
   try {
     testLatencyWindowAndThroughput();
+    testSelectionMatchesSortedPercentiles();
+    testSelectionFollowsTheWrappedWindow();
     testDecodeGapIsTheWholeInterval();
     testTickHostTimeIsRecorded();
     testAQuantileIsNeverAboveTheMaximum();
