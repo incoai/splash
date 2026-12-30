@@ -98,6 +98,42 @@ class AssetTests(unittest.TestCase):
                     if fmt == "PNG":
                         self.assertEqual(result.convert("RGBA").getpixel((0, 0))[3], 0)
 
+    def test_cached_sources_still_obey_the_format_and_each_requests_limits(self):
+        cache = systemone_images.SourceCache()
+        charges = []
+
+        def read(assets):
+            return Assets(
+                assets, {}, reserve=charges.append, checkpoint=lambda: None, cache=cache
+            )
+
+        valid = inline(self.png)
+        first = read({"a": valid})
+        with mock.patch.object(systemone_images, "_process") as decode:
+            self.assertEqual(read({"b": valid}).source_bytes, first.source_bytes)
+            self.assertEqual(charges, [first.source_bytes] * 2)
+            with self.assertRaises(APIError) as error:
+                read({"a": inline(self.png, "jpg")})
+            self.assertEqual(error.exception.status, 400)
+            with mock.patch.object(systemone_images, "MAX_DECODED_PIXELS", 280**2):
+                with self.assertRaises(APIError) as error:
+                    read({"a": valid, "b": valid})
+                self.assertEqual(error.exception.status, 413)
+            with mock.patch.object(systemone_images, "MAX_REQUEST_BYTES", 1):
+                with self.assertRaises(APIError) as error:
+                    read({"a": valid})
+                self.assertEqual(error.exception.status, 413)
+            decode.assert_not_called()
+
+    def test_oversize_cache_entries_are_served_without_being_kept(self):
+        cache = systemone_images.SourceCache()
+        cache._entries.budget_bytes = 1
+        for _ in range(2):
+            kind, data, pixels = cache.process(self.png, "png", 280**2, 0)
+            self.assertEqual((kind, pixels), ("png", 280**2))
+            self.assertTrue(data.startswith(b"\x89PNG"))
+            self.assertEqual(cache._entries.bytes, 0)
+
     def test_rejects_paths_urls_wrong_types_and_forged_formats(self):
         png = inline(self.png)
         for asset in (

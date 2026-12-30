@@ -3,6 +3,7 @@ import json
 import unittest
 from contextlib import closing, contextmanager
 from pathlib import Path
+from unittest import mock
 
 import httpx
 
@@ -14,6 +15,7 @@ from dev.tests.server_fixtures import (
     bpe_tokenizer,
     serve_context,
 )
+from server import systemone_images
 from server.chat_format import QWEN
 from server.chat_templates import ChatTemplates
 
@@ -189,6 +191,26 @@ class SystemOneVisionTests(HarnessTestCase):
             self.prompt(request, color, BLUE)
         self.assertEqual(self.http.get("/status")["image_cache"]["entries"], 3)
 
+    def test_source_cache_follows_file_content_and_salt_across_upload_formats(self):
+        self.serve(*(Plan(logits=(1, 0)) for _ in range(4)))
+        body = batch(cache_salt="one")
+        self.assertNotIn("systemone_uploads", vars(self.http.app))
+        with mock.patch.object(
+            systemone_images, "_process", wraps=systemone_images._process
+        ) as decode:
+            self.post(body)
+            self.assertEqual(decode.call_count, 1)
+            body["state"] = {"screen": "new-ref"}
+            body["assets"] = {"new-ref": body["assets"][SCREEN]}
+            self.post(body, upload=True)
+            self.assertEqual(decode.call_count, 1)
+            body["cache_salt"] = "two"
+            self.post(body)
+            self.assertEqual(decode.call_count, 2)
+            body["assets"]["new-ref"] = asset(BLUE)
+            self.post(body)
+            self.assertEqual(decode.call_count, 3)
+
     def test_only_the_box_generates_in_a_mixed_batch(self):
         tokens = self.tokenizer.encode("[100,200,750,900]", add_special_tokens=False)
         runtime = self.serve(Plan([tokens]), Plan(logits=(1, 0)))
@@ -363,6 +385,7 @@ class SystemOneVisionTests(HarnessTestCase):
         (request,) = runtime.requests
         self.prompt(request, RED)
         self.assertEqual(request.frame.score_tokens, ())
+        self.assertNotIn("systemone_uploads", vars(self.http.app))
 
 
 if __name__ == "__main__":

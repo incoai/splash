@@ -1,15 +1,18 @@
 """System One image uploads and literal references in JSON string values."""
 
 import base64
+import hashlib
 import io
 import json
 import struct
+import threading
 import zlib
 from collections import deque
 
 from . import images, json_codec
 from .chat_messages import media_part
 from .errors import APIError, ImageCountError
+from .lru import LRUCache, memoized
 from .protocol import MAX_IMAGE_SPANS
 
 MAX_FILE_BYTES = 16 << 20
@@ -195,10 +198,7 @@ def _jpeg_source(raw):
     raise APIError(400, "invalid JPEG segments or too many scans")
 
 
-def _process(raw, declared, pixels_left):
-    """Re-encode the stored pixels without orientation, profiles or comments."""
-    from PIL import Image
-
+def _image_kind(raw, declared):
     if len(raw) > MAX_FILE_BYTES:
         raise _too_large("image file exceeds 16 MiB")
     if raw.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -209,6 +209,13 @@ def _process(raw, declared, pixels_left):
         raise APIError(400, "expected a PNG or JPEG image")
     if declared is not None and ("jpeg" if declared == "jpg" else declared) != kind:
         raise APIError(400, "image format does not match the uploaded file")
+    return kind
+
+
+def _process(raw, kind, pixels_left):
+    """Re-encode the stored pixels without orientation, profiles or comments."""
+    from PIL import Image
+
     try:
         source = _png_source(raw, pixels_left) if kind == "png" else _jpeg_source(raw)
         with Image.open(source, formats=(kind.upper(),)) as image:
@@ -223,13 +230,35 @@ def _process(raw, declared, pixels_left):
                 image.save(output, "PNG", transparency=transparency)
             else:
                 image.save(output, "JPEG", quality="keep")
-            return kind, output.getvalue(), image.width * image.height
+            return output.getvalue(), image.width * image.height
     except APIError:
         raise
     except (Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise _too_large("image dimensions are too large") from None
     except Exception as error:
         raise APIError(400, "invalid or damaged image") from error
+
+
+class SourceCache:
+    """Keep only sanitized bytes. Repeated uploads skip decoding and re-encoding."""
+
+    def __init__(self):
+        self._entries = LRUCache(8 << 20, capacity=128)
+        self._lock = threading.Lock()
+
+    def process(self, raw, declared, pixels_left, salt):
+        # The format declaration and request budgets still apply on a hit.
+        kind = _image_kind(raw, declared)
+        key = salt, hashlib.sha256(raw).digest()
+
+        def prepare():
+            data, pixels = _process(raw, kind, pixels_left)
+            return (data, pixels), len(data)
+
+        data, pixels = memoized(self._entries, self._lock, key, prepare)
+        if pixels > pixels_left:
+            raise _too_large("too many decoded image pixels in one request")
+        return kind, data, pixels
 
 
 class _Matcher:
@@ -396,9 +425,11 @@ class _Expansion:
 class Assets:
     """Request-local catalog. Each use shares the same immutable data URL."""
 
-    def __init__(self, assets, files, *, reserve, checkpoint):
+    def __init__(self, assets, files, *, reserve, checkpoint, cache=None, cache_salt=0):
         checkpoint()
         _check_assets(assets, files)
+        if cache is None:
+            cache = SourceCache()
         self._checkpoint = checkpoint
         self._images = {}
         self.source_bytes = 0
@@ -414,7 +445,9 @@ class Assets:
                 if "part" in asset
                 else _decode_base64(asset.get("data_base64"))
             )
-            kind, data, pixels = _process(raw, asset.get("format"), pixels_left)
+            kind, data, pixels = cache.process(
+                raw, asset.get("format"), pixels_left, cache_salt
+            )
             checkpoint()
             pixels_left -= pixels
             remaining -= len(data)

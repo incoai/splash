@@ -735,7 +735,12 @@ def prepare_systemone(
             if not app.vision:
                 raise APIError(400, VISION_UNAVAILABLE)
             assets = Assets(
-                body.get("assets"), files or {}, reserve=reserve, checkpoint=checkpoint
+                body.get("assets"),
+                files or {},
+                reserve=reserve,
+                checkpoint=checkpoint,
+                cache=app.systemone_uploads,
+                cache_salt=cache_salt,
             )
             assets.validate_references(**body)
         for qid, spec in specs:

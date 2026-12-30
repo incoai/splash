@@ -368,6 +368,12 @@ class Frontend:
         status["latency"] = self.latencies.snapshot()
         return status
 
+    @cached_property
+    def systemone_uploads(self):
+        from .systemone_images import SourceCache
+
+        return SourceCache()
+
     def _prepare_images(self, messages, deadline, *, check_context=True):
         """Describe the images in the order the template renders them; their pixels are fetched later, on demand."""
         urls = media_urls(messages, "image_url")
