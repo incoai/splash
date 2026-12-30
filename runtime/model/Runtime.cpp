@@ -609,9 +609,13 @@ struct Runtime::Impl {
                                                 geometry.prefillChunks);
                         },
                         value.model.target)),
-        // The draft runs without the adapter, and reads a split head by its leading bits.
+        // The draft runs without the adapter, and reads an 8-bit split head by its leading bits.
         draftModel(value.model.draft, geometry.draft.longestBlock, value.backend, operators,
-                   withoutLora(targetModel->vocabularyProjection()).leadingBits(),
+                   [&] {
+                     ops::Projection head = withoutLora(targetModel->vocabularyProjection());
+                     const auto &segments = head.blocks().segments;
+                     return segments.size() == 1 && segments.front().formatId == GGUF_FMT_Q6K ? head : head.leadingBits();
+                   }(),
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),

@@ -112,6 +112,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   if (registers(calibration, unit.segments, w.rows))
     return {.tile = LinearTile::GgufRegister,
             .splits = tierSplits(n / GGUF_TILE_COLUMNS, k, cores, kRegisterSplits)};
+  if (unit.segments.split) return {.tile = LinearTile::GgufPrefill};
   const LinearConfig config = stagedProjection(calibration, w);
   return config.splits == 1 && unsplitLeavesRowGroups(w.rows) && prefillWholeGroups(calibration, w.rows, n)
              ? LinearConfig{.tile = LinearTile::GgufPrefill}

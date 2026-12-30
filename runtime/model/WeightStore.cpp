@@ -220,11 +220,13 @@ ops::Projection readHead(WeightFile &file, uint32_t vocabulary, uint32_t inputSi
     if (segment.outputSize != vocabulary || segment.inputSize != inputSize)
         throw WeightStoreError("the head does not match the layout");
     if (file.splitHead) {
-        const uint64_t groups = uint64_t{vocabulary} * inputSize / 32, leading = groups * QUANT_LEADING_BYTES;
-        const metal::MetalBuffer planes = segment.plane0;
         segment.codes = ops::QuantizedSegment::Codes::Split;
-        segment.plane0 = file.view(planes, 0, leading);
-        segment.plane1 = file.view(planes, leading, groups * QUANT_TRAILING_BYTES);
+        if (segment.formatId != GGUF_FMT_Q6K) {
+            const uint64_t groups = uint64_t{vocabulary} * inputSize / 32, leading = groups * QUANT_LEADING_BYTES;
+            const metal::MetalBuffer planes = segment.plane0;
+            segment.plane0 = file.view(planes, 0, leading);
+            segment.plane1 = file.view(planes, leading, groups * QUANT_TRAILING_BYTES);
+        }
         segment.norms = file.section(uint64_t{vocabulary} * sizeof(float), "logits-norms");
     }
     ops::Projection head{vocabulary, inputSize, ops::BlockWeights{{std::move(segment)}}};

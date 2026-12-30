@@ -5,6 +5,7 @@
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/gguf_tile.h"
+#include "metal/kernels/common/logit_key.h"
 #include "metal/kernels/common/quant_formats.h"
 #include "metal/kernels/common/sgmatrix.h"
 #include "metal/kernels/common/split_reduce.h"
@@ -33,7 +34,8 @@ template <class F> struct Shape {
   // a format takes only rows of whole 256 inputs here.
   static_assert(F::MetaGroups == 8 || F::MetaGroups == 4 || F::MetaGroups == 2 || F::MetaGroups == 1,
                 "a meta unit is one, two, four or eight groups");
-  static_assert(UnitSpans * GGUF_TABLE16_SPAN_INPUTS == quant_register_unit(F::Id),
+  static_assert((F::Id & (GGUF_FMT_SPLIT | GGUF_FMT_LEADING)) ||
+                    UnitSpans * GGUF_TABLE16_SPAN_INPUTS == quant_register_unit(F::Id),
                 "the host splits K in the coefficient units of quant_register_unit");
   static_assert(!Wide || (HasMin && !Seeded), "wide codes have a min per group");
   static_assert(F::Group == 16 || (F::Group % 32 == 0 && F::Group <= 32 * F::MetaGroups),
@@ -116,24 +118,19 @@ template <class F> inline Coef<F> coefficient(CoefSource<F> src, uint u, uint j)
   else return s;
 }
 
-// A threadgroup decodes GGUF_TILE_COLUMNS columns of one segment and K partition tg.y for L request lanes of eight
-// rows, into bf16 rows or, for the epilogue GGUF_DECODE_FLOAT32, fp32 ones.
+// Accumulates L lanes of 8 rows over coefficient units [u0, u1) into acc[L][2].
 template <class F, uint L>
-inline void decode(device const bfloat *table, device const float *sums, device uchar *w0,
-                   device uchar *w1, device uchar *meta, device bfloat *out,
-                   device coherent(device) float *partials, device atomic_uint *counters,
-                   device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg, uint tid, uint sg,
-                   uint lane, threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs,
-                   threadgroup uint *arrival) {
+inline void accumulate(device const bfloat *table, device const float *sums, device uchar *w0,
+                       device uchar *w1, device uchar *meta, uint K, uint tg_x, uint u0, uint u1, uint sg,
+                       uint lane, threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs,
+                       thread float2 (&acc)[L][2]) {
   typedef Shape<F> S;
   typedef Coef<F> C;
   constexpr uint FG = 4 / S::CG;  // fragments per chain
-  const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
-  const uint units = spans / S::UnitSpans;
-  const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
+  const uint groups = K / 32;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint fm = l.fm, fn = l.fn, c = fn / 2;
-  const uint base = tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
+  const uint base = tg_x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
              plane_row = base % QUANT_TILE_ROWS;
   constexpr uint NC = GGUF_REGISTER_COLUMNS;
   threadgroup C *cu = coefs + sg * NC * S::J;
@@ -159,7 +156,6 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   device const float2 *pairs = reinterpret_cast<device const float2 *>(sums);
   const uint tilePairs = uint(table16_sums_per_tile(K)) / 2, sums32 = uint(table16_sums32_offset(K)) / 2;
 
-  float2 acc[L][2];
 #pragma unroll
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
   load(cur);
@@ -243,6 +239,25 @@ inline void decode(device const bfloat *table, device const float *sums, device 
       }
     }
   }
+}
+
+// A threadgroup decodes GGUF_TILE_COLUMNS columns of one segment and K partition tg.y for L request lanes of eight
+// rows, into bf16 rows or, for the epilogue GGUF_DECODE_FLOAT32, fp32 ones.
+template <class F, uint L>
+inline void decode(device const bfloat *table, device const float *sums, device uchar *w0,
+                   device uchar *w1, device uchar *meta, device bfloat *out,
+                   device coherent(device) float *partials, device atomic_uint *counters,
+                   device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg, uint tid, uint sg,
+                   uint lane, threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs,
+                   threadgroup uint *arrival) {
+  typedef Shape<F> S;
+  const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, splits = p.splits;
+  const uint units = spans / S::UnitSpans;
+  const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint fm = l.fm, fn = l.fn;
+  float2 acc[L][2];
+  accumulate<F, L>(table, sums, w0, w1, meta, K, tg.x, u0, u1, sg, lane, lut, coefs, acc);
   const uint column0 = p.out_offset + tg.x * GGUF_TILE_COLUMNS, stride = p.out_stride;
   const auto store = [&](uint row, uint column, float v) {
     gguf_decode_store(out, v, aux, ulong(row) * stride + column0 + column, epilogue);
@@ -269,6 +284,97 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   split_add<GGUF_TILE_COLUMNS, L * 8, GGUF_REGISTER_THREADS>(
       splits, L * 8, tid, [&](uint s, uint row, uint column, uint) { return partial(s, row, column); }, store);
   split_release(counter, tid);
+}
+
+struct RankedRow {
+  atomic_uint floor;
+  float norm;
+  atomic_uint best[GGUF_RANKED_TOKENS];
+};
+static_assert(sizeof(RankedRow) == sizeof(GgufRankedRow), "a ranked row is the same on both sides");
+
+inline void rank(device RankedRow &row, uint most, uint key, uint lane) {
+  for (bool placed = false;;) {
+    uint held = ~0u, at = 0;
+    for (uint i = lane; i < most; i += 32) {
+      const uint best = atomic_load_explicit(&row.best[i], memory_order_relaxed);
+      if (best < held) held = best, at = i;
+    }
+    uint least = simd_min(held);
+    if (lane == 0) atomic_fetch_max_explicit(&row.floor, least, memory_order_relaxed);
+    if (placed || key <= least) return;
+    const bool first = simd_min(held == least ? lane : 32u) == lane;
+    placed = simd_or(uint(first && atomic_compare_exchange_weak_explicit(&row.best[at], &least, key, memory_order_relaxed,
+                                                                         memory_order_relaxed)));
+  }
+}
+
+template <class F, uint L>
+inline void decode_ranked(device const bfloat *table, device const float *sums, device uchar *w0, device uchar *w1,
+                          device uchar *meta, device const float *norms, device RankedRow *ranked, device float *out,
+                          constant GgufRankedParams &params, uint tg_x, uint tid, uint sg, uint lane,
+                          threadgroup const bfloat2 *lut, threadgroup float2 *coefs, threadgroup uint *shared_any,
+                          threadgroup atomic_uint *row_max) {
+  typedef typename F::Leading Lead;
+  const uint K = params.column.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS;
+  const uint live = params.column.rows, stride = params.column.out_stride;
+  const uint column0 = tg_x * GGUF_TILE_COLUMNS;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint fm = l.fm, fn = l.fn;
+  float2 acc[L][2];
+  accumulate<Lead, L>(table, sums, w0, w1, meta, K, tg_x, 0, spans / Shape<Lead>::UnitSpans, sg, lane, lut,
+                      reinterpret_cast<threadgroup Coef<Lead> *>(coefs), acc);
+  bool reaches = false;
+#pragma unroll
+  for (uint r = 0; r < L; ++r)
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf)
+#pragma unroll
+      for (uint i = 0; i < 2; ++i) {
+        const uint row = r * 8 + fn + i;
+        const uint col = sg * GGUF_REGISTER_COLUMNS + nf * 8 + fm;
+        if (row < live && column0 + col < params.tokens) {
+          const float most = acc[r][nf][i] + norms[column0 + col] * ranked[row].norm;
+          reaches |= logit_key(most) >= atomic_load_explicit(&ranked[row].floor, memory_order_relaxed);
+        }
+      }
+  const uint any = simd_or(uint(reaches));
+  if (lane == 0) shared_any[sg] = any;
+  if (tid < L * 8) atomic_store_explicit(&row_max[tid], kNoKey, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if ((shared_any[0] | shared_any[1] | shared_any[2] | shared_any[3]) != 0u) {
+    accumulate<F, L>(table, sums, w0, w1, meta, K, tg_x, 0, spans / Shape<F>::UnitSpans, sg, lane, lut,
+                     reinterpret_cast<threadgroup Coef<F> *>(coefs), acc);
+#pragma unroll
+    for (uint r = 0; r < L; ++r)
+#pragma unroll
+      for (uint i = 0; i < 2; ++i) {
+        const uint row = r * 8 + fn + i;
+        if (row >= live) continue;
+        uint k = kNoKey;
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf) {
+          const uint col = sg * GGUF_REGISTER_COLUMNS + nf * 8 + fm;
+          if (column0 + col < params.tokens) k = max(k, logit_key(acc[r][nf][i]));
+        }
+        if (k != kNoKey) atomic_fetch_max_explicit(&row_max[row], k, memory_order_relaxed);
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint row = sg; row < live; row += 4) {
+      const uint key = atomic_load_explicit(&row_max[row], memory_order_relaxed);
+      if (key != kNoKey) rank(ranked[row], params.most, key, lane);
+    }
+  }
+#pragma unroll
+  for (uint r = 0; r < L; ++r)
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf)
+#pragma unroll
+      for (uint i = 0; i < 2; ++i) {
+        const uint row = r * 8 + fn + i;
+        if (row < live)
+          out[ulong(row) * stride + column0 + sg * GGUF_REGISTER_COLUMNS + nf * 8 + fm] = acc[r][nf][i];
+      }
 }
 
 } // namespace gguf_sg
@@ -309,8 +415,31 @@ constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)
   GGUF_SG_KERNEL(F, f, 1) GGUF_SG_KERNEL(F, f, 2) GGUF_SG_KERNEL(F, f, 3) GGUF_SG_KERNEL(F, f, 4)
 QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
 GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
+GGUF_SG_FORMAT(FmtSplitWhole<FmtQ6K>, q6k_split)
+GGUF_SG_FORMAT(FmtSplitLeading<FmtQ6K>, q6k_leading)
 #undef GGUF_SG_FORMAT
 #undef GGUF_SG_KERNEL
+
+#define GGUF_SG_RANKED_KERNEL(F, f, L)                                                                        \
+  kernel void gguf_decode_sg_##f##_ranked_l##L(                                                               \
+      device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                       \
+      device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],       \
+      device const float *norms [[buffer(5)]], device gguf_sg::RankedRow *ranked [[buffer(6)]],               \
+      device float *out [[buffer(7)]], constant GgufRankedParams &p [[buffer(8)]],                            \
+      uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                   \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup bfloat2 lut[1];                                                                               \
+    threadgroup float2 coefs[gguf_sg::kCoefFloat2s];                                                          \
+    threadgroup uint shared_any[4];                                                                           \
+    threadgroup atomic_uint row_max[L * 8];                                                                   \
+    gguf_sg::decode_ranked<F, L>(table, sums, w0, w1, meta, norms, ranked, out, p, tg_x, tid, sg, lane, lut, \
+                                 coefs, shared_any, row_max);                                                 \
+  }
+#define GGUF_SG_RANKED_FORMAT(F, f) \
+  GGUF_SG_RANKED_KERNEL(F, f, 1) GGUF_SG_RANKED_KERNEL(F, f, 2) GGUF_SG_RANKED_KERNEL(F, f, 3) GGUF_SG_RANKED_KERNEL(F, f, 4)
+GGUF_SG_RANKED_FORMAT(FmtSplitWhole<FmtQ6K>, q6k)
+#undef GGUF_SG_RANKED_FORMAT
+#undef GGUF_SG_RANKED_KERNEL
 
 // Up to three column segments in one dispatch, all with the same K splits. A pipeline holds only its dispatch's
 // formats: with all of them the first start takes far longer and the kernel spills registers.

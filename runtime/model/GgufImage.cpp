@@ -673,11 +673,13 @@ uint32_t floatKernelType(uint32_t type, const PlanOptions &options, const Weight
              : type;
 }
 
-void splitHead(Image &image) {
+void splitHead(Image &image, bool quads) {
   if (image.repacks.empty()) return;
   Repack &head = image.repacks.back();
-  if (head.norms || !quant_splits(head.format)) return;
-  head.plane1 = head.plane0 + head.rows * (head.columns / 32) * QUANT_LEADING_BYTES;
+  const bool supported = quads ? quant_splits(head.format) : head.format == GGUF_FMT_Q6K;
+  if (head.norms || !supported) return;
+  if (head.format != GGUF_FMT_Q6K)
+    head.plane1 = head.plane0 + head.rows * (head.columns / 32) * QUANT_LEADING_BYTES;
   head.norms = alignWeightOffset(image.bytes);
   image.bytes = alignWeightOffset(head.norms + head.rows * sizeof(float));
 }

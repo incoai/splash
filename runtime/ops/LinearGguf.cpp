@@ -888,18 +888,33 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
 
 void Linear::addRankedHead(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &head, uint32_t rows,
                            const HeadRanks &ranks) const {
-  requireQuadLanes(calibration_);
   if (!head.ranks(rows) || !rows || !ranks.most || ranks.most > GGUF_RANKED_TOKENS || !ranks.tokens ||
       ranks.tokens > head.outputSize)
     throw std::invalid_argument("invalid ranked head");
   const QuantizedSegment &s = head.blocks().segments.front();
   const uint32_t n = head.outputSize, k = head.inputSize;
-  const uint32_t storage = matrixStorageRows(rows);
   requireSegmentPlanes(s, "ranked head");
   requireBytes(s.norms, uint64_t{n} * sizeof(float), "ranked head norms");
-  requireBytes(b.input, uint64_t{storage} * k * 2, "ranked head input");
   requireBytes(b.output, uint64_t{rows} * n * sizeof(float), "ranked head output");
   requireBytes(ranks.rows, uint64_t{rows} * sizeof(GgufRankedRow), "ranked rows");
+  if (calibration_.matmulLanes == MatmulLanes::Pairs) {
+    const uint32_t lanes = tableTiles(rows);
+    if (!lanes || lanes > 4 || s.formatId != GGUF_FMT_Q6K)
+      throw std::invalid_argument("unsupported Apple9 ranked head format or lanes");
+    requireBytes(b.input, uint64_t{rows} * k * 2, "ranked head input");
+    if (b.prepared.layout != LinearInput::Table16 || !b.prepared.source.sameView(b.input))
+      graph.add("decode_linear_gguf_prepare", {b.input, b.scratch.input, b.scratch.sums}, k,
+                {k / 32, lanes, 1}, {128, 1, 1});
+    graph.add("gguf_rank_rows", {b.input, ranks.rows}, k, {rows, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+    graph.add("gguf_decode_sg_q6k_ranked_l" + std::to_string(lanes),
+              {b.scratch.input, b.scratch.sums, s.plane0, s.plane1, s.meta, s.norms, ranks.rows, b.output},
+              GgufRankedParams{{rows, k, n, 0, s.kernelFormat(), 1}, ranks.most, ranks.tokens},
+              {n / GGUF_TILE_COLUMNS, 1, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    return;
+  }
+  requireQuadLanes(calibration_);
+  const uint32_t storage = matrixStorageRows(rows);
+  requireBytes(b.input, uint64_t{storage} * k * 2, "ranked head input");
   graph.add("gguf_rank_rows", {b.input, ranks.rows}, k, {rows, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
   graph.add("gguf_matrix_ranked_m" + std::to_string(storage),
             {b.input, s.plane0, s.plane1, s.meta, s.norms, ranks.rows, b.output},
