@@ -236,6 +236,58 @@ class HttpTransportTests(HarnessTestCase):
             harness.request("POST", "/v1/chat/completions", chat_body())[0], 200
         )
 
+    def test_ingress_slot_is_held_until_a_stopped_request_ends(self):
+        for path, body in (
+            ("/v1/chat/completions", chat_body(stop="second", reasoning_effort="none")),
+            ("/v1/completions", {"prompt": "x", "stop": "second", "stream": True}),
+        ):
+            with self.subTest(path=path):
+                draining = Plan([[14], [15], [4]], reason="length", hold_done=True)
+                runtime = FakeRuntime(draining)
+                harness = self.harness(runtime, queue_size=1)
+                status, _, payload = harness.request("POST", path, body)
+                self.assertEqual(status, 200)
+                self.assertIn(b'"finish_reason":"stop"', payload.replace(b" ", b""))
+                self.assertTrue(draining.ended.wait(1))
+                # Refused at the gate, not by the runtime.
+                self.assertEqual(harness.request("POST", path, body)[0], 503)
+                self.assertEqual(len(harness.tokenizer.templates), path.count("chat"))
+                self.assertEqual(harness.server.requests.stats()["active"], 1)
+                draining.done_release.set()
+                self._wait_for_http_active(harness.server.requests, 0)
+                self.assertEqual(harness.request("POST", path, body)[0], 200)
+                self._wait_for_http_active(harness.server.requests, 0)
+
+    def test_a_client_lost_after_an_early_done_frees_its_slot_once(self):
+        draining = Plan([[14], [15], [4]], reason="length", hold_done=True)
+        runtime = FakeRuntime(draining)
+        harness = self.harness(runtime, queue_size=2)
+
+        def lost(handler, *_):
+            handler.close_connection = True
+            raise BrokenPipeError
+
+        with mock.patch.object(api.FrontendHandler, "send_json", lost):
+            connection = harness.connection()
+            self.addCleanup(connection.close)
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                json.dumps(chat_body(stop="second", reasoning_effort="none")),
+                {"Content-Type": "application/json"},
+            )
+            with self.assertRaises(ConnectionError):
+                connection.getresponse()
+        self.assertEqual(harness.server.requests.stats()["active"], 1)
+        # Another request's slot, which a second release would free.
+        self.assertTrue(harness.server.requests.acquire())
+        draining.done_release.set()
+        self._wait_for_http_active(harness.server.requests, 1)
+        harness.backend.drain(1.0)
+        harness.backend.close()
+        self.assertEqual(harness.server.requests.stats()["active"], 1)
+        self.assertEqual((runtime.stop_count, runtime.cancel_count), (1, 0))
+
     def test_ingress_releases_slot_after_parse_preparation_and_native_errors(self):
         harness = self.harness(FakeRuntime(), queue_size=1)
         self.assertEqual(harness.raw_post(b"{", 1)[0], 400)

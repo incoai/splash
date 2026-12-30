@@ -638,8 +638,13 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 self._body_reservation = None
             # Drop the job now: freeing it returns the input it retains, and the handler
             # lives on while finish() drains an upload.
-            self._submitted = None
-            admission.release()
+            submitted, self._submitted = self._submitted, None
+            # A request done at a stop match can still run: until it ends it holds its
+            # slot, as it does its place under the native pending limit.
+            if submitted is None or not self.app.backend.release_after_drain(
+                submitted, admission.release
+            ):
+                admission.release()
             self.app.latencies.observe("http_request", time.monotonic() - started_at)
 
     def _serve(self, route, started_at):

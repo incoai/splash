@@ -353,6 +353,9 @@ class CallbackStreamer:
             if tag_text is not None:
                 # The run before the tag may still hold back text, which must come first.
                 self._end_run()
+                if self.stop_sequence is not None:
+                    # on_stop has read the tokens already, without the tag.
+                    break
             self.token_ids.append(token_id)
             self.text_starts.append(self.text_length)
             if tag_text is not None:
@@ -427,6 +430,8 @@ class _JobState:
     streamer: CallbackStreamer
     call: object | None = None
     terminal_enqueued: bool = False
+    # The client has had its done, at a stop match; the call's completion then only records the request.
+    client_done: bool = False
     detached: bool = False
     shutdown_requested: bool = False
     first_token_batch_tokens: int = 0
@@ -441,6 +446,12 @@ class _JobState:
     # The engine sent it tokens, so it must not be re-run. Set by the reader thread before the grammar or the streamer
     # can fail or wait.
     output_began: bool = False
+    # time.monotonic() values, for the times of a done sent at a stop match.
+    submitted_at: float = field(default_factory=time.monotonic)
+    started_at: float = math.nan
+    first_token_at: float = math.nan
+    # What the client's request holds past its early done, until the call has ended.
+    release: Callable[[], None] | None = None
 
     def detach(self):
         self.detached = True
@@ -1099,9 +1110,15 @@ class NativeBackend:
         state = None
 
         def stop_matched():
-            call = None
             with self.lock:
                 call = state.call
+                # The engine ends the request only after the decode step under way, which the client need not wait for.
+                if job.constraint is None and not (
+                    state.terminal_enqueued or state.detached
+                ):
+                    job.events.put(("done", self._early_result(state)))
+                    # Set last: if the result fails, the call's completion ends the request with that error.
+                    state.client_done = True
             if call is not None:
                 call.stop()
 
@@ -1242,11 +1259,25 @@ class NativeBackend:
             del self.active[state.job.request_id]
             if not self.active:
                 self.drained.notify_all()
+        if state.release is not None:
+            state.release()
+            state.release = None
+
+    def release_after_drain(self, job, release):
+        """Call `release` once the engine has ended `job`, whose client had its done early; False if it need not wait.
+        It is called under the lock, so it must not block."""
+        with self.lock:
+            state = self.active.get(job.request_id)
+            if state is None or not state.client_done:
+                return False
+            state.release = release
+            return True
 
     def _on_event(self, state, event):
         job = state.job
         if isinstance(event, wire.StartEvent):
             state.started = True
+            state.started_at = time.monotonic()
             cache = CacheInfo(
                 "hit" if event.matched_prompt_tokens else "miss",
                 event.matched_prompt_tokens,
@@ -1305,6 +1336,7 @@ class NativeBackend:
                 job.latency.tokens()
             if event.sequence_offset == 0:
                 state.first_token_batch_tokens = len(event.tokens)
+                state.first_token_at = time.monotonic()
             if job.constraint is not None:
                 job.constraint.commit(event.tokens)
             state.streamer.put_tokens(event.tokens)
@@ -1326,6 +1358,27 @@ class NativeBackend:
             self._end_parked([parked], error)
         if call is not None:
             call.cancel()
+
+    @staticmethod
+    def _early_result(state):
+        """The result at a stop match, from the server's own figures: the engine's come with the call's completion."""
+        job = state.job
+        streamer = state.streamer
+        now = time.monotonic()
+        prompt_tokens = len(job.prompt_tokens)
+        return NativeResult(
+            reason="stop",
+            prompt_tokens=prompt_tokens,
+            completion_tokens=len(streamer.token_ids),
+            start_to_first_token_ms=(state.first_token_at - state.started_at) * 1000.0,
+            first_token_to_done_ms=(now - state.first_token_at) * 1000.0,
+            request_wall_ms=(now - state.submitted_at) * 1000.0,
+            prefill_tokens=max(0, prompt_tokens - job.cache.matched_tokens),
+            cache=job.cache,
+            stop_sequence=streamer.stop_sequence,
+            first_token_batch_tokens=state.first_token_batch_tokens,
+            text_starts=streamer.text_starts,
+        )
 
     def _finalize_loop(self):
         while True:
@@ -1434,7 +1487,8 @@ class NativeBackend:
             result = None
             error = APIError(503, "server is shutting down", "server_shutdown")
         self._record(job, result=result, error=error, request_id=call.request_id)
-        job.events.put(("error", error) if error else ("done", result))
+        if not state.client_done:
+            job.events.put(("error", error) if error else ("done", result))
 
     def _park_locked(self, state, call):
         """Park `state` for one re-run on the relaunched engine; False if it must end instead."""
@@ -1598,6 +1652,7 @@ class NativeBackend:
                         else state.job.engine_request_id
                     ),
                 )
-                state.job.events.put(("error", error))
+                if not state.client_done:
+                    state.job.events.put(("error", error))
             self.terminals.put(None)
             self.finalizer.join()

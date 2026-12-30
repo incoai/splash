@@ -184,6 +184,12 @@ def success_result(
     )
 
 
+def end(transport):
+    """Close `transport` once its requests have ended; nothing more is recorded or sent then."""
+    transport.drain(1.0)
+    transport.close()
+
+
 class BackendCase(unittest.TestCase):
     def make_transport(self, runtime=None):
         runtime = runtime or DrivenRuntime()
@@ -1807,6 +1813,188 @@ class NativeBackendRetryTests(unittest.TestCase):
             self.assertEqual(draining.result(timeout=3), 0)
         self.assert_error(job, 503, "server_shutdown")
 
+    def stopped_early(self, job, call):
+        """Match the stop sequence "8" of `job` in `call`; its events, the done among them while the call runs on."""
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        call.emit(wire.TokensEvent(call.request_id, 0, (7, 8, 9)))
+        events = self.events_to_terminal(job)
+        self.assertEqual((events[-1][0], events[-1][1].stop_sequence), ("done", "8"))
+        self.assertFalse(call.done)
+        return events
+
+    def outcomes(self):
+        return [(record["outcome"], record["request_id"]) for record in self.records]
+
+    def test_an_engine_failing_after_an_early_done_changes_only_the_record(self):
+        job = make_job(stop_sequences=("8",))
+        self.transport.submit(job)
+        call = self.native.calls[0]
+        self.stopped_early(job, call)
+        release = mock.Mock()
+        self.assertTrue(self.transport.release_after_drain(job, release))
+
+        self.native.fail()
+        call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
+        self.relaunch()
+        end(self.transport)
+
+        release.assert_called_once_with()
+        self.assertEqual(len(self.native.calls), 1)
+        self.assertTrue(job.events.empty())
+        self.assertEqual(self.outcomes(), [("started", 1), ("error", 1)])
+        self.assertEqual(self.records[-1]["error_code"], "runtime_unavailable")
+
+    def test_a_rerun_that_matches_a_stop_is_done_early(self):
+        job = make_job(stop_sequences=("8",))
+        self.failed_before_its_first_token(job)
+        self.relaunch()
+        call = self.native.calls[1]
+        events = self.stopped_early(job, call)
+
+        call.complete(result=success_result(call, tokens=(7, 8, 9)))
+        end(self.transport)
+
+        self.assertEqual([kind for kind, _ in events], ["start", "text", "done"])
+        self.assertTrue(job.events.empty())
+        self.assertEqual(
+            self.outcomes(), [("started", 1), ("retry", 1), ("started", 2), ("stop", 2)]
+        )
+
+
+class NativeBackendEarlyDoneTests(BackendCase):
+    """An unconstrained request is done at its stop match, before the engine has ended the call."""
+
+    def stopped(self, runtime=None, **fields):
+        """A backend, its records, and a job with its call, which matched the stop sequence "8"."""
+        transport, runtime, job, call = self.submitted(
+            runtime, stop_sequences=("8",), **fields
+        )
+        records = []
+        transport.request_logger = records.append
+        call.emit(wire.StartEvent(call.request_id, 2, 2))
+        call.emit(wire.TokensEvent(call.request_id, 0, (7, 8, 9)))
+        return transport, records, job, call
+
+    def test_a_stop_match_is_done_before_the_call_and_recorded_after_it(self):
+        transport, records, job, call = self.stopped()
+
+        kind, result = self.terminal(job)
+        self.assertEqual((kind, call.done), ("done", False))
+        self.assertEqual(transport.runtime.stop_count, 1)
+        self.assertEqual((result.reason, result.stop_sequence), ("stop", "8"))
+        self.assertEqual((result.prompt_tokens, result.prefill_tokens), (4, 2))
+        self.assertEqual(result.completion_tokens, 2)
+        self.assertEqual(list(result.text_starts), [0, 1])
+        self.assertEqual(result.cache.matched_tokens, 2)
+        self.assertEqual(
+            set(result.metrics["request_latency"]),
+            {
+                "start_to_first_token_ms",
+                "first_token_to_done_ms",
+                "wall_ms",
+                "ttft_ms",
+                "queue_to_start_ms",
+            },
+        )
+        self.assertNotIn("speculation", result.metrics)
+        self.assertEqual([record["outcome"] for record in records], ["started"])
+
+        call.complete(
+            result=success_result(
+                call, tokens=(7, 8, 9), deduplicated=64, speculation=(3, 2, 1)
+            )
+        )
+        end(transport)
+
+        self.assertTrue(job.events.empty())
+        record = records[-1]
+        self.assertEqual((record["outcome"], record["completion_tokens"]), ("stop", 2))
+        self.assertEqual(record["metrics"]["cache"]["deduplicated_tokens"], 64)
+        self.assertEqual(record["metrics"]["speculation"]["drafted_tokens"], 3)
+        self.assertEqual(record["metrics"]["request_latency"]["wall_ms"], 4.0)
+
+    def test_a_constrained_stop_match_waits_for_the_call(self):
+        _, _, job, call = self.stopped(constraint=FakeConstraint())
+
+        with self.assertRaises(queue.Empty):
+            self.terminal(job, timeout=0.05)
+        call.complete(result=success_result(call, tokens=(7, 8, 9)))
+
+        kind, result = self.terminal(job)
+        self.assertEqual((kind, result.reason), ("done", "stop"))
+        self.assertEqual(result.request_wall_ms, 4.0)
+
+    def test_a_stop_matched_as_the_output_ends_is_done_once(self):
+        # The run before a decode failure is only read at the end, on the finalizer.
+        transport, runtime, job, call = self.submitted(stop_sequences=("8",))
+        transport.active[job.request_id].streamer.decode_stream = None
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        call.emit(wire.TokensEvent(call.request_id, 0, (7, 8)))
+        self.assertEqual(runtime.stop_count, 0)
+        call.complete(result=success_result(call, tokens=(7, 8)))
+        end(transport)
+
+        kind, result = self.terminal(job)
+        self.assertEqual((kind, result.stop_sequence), ("done", "8"))
+        self.assertEqual(result.request_wall_ms, 4.0)
+        self.assertTrue(job.events.empty())
+
+    def test_a_failed_early_result_ends_the_request_with_one_error(self):
+        with mock.patch.object(
+            backend_api.NativeBackend,
+            "_early_result",
+            side_effect=api_errors.APIError(500, "failed", "failed"),
+        ):
+            transport, records, job, call = self.stopped()
+        call.complete(
+            result=success_result(call, reason=wire.FinishReason.CANCELLED, tokens=(7,))
+        )
+        self.assert_error(job, 500, "failed")
+        end(transport)
+
+        self.assertTrue(job.events.empty())
+        self.assertEqual(records[-1]["error_code"], "failed")
+
+    def test_a_close_after_an_early_done_changes_only_the_record(self):
+        for complete_on_close in (True, False):
+            with self.subTest(complete_on_close=complete_on_close):
+                transport, records, job, _ = self.stopped(
+                    DrivenRuntime(complete_on_close=complete_on_close)
+                )
+                self.assertEqual(self.terminal(job)[0], "done")
+                release = mock.Mock()
+                self.assertTrue(transport.release_after_drain(job, release))
+                transport.close()
+
+                release.assert_called_once_with()
+                self.assertTrue(job.events.empty())
+                self.assertEqual(records[-1]["error_code"], "server_shutdown")
+
+    def test_a_drain_waits_for_a_call_after_its_early_done(self):
+        transport, _, job, call = self.stopped()
+        self.assertEqual(self.terminal(job)[0], "done")
+        release = mock.Mock()
+        self.assertTrue(transport.release_after_drain(job, release))
+
+        self.assertEqual(transport.drain(0), 1)
+        release.assert_not_called()
+        self.assertEqual(transport.runtime.cancel_count, 0)
+        call.complete(result=success_result(call, tokens=(7, 8, 9)))
+        self.assertEqual(transport.drain(1.0), 0)
+        release.assert_called_once_with()
+
+    def test_only_a_call_that_outlives_its_early_done_holds_a_release(self):
+        release = mock.Mock()
+        transport, _, job, call = self.submitted()
+        call.emit(wire.StartEvent(call.request_id, 2, 2))
+        self.assertFalse(transport.release_after_drain(job, release))
+
+        transport, _, job, call = self.stopped()
+        call.complete(result=success_result(call, tokens=(7, 8, 9)))
+        end(transport)
+        self.assertFalse(transport.release_after_drain(job, release))
+        release.assert_not_called()
+
 
 class ByteLevelTestTokenizer:
     def __init__(self, raw_tokens):
@@ -2032,6 +2220,21 @@ class CallbackStreamerTests(unittest.TestCase):
             streamer.put_tokens([token])
         streamer.end()
         self.assertEqual(("".join(chunks), streamer.stop_sequence), ("a", "aab"))
+
+    def test_a_stop_found_as_a_tag_comes_ends_the_tokens_before_the_tag(self):
+        # A run that failed to decode is read whole once a tag ends it.
+        tokenizer = TextTokenizer({1: "a stop", 2: THINK_END})
+        counts = []
+        streamer = backend_api.CallbackStreamer(
+            tokenizer,
+            lambda _text: None,
+            ("stop",),
+            lambda: counts.append(len(streamer.token_ids)),
+            (THINK_END,),
+        )
+        streamer.decode_stream = None
+        streamer.put_tokens([1, 2])
+        self.assertEqual((counts, streamer.token_ids), ([1], [1]))
 
     def test_callback_streamer_holds_two_long_stops_in_linear_time(self):
         # A rescan of every length on every token takes tens of seconds here.
