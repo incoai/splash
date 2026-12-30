@@ -86,6 +86,19 @@ static_assert(sizeof(MoeGroupParams) == 40,
 #define MOE_DOWN_PARTS 4u
 #define MOE_PARTED_DOWN_ROWS GGUF_FRAGMENT_ROWS
 
+// Indirect grids for streamed resident/loaded passes: separate passes and chained passes never share a step, so they
+// reuse the same 48 bytes and keep MoeTileCount at 92 bytes.
+struct MoeSeparateGrids {
+  uint32_t resident_gate_up[3];
+  uint32_t resident_down[3];
+  uint32_t loaded_gate_up[3];
+  uint32_t loaded_down[3];
+};
+struct MoeChainedGrids {
+  uint32_t resident[3];
+  uint32_t loaded[3];
+};
+
 // Tiles [0, resident) need no load; [resident, tiles) are of experts marked MOE_SLOT_ABSENT. The
 // grids are indirect dispatch arguments; the chained passes' counters follow this in its buffer.
 struct MoeTileCount {
@@ -93,10 +106,10 @@ struct MoeTileCount {
   uint32_t resident;
   uint32_t gate_up_grid[3];
   uint32_t down_grid[3];
-  uint32_t resident_gate_up_grid[3];
-  uint32_t resident_down_grid[3];
-  uint32_t loaded_gate_up_grid[3];
-  uint32_t loaded_down_grid[3];
+  union {
+    struct MoeSeparateGrids separate;
+    struct MoeChainedGrids chained;
+  } streamed;
   uint32_t chained_grid[3];
 };
 

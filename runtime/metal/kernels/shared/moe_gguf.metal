@@ -623,13 +623,15 @@ kernel void moe_expert_gguf_chained(
   threadgroup half2 tl[Tables * kQuantPairTableEntries];
   threadgroup uint arrival[1], marks[MOE_CHAINED_MAX_DOWN_COLUMNS];
   const uint G = p.gate_up.output_size / GGUF_STAGED_COLUMNS, D = p.down.output_size / GGUF_TILE_COLUMNS;
-  const uint live = tile_count[0];
+  const uint first = moe_first_tile(tile_count, p.gate_up.tiles);
+  const uint live = moe_end_tile(tile_count, p.gate_up.tiles) - first;
   device atomic_uint *counters =
       reinterpret_cast<device atomic_uint *>(tile_count + sizeof(MoeTileCount) / sizeof(uint));
   threadgroup float2 *scales = reinterpret_cast<threadgroup float2 *>(stage) + simd_group * kMoeScaleStage;
+  // y is relative to the range: the staged helpers add moe_first_tile internally, while matrix helpers take tiles[t].
   const auto down = [&](uint x, uint y) {
     if constexpr (Matrix)
-      moe_matrix_tiles<Shared>(intermediate, tiles, y, dsw0, dsw1, dsmeta,
+      moe_matrix_tiles<Shared>(intermediate, tiles, first + y, dsw0, dsw1, dsmeta,
                                moe_bf16_rows(output, p.down.output_size), slots, expert_scales, p.down,
                                chunks, x, 1, simd_lane, simd_group, tl, scales, moe_chained_down_formats());
     else
@@ -642,14 +644,14 @@ kernel void moe_expert_gguf_chained(
     const uint y = i / G;
     if constexpr (Matrix)
       moe_matrix_gate_up_tile<Tables, Shared, Activation>(
-          input, tiles, y, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, intermediate, slots, expert_scales, grouped_routes,
-          p.gate_up, chunks, i % G, simd_lane, simd_group, tl, scales,
+          input, tiles, first + y, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, intermediate, slots, expert_scales,
+          grouped_routes, p.gate_up, chunks, i % G, simd_lane, simd_group, tl, scales,
           reinterpret_cast<threadgroup bfloat(*)[GGUF_COLUMN_COLUMNS]>(stage + 2 * kMoeScaleStageHalves));
     else
       moe_gguf_gate_up_tile<Rows, Tables, Shared, Activation>(
           input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, intermediate, slots, expert_scales,
           grouped_routes, p.gate_up, chunks, uint2(i % G, y), simd_lane, simd_group, stage, tl);
-    device atomic_uint *tile = counters + y * moe_chained_tile_words(D);
+    device atomic_uint *tile = counters + (first + y) * moe_chained_tile_words(D);
     if (!split_arrive_last(tile, G, thread_index, arrival)) return;
     if (thread_index < D)
       marks[thread_index] = atomic_exchange_explicit(tile + 1 + thread_index, kMoeChainedReady, memory_order_relaxed);
@@ -662,7 +664,7 @@ kernel void moe_expert_gguf_chained(
     return;
   }
   const uint j = i - G * live, y = j / D, x = j % D;
-  device atomic_uint *mark = counters + y * moe_chained_tile_words(D) + 1 + x;
+  device atomic_uint *mark = counters + (first + y) * moe_chained_tile_words(D) + 1 + x;
   if (thread_index == 0) {
     bool ready = false;
     for (uint poll = 0; poll < p.polls && !ready; ++poll)
