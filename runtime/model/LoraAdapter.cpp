@@ -1,6 +1,7 @@
 #include "model/LoraAdapter.hpp"
 
 #include "Bfloat16.hpp"
+#include "StderrLine.hpp"
 #include "metal/abi/Gguf.h"
 #include "model/GgufImage.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -21,14 +22,15 @@ namespace {
 
 // In the order of an attention's packed input: q, its gates where they are a module, k, v.
 enum class Module : uint32_t { Query, AttentionGate, Key, Value, AttentionOutput, Gate, Up, Down, GdnQkv, GdnZ,
-                               GdnOut, SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha, LmHead };
+                               GdnOut, SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha, RoutedUp, LmHead };
 constexpr std::string_view kModuleNames[] = {"self_attn.q_proj",       "self_attn.gate_proj",     "self_attn.k_proj",
                                              "self_attn.v_proj",       "self_attn.o_proj",        "mlp.gate_proj",
                                              "mlp.up_proj",            "mlp.down_proj",
                                              "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
                                              "linear_attn.out_proj",   "mlp.shared_expert.gate_proj",
                                              "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj",
-                                             "linear_attn.in_proj_b",  "linear_attn.in_proj_a"};
+                                             "linear_attn.in_proj_b",  "linear_attn.in_proj_a",
+                                             "mlp.routed_expert_up_proj"};
 constexpr uint32_t kModuleCount = sizeof(kModuleNames) / sizeof(kModuleNames[0]);
 static_assert(kModuleCount == uint32_t(Module::LmHead));
 constexpr std::string_view kA = ".lora_A.weight", kB = ".lora_B.weight";
@@ -214,7 +216,7 @@ bool sharedModule(uint32_t module) {
 }
 
 enum class Target : uint32_t { AttentionInput, AttentionOutput, Gate, Up, Down, GdnInput, GdnOutput, SharedGate,
-                               SharedUp, SharedDown, Head };
+                               SharedUp, SharedDown, RoutedUp, Head };
 // The update's slot, in the order of the projection's rows. Modules of one slot lie one after
 // another in it, by rows and by rank, in the modules' order.
 struct Place final {
@@ -241,6 +243,7 @@ Place place(Module module) {
   case Module::SharedGate: return {Target::SharedGate, 0, &L::sharedGate};
   case Module::SharedUp: return {Target::SharedUp, 0, &L::sharedUp};
   case Module::SharedDown: return {Target::SharedDown, 0, &L::sharedDown};
+  case Module::RoutedUp: return {Target::RoutedUp, 0, &L::routedUp};
   case Module::LmHead: return {Target::Head, 0, nullptr};
   }
   return {Target::Head, 0, nullptr};
@@ -459,6 +462,7 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
     if (heads && ab.rows >= 2 * heads && ab.rows <= gguf::tiledRows(2 * heads) && ab.rows % GGUF_STAGED_COLUMNS == 0)
       layer.gdnBeta = layer.gdnAlpha = {heads, ab.inputs};
     layer.gdnOutput = of(targets.gdnOutput, 0);
+    layer.routedUp = of(targets.latentUp, 0);
     if (targets.moe && sharedExpert) {
       const ops::BlockMoeWeights &moe = *targets.moe;
       layer.sharedGate = {moe.gate.shared.outputSize, moe.gate.shared.inputSize};
@@ -509,6 +513,7 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     case Target::Down: return *layer.down;
     case Target::GdnInput: return *layer.gdnInput;
     case Target::GdnOutput: return *layer.gdnOutput;
+    case Target::RoutedUp: return *layer.latentUp;
     default: break;
     }
     ops::BlockMoeWeights &moe = *layer.moe;
@@ -523,6 +528,7 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
                                              : moe.sharedDownProjection;
   };
   uint64_t offset = 0;
+  size_t attached = 0;
   const auto take = [&](uint64_t size) {
     const metal::MetalBuffer view = backend.view(buffer, offset, size);
     offset += aligned(size);
@@ -594,6 +600,24 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     update.a = ops::QuantizedSegment::rows(GGUF_FMT_BF16, slots * rank, inputSize,
                                            backend.view(buffer, aOffset, slots * aBytes));
     projection->lora = std::move(update);
+    ++attached;
+  }
+  {
+    // Says what the adapter changed: every module the file names is either attached here or refused above.
+    size_t parts = 0, zero = 0;
+    std::map<std::string, size_t> byModule;
+    for (const UpdatePlan &plan : plans)
+      for (const SlotPlan &slot : plan.slots)
+        for (const Part &part : slot.parts) {
+          ++parts;
+          ++byModule[std::string(moduleName(part.module))];
+        }
+    for (size_t at = modules.find("0:"); at != std::string::npos; at = modules.find("0:", at + 2))
+      if (at && (modules[at - 1] == 'A' || modules[at - 1] == 'B')) ++zero;
+    std::string text;
+    for (const auto &[name, count] : byModule) text += (text.empty() ? "" : ", ") + std::to_string(count) + " " + name;
+    logLine("LoRA adapter: ", parts, " modules (", text, ") on ", attached, " projections", zero ? ", " : "",
+            zero ? std::to_string(zero) + " of them all zeros" : std::string());
   }
   weights.manifestFingerprintSha256 =
       weightDigest(weights.manifestFingerprintSha256 + " lora " + weightDigest(modules) + " " +

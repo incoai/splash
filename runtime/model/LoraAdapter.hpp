@@ -25,6 +25,8 @@ struct LoraLayerTargets final {
   ops::GdnHeadOrder gdnOutputOrder = ops::GdnHeadOrder::Grouped;
   // A MoE block's shared expert.
   ops::BlockMoeWeights *moe = nullptr;
+  // NemoChonk's latent-up: the one dense projection that brings a block's routed experts back to the residual width.
+  ops::Projection *latentUp = nullptr;
   // The rows of a gate module of their own, after the queries' and before the keys'; 0 where the queries' module holds
   // the gates.
   uint32_t attentionGateRows = 0;
@@ -51,7 +53,7 @@ struct LoraSegment final {
 struct LoraTargetShapes final {
   struct Layer final {
     LoraSegment query, attentionGate, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnBeta, gdnAlpha,
-        gdnOutput, sharedGate, sharedUp, sharedDown;
+        gdnOutput, sharedGate, sharedUp, sharedDown, routedUp;
     bool operator==(const Layer &) const = default;
   };
   std::vector<Layer> layers;
@@ -62,7 +64,32 @@ struct LoraTargetShapes final {
 [[nodiscard]] LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &dimensions, bool sharedExpert);
 // Of the layers its weights load as, not a looped Qwen4's layer applications.
 template <class Layout> [[nodiscard]] LoraTargetShapes loraTargetShapes(const Layout &layout) {
-  if constexpr (requires { layout.weightLayout(); })
+  // NemoChonk: each block's mixer output (attention or delta product), its FFN's down (the dense FFN's, or a mixture's
+  // shared expert's) and a mixture's latent-up; the routed experts take no update.
+  if constexpr (requires {
+                  layout.sizes.latentSize;
+                  layout.mixes(0u);
+                  layout.dense(0u);
+                  layout.deltaProduct.outputWidth();
+                }) {
+    LoraTargetShapes shapes;
+    shapes.layers.resize(layout.layers);
+    const uint32_t hidden = layout.hiddenSize;
+    for (uint32_t block = 0; block < layout.layers; ++block) {
+      LoraTargetShapes::Layer &layer = shapes.layers[block];
+      layer.attentionOutput = {hidden, layout.isFullAttentionLayer(block)
+                                           ? layout.attentionWidth
+                                           : static_cast<uint32_t>(layout.deltaProduct.outputWidth())};
+      if (layout.mixes(block)) {
+        layer.down = {hidden, layout.expertIntermediateSize};
+        layer.routedUp = {hidden, layout.sizes.latentSize};
+      } else if (layout.dense(block)) {
+        layer.down = {hidden, layout.intermediateSize};
+      }
+    }
+    shapes.head = {layout.vocabularySize, hidden};
+    return shapes;
+  } else if constexpr (requires { layout.weightLayout(); })
     return loraTargetShapes(layout.weightLayout(), loraSharedExpert(layout));
   else
     return loraTargetShapes(layout, loraSharedExpert(layout));
@@ -80,7 +107,20 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
                        const std::filesystem::path &directory, const LoraAdapterLayout &layout,
                        QwenTargetWeightsBase &weights, bool sharedExpert, LoraGdnHeads gdnHeads);
 
+template <class Layer> [[nodiscard]] LoraLayerTargets qwenLoraLayerTargets(Layer &layer);
 template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &layer) {
+  // NemoChonk (see loraTargetShapes): the mixer's output, the FFN's down and a mixture's latent-up.
+  if constexpr (requires { layer.mixture->latentUp; layer.ffn->down; }) {
+    LoraLayerTargets targets;
+    std::visit([&](auto &mixer) { targets.attentionOutput = &mixer.outputProjection; }, layer.mixer);
+    if (layer.ffn) targets.down = &layer.ffn->down;
+    if (layer.mixture) targets.latentUp = &layer.mixture->latentUp;
+    return targets;
+  } else {
+    return qwenLoraLayerTargets(layer);
+  }
+}
+template <class Layer> [[nodiscard]] LoraLayerTargets qwenLoraLayerTargets(Layer &layer) {
   LoraLayerTargets targets;
   const auto attention = [&](QwenAttentionWeights &mixer) {
     targets.attentionInput = &mixer.inputProjection;
