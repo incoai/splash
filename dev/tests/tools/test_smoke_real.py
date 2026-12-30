@@ -706,6 +706,7 @@ class SmokeRealTests(unittest.TestCase):
                         smoke_real, "stream_request", return_value=stream
                     ),
                     mock.patch.object(smoke_real, "run_images") as images,
+                    mock.patch.object(smoke_real, "run_image_judgments") as judgments,
                     mock.patch.object(smoke_real, "run_text_only") as text_only,
                     mock.patch.object(
                         smoke_real, "run_protocol_extensions"
@@ -722,6 +723,7 @@ class SmokeRealTests(unittest.TestCase):
                 self.assertTrue(sampling.called)
                 self.assertTrue(thinking_budget.called)
                 self.assertEqual(images.called, vision)
+                self.assertEqual(judgments.called, vision)
                 self.assertEqual(text_only.called, not vision)
                 self.assertEqual(extensions.call_args.args[2], vision)
                 self.assertEqual(

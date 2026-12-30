@@ -23,7 +23,7 @@ empty; Messages requires it.
 | `POST /v1/messages/count_tokens`, `/v1/chat/completions/count_tokens` | A request's prompt tokens, images included, as `{"input_tokens": N}`, without inference |
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases: the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`) and what [reasoning efforts](server.md#default-reasoning-effort) do |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
-| `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
+| `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers; System One also locates objects in images ([judgment contracts](#judgment-contracts)) |
 | `POST /v1/memory/release` | Frees the model's memory now, as `--idle-release` does; the next request loads it again. No body, or `{}`. Answers `200` with `{"released": true, "weights": …}`; `409 engine_busy` while a request runs or the weights load; `503 engine_busy` when the engine does not answer within 5 s; `503 engine_recovering` or `server_shutdown`; `500 engine_failed` once the engine has stopped for good |
 | `POST /v1/gpu-share` | Sets `--gpu-share` while the server runs. The body is `{"percent": P}`, 50 to 100. Answers `200` with `{"gpu_share": …}`; `202` when the engine takes it only after a long command; `400` for another body, `401` without the key, `415` for a body not sent as JSON; `503 engine_busy`, `engine_recovering`, `server_shutdown` or `runtime_unavailable` |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
@@ -571,14 +571,15 @@ unknown ID returns 404. `/status` reports the store under `response_store`.
 
 ## Judgment contracts
 
-Both endpoints score fixed answers in one step instead of writing one. The scores
-are the model's own, **not calibrated confidence**: measure them on your own data
-before you use a threshold. They come without reasoning.
+Both endpoints score fixed answers from the last prompt token, with no reasoning
+or output tokens. The probabilities come from the served model. Measure them on
+your own data before you use a threshold.
 
 `POST /v1/systemone` takes the requests of [TypeSafe System
-One](https://docs.typesafe.ai/), and its `typesafe-sdk` works with it. From Python
-SDK 0.7.5 and JavaScript SDK 0.7.0 on, create the client with `compression=False`
-(JavaScript: `compression: false`):
+One](https://docs.typesafe.ai/), including its SDKs' default zstd compression.
+This endpoint accepts JSON or multipart, uncompressed or with `Content-Encoding`
+`zstd` or `gzip`. Send a single frame with a zstd window of at most 8 MiB,
+or a single gzip member.
 
 ```python
 from typesafe_sdk import Choice, Noul, Score, TypeSafeClient
@@ -611,13 +612,72 @@ with TypeSafeClient(
   effect.
 - A question has a `type`, `instructions`, which may be left out, and `criteria`:
   `true` and `false` or none for `noul`, 1 to 255 entries for `choice` and
-  `score`. Any other field returns 422, as do the hosted API's `assets`: images
-  are not supported.
-- `confidence` is `1 - H(p) / log(K)`, how far the probabilities concentrate, and a
-  score is the mean level, weighted by probability.
+  `score`, and none for `box`. Unknown fields return 422.
+- `noul` returns the probability of true. `choice` returns the most likely label;
+  `score` returns the mean level weighted by probability. Their
+  [confidence](https://docs.typesafe.ai/confidence.md) measures concentration:
+  for `choice`, the peak's distance above uniform as a fraction of the largest
+  possible distance; for `score`, one minus the mean distance from the most
+  likely level divided by the uniform mean distance from the midpoint, floored
+  at zero. A sole label or level has confidence 1 and needs no inference.
 - All questions are checked before the first runs. They run one after another
   under one deadline. The response holds `model`, `answers` and `usage`, and an
   `x-typesafe-request-id` header. Prompts longer than the context are refused.
+
+### System One images and boxes
+
+Serve a model with vision and send `TypeSafe-Danger-Zone-Images: true` for any
+image or `box` question. For example, with a photo of a parcel:
+
+```bash
+curl http://127.0.0.1:8000/v1/systemone \
+  -H 'TypeSafe-Danger-Zone-Images: true' \
+  -F 'request={
+    "model": "mlx-community/Qwen3.8-27B-4bit",
+    "state": {"photo": "parcel-4f2d"},
+    "assets": {"parcel-4f2d": {"type": "image", "part": "photo"}},
+    "questions": {
+      "present": {"type": "noul", "instructions": "Is a parcel visible?"},
+      "location": {"type": "box", "instructions": "The parcel in `photo`"}
+    }
+  };type=application/json' \
+  -F 'photo=@parcel.jpg;type=image/jpeg'
+```
+
+The first part is `request`. Each file part belongs to one asset. For JSON,
+replace `"part": "photo"` with `"format": "jpg", "data_base64": "…"` using
+the file's base64 without a data URL prefix. A `part` takes precedence. Use a
+unique reference such as a UUID. Every reference in a string value inserts the
+image there, including repeated uses. `state` is shared; images in `instructions`
+or `criteria` belong to that question alone. Keys and the returned `legend`
+keep their spelling. Unused assets are rejected. References are limited to
+1,024 UTF-8 bytes each and 65,536 bytes together.
+
+Send still PNG or JPEG files up to 16 MiB each with both sides 280–1568 pixels.
+Rotate the pixels upright beforehand. The body before and after decompression,
+processed images together and expanded request each have a 32 MiB limit.
+`--max-request-size` can lower the body limit. Image tokens count in
+`usage.input_tokens`. To bound processing, Splash also caps multipart headers at
+8 KiB per part, files and images in one prompt at 1,024, decoded pixels per
+request at 268,435,456 and JSON values in an expanded request at 1,048,576.
+
+The first image upload to System One enables an in-memory cache of processed
+files (up to 8 MiB and 128 entries). Identical file bytes under the same
+`cache_salt` can skip reprocessing even when their reference names change.
+The image limits apply on every use. The cache stores no upload metadata.
+Put shared images early in `state` and keep the following text stable. Matching
+prompts with the same `cache_salt` can then reuse a full cache page past the
+image together with its recurrent state.
+
+A `box` question needs an image in its state or instructions. It uses constrained
+generation (up to 32 tokens, included in `usage.output_tokens`). Splash converts
+the model's four integer coordinates on a 0–1000 scale to `left`, `top`, `right`,
+`bottom` in [0, 1], measured from the top left. It returns `confidence: null`.
+An invalid or incomplete box fails the request. A valid box can still point at
+the wrong object or an absent target. Use a separate `noul` question to check
+presence before relying on the location.
+
+### Judgments
 
 `POST /v1/judgments` scores one [SemIf](https://github.com/TheoLeeCJ/SemIf) row of
 2 to 16 options:
@@ -790,7 +850,7 @@ Every API answers an error in its own shape. OpenAI's: `{"error": {"message",
 `invalid_request_error` otherwise. Anthropic's: `{"type": "error", "error":
 {"type", "message"}}`, without a code: `type` is Anthropic's for the status, such
 as `not_found_error` for 404 and `overloaded_error` for 503. `/v1/systemone` answers
-an invalid request with 422 and `detail`, and uses 529 for every 503. A connection
+field validation errors with 422 and `detail`, and uses 529 for every 503. A connection
 refused before its request was read gets OpenAI's shape on every path.
 
 Every 503 and 529 has a `Retry-After`: a second; while the engine restarts, about
@@ -808,8 +868,8 @@ has refilled. The codes a client may act on:
 | 404 | `model_not_found` | `model` is neither the served ID nor an alias. |
 | 404 | `previous_response_not_found` | The stored response is gone; send the full history. |
 | 408 | `request_timeout` | The upload stalled or ran past its time. |
-| 413 | `request_too_large` | The body exceeds `--max-request-size`. |
-| 415 | `invalid_request_error` | The body is not `application/json`, or is compressed. |
+| 413 | `request_too_large` | The body exceeds `--max-request-size` or a System One size limit. |
+| 415 | `invalid_request_error` | Unsupported media type or encoding. Only `/v1/systemone` accepts multipart and compression. |
 | 500 | `engine_failed` | The engine failed for good; the server exits with status 69 ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 500 | `model_result_invalid` | The model computed no valid number for this request; others go on ([failures](internals.md#failures-and-crash-traces)). |
 | 500 | `vision_unreadable` | The model's vision tower could not be read from its file. Restore or reinstall the model and restart the server; the log names the file. |
