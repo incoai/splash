@@ -874,7 +874,7 @@ void bufferExtents(MetalBackend &backend) {
   const auto workspace = [](uint64_t rows) {
     return std::array<uint64_t, 4>{rows * SPLASH_TARGET_SAMPLING_SHARDS * 4,
                                    rows * SPLASH_TARGET_SAMPLING_SHARDS * 4,
-                                   rows * SPLASH_TARGET_SAMPLING_SHARDS * sizeof(TargetShardMass),
+                                   rows * sizeof(TargetSamplingRowScratch),
                                    rows * sizeof(TargetVocabularyRow)};
   };
 
@@ -891,7 +891,7 @@ void bufferExtents(MetalBackend &backend) {
                     {&SamplingBuffers::outputTokens, (2 * kRows + 3 + 1) * 4, 4, "sampled token"},
                     {&SamplingBuffers::argmaxValues, rows[0], 4, "argmax value"},
                     {&SamplingBuffers::argmaxIndices, rows[1], 4, "argmax index"},
-                    {&SamplingBuffers::partialMasses, rows[2], sizeof(TargetShardMass), "sampling mass"},
+                    {&SamplingBuffers::partialMasses, rows[2], sizeof(TargetSamplingRowScratch), "sampling mass"},
                     {&SamplingBuffers::vocabularyRows, rows[3], sizeof(TargetVocabularyRow),
                      "sampling vocabulary row"},
                     {&SamplingBuffers::laneRows, lanes * sizeof(LaneRows), sizeof(LaneRows), "sampling lane rows"},
@@ -917,7 +917,7 @@ void bufferExtents(MetalBackend &backend) {
          {&SamplingBuffers::outputTokens, lanes * kRows * 4, 4, "sampled token"},
          {&SamplingBuffers::argmaxValues, rows[0], 4, "argmax value"},
          {&SamplingBuffers::argmaxIndices, rows[1], 4, "argmax index"},
-         {&SamplingBuffers::partialMasses, rows[2], sizeof(TargetShardMass), "sampling mass"},
+         {&SamplingBuffers::partialMasses, rows[2], sizeof(TargetSamplingRowScratch), "sampling mass"},
          {&SamplingBuffers::vocabularyRows, rows[3], sizeof(TargetVocabularyRow), "sampling vocabulary row"},
          {&SamplingBuffers::inputTokens, lanes * kRows * 4, 4, "verify input token"},
          {&SamplingBuffers::treeRows, lanes * kRows * sizeof(TreeRow), sizeof(TreeRow), "verify tree row"},
@@ -2596,6 +2596,91 @@ void requireDistribution(const std::vector<uint32_t> &counts, const std::vector<
           label + ": chi-square " + std::to_string(chi) + " over " + std::to_string(freedom) + " degrees of freedom");
 }
 
+// Exercises parallel gather fast paths (rank and bitonic sort) and every fallback path against the CPU reference.
+void parallelGatherSampling(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 248320;
+  Sampling sampling(vocabulary);
+  const Batch batch = makeBatch(backend, vocabulary, 1);
+  enum class Pattern { Peaked, FlatEntropy, BitonicPureTopP, NegativeTail, HugeTail, TopTiesOverflow };
+  struct Case final {
+    const char *name;
+    Pattern pattern;
+    SamplingPolicy policy;
+    bool expectFastPath;
+  };
+  const std::array cases{
+      Case{"peaked fast path", Pattern::Peaked, {20, 0.6F, 0.95F, false, false, {}, 0.02F}, true},
+      Case{"flat entropy fast path", Pattern::FlatEntropy, {20, 0.6F, 0.95F, false, false, {}, 0.02F}, true},
+      Case{"pure top-p bitonic fast path", Pattern::BitonicPureTopP, {0, 0.6F, 0.95F, false}, true},
+      Case{"no min-p fast path", Pattern::Peaked, {20, 0.6F, 0.95F, false}, true},
+      Case{"negative tail fallback", Pattern::NegativeTail, {20, 0.6F, 0.95F, false, false, {}, 0.02F}, false},
+      Case{"huge tail fallback", Pattern::HugeTail, {20, 0.6F, 0.95F, false, false, {}, 0.02F}, false},
+      Case{"top-k > 1024 fallback", Pattern::Peaked, {1500, 0.6F, 0.95F, false}, false},
+      Case{"pure temperature fallback", Pattern::Peaked, {0, 0.8F, 1.0F, false}, false},
+      Case{"top ties > 1024 fallback", Pattern::TopTiesOverflow, {20, 0.6F, 0.95F, false, false, {}, 0.02F}, false},
+  };
+  Random random(0x706172616CULL);
+  for (Case c : cases) {
+    for (uint32_t row = 0; row < kRows; ++row) {
+      float *logits = batch.row(row);
+      if (c.pattern == Pattern::Peaked || c.pattern == Pattern::BitonicPureTopP) {
+        for (uint32_t token = 0; token < vocabulary; ++token)
+          logits[token] = -4.0F + 2.5F * random.unit();
+        const float peak = 16.0F + 2.0F * random.unit();
+        const uint32_t spikes = c.pattern == Pattern::BitonicPureTopP ? 220U : 48U;
+        const float step = c.pattern == Pattern::BitonicPureTopP ? 0.015F : 0.03F;
+        for (uint32_t s = 0; s < spikes; ++s)
+          logits[3 + (s * 997U + row * 17U) % (vocabulary - 3)] = peak - step * float(s);
+      } else if (c.pattern == Pattern::FlatEntropy) {
+        for (uint32_t token = 0; token < vocabulary; ++token)
+          logits[token] = 10.0F + 1.8F * random.unit();
+        for (uint32_t s = 0; s < 32; ++s)
+          logits[3 + (s * 1009U + row * 31U) % (vocabulary - 3)] = 14.2F - 0.07F * float(s);
+      } else if (c.pattern == Pattern::NegativeTail) {
+        for (uint32_t token = 0; token < vocabulary; ++token)
+          logits[token] = -64.0F + 3.0F * random.unit();
+        for (uint32_t s = 0; s < 24; ++s)
+          logits[3 + s * 37U] = -52.0F - 0.1F * float(s);
+      } else if (c.pattern == Pattern::HugeTail) {
+        for (uint32_t token = 0; token < vocabulary; ++token)
+          logits[token] = 500.0F + 3.0F * random.unit();
+        for (uint32_t s = 0; s < 24; ++s)
+          logits[3 + s * 37U] = 516.0F - 0.1F * float(s);
+      } else {
+        for (uint32_t token = 0; token < vocabulary; ++token)
+          logits[token] = -5.0F + random.unit();
+        for (uint32_t s = 0; s < 1500; ++s)
+          logits[3 + s * 53U] = 9.0F;
+      }
+    }
+    drawNoise({&c.policy, 1}, random);
+    batch.poison();
+    runVerify(backend, sampling, {&c.policy, 1}, batch, kStopTokens);
+    const std::vector<uint32_t> firstTokens(batch.outputTokens(), batch.outputTokens() + kRows);
+    const std::vector<TargetVocabularyRow> firstRecords(&batch.record(0), &batch.record(0) + kRows);
+    const auto *scratch = static_cast<const TargetSamplingRowScratch *>(batch.buffers.partialMasses.contents());
+    for (uint32_t row = 0; row < kRows; ++row) {
+      const bool tookFast = scratch[row].state.fallback == 0U &&
+                            scratch[row].state.direct_token != SPLASH_SAMPLE_FALLBACK_TOKEN;
+      require(tookFast == c.expectFastPath,
+              std::string(c.name) + " row " + std::to_string(row) + ": unexpected fast/fallback path");
+      if (c.pattern == Pattern::BitonicPureTopP)
+        require(scratch[row].gathered_count > 64U,
+                std::string(c.name) + " row " + std::to_string(row) + ": expected bitonic gather > 64");
+      const Distribution target = referenceDistribution(batch.row(row), vocabulary, c.policy);
+      requireSampledRow(batch, row, c.policy.noise, target,
+                        std::string(c.name) + " row " + std::to_string(row));
+    }
+    // Repeat on a fresh poison to confirm bit-identical determinism.
+    batch.poison();
+    runVerify(backend, sampling, {&c.policy, 1}, batch, kStopTokens);
+    require(std::memcmp(firstTokens.data(), batch.outputTokens(), firstTokens.size() * sizeof(uint32_t)) == 0 &&
+                std::memcmp(firstRecords.data(), &batch.record(0),
+                            firstRecords.size() * sizeof(TargetVocabularyRow)) == 0,
+            std::string(c.name) + ": repeated run differed");
+  }
+}
+
 // Of one row, draws over seeds and positions follow its distribution, and so do pairs of neighbours, which are
 // independent.
 void drawsFollowTheTarget(MetalBackend &backend) {
@@ -2935,6 +3020,8 @@ int main(int argc, char **argv) {
     strictThinkingEnds(backend);
     stage = "tree selections";
     treeSelections(backend);
+    stage = "parallel gather sampling";
+    parallelGatherSampling(backend);
     stage = "draws from the target";
     drawsFollowTheTarget(backend);
     for (const auto &[policy, floor] : {std::pair{SamplingPolicy{20, 1.0F, 0.95F}, 0.0F},

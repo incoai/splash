@@ -334,7 +334,7 @@ void sampling() {
     const uint64_t count = rows;
     require(workspace.argmaxValuesBytes == count * 16 * 4 &&
                 workspace.argmaxIndicesBytes == count * 16 * 4 &&
-                workspace.partialMassesBytes == count * 16 * 12 &&
+                workspace.partialMassesBytes == count * sizeof(TargetSamplingRowScratch) &&
                 workspace.vocabularyRowsBytes == count * 12,
             "target sampling workspace changed from the shipped 16-shard ABI");
   }
