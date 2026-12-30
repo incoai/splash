@@ -388,7 +388,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # Inactivity allowed at any point, plus the body at the upload rate.
         return HTTP_IO_TIMEOUT + length / HTTP_UPLOAD_BYTES_PER_SECOND
 
-    def _read_json_body(self, deadline, *, systemone=False):
+    def _read_upload(self, deadline, *, systemone):
+        """Read and charge one upload, keeping the time bound finite on every route."""
         if self.headers.get_all("Transfer-Encoding"):
             raise APIError(400, "transfer encoding is not supported")
         encodings = self.headers.get_all("Content-Encoding", [])
@@ -428,8 +429,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 f"{self.server.max_request_bytes} bytes (--max-request-size)",
                 "request_too_large",
             )
+        limit = self.server.max_request_bytes
         if systemone:
-            limit = min(self.server.max_request_bytes, 32 << 20)
+            limit = min(limit, 32 << 20)
             if length > limit:
                 raise APIError(
                     413, "System One body exceeds 32 MiB", "request_too_large"
@@ -453,14 +455,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
         finally:
             self._unread_body = length - len(payload)
             self.connection.settimeout(HTTP_IO_TIMEOUT)
-        if systemone:
-            from .systemone_upload import parse_upload
+        return payload, content_types[0], encoding, limit
 
-            body, files = parse_upload(
-                payload, content_types[0], encoding, limit, self.reserve_input
-            )
-            self._check_systemone(body, files)
-            return body, files
+    def _read_json_body(self, deadline):
+        payload, _, _, _ = self._read_upload(deadline, systemone=False)
         try:
             text = payload.decode(json.detect_encoding(payload), "surrogatepass")
             payload.clear()
@@ -474,7 +472,15 @@ class FrontendHandler(BaseHTTPRequestHandler):
             raise RequestValidationError(
                 [field_error([], "request body must be an object")]
             )
-        return body, None
+        return body
+
+    def _read_systemone_body(self, deadline):
+        from .systemone_upload import parse_upload
+
+        upload = self._read_upload(deadline, systemone=True)
+        body, files = parse_upload(*upload, self.reserve_input)
+        self._check_systemone(body, files)
+        return body, files
 
     def _check_systemone(self, body, files):
         # A multipart client can name its model in the URL. Never let it
@@ -683,10 +689,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
             body = {}
         else:
             with self.app.latencies.measure("upload"):
-                body, files = self._read_json_body(
-                    started_at + self.app.request_timeout,
-                    systemone=route.handler is dialects.scoring.post_systemone,
-                )
+                upload_deadline = started_at + self.app.request_timeout
+                if route.handler is dialects.scoring.post_systemone:
+                    body, files = self._read_systemone_body(upload_deadline)
+                else:
+                    body = self._read_json_body(upload_deadline)
             # Some clients write null for every field that they do not set.
             body = {key: value for key, value in body.items() if value is not None}
             if route.fieldless and body:
