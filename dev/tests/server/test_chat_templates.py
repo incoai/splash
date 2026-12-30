@@ -475,6 +475,31 @@ class ChatTemplateProbeTests(unittest.TestCase):
                     templates.describe(),
                 )
 
+    def test_qwen4_declares_tools_after_the_result_without_rewriting_history(self):
+        for name in ("qwen4", "qwen4_gguf"):
+            with self.subTest(name=name):
+                app = chat_frontend(source(name))
+                self.assertEqual(app.chat_templates.status()["later_tools"], IN_PLACE)
+                base = {"messages": AGENT_TURNS[:4], "tools": TOOLS[:1]}
+                prior = app.apply_template(
+                    {**base, "add_generation_prompt": False},
+                    deadline=time.monotonic() + 10,
+                )
+                late = {"role": "system", "tools": TOOLS[1:]}
+                added = {**base, "messages": [*base["messages"], late]}
+                text = app.apply_template(added, deadline=time.monotonic() + 10)
+                self.assertTrue(text.startswith(prior + "<|im_start|>system\n# Tools"))
+                self.assertEqual(text.count("Reasoning effort is set"), 1)
+                self.assertEqual(text.count('"name": "list"'), 1)
+                self.assertNotIn('"name": "list"', prior)
+                self.assertEqual(text.count('"name": "read_file"'), 1)
+                continued = app.apply_template(
+                    {**added, "messages": [*added["messages"], *AGENT_TURNS[4:]]},
+                    deadline=time.monotonic() + 10,
+                )
+                prefix = text.rsplit("<|im_start|>assistant", 1)[0]
+                self.assertTrue(continued.startswith(prefix))
+
     def test_a_tokenizer_on_disk_reports_its_templates_reasoning(self):
         """None for a family whose requests' effort reaches no model."""
         with tempfile.TemporaryDirectory() as directory:
@@ -606,7 +631,7 @@ class ChatTemplateProbeTests(unittest.TestCase):
                 templates = ChatTemplates(tokenizer(source(name)))
                 self.assertEqual(
                     templates.status(),
-                    {"later_system": NATIVE, "later_tools": TOP_LEVEL},
+                    {"later_system": NATIVE, "later_tools": IN_PLACE},
                 )
                 rendered = render(tokenizer(source(name)), AGENT_TURNS)
                 self.assertIn(
@@ -1579,10 +1604,16 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             prompt,
         )
 
+    def test_codex_shaped_responses_update_a_tool_in_place(self):
+        self.check_changed_tool("qwen4_gguf", IN_PLACE)
+
     def test_codex_shaped_responses_declare_a_changed_tool_once(self):
+        self.check_changed_tool("qwen38_gguf", TOP_LEVEL)
+
+    def check_changed_tool(self, name, position):
         """Codex sends what changed in a later additional_tools item."""
-        harness = self.harness(source("qwen4_gguf"), fixtures.FakeRuntime())
-        self.assertEqual(harness.app.chat_templates.select(None).later_tools, TOP_LEVEL)
+        harness = self.harness(source(name), fixtures.FakeRuntime())
+        self.assertEqual(harness.app.chat_templates.select(None).later_tools, position)
 
         def declared(*tools):
             namespace = {"type": "namespace", "name": "functions", "tools": [*tools]}
@@ -1622,9 +1653,16 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             0,
             check_context=False,
         ).text
-        self.assertEqual(prompt.count('"name": "functions__exec_command"'), 1)
-        self.assertIn("Runs a command in a directory.", prompt)
-        self.assertNotIn("Runs a command.", prompt)
+        update = "Runs a command in a directory."
+        self.assertIn(update, prompt)
+        if position == IN_PLACE:
+            self.assertEqual(prompt.count('"name": "functions__exec_command"'), 2)
+            self.assertLess(prompt.index("Runs a command."), prompt.index("Start"))
+            self.assertLess(prompt.index("Tools changed."), prompt.index(update))
+            self.assertLess(prompt.index(update), prompt.index("view_image left."))
+        else:
+            self.assertEqual(prompt.count('"name": "functions__exec_command"'), 1)
+            self.assertNotIn("Runs a command.", prompt)
         self.assertIn('"name": "functions__view_image"', prompt)
         self.assertLess(prompt.index("</tools>"), prompt.index("Start"))
         self.assertLess(prompt.index("Start"), prompt.index("Tools changed."))

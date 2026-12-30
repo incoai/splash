@@ -538,6 +538,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 "object": "model",
                 "created": 0,
                 "owned_by": "splash",
+                "later_tools": self.app.chat_templates.select(True).later_tools,
                 "max_model_len": self.app.max_context,
                 "context_length": self.app.max_context,
                 "vision": self.app.vision,

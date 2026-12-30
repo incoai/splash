@@ -552,9 +552,13 @@ A later one, as agents send when instructions change, is shown where it occurs, 
 the template can: `/status` reports `chat_template.later_system` as `native`,
 `patched` (Splash changed the template for it, as for the official Qwen ones) or
 `unsupported`, where such a request returns 400. Tools that a later message
-[carries](api.md#declaring-tools) are declared in place on Inkling 2 and Flint, and
-with the first tools elsewhere, which makes the model read the prompt again from
-there. Text parts of a message are joined with nothing between them, except where
+[carries](api.md#declaring-tools) are declared in place on Inkling 2, Flint and
+supported Qwen4 templates. On Qwen4, Splash calls the template's tool macro in
+a later system message, leaving the opening reasoning effort and earlier turns
+intact. Other templates declare them with the first tools, which makes the model
+read the prompt again from there.
+
+Text parts of a message are joined with nothing between them, except where
 the template frames each, as Inkling 2's does. In Responses and Messages history a
 turn's text precedes its calls.
 
