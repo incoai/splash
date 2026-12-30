@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // Shader prelude. The ABI headers below also compile as host C++; their
@@ -15,6 +16,7 @@
 #include "metal/abi/RowCopy.h"
 #include "metal/abi/StateCodec.h"
 #include "metal/abi/Sampling.h"
+#include "metal/abi/Steering.h"
 #include "metal/abi/VerifyTree.h"
 #include "metal/abi/Vision.h"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
