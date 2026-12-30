@@ -1076,7 +1076,7 @@ SERVE_OPTIONS = (
             metavar="DIRECTORY",
             help="run long prompts of Muse Glimmer through the Neural Engine "
             "programs of a layer each that `ane-layers` wrote to DIRECTORY, "
-            "with the CPU's matrix units beside it (M4 and later)",
+            "using CPU matrix units when available",
         ),
         engine=EngineArgument("--ane-layers"),
         needs="dense_ffn",

@@ -2369,7 +2369,17 @@ where the model family supports it, the attention output projection. A Metal
 kernel converts the selected quantized weights into int8 constants and stores
 their row scales beside the program files. The layer key includes the model's
 target fingerprint and the program shape, so files from another model or
-share do not satisfy startup's check.
+share do not satisfy startup's check. Use the same resolved model root for
+preparation and serving. The global installation and a source checkout can
+resolve the same model to different manifests. If startup reports other
+program keys, check the model root before preparing another copy.
+
+The prepared split uses CPU matrix units when available. Without them the
+GPU handles the remaining channels and attention history. The split is
+optional. In one M5 Max test reported on [#1609](https://github.com/incoai/splash/pull/1609),
+the same build read 4,912 tokens at 1,147 tokens/s without prepared layers
+and 759 tokens/s with them. Compare both modes on your workload. Include
+generation speed as well as time to first token.
 
 The Neural Engine may discard its compiled copies while leaving the program
 files in place. Before use, `AneLayers` checks whether the copies remain
