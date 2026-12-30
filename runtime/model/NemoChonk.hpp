@@ -123,7 +123,8 @@ struct NemoChonkLayout final : QwenHybridLayout {
                          sizes.family},
         sizes(sizes) {
     unrotatedLayers = (uint64_t{1} << attentionLayerCount()) - 1;
-    loraAdapters = false;
+    // Adapters update the mixers' outputs, the FFNs' downs and the mixtures' latent-ups (LoraAdapter.hpp).
+    loraAdapters = true;
   }
 
   [[nodiscard]] constexpr bool mixes(uint32_t block) const noexcept { return sizes.mixture >> block & 1; }

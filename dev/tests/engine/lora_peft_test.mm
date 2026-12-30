@@ -5,6 +5,7 @@
 //   lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] [negative] [NAME of a format...]
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
+#include "NemoChonkFixtures.hpp"
 #include "SyntheticModels.hpp"
 #include "TestBuffers.hpp"
 #include "TestFiles.hpp"
@@ -19,6 +20,7 @@
 #include "model/ModelFactory.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/MuseGlimmer.hpp"
+#include "model/NemoChonk.hpp"
 #include "model/Qwen4Loop.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/WeightStore.hpp"
@@ -2078,12 +2080,171 @@ void plan(const char *metallib) {
   section("the memory plan counts the adapter and its scratch; a misfit refuses the start before the weights load");
 }
 
+// Mistral 5 Nano (NemoChonk) takes updates of each block's mixer output (attention or delta product), its FFN's down
+// (the dense FFN's, or a mixture's shared expert's) and a mixture's latent-up, the one dense projection between the
+// routed experts and the residual streams; nothing else of the fixture holds one. Each updated projection's rows move
+// by s B (A x): the change of a run against the same run before the attach, within 2% of its fp64 reference's rms.
+void nemochonk(MetalBackend &backend) {
+  const test::TemporaryDirectory root("splash-lora-nemochonk");
+  constexpr model::NemoChonkLayout layout{test::nemoChonkFixtureSizes()};
+  test::writeNemoChonkFixture(root.path() / "target", test::NemoChonkFixtureNames::Gguf, true);
+  std::vector<uint32_t> reads(layout.layers + 1);
+  std::iota(reads.begin(), reads.end(), 0u);
+  const model::DFlashDraftLayout draft =
+      model::draftLayout(layout.hiddenSize, layout.vocabularySize, 1, 256, 10'000.0F, reads,
+                         {.query = 16, .kv = 2, .causal = true}, SPLASH_RMS_EPSILON);
+  test::writeSyntheticShard(root.path() / "draft" / "model.safetensors", test::draftTensors(draft));
+  model::ModelDescriptor descriptor =
+      model::makeModelDescriptor("nemochonk-lora", layout, draft,
+                                 ops::visionLayout(layout.visionTower, layout.hiddenSize), model::TargetSource::Gguf,
+                                 model::VisionSource::None);
+  descriptor.sourceIdentity = "synthetic";
+  model::LoadedModel loaded = model::loadModel(backend, root.path(), descriptor);
+  model::NemoChonkWeights &weights = std::get<model::NemoChonkWeights>(loaded.target);
+  // Every module on one delta block with a mixture and one attention block, and the dense FFN of a block that has one.
+  struct Target {
+    std::string module;
+    uint32_t block;
+    const Projection *projection;
+  };
+  std::vector<Target> targets;
+  uint32_t attention = layout.layers, delta = layout.layers, dense = layout.layers;
+  for (uint32_t b = 0; b < layout.layers; ++b) {
+    if (layout.isFullAttentionLayer(b) && attention == layout.layers) attention = b;
+    if (!layout.isFullAttentionLayer(b) && layout.mixes(b) && delta == layout.layers) delta = b;
+    if (layout.dense(b) && dense == layout.layers) dense = b;
+  }
+  if (attention == layout.layers || delta == layout.layers)
+    return fail("nemochonk: the fixture lacks an attention block or a delta block with a mixture");
+  for (const uint32_t b : {attention, delta, dense}) {
+    if (b == layout.layers) continue;
+    const model::NemoChonkLayerWeights &layer = weights.layers[b];
+    std::visit([&](const auto &mixer) { targets.push_back({"self_attn.o_proj", b, &mixer.outputProjection}); },
+               layer.mixer);
+    if (layer.ffn) targets.push_back({"mlp.down_proj", b, &layer.ffn->down});
+    if (layer.mixture) targets.push_back({"mlp.routed_expert_up_proj", b, &layer.mixture->latentUp});
+  }
+  const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  const Linear prefill(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  constexpr uint32_t kRank = 4;
+  std::mt19937 rng(9100);
+  std::normal_distribution<double> normal;
+  struct Case {
+    std::vector<float> x;  // [rows][in]
+    uint32_t rows;
+    const Linear *linear;
+    Run base;
+  };
+  std::vector<Module> modules;
+  std::vector<std::vector<Case>> cases(targets.size());
+  for (size_t t = 0; t < targets.size(); ++t) {
+    const Projection &p = *targets[t].projection;
+    Module m{"model.language_model.layers." + std::to_string(targets[t].block) + "." + targets[t].module, p.inputSize,
+             p.outputSize, std::vector<float>(uint64_t{kRank} * p.inputSize),
+             std::vector<float>(uint64_t{p.outputSize} * kRank)};
+    for (float &v : m.a) v = float(normal(rng) / std::sqrt(double(p.inputSize)));
+    for (float &v : m.b) v = float(normal(rng) / std::sqrt(double(kRank)));
+    for (const auto &[linear, rows] : {std::pair{&decode, 1u}, {&decode, 5u}, {&prefill, 64u}}) {
+      Case c{std::vector<float>(uint64_t{rows} * p.inputSize), rows, linear, {}};
+      for (float &v : c.x) v = bf16ToFloat(floatToBf16(float(normal(rng))));
+      c.base = run(backend, *linear, Kind::Plain, p, c.x, {}, rows);
+      cases[t].push_back(std::move(c));
+    }
+    // B scaled so that the update's rms is about the projection's own: a wrong row or column shows far past rounding.
+    double yy = 0, dd = 0;
+    for (const Case &c : cases[t])
+      for (uint32_t r = 0; r < c.rows; ++r)
+        for (uint32_t o = 0; o < p.outputSize; ++o) {
+          double d = 0;
+          for (uint32_t k = 0; k < kRank; ++k) {
+            double ax = 0;
+            for (uint32_t i = 0; i < p.inputSize; ++i)
+              ax += double(m.a[uint64_t{k} * p.inputSize + i]) * c.x[uint64_t{r} * p.inputSize + i];
+            d += double(m.b[uint64_t{o} * kRank + k]) * ax;
+          }
+          yy += double(c.base.y[uint64_t{r} * p.outputSize + o]) * c.base.y[uint64_t{r} * p.outputSize + o];
+          dd += d * d;
+        }
+    const float gain = float(std::sqrt(yy / std::max(dd, 1e-30)));
+    for (float &v : m.b) v *= gain;
+    modules.push_back(std::move(m));
+  }
+  const fs::path dir = root.path() / "lora";
+  writeAdapter(dir, modules, Dtype::F32, adapterConfig(kRank, kRank, false));
+  const model::LoraAdapterLayout adapter = model::loraAdapterLayout(dir);
+  const uint64_t planned = model::loraAdapterBytes(dir, adapter, model::loraTargetShapes(layout));
+  const uint64_t counted = weights.actualAllocatedBytes, before = backend.memoryStats().allocatedBytes;
+  try {
+    model::attachLoraAdapter(backend, weights, dir, adapter);
+  } catch (const std::exception &e) {
+    return fail(std::string("nemochonk: the adapter was refused: ") + e.what());
+  }
+  const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
+  if (!planned || allocated < planned || allocated > planned + 16384 ||
+      weights.actualAllocatedBytes - counted != allocated)
+    fail("nemochonk: the adapter allocates " + std::to_string(allocated) + " bytes where loraAdapterBytes plans " +
+         std::to_string(planned));
+  // Exactly the named projections hold an update.
+  for (uint32_t b = 0; b < layout.layers; ++b) {
+    const model::NemoChonkLayerWeights &layer = weights.layers[b];
+    std::vector<std::pair<std::string, const Projection *>> all;
+    std::visit([&](const auto &mixer) {
+      all.push_back({"self_attn.o_proj", &mixer.outputProjection});
+      all.push_back({"mixer input", &mixer.inputProjection});
+    }, layer.mixer);
+    if (layer.ffn) {
+      all.push_back({"mlp.down_proj", &layer.ffn->down});
+      all.push_back({"ffn up", &layer.ffn->up});
+    }
+    if (layer.mixture) {
+      all.push_back({"mlp.routed_expert_up_proj", &layer.mixture->latentUp});
+      all.push_back({"latent down", &layer.mixture->latentDown});
+    }
+    for (const auto &[name, p] : all) {
+      const bool named =
+          std::ranges::any_of(targets, [&](const Target &t) { return t.block == b && t.projection == p; });
+      if (bool(p->lora) != named)
+        fail("nemochonk: block " + std::to_string(b) + " " + name + (named ? " holds no update" : " holds an update"));
+    }
+  }
+  if (weights.logitsProjection.lora) fail("nemochonk: the head holds an update");
+  // Each run's change against the update's fp64 reference, from the stored (rounded) factors.
+  for (size_t t = 0; t < targets.size(); ++t) {
+    const Projection &p = *targets[t].projection;
+    const Module &m = modules[t];
+    for (const Case &c : cases[t]) {
+      const Run lora = run(backend, *c.linear, Kind::Plain, p, c.x, {}, c.rows);
+      double err = 0, ref = 0;
+      for (uint32_t r = 0; r < c.rows; ++r)
+        for (uint32_t o = 0; o < p.outputSize; ++o) {
+          double d = 0;
+          for (uint32_t k = 0; k < kRank; ++k) {
+            double ax = 0;
+            for (uint32_t i = 0; i < p.inputSize; ++i)
+              ax += double(m.a[uint64_t{k} * p.inputSize + i]) * c.x[uint64_t{r} * p.inputSize + i];
+            d += double(m.b[uint64_t{o} * kRank + k]) * ax;
+          }
+          const uint64_t at = uint64_t{r} * p.outputSize + o;
+          const double got = double(lora.y[at]) - double(c.base.y[at]);
+          err += (got - d) * (got - d);
+          ref += d * d;
+        }
+      const double relative = std::sqrt(err / std::max(ref, 1e-30));
+      const std::string what = "nemochonk: block " + std::to_string(targets[t].block) + " " + targets[t].module + ", " +
+                               std::to_string(c.rows) + (c.linear == &decode ? " decode" : " prefill") + " rows";
+      if (!lora.intact) fail(what + ": a run wrote past its buffers");
+      if (!(relative <= 0.02)) fail(what + ": the change lies " + fixed(100 * relative, 2) + "% from B (A x)");
+    }
+  }
+  section("Mistral 5 Nano: mixer outputs, FFN downs and latent-ups take updates, each adding B (A x), nothing else");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc < 2) {
-      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] "
+      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [nemochonk] [refusals] [plan] "
                    "[NAME of a format...]\n";
       return 2;
     }
@@ -2097,7 +2258,7 @@ int main(int argc, char **argv) {
       for (uint32_t f = 0; f <= FMT_COUNT; ++f)
         if (formatName(f) == s) only.push_back(f);
       if (only.size() == named && s != "formats" && s != "zero" && s != "layers" && s != "shared" && s != "muse" &&
-          s != "refusals" && s != "plan" && s != "negative") {
+          s != "nemochonk" && s != "refusals" && s != "plan" && s != "negative") {
         std::cerr << "lora-peft: " << s << " is no section and no format\n";
         return 2;
       }
@@ -2118,6 +2279,7 @@ int main(int argc, char **argv) {
       if (wants("layers")) layers(backend);
       if (wants("shared")) shared(backend);
       if (wants("muse")) muse(backend);
+      if (wants("nemochonk")) nemochonk(backend);
       if (wants("refusals")) refusals(backend);
       if (wants("plan")) plan(argv[1]);
     } catch (const std::exception &e) {

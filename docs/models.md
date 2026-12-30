@@ -737,6 +737,7 @@ What an adapter may change:
 | GDN | `linear_attn.` | `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` |
 | Dense FFN | `mlp.` | `gate_proj`, `up_proj`, `down_proj` |
 | MoE shared expert (Qwen4-35B-A3B, Qwen3.8-Flash-Next, without `--loop-adapter`) | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
+| Mistral 5 Nano | `self_attn.` and `mlp.` | `o_proj` (attention and delta-product mixers), `down_proj` (the dense FFN's or the shared expert's), `routed_expert_up_proj` (the latent-up after the routed experts) |
 | Vocabulary head | None | `lm_head` |
 
 Not supported: Inkling 2, [oQh](#oqh-v2) models, routed experts, vision towers and
