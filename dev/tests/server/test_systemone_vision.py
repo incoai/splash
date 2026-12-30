@@ -252,7 +252,7 @@ class SystemOneVisionTests(HarnessTestCase):
             },
         )
         error = self.post(body, status=400)
-        self.assertIn("image", error["error"]["message"])
+        self.assertIn("image", error["detail"]["message"])
         self.post(body | {"questions": {"location": box}, "assets": None}, status=400)
         self.assertEqual(runtime.requests, [])
 
@@ -262,11 +262,17 @@ class SystemOneVisionTests(HarnessTestCase):
         for header, upload in ((None, False), ("false", True)):
             with self.subTest(header=header):
                 error = self.post(body, status=400, header=header, upload=upload)
-                self.assertIn(IMAGES, error["error"]["message"])
+                self.assertEqual(
+                    error,
+                    {"detail": {"message": f"images and box require {IMAGES}: true"}},
+                )
         url = "data:image/png;base64," + body["assets"][SCREEN]["data_base64"]
-        error = self.post(batch(assets=None, images=[url]), status=422)
-        self.assertEqual(error["detail"][0]["loc"], ["body", "images"])
-        self.post(batch(assets={SCREEN: asset(RED), SAMPLE: asset(BLUE)}), status=400)
+        error = self.post(batch(assets=None, images=[url]), status=400)
+        self.assertEqual(error["detail"]["message"], "Unknown top-level field: images")
+        error = self.post(
+            batch(assets={SCREEN: asset(RED), SAMPLE: asset(BLUE)}), status=400
+        )
+        self.assertEqual(error["detail"]["message"], "unreferenced image asset")
         for data in ("*bad*", base64.b64encode(b"not an image").decode()):
             with self.subTest(data=data):
                 body = batch(
@@ -279,7 +285,9 @@ class SystemOneVisionTests(HarnessTestCase):
                         SAMPLE: {"type": "image", "format": "png", "data_base64": data},
                     },
                 )
-                self.post(body, status=400)
+                error = self.post(body, status=400)
+                self.assertIn("image", error["detail"]["message"])
+                self.assertNotIn(data, error["detail"]["message"])
         self.assertEqual(runtime.requests, [])
         self._wait_for_http_active(self.http.server.request_bodies, 0)
 
@@ -297,7 +305,8 @@ class SystemOneVisionTests(HarnessTestCase):
         self.post(body)
         serve_context(self.http.app, length - 1)
         error = self.post(body, status=400)
-        self.assertEqual(error["error"]["code"], "context_length_exceeded")
+        self.assertEqual(error["detail"]["code"], "max_tokens_exceeded")
+        self.assertIn(f"{length} tokens > {length - 1}", error["detail"]["message"])
         self.assertEqual(len(runtime.requests), 4)
 
     def test_disconnect_keeps_one_charge_until_the_last_pixel_read(self):
@@ -358,13 +367,14 @@ class SystemOneVisionTests(HarnessTestCase):
     def test_conflicting_models_or_image_headers_never_start_a_job(self):
         runtime = self.serve()
         for suffix in ("?model=other", "?model=test-model&model=test-model"):
-            status, _, _ = self.http.request(
+            status, _, payload = self.http.request(
                 "POST",
                 PATH + suffix,
                 batch(),
                 {"Content-Type": "application/json", IMAGES: "true"},
             )
             self.assertEqual(status, 400)
+            self.assertIn("model", json.loads(payload)["detail"]["message"])
         with closing(self.http.connection()) as connection:
             raw = json.dumps(batch()).encode()
             connection.putrequest("POST", PATH)

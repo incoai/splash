@@ -365,13 +365,62 @@ class JudgmentTests(HarnessTestCase):
         body = {"state": "evidence", "model": "test-model", "questions": questions}
         unset = {"type": "noul", "instructions": None, "criteria": None, "assets": None}
         nulls = body | {"questions": questions | {"first": unset}}
-        for sent in (body, body | {"temperature": 0.0}, nulls):
+        for sent in (body, body | {"temperature": 0.0}, nulls | {"priority": None}):
             payload = harness.post("/v1/systemone", sent)
             self.assertEqual(payload["answers"].keys(), questions.keys())
-        [error] = harness.post("/v1/systemone", body | {"images": []}, status=422)[
-            "detail"
-        ]
-        self.assertEqual(error["loc"], ["body", "images"])
+        for images in ([], None):
+            error = harness.post("/v1/systemone", body | {"images": images}, status=400)
+            self.assertEqual(
+                error, {"detail": {"message": "Unknown top-level field: images"}}
+            )
+        self.assertEqual(len(runtime.requests), 9)
+
+    def test_systemone_distinguishes_unknown_models_from_missing_fields(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        path = "/v1/systemone"
+        body = {"state": {}, "questions": {"q": {"type": "noul"}}}
+        error = harness.post(path, body | {"model": "jev"}, status=400)
+        self.assertEqual(error, {"detail": {"message": "Unknown model: jev"}})
+        long_name = "模型" * 2048
+        error = harness.post(path, body | {"model": long_name}, status=400)
+        message = error["detail"]["message"]
+        self.assertTrue(message.startswith("Unknown model: 模型"))
+        self.assertLess(len(message), len(long_name))
+        self.assertTrue(message.endswith("…"))
+        error = harness.post(path, {"questions": body["questions"]}, status=422)
+        self.assertEqual(
+            [item["loc"] for item in error["detail"]],
+            [["body", "model"], ["body", "state"]],
+        )
+        self.assertEqual(runtime.requests, [])
+
+    def test_systemone_counts_nesting_from_each_input_field(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        nested = "value"
+        for _ in range(32):
+            nested = [{"key": nested}]
+        question = {
+            "type": "choice",
+            "instructions": nested,
+            "criteria": {"a": nested[0]},
+        }
+        body = {"model": "test-model", "state": nested, "questions": {"q": question}}
+        harness.post("/v1/systemone", body)
+        for key, value in (
+            ("state", [nested]),
+            ("instructions", [nested]),
+            ("criteria", {"a": nested}),
+        ):
+            with self.subTest(key=key):
+                extra = {key: value}
+                if key != "state":
+                    extra = {"questions": {"q": question | extra}}
+                error = harness.post("/v1/systemone", body | extra, status=400)
+                self.assertIn(key, error["detail"]["message"])
+                self.assertIn("64", error["detail"]["message"])
+        self.assertEqual(runtime.requests, [])
 
     def test_systemone_singleton_domains_need_no_native_request(self):
         runtime = FakeRuntime()
@@ -456,8 +505,8 @@ class JudgmentTests(HarnessTestCase):
                     status=400,
                 )
                 self.assertEqual(
-                    payload["error"]["message"],
-                    "question prompt could not be rendered",
+                    payload,
+                    {"detail": {"message": "question prompt could not be rendered"}},
                 )
                 self.assertEqual(runtime.requests, [])
 

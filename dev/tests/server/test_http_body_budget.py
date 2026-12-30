@@ -72,7 +72,11 @@ class HttpBodyBudgetTests(unittest.TestCase):
 
     def test_systemone_checks_expanded_body_against_server_limit(self):
         harness = self.harness(max_request_bytes=256)
-        for size, expected in ((256, 200), (257, 413)):
+        for encoding, size, expected in (
+            ("gzip", 256, 200),
+            ("x-gzip", 256, 200),
+            ("gzip", 257, 413),
+        ):
             body = {
                 "state": "example",
                 "questions": {"q": {"type": "choice", "criteria": {"one": None}}},
@@ -84,11 +88,32 @@ class HttpBodyBudgetTests(unittest.TestCase):
                 "POST",
                 "/v1/systemone?model=test-model",
                 compressed,
-                {"Content-Type": "application/json", "Content-Encoding": "gzip"},
+                {"Content-Type": "application/json", "Content-Encoding": encoding},
             )
             response = connection.getresponse()
             self.assertEqual(response.status, expected, response.read())
             self.wait_bytes(harness, 0)
+        self.assertEqual(harness.frames, [])
+
+    def test_bad_systemone_upload_reports_detail_before_preparation(self):
+        harness = self.harness()
+        for encoding in ("gzip", "x-gzip", "zstd"):
+            with self.subTest(encoding=encoding):
+                connection = harness.connection()
+                self.addCleanup(connection.close)
+                connection.request(
+                    "POST",
+                    "/v1/systemone?model=test-model",
+                    b"not compressed",
+                    {"Content-Type": "application/json", "Content-Encoding": encoding},
+                )
+                response = connection.getresponse()
+                payload = json.loads(response.read())
+                self.assertEqual(response.status, 400)
+                self.assertTrue(response.getheader("x-typesafe-request-id"))
+                self.assertEqual(set(payload), {"detail"})
+                self.assertIn(encoding.removeprefix("x-"), payload["detail"]["message"])
+                self.wait_bytes(harness, 0)
         self.assertEqual(harness.frames, [])
 
     def test_config_and_exact_body_boundary(self):

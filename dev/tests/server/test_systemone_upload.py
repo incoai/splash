@@ -4,6 +4,7 @@ import sys
 import unittest
 
 from server import json_codec
+from server.dialects import scoring
 from server.errors import APIError, RequestValidationError
 from server.protocol import MAX_IMAGE_SPANS
 from server.systemone_upload import parse_upload
@@ -95,14 +96,32 @@ class SystemOneUploadTests(unittest.TestCase):
     def test_json_rules_apply_inside_and_outside_multipart(self):
         depth = json_codec.MAX_DEPTH
         deep = b'{"state":' + b"[" * depth + b"]" * depth + b"}"
-        for data in (b"[]", b"null", b"{", b'{"bad":"\xff"}', b'{"n":1e400}', deep):
+        for data in (
+            b"[]",
+            b"null",
+            b"{",
+            b'{"bad":"\xff"}',
+            b'{"n":1e400}',
+            b'{"n":NaN}',
+            b"\xef\xbb\xbf{}",
+            "{}".encode("utf-16"),
+            deep,
+        ):
             form = part("request", data, JSON) + END
             for wire, media in ((data, JSON), (form, FORM)):
                 with (
                     self.subTest(media=media, data=data),
-                    self.assertRaises(RequestValidationError),
+                    self.assertRaises(APIError) as caught,
                 ):
                     self.parse(wire, media)
+                status, _, payload = scoring.ERRORS.answer(caught.exception)
+                if data in (b"[]", b"null"):
+                    self.assertIsInstance(caught.exception, RequestValidationError)
+                    self.assertEqual(status, 422)
+                    self.assertEqual(payload["detail"][0]["loc"], ["body"])
+                else:
+                    self.assertEqual(status, 400)
+                    self.assertIn("JSON", payload["detail"]["message"])
 
     def test_files_keep_their_exact_bytes_and_names(self):
         binary = (

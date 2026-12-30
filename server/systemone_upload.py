@@ -50,7 +50,7 @@ def _decode(payload, encoding, limit, reserve):
     if encoding == "identity":
         _check_size(len(payload), limit)
         return payload
-    if encoding == "gzip":
+    if encoding in ("gzip", "x-gzip"):
         import zlib
 
         try:
@@ -82,11 +82,12 @@ def _decode(payload, encoding, limit, reserve):
 
 def _json_object(payload):
     try:
-        body = json_codec.loads(payload)
+        # Passing bytes to json.loads would also accept BOMs, UTF-16 and UTF-32.
+        body = json_codec.loads(payload.decode("utf-8"))
+    except UnicodeDecodeError:
+        raise APIError(400, "JSON request body must be UTF-8") from None
     except ValueError:
-        raise RequestValidationError(
-            [field_error([], "invalid JSON request body")]
-        ) from None
+        raise APIError(400, "invalid JSON request body") from None
     if not isinstance(body, dict):
         raise RequestValidationError(
             [field_error([], "request body must be an object")]

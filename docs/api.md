@@ -578,7 +578,7 @@ your own data before you use a threshold.
 `POST /v1/systemone` takes the requests of [TypeSafe System
 One](https://docs.typesafe.ai/), including its SDKs' default zstd compression.
 This endpoint accepts JSON or multipart, uncompressed or with `Content-Encoding`
-`zstd` or `gzip`. Send a single frame with a zstd window of at most 8 MiB,
+`zstd`, `gzip` or `x-gzip`. Send a single frame with a zstd window of at most 8 MiB,
 or a single gzip member.
 
 ```python
@@ -612,7 +612,8 @@ with TypeSafeClient(
   effect.
 - A question has a `type`, `instructions`, which may be left out, and `criteria`:
   `true` and `false` or none for `noul`, 1 to 255 entries for `choice` and
-  `score`, and none for `box`. Unknown fields return 422.
+  `score`, and none for `box`. Each of `state`, `instructions` and `criteria`
+  may nest objects and arrays up to 64 levels deep.
 - `noul` returns the probability of true. `choice` returns the most likely label;
   `score` returns the mean level weighted by probability. Their
   [confidence](https://docs.typesafe.ai/confidence.md) measures concentration:
@@ -849,9 +850,19 @@ Every API answers an error in its own shape. OpenAI's: `{"error": {"message",
 "type", "code"}}`, with `type` `server_error` for a 5xx status and
 `invalid_request_error` otherwise. Anthropic's: `{"type": "error", "error":
 {"type", "message"}}`, without a code: `type` is Anthropic's for the status, such
-as `not_found_error` for 404 and `overloaded_error` for 503. `/v1/systemone` answers
-field validation errors with 422 and `detail`, and uses 529 for every 503. A connection
-refused before its request was read gets OpenAI's shape on every path.
+as `not_found_error` for 404 and `overloaded_error` for 503. A connection refused
+before its request was read gets OpenAI's shape on every path.
+
+`/v1/systemone` follows [TypeSafe's error rules](https://docs.typesafe.ai/api/errors):
+
+- 400 returns `detail.message`, for example `{"detail":{"message":"Unknown model: jev"}}`.
+  This includes unknown top-level fields, invalid UTF-8 or JSON, excessive nesting,
+  malformed uploads and missing image opt-in. Messages longer than 1,024 characters
+  are shortened with `…`. For a prompt over the context limit, `detail.code` is
+  `max_tokens_exceeded`.
+- 422 returns a `detail` array of field errors with `loc`, `msg` and `type`, for
+  example for a missing `state` or an unsupported field inside a question.
+- Overload returns 529 in place of 503.
 
 Every 503 and 529 has a `Retry-After`: a second; while the engine restarts, about
 as long as that should take, at most 59 s; for `kv_write_budget`, until the budget

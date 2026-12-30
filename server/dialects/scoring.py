@@ -64,6 +64,8 @@ PROBABILITY_STATUS = "conditional option score; uncalibrated as decision confide
 # A batch prepares all of its questions before the first inference and shares one deadline, so it has caps of its own.
 MAX_SYSTEMONE_QUESTIONS = 64
 MAX_SYSTEMONE_TOTAL_TOKENS = 1 << 20
+_MAX_INPUT_DEPTH = 64
+_MAX_ERROR_MESSAGE = 1024
 # A cached state must be on a complete page (KvCache::pageTokens).
 _PAGE_TOKENS = 32
 
@@ -286,6 +288,17 @@ def _json_description(value):
     return value is None or isinstance(value, (str, dict, list))
 
 
+def _check_nesting(field, value, depth=0):
+    """TypeSafe counts containers from the field, excluding the request and question."""
+    if not isinstance(value, (dict, list)):
+        return
+    if depth >= _MAX_INPUT_DEPTH:
+        raise APIError(400, f"{field} nests deeper than {_MAX_INPUT_DEPTH} levels")
+    for item in value.values() if isinstance(value, dict) else value:
+        if isinstance(item, (dict, list)):
+            _check_nesting(field, item, depth + 1)
+
+
 def _question_spec(qid, question):
     """Returns (spec, error details)."""
     loc = ["questions", qid]
@@ -303,9 +316,11 @@ def _question_spec(qid, question):
         refuse("type", "type must be noul, choice, score, or box")
         return None, details
     instructions = question.get("instructions")
+    _check_nesting("instructions", instructions)
     if not _json_description(instructions):
         refuse("instructions", "instructions must be a string, object, or array")
     criteria = question.get("criteria")
+    _check_nesting("criteria", criteria)
     labels = descriptions = None
     if kind == "box":
         if criteria is not None:
@@ -367,8 +382,12 @@ def _question_spec(qid, question):
 
 def validate_systemone(body):
     """Returns (state, [(question_id, spec), ...], details); the caller must raise when details is nonempty."""
-    details = _unsupported_fields([], body, _SYSTEMONE_FIELDS)
+    for name in body:
+        if name not in _SYSTEMONE_FIELDS:
+            raise APIError(400, f"Unknown top-level field: {name[:_MAX_ERROR_MESSAGE]}")
+    details = []
     state = body.get("state")
+    _check_nesting("state", state)
     if state is None:
         details.append(field_error(["state"], "field required", "missing"))
     elif not isinstance(state, (str, dict, list)):
@@ -480,11 +499,21 @@ REQUEST_ID_HEADER = "x-typesafe-request-id"
 
 
 class SystemOneErrors(ErrorDialect):
-    """Answers as the FastAPI service it stands in for: 422 with details, 529 for an overload, else as OpenAI does."""
+    """TypeSafe uses an object for bad requests, a list for field errors and 529 for overload."""
 
     def answer(self, error):
         if isinstance(error, RequestValidationError):
             return 422, "unprocessable_entity", {"detail": error.details}
+        if error.status == 400:
+            message = error.message
+            if len(message) > _MAX_ERROR_MESSAGE:
+                message = message[: _MAX_ERROR_MESSAGE - 1] + "…"
+            detail = {"message": message}
+            if isinstance(error, ContextLengthError):
+                detail["code"] = "max_tokens_exceeded"
+            elif error.code != "invalid_request_error":
+                detail["code"] = error.code
+            return 400, error.code, {"detail": detail}
         status, code, payload = super().answer(error)
         return 529 if status == 503 else status, code, payload
 
@@ -709,11 +738,11 @@ def prepare_systemone(
     if not isinstance(model, str) or not model:
         details.append(field_error(["model"], "field required", "missing"))
     elif not app.accepts_model(model):
-        details.append(
-            field_error(["model"], f"model {model} is not served by this endpoint")
-        )
+        raise APIError(400, f"Unknown model: {model[:_MAX_ERROR_MESSAGE]}")
     state, specs, question_details = validate_systemone(body)
     details.extend(question_details)
+    # Some clients write null for every optional field they leave unset.
+    body = {key: value for key, value in body.items() if value is not None}
     try:
         priority = request_fields.priority(body)
     except APIError as error:

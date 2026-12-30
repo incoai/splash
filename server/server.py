@@ -395,7 +395,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         encodings = self.headers.get_all("Content-Encoding", [])
         encoding = encodings[0].strip().lower() if encodings else "identity"
         if len(encodings) > 1 or (
-            encoding != "identity" and not (systemone and encoding in ("gzip", "zstd"))
+            encoding != "identity"
+            and not (systemone and encoding in ("gzip", "x-gzip", "zstd"))
         ):
             raise APIError(415, "unsupported Content-Encoding")
         content_types = self.headers.get_all("Content-Type", [])
@@ -694,8 +695,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
                     body, files = self._read_systemone_body(upload_deadline)
                 else:
                     body = self._read_json_body(upload_deadline)
-            # Some clients write null for every field that they do not set.
-            body = {key: value for key, value in body.items() if value is not None}
+            # System One checks top-level names before dropping unset fields.
+            if files is None:
+                body = {key: value for key, value in body.items() if value is not None}
             if route.fieldless and body:
                 raise APIError(400, "this endpoint takes no fields")
         deadline = self.app.request_deadline(body, started_at)
