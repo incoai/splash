@@ -1318,7 +1318,7 @@ void checkRecoveryGeometry(const Run &control, const Run &recovered, const std::
 // which does not roll. Every layer's output at the last 2,048 rows is as near
 // to the GPU's as with the weights fed in, the output projection's rounding
 // aside, the first token is the GPU's, and the same prompt gives the same bits.
-int runLayerPrograms(const char *metallib) {
+int runLayerPrograms(const char *metallib, bool useMatrix) {
   if (const std::optional<std::string> why = ane::unavailable()) {
     std::printf("SKIP layer programs: %s\n", why->c_str());
     return 0;
@@ -1349,8 +1349,8 @@ int runLayerPrograms(const char *metallib) {
   require(outputs.size() == ffns.size(), "the family's attention outputs are not given to the split");
   // The CPU takes a unit and the attention's gate where it can, as it does for a server.
   const std::vector<ops::AttentionGate> gates =
-      cpu::MatrixFfn::supported() ? model::aneFfnGates(backend, model) : std::vector<ops::AttentionGate>{};
-  require(gates.empty() == !cpu::MatrixFfn::supported(), "the family's attention gates are not given to the split");
+      useMatrix ? model::aneFfnGates(backend, model) : std::vector<ops::AttentionGate>{};
+  require(gates.empty() == !useMatrix, "the family's attention gates are not given to the split");
   const ops::AneFfn::Shares shares{.oneStep = kUnits, .twoSteps = kUnits, .cpu = gates.empty() ? 0u : 1u,
                                    .gate = gates.empty() ? 0u : gates.front().gate.blocks().segments.front().outputSize,
                                    .steps = kSteps};
@@ -1374,6 +1374,21 @@ int runLayerPrograms(const char *metallib) {
   for (const auto &[split, projections] : {std::pair{own.get(), false}, std::pair{rolling.get(), true}}) {
     const uint64_t before = split->allocatedBytes(), planned = ops::AneFfn::layersBytes(ffns, programs(projections)->source(), shares);
     split->takeLayers(ffns, programs(projections), 2, 2);
+    const auto requireWarm = [&](const char *name) {
+      const size_t beforeProbe = metal::BackendInstrumentation::cachedPipelines(backend);
+      metal::ComputeDispatch probe;
+      probe.pipelineName = name;
+      backend.preparePipelines({&probe, 1});
+      require(metal::BackendInstrumentation::cachedPipelines(backend) == beforeProbe,
+              std::string("prepared layers missed Metal warmup for ") + name);
+    };
+    requireWarm("ane_ffn_turn");
+    requireWarm("ane_ffn_turned_int8");
+    requireWarm(shares.cpu ? "ane_ffn_join_product_cpu" : "ane_ffn_join_product");
+    if (projections) {
+      requireWarm("ane_ffn_rotate_wide");
+      requireWarm("ane_ffn_join_projection");
+    }
     // Metal rounds a small buffer to less than a page.
     const uint64_t taken = split->allocatedBytes() - before;
     require(taken <= planned && planned - taken < 256 * 1024, "the programs' buffers take " + std::to_string(split->allocatedBytes() - before) +
@@ -1667,7 +1682,8 @@ int main(int argc, char **argv) {
         return 0;
       }
       if (argc == 3 && std::string_view(argv[2]) == "layers") {
-        const int failures = runLayerPrograms(argv[1]);
+        int failures = runLayerPrograms(argv[1], false);
+        if (cpu::MatrixFfn::supported()) failures += runLayerPrograms(argv[1], true);
         std::printf(failures ? "muse-glimmer-target layers: %d failures\n" : "muse-glimmer-target layers: passed\n", failures);
         return failures ? 1 : 0;
       }

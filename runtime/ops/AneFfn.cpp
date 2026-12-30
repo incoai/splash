@@ -829,6 +829,16 @@ void AneFfn::takeLayers(std::span<const SwiGluProjections> layers, std::unique_p
   metal::CommandGraph graph;
   addRowScales(graph, share, Agent::Cpu);
   if (!graph.dispatches().empty()) static_cast<void>(backend_.submitCommandAsync(graph.dispatches()).wait());
+  std::array<metal::ComputeDispatch, 5> warmup;
+  warmup[0].pipelineName = "ane_ffn_turn";
+  warmup[1].pipelineName = "ane_ffn_turned_int8";
+  warmup[2].pipelineName = shape_.cpu ? "ane_ffn_join_product_cpu" : "ane_ffn_join_product";
+  const bool projections = steps->outputs() && memory_.steps.size() > 2;
+  if (projections) {
+    warmup[3].pipelineName = "ane_ffn_rotate_wide";
+    warmup[4].pipelineName = "ane_ffn_join_projection";
+  }
+  backend_.preparePipelines(std::span(warmup).first(projections ? 5 : 3));
   if (!parked_) lendToLayers(*steps);
   allocatedBytes_ += share.rowScales.allocatedBytes() + steps->allocatedBytes();
   shares_[kLayerShare] = std::move(share);
