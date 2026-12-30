@@ -174,6 +174,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(environment["SPLASH_ENGINE_STOPPED_BY_PARENT"], "1")
         self.assertEqual(environment.get("PATH"), os.environ.get("PATH"))
 
+    def test_the_engines_freed_blocks_go_back_at_once_unless_asked_otherwise(self):
+        for given, expected in ((None, "0"), ("1", "1")):
+            changes = {} if given is None else {"MallocLargeCache": given}
+            with self.subTest(given=given), mock.patch.dict(os.environ, changes):
+                if given is None:
+                    os.environ.pop("MallocLargeCache", None)
+                with mock.patch.object(engine_runtime.subprocess, "Popen") as popen:
+                    engine_runtime.MultiplexedRuntime._spawn(["splash", "serve-native"])
+                self.assertEqual(
+                    popen.call_args.kwargs["env"]["MallocLargeCache"], expected
+                )
+
     def test_failed_startup_thread_does_not_block_the_next_launch(self):
         # The startup thread fails before it spawns an engine; the reader
         # fails with its engine spawned, which exits before the next launch.

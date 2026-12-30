@@ -3,6 +3,7 @@
 #include "model/Flint.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
+#include "model/SparseRowStore.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Embedding.hpp"
@@ -121,13 +122,44 @@ void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
                               metal::MetalBuffer hidden,
                               uint32_t rows) const {
-  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden),
-                      rows, geometry_.residualElement());
+  gatherTokens(graph, std::move(tokens), std::move(hidden), rows, geometry_.residualElement(), false);
+}
+
+void QwenTarget::gatherTokens(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
+                              uint32_t rows, ops::FloatOutput element, bool hostTokens) const {
+  const ops::EmbeddingWeights &table = weightsBase_.tokenEmbedding;
+  if (!weightsBase_.streamedTokenFormat) {
+    ops::Embedding::add(graph, std::move(tokens), table, std::move(hidden), rows, element);
+    return;
+  }
+  const uint64_t rowBytes = weightsBase_.streamedTable->table().rowBytes;
+  auto staging = std::ranges::find_if(tokenStaging_, [&](const TokenStaging &s) { return s.hidden.sameView(hidden); });
+  if (staging == tokenStaging_.end()) {
+    const uint64_t capacity = hidden.sizeBytes() / (uint64_t{table.inputSize} * ops::elementBytes(element));
+    TokenStaging added{hidden, backend_.allocateBuffer(capacity * rowBytes, metal::BufferStorage::Shared, "token rows"),
+                       backend_.allocateBuffer(capacity * sizeof(uint32_t), metal::BufferStorage::Shared, "token slots")};
+    staging = tokenStaging_.insert(tokenStaging_.end(), std::move(added));
+  }
+  if (staging->rows.sizeBytes() < rows * rowBytes || tokens.sizeBytes() < uint64_t{rows} * sizeof(uint32_t))
+    throw std::logic_error("token staging is smaller than its step");
+  // Decode stages only a few rows, so most reads hit cache and the GPU stays awake.
+  const bool decode = rows <= ExecutionLimits::stepRows(ExecutionLimits::maximumBatchWidth);
+  const auto stage = [store = weightsBase_.streamedTable, tokens, staged = staging->rows, slots = staging->slots, rows, rowBytes,
+              decode] {
+    store->stage({static_cast<const uint32_t *>(tokens.contents()), rows},
+                 {static_cast<uint8_t *>(staged.contents()), rows * rowBytes},
+                 {static_cast<uint32_t *>(slots.contents()), rows}, decode ? SparseRowUse::Decode : SparseRowUse::Prefill);
+  };
+  if (hostTokens) stage();
+  else graph.host(stage, {}, decode ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle);
+  const ops::EmbeddingWeights gathered{rows, table.inputSize,
+                                       ops::StoredRows(staging->rows, *weightsBase_.streamedTokenFormat)};
+  ops::Embedding::add(graph, staging->slots, gathered, std::move(hidden), rows, element);
 }
 
 void QwenTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
                                    uint32_t rows) const {
-  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden), rows);
+  gatherTokens(graph, std::move(tokens), std::move(hidden), rows, ops::FloatOutput::BFloat16, true);
 }
 
 void QwenTarget::addStateCommit(metal::CommandGraph &, QwenTargetCommitBuffers buffers,
@@ -177,8 +209,9 @@ ops::AneFfn *QwenTarget::splitOf(std::span<const QwenTargetPrefillChunk> chunks,
   for (const QwenTargetPrefillChunk &chunk : chunks) rows += chunk.rows;
   if (!aneFfn || !aneFfn->splits(rows)) return nullptr;
   const uint32_t first = aneFfn->firstStepRows(rows);
-  if (layers.first || layers.end != geometry_.layers || chunks.front().rows != first ||
-      chunks.size() != (first < rows ? 2u : 1u))
+  const uint32_t count = first < rows ? aneFfn->stepCount(rows) : 1;
+  if (layers.first || layers.end != geometry_.layers || chunks.size() != count ||
+      std::ranges::any_of(chunks.first(count - 1), [&](const QwenTargetPrefillChunk &chunk) { return chunk.rows != first; }))
     throw std::invalid_argument("a Qwen prefill the Neural Engine splits runs whole, in its steps' chunks");
   return aneFfn;
 }
@@ -238,6 +271,19 @@ void QwenTarget::planAttention(PrefillStep &step) const {
   for (const auto *plan : {&step.attention, &step.windowedAttention})
     if (*plan && (*plan)->stepSplits())
       ops::PagedAttention::addStepSplits(step.graph, **plan, step.attentionRows(plan == &step.windowedAttention));
+}
+
+void QwenTarget::planHostPages(std::span<PrefillStep *const> steps, const kv::PageStorage &kv) const {
+  if (steps.empty() || !steps.front()->splitsFfn() || !steps.front()->aneFfn->history()) return;
+  for (const PrefillStep *step : steps)
+    if (step->decode || step->sequences.size() != 1 ||
+        step->sequences.front().lane != steps.front()->sequences.front().lane || step->spilled.active() ||
+        !step->attention || step->attention->chunk || step->attention->sparse)
+      return;
+  const kv::ChunkedPrefillParams &first = steps.front()->chunks.front(), &last = steps.back()->chunks.front();
+  const uint32_t pages = steps.front()->aneFfn->history()->pages(first.committed_tokens,
+                                                                 last.committed_tokens + last.chunk_tokens);
+  for (PrefillStep *step : steps) step->hostPages = pages, step->hostStorage = &kv;
 }
 
 ops::LaneTable QwenTarget::addPrefillHistories(PrefillStep &step, uint32_t layer,
@@ -372,14 +418,40 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  const ops::LinearBuffers input{.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
+                                 .prepared = std::move(normalized)};
+  const ops::LinearPlan inputPlan = linear.plan(mixer.inputProjection, step.rows);
+  // For split FFNs, the CPU computes gates from normalized rows beside the GPU's query, key, and value projections.
+  const bool cpuGate = step.splitsFfn() && step.aneFfn->takesGates();
+  linear.add(step.graph, input,
+             cpuGate ? step.aneFfn->addGate(step.graph, layer, b.normalized, step.rows) : mixer.inputProjection, inputPlan);
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
                                      geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+  const bool lastRows = !step.readRows.empty();
+  const ops::AttentionPlan &whole = variant.windowTokens ? *step.windowedAttention : *step.attention;
+  // The CPU attends its history share from the queries, alongside the split.
+  ops::HistoryShare *const host =
+      step.hostPages && !variant.windowTokens && !lastRows ? step.aneFfn->history() : nullptr;
+  std::optional<ops::AttentionPlan> shared;
+  if (host) {
+    shared.emplace(ops::PagedAttention::shared(whole, step.hostPages));
+    host->add(step.graph, layer, *shared, b.fullQueries, sequences.front().chunk_stride, b.attentionPartials,
+              b.attentionStatistics, [&] {
+                cpu::HistoryAttention::History history;
+                for (const uint32_t page : step.hostStorage->tablePages((*pageTables)[0], step.hostPages)) {
+                  const auto spans = step.hostStorage->layerSpans(page, layer);
+                  history.push_back({spans[SPLASH_KV_KEYS].data(), spans[SPLASH_KV_VALUES].data(),
+                                     reinterpret_cast<const float *>(spans[SPLASH_KV_KEY_SCALES].data()),
+                                     reinterpret_cast<const float *>(spans[SPLASH_KV_VALUE_SCALES].data())});
+                }
+                return history;
+              });
+  }
+  // The reduce reads these rows first; waiting before other kernels adds no cost because the CPU finishes before
+  // projection.
+  if (cpuGate) step.aneFfn->joinGate(step.graph, b.fullPacked);
   std::vector<ops::AttentionHistory> histories(sequences.size());
   ops::LaneTable historyTables = pageTables;
   if (step.decode) {
@@ -404,18 +476,24 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   } else {
     historyTables = addPrefillHistories(step, layer, histories, blocks);
   }
-  // Only each sequence's last row is read, so only the tile that holds it attends.
-  const bool lastRows = !step.readRows.empty();
-  const ops::AttentionPlan &plan = variant.windowTokens ? *step.windowedAttention : *step.attention;
+  // Only each sequence's last row is read (planOutputRows). Its tile or chunk part attends alone (lastTiles), and
+  // writes its gated row to row `index`.
+  const ops::AttentionPlan &plan = shared ? *shared : whole;
   const ops::LinearPlan outputPlan =
       linear.plan(mixer.outputProjection, step.outputRows(),
                   output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
+  // The Neural Engine returns plain rows; the step joins the layer rest with them (AneFfn::joinOutput).
+  const bool handsOutput = step.splitsOutput() && !output.residual;
   const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
       b.attentionStatistics, sequences, historyTables, histories, rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
-       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
-      mixer.sinks);
+       b.linearScratch, lastRows || handsOutput ? ops::LinearInput::Plain : outputPlan.input()},
+      mixer.sinks, host ? std::function<void()>([&] { host->wait(step.graph); }) : std::function<void()>{});
+  if (handsOutput) {
+    step.aneFfn->addOutput(step.graph, layer, b.attentionHidden, step.rows);
+    return;
+  }
   // The residual is gathered into the normalized rows, which the input projection has read by now.
   metal::MetalBuffer residual =
       output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};
@@ -432,6 +510,9 @@ void QwenTarget::addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops
   const ops::Linear &linear = this->linear(step);
   const uint32_t rows = step.outputRows();
   const ops::PrefillFfnBuffers buffers = b.ffn();
+  // The oldest step joins when this step is handed over (AneFfn::add), or here before reading rows that only the GPU
+  // runs.
+  if (step.aneFfn && !step.splitsFfn()) step.aneFfn->join(step.graph);
   const ops::PreparedInput normalized =
       ops::Normalization::addRms(step.graph, residual, norm, b.normalized, geometry_.hiddenSize, rows,
                                  b.linearScratch, denseFfnInput(step, ffn));
@@ -451,8 +532,11 @@ std::optional<ops::PreparedInput> QwenTarget::addPrefillPostNormedFfn(PrefillSte
   const ops::Linear &linear = this->linear(step);
   const uint32_t rows = step.outputRows(), width = geometry_.hiddenSize;
   const ops::PrefillFfnBuffers buffers = b.ffn();
+  if (step.aneFfn && !step.splitsFfn() && !step.restBefore) step.aneFfn->join(step.graph);
   if (step.splitsFfn()) {
     step.aneFfn->add(step.graph, index, buffers, stream, stream, rows, &postNorm);
+    // Join writes the rows (AneFfn::join) before the step's next layer reads them.
+    if (postNorm.next) return ops::PreparedInput{postNorm.next->output, postNorm.next->layout};
     return std::nullopt;
   }
   linear.addGateUp(step.graph, ffn, buffers, rows, step.rows, normalized);
@@ -517,9 +601,20 @@ void QwenTarget::addDraftCapture(const PrefillStep &step, uint32_t id, metal::Me
       addCapture(step.graph, *slot, rows, 0, step.decode->capturedTargetHidden, 0, step.rows);
     return;
   }
+  if (!step.buffers.takeCapturedLayer) {
   forEachPrefillCapture(step, id, [&](uint32_t slot, uint32_t source, uint32_t destination, uint32_t count) {
     addCapture(step.graph, slot, rows, source, step.buffers.captured, destination, count);
   });
+    return;
+  }
+  std::optional<uint32_t> captured;
+  const uint32_t width = geometry_.hiddenSize;
+  forEachPrefillCapture(step, id, [&](uint32_t slot, uint32_t source, uint32_t destination, uint32_t count) {
+    ops::RowCopy::add(step.graph, rows, {source, width, 0, geometry_.residualElement()}, step.buffers.capturedLayer,
+                      {destination, width, 0}, count, width);
+    captured = slot;
+  });
+  if (captured) step.buffers.takeCapturedLayer(step.graph, *captured);
 }
 
 namespace {

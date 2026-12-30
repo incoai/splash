@@ -14,9 +14,14 @@
 #include "ops/Embedding.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace gguf_fixtures;
 using namespace gguf_reference;
@@ -73,6 +78,141 @@ void checkImage(const std::vector<uint8_t> &image, const model::gguf::Image &pla
     check(step.format == GGUF_FMT_AF4G64 && holds(image, step.plane0, planes.w0) && holds(image, step.meta, planes.meta),
           plan.name + " " + step.sources.front().name + ": af4g64 planes of MLX's quantization");
   }
+}
+
+// The proposals' images lent: the borrower writes over all of their memory,
+// which stays where it is, the weights of the draft's context are untouched,
+// and every byte is the weights' again once they are restored, also after a
+// release of all the weights meanwhile, or once lent again with some of them
+// back. No other image loads, and none is lent beside them.
+void checkLent(MetalBackend &backend, model::WeightImages &images, const model::DFlashDraftWeights &draft,
+               const std::vector<std::vector<uint8_t>> &loaded) {
+  const size_t half = loaded.size() / 2;
+  const auto throws = [](auto &&call) {
+    try {
+      call();
+    } catch (const std::exception &) { return true; }
+    return false;
+  };
+  const auto same = [&](size_t first, size_t last) {
+    const auto contents = images.contents();
+    for (size_t index = first; index < last; ++index)
+      if (bytesOf(contents[index].bytes) != loaded[index]) return false;
+    return true;
+  };
+  const auto borrow = [&] {
+    for (const splash::metal::MetalBuffer &buffer : images.buffers(half, loaded.size()))
+      std::memset(buffer.contents(), 0xa5, buffer.sizeBytes());
+  };
+  const uint64_t all = backend.memoryStats().allocatedBytes;
+  const void *const place = images.contents()[half].bytes.data();
+  images.lend(half, loaded.size());
+  borrow();
+  check(images.lent() && !images.released() && same(0, half) && !same(half, half + 1) &&
+            backend.memoryStats().allocatedBytes == all && images.contents()[half].bytes.data() == place,
+        "the proposals' images alone are lent, where they are");
+  // Every weight a prompt's chunk takes lies outside them, and every other in them.
+  const auto in = [&](const splash::metal::MetalBuffer &buffer) {
+    const auto *const at = static_cast<const uint8_t *>(buffer.contents());
+    for (const splash::metal::MetalBuffer &image : images.buffers(half, loaded.size())) {
+      const auto *const begin = static_cast<const uint8_t *>(image.contents());
+      if (at >= begin && at < begin + image.sizeBytes()) return true;
+    }
+    return false;
+  };
+  const auto lent = [&](const ops::Projection &p) { return in(p.blocks().segments.front().plane0); };
+  bool context = lent(draft.contextProjection) || in(draft.hiddenNorm.buffer);
+  bool proposals = lent(draft.selectorProjection) && in(draft.predecessorCodebook) && in(draft.successorCodebook);
+  for (const auto &layer : draft.layers) {
+    context = context || lent(layer.qkvProjection) || in(layer.keyNorm);
+    proposals = proposals && lent(layer.gateProjection) && lent(layer.upProjection) && lent(layer.downProjection) &&
+                lent(layer.outputProjection) && lent(layer.attentionDynamic) && lent(layer.mlpDynamic) &&
+                in(layer.queryNorm) && in(layer.attentionConvolution) && in(layer.mlpConvolution);
+  }
+  check(!context, "no weight of the context is lent");
+  check(proposals, "every weight only a proposal takes is lent");
+  check(throws([&] { images.lend(half + 1, loaded.size()); }), "images lent beside others that are");
+  check(throws([&] { images.lend(0, loaded.size() + 1); }), "images past the last were lent");
+  // Two of them back, the second still being written, and lent again.
+  const auto refused = [](uint64_t, const std::function<void()> &) -> splash::metal::AllocationResult {
+    return splash::metal::AllocationFailure::EngineBudget;
+  };
+  const bool first = images.restore(refused);
+  splash::test::awaitWritten(images);
+  check(!first && !images.restore(refused) && same(half, half + 1), "an image is written a call, and asks for no memory");
+  images.lend(half, loaded.size());
+  borrow();
+  check(images.lent() && !images.writing() && same(0, half) && !same(half, half + 1), "images are lent again with some back");
+  splash::test::restoreWeights(images);
+  check(!images.lent() && same(0, loaded.size()) && backend.memoryStats().allocatedBytes == all,
+        "lent images are written as they were");
+  // Copies kept: the images lent come back together, read on the CPU beside commands.
+  check(!images.keepsCopies() && !images.keepCopies(half, loaded.size(), "/no/such/folder") && !images.keepsCopies(),
+        "copies were kept in no folder");
+  check(images.keepCopies(half, loaded.size(), std::filesystem::temp_directory_path()) && images.keepsCopies(),
+        "the images' copies were not kept");
+  check(throws([&] { static_cast<void>(images.keepCopies(half, loaded.size(), std::filesystem::temp_directory_path())); }),
+        "copies were kept twice");
+  const auto readBack = [&] {
+    while (images.reading()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  };
+  for (uint32_t turn = 0; turn < 3; ++turn) {
+    images.lend(half, loaded.size());
+    borrow();
+    check(!images.restore(refused) && !images.writing(), "a read of the copies was taken for a write");
+    // Lent again while they are read: what the read brings is the borrower's to write over.
+    if (turn == 1) {
+      images.lend(half, loaded.size());
+      check(!images.reading(), "images were lent under their read");
+      borrow();
+      check(!images.restore(refused), "the copies were not read again");
+    }
+    readBack();
+    check(images.restore(refused) && !images.lent() && same(0, loaded.size()), "the copies are not the images");
+  }
+  // The copies' file, open and without a name: cut short, it cannot be read back.
+  const auto copyFile = [] {
+    for (int file = 3; file < 256; ++file)
+      if (struct stat status{}; !fstat(file, &status) && S_ISREG(status.st_mode) && !status.st_nlink && status.st_size > 0)
+        return file;
+    return -1;
+  };
+  for (const bool lentAgain : {false, true}) {
+    const int file = copyFile();
+    check(file >= 0 && images.keepsCopies() && !ftruncate(file, 1), "the copies have no file to cut short");
+    images.lend(half, loaded.size());
+    borrow();
+    check(!images.restore(refused), "the copies were not read");
+    readBack();
+    check(!images.keepsCopies() && images.lent(), "copies that could not be read are still taken for some");
+    if (lentAgain) {
+      images.lend(half, loaded.size());
+      check(copyFile() < 0, "weights lent again keep the file of copies that failed");
+      borrow();
+    }
+    bool written = false;
+    // Written from their sources one image a turn; a read that fails anew each time would never end.
+    for (size_t turn = 0; turn < 4 * loaded.size() && !written; ++turn) {
+      splash::test::awaitWritten(images);
+      readBack();
+      written = images.restore(refused);
+    }
+    check(written, "weights whose copies failed are read from them again and again");
+    if (!written) return;
+    check(!images.lent() && same(0, loaded.size()), "weights whose copies failed were not written from their sources");
+    check(copyFile() < 0 && !images.keepsCopies(), "the file of copies that failed was left open");
+    check(images.keepCopies(half, loaded.size(), std::filesystem::temp_directory_path()) && copyFile() >= 0,
+          "copies were not kept again after some failed");
+  }
+  images.lend(half, loaded.size());
+  borrow();
+  check(throws([&] { images.release(); }) && images.lent() && !images.released(), "lent weights were released");
+  splash::test::restoreWeights(images);
+  images.release();
+  check(images.released() && !images.contents()[half].bytes.data(), "weights back from a loan are not released");
+  check(throws([&] { images.lend(half, loaded.size()); }), "released images were lent");
+  splash::test::restoreWeights(images);
+  check(!images.released() && same(0, loaded.size()), "a release of lent weights restores them all");
 }
 
 // A shipped mask embedding (mask_embedding.safetensors) follows the codebook in model.bin, and each lane's mask rows
@@ -267,11 +407,12 @@ int main(int argc, char **argv) {
       for (size_t index = 0; index < loaded.size(); ++index)
         check(bytesOf(images.contents()[index].bytes) == loaded[index],
               std::string(images.contents()[index].component) + ": restored");
+      checkLent(backend, images, draft, loaded);
       const auto projection = [](const ops::Projection &p, uint32_t n, uint32_t k) {
         return p.outputSize == n && p.inputSize == k && p.blocks().segments.size() == 1 &&
                p.blocks().segments.front().formatId == GGUF_FMT_AF4G64;
       };
-      bool read = draft.layers.size() == layout.layers && draft.files.size() == layout.layers + 1 &&
+      bool read = draft.layers.size() == layout.layers && draft.files.size() == 2 * (layout.layers + 1) &&
                   projection(draft.contextProjection, layout.hiddenSize, layout.targetHiddenSize()) &&
                   projection(draft.selectorProjection, layout.selectorRank, layout.hiddenSize);
       for (const auto &layer : draft.layers)

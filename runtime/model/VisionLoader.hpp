@@ -25,6 +25,8 @@ public:
   [[nodiscard]] const ops::VisionLayout &layout() const noexcept;
   [[nodiscard]] const vision::Plan &imagePlan() const noexcept;
   [[nodiscard]] ImagePlan image() const;
+  // Stream only Muse Glimmer mmproj towers whose blocks have equal size; other towers stay resident.
+  [[nodiscard]] std::shared_ptr<const ops::VisionStream> stream() const;
   // Writes the image once into memory it frees, so that what preparation refuses is refused at installation.
   void check() const;
 
@@ -41,6 +43,9 @@ struct VisionTowerWeights final {
 
 [[nodiscard]] VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightImages &images,
                                                         const VisionLoader &source, bool deferred = false);
+// The stream holds no weights in memory; its rows match those written by loadVisionTowerWeights().
+[[nodiscard]] VisionTowerWeights streamVisionTowerWeights(std::shared_ptr<const ops::VisionStream> stream,
+                                                          const WeightImages &images, const VisionLoader &source);
 
 // Throws unless a vision/model.bin can hold the layout.
 void requireVisionLayout(const ops::VisionLayout &layout);

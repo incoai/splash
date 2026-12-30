@@ -167,6 +167,7 @@ void RelativeAttention::addStore(metal::CommandGraph &graph, const RelativeAtten
                              .rows = rows.rows,
                              .trees = 0,
                              .last_rows = 0,
+                             .shared_pages = 0,
                              .kv = layer,
                              .sequence = {},
                              .tile_sequence = {}};
@@ -241,6 +242,7 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
                                                          .rows = rows.rows,
                                                          .trees = rows.tree ? 1U : 0U,
                                                          .last_rows = 0,
+                                                         .shared_pages = 0,
                                                          .kv = layer,
                                                          .sequence = {},
                                                          .tile_sequence = {}},

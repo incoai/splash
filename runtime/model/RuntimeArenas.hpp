@@ -20,6 +20,7 @@
 #include <array>
 #include <cstring>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -45,10 +46,40 @@ struct RuntimeGeometry final {
   std::optional<SparseKvShape> spilledKv;
   // The chunks of one prefill command, which share its most rows evenly.
   uint32_t prefillChunks = 1;
+  // Split chunk rows and count; splitChunkRows is zero when no split geometry is set.
+  uint32_t splitChunkRows = 0, splitChunks = 2;
+  // For splits with more than two steps, chunks share eligible tensors and store captured rows consecutively, one chunk
+  // per step.
+  bool sharesRows = false;
   bool streamedExperts = false, streamedTable = false;
   // The step scratch the target keeps itself beside the arenas.
   QwenTargetScratchBytes targetScratch{};
   TargetLayout layout{};
+
+  [[nodiscard]] uint32_t prefillChunkRows() const noexcept { return target.commandRows / prefillChunks; }
+  // For a dense target, two chunks together form one command chunk.
+  [[nodiscard]] uint32_t commandChunkRows() const noexcept {
+    return prefillChunks > 2 ? prefillChunkRows() : std::min(kPrefillRows, target.commandRows);
+  }
+  // For shared-row chunks, capturedStride() gives the next chunk's offset. Layer-wise capture uses whole storage tiles.
+  [[nodiscard]] constexpr uint32_t capturedStride(uint32_t rows) const noexcept {
+    return draft.contextByLayers ? ops::prefillStorageRows(rows) : rows;
+  }
+  // Rows captured for a command, including the short-row padding read beyond its last row.
+  [[nodiscard]] constexpr uint32_t commandCapturedRows() const noexcept {
+    return ExecutionLimits::commandCaptureRows +
+           GGUF_PREFILL_SHORT_ROWS * (draft.contextByLayers ? prefillChunks : 1);
+  }
+  // Split command geometry, when splitChunkRows is set.
+  [[nodiscard]] std::optional<RuntimeGeometry> splitGeometry() const {
+    if (!splitChunkRows) return std::nullopt;
+    RuntimeGeometry result = *this;
+    result.prefillChunks = splitChunks;
+    result.target.commandRows = splitChunkRows / prefillChunks * splitChunks;
+    result.sharesRows = splitChunks > 2;
+    result.splitChunkRows = 0;
+    return result;
+  }
 
   // `parts` says what streams from the SSD; by default whatever streams of `model` as it loaded.
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model,
@@ -110,7 +141,18 @@ struct RuntimeGeometry final {
       result.target.commandRows = kPrefillGroupChunks * kPrefillRows;
       if (mixture && joinsExperts) result.target.expertRows = SPLASH_PREFILL_EXPERT_ROWS;
     } else if (!mixture) {
+      const auto [rows, splitRows, steps] = std::visit(
+          [](const auto &layout) {
+            return std::array{familyPrefillRows(layout), familySplitPrefillRows(layout), familySplitPrefillSteps(layout)};
+          },
+          descriptor.target);
+      // A two-step split uses the two halves of each chunk as its steps.
       result.prefillChunks = 2;
+      result.target.commandRows = rows;
+      if (splitRows > rows) {
+        result.splitChunkRows = splitRows;
+        result.splitChunks = steps;
+      }
     }
     if (!result.target.valid() || !result.draft.stateLayout().valid() ||
         (parts.kv && !result.target.kvLayout.spillable()) ||
@@ -123,7 +165,9 @@ struct RuntimeGeometry final {
     result.layout = descriptor.target;
     result.targetScratch = std::visit(
         [&](const auto &layout) {
-          return qwenTargetScratchBytes(layout, result.target, result.prefillChunks, parts.tableRowBytes);
+          return qwenTargetScratchBytes(layout, result.target,
+                                        std::max(result.prefillChunks, result.splitChunkRows ? result.splitChunks : 0),
+                                        parts.tableRowBytes);
         },
         descriptor.target);
     return result;
@@ -139,7 +183,12 @@ struct RuntimeGeometry final {
 
 // What one prefill command may hold; the Neural Engine split takes commands from `aneFfnRows` rows, 0 without it.
 [[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t aneFfnRows) noexcept {
-  return {.commandRows = geometry.target.commandRows,
+  // Attention runs one chunk at a time, while layer pairs account for all command rows.
+  const uint32_t rows = geometry.target.commandRows;
+  const bool steps = geometry.prefillChunkRows() < kPrefillRows;
+  const uint32_t chunkRows = steps ? rows : kPrefillRows;
+  return {.commandRows = rows,
+          .loneRows = steps && rows > kPrefillRows ? rows : 0u,
           .layers = geometry.target.layers,
           // The chunks of streamed experts' commands lead only over scratch of their own.
           .tableLayer = geometry.streamedTable && (geometry.target.joinsExperts() || !geometry.streamedExperts)
@@ -149,7 +198,7 @@ struct RuntimeGeometry final {
           .lanes = geometry.target.lanes,
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
           .streamsWeights = geometry.streamedExperts,
-          .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};
+          .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - chunkRows, chunkRows)};
 }
 
 // How far back the rows of an attention layer read; a sliding window counts the row's own key.
@@ -231,6 +280,8 @@ struct TargetRows final {
   uint64_t transientBytes = 0;
   // Decode steps of dense lanes, whose splits the device lists.
   bool stepSplits = false;
+  // Whether chunks share rows and whether they share sublayer output; post norm adds to the fp32 stream at once.
+  bool sharesRows = false, sharesOutputs = false;
 };
 
 // Whether a tensor's rows outlive a layer of a prefill group; the chunks share all others, one after another.
@@ -255,6 +306,14 @@ struct TargetRows final {
       if (ops::kMoeScratchFields[field].buffer == routing && tensor == moeScratchTensor<TargetTensor>(field))
         return true;
   return false;
+}
+
+// Group tensors get per-chunk copies. Shared normalized rows need at most two copies because the join writes the next
+// step after prior reads are encoded.
+[[nodiscard]] constexpr uint32_t targetTensorSlots(TargetTensor tensor, const TargetRows &shape) noexcept {
+  if (shape.chunks == 1 || !targetGroupTensor(tensor)) return 1;
+  if (shape.sharesOutputs && tensor == TargetTensor::AttentionOutput) return 1;
+  return shape.sharesRows && tensor == TargetTensor::Normalized ? std::min(shape.chunks, 2u) : shape.chunks;
 }
 
 // Phases overlay one region, a later one overwriting an earlier: a tensor read after its phase must be Carried.
@@ -364,6 +423,17 @@ public:
     }
   }
 
+  // Group tensors get one view per chunk; other tensors get one view, placed by place.
+  template <class Layout, class Place>
+  ArenaTensors(const Layout &layout, uint32_t chunks, bool (*group)(Tensor), const Place &place) : chunks_(chunks) {
+    for (uint32_t index = 0; index < views_.size(); ++index) {
+      const auto tensor = static_cast<Tensor>(index);
+      const uint32_t views = layout.sizes[index] && group(tensor) ? chunks : 1;
+      for (uint32_t view = 0; view < views; ++view)
+        views_[index].push_back(layout.sizes[index] ? place(tensor, view) : metal::MetalBuffer{});
+    }
+  }
+
   // Chunk `chunk`'s view of a group tensor, or the tensor its chunks share.
   [[nodiscard]] metal::MetalBuffer get(Tensor tensor, uint32_t chunk) const {
     if (chunk >= chunks_) throw std::out_of_range("arena chunk");
@@ -390,6 +460,10 @@ public:
   TargetArena(metal::MetalBackend &backend, const metal::MetalBuffer &base, const QwenTargetGeometry &target,
               const TargetRows &shape)
       : ArenaTensors(backend, base, targetArenaLayout(target, shape), shape.chunks, targetGroupTensor), shape_(shape) {}
+  // Build target tensor views at the locations supplied by place, which may use memory lent by another part.
+  template <class Place>
+  TargetArena(const QwenTargetGeometry &target, const TargetRows &shape, const Place &place)
+      : ArenaTensors(targetArenaLayout(target, shape), shape.chunks, targetGroupTensor, place), shape_(shape) {}
 
   [[nodiscard]] ops::MoeScratch moeScratch(uint32_t chunk) const {
     ops::MoeScratch scratch;
@@ -405,7 +479,9 @@ private:
 
 enum class PrefillTensor : uint32_t {
   InputTokens,
+  // Captured stores promptCaptureSize() values per row; contextByLayers also stores rows from the last captured layer.
   Captured,
+  CapturedLayer,
   GateIntermediate,
   TargetPositions,
   DraftPositions,
@@ -469,7 +545,35 @@ struct PrefillArenaLayout final {
   std::array<uint64_t, prefillTensorCount> sizes{};
   std::array<uint64_t, prefillTensorCount> offsets{};
   uint64_t bytes = 0;
+  // Bytes reserved from the arena start for target step tensors and their context tables.
+  uint64_t workspaceBytes = 0;
+
+  // List the transient workspace, carried region, and each remaining tensor buffer in placement order.
+  [[nodiscard]] std::vector<uint64_t> pieces() const;
 };
+
+// The split arena uses the usual arena's transient workspace, idle tensor regions, and any remaining memory lent by the
+// draft.
+struct SplitArenaPlan final {
+  struct Piece final {
+    // A piece names a target tensor or prompt tensor and its copy slot.
+    std::optional<TargetTensor> target;
+    PrefillTensor prefill = PrefillTensor::Count;
+    uint32_t slot = 0;
+    uint64_t bytes = 0;
+    // usualOffset is the piece's offset in the usual arena; it is absent for lent memory.
+    std::optional<uint64_t> usualOffset;
+  };
+  uint64_t transientOffset = 0, transientBytes = 0;
+  // List lent piece sizes in placement order, largest first.
+  std::vector<Piece> pieces;
+
+  // The lent buffer sizes, in piece order.
+  [[nodiscard]] std::vector<uint64_t> lentBytes() const;
+};
+// Throw if the usual workspace cannot hold the split's transient workspace.
+[[nodiscard]] SplitArenaPlan splitArenaPlan(const RuntimeGeometry &usual, const RuntimeGeometry &split,
+                                            const ops::ExecutionPlans &operators);
 [[nodiscard]] PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry,
                                                     const ops::ExecutionPlans &operators);
 // Includes the target's own prefill scratch.
@@ -481,7 +585,7 @@ class PrefillArena final {
 public:
   PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
                 const ops::ExecutionPlans &operators)
-      : layout_(prefillArenaLayout(geometry, operators)),
+      : layout_(ownedArenaLayout(geometry, operators)),
         base_(backend.allocateBuffer(layout_.bytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, geometry.target, prefillTargetRows(geometry, operators)),
         tensors_(backend, base_, layout_, geometry.prefillChunks, prefillGroupTensor) {
@@ -489,8 +593,22 @@ public:
       groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
     writeConstants(geometry);
   }
+  // Place the split workspace and tensors in usual or lent memory; do not write constants until lent memory is
+  // available.
+  PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
+               std::span<const metal::MetalBuffer> pieces);
+  // Place shared-row split tensors in usual or lent memory; do not write constants until lent memory is available.
+  PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
+               const SplitArenaPlan &plan, const metal::MetalBuffer &usual, std::span<const metal::MetalBuffer> lent);
 
-  // The whole buffer, whose memory StepScratch gives back and takes again.
+  // Return the captured rows for this chunk after the preceding chunks' rows; expose only rows captured by the command.
+  [[nodiscard]] metal::MetalBuffer captured(metal::MetalBackend &backend, uint32_t chunk, uint32_t before) const;
+  // The region no command leaves data in for the next command.
+  [[nodiscard]] metal::MetalBuffer workspace(metal::MetalBackend &backend) const {
+    return backend.view(base_, 0, layout_.workspaceBytes);
+  }
+
+  // The whole arena buffer, including lent memory.
   [[nodiscard]] metal::MetalBuffer buffer() const noexcept { return base_; }
   // Must run again whenever the arena's memory came back (StepScratch).
   void writeConstants(const RuntimeGeometry &geometry) const {
@@ -518,7 +636,7 @@ public:
   // Lends decode one of two slots of the transient workspace; a prompt drops the loan first. Empty if both do not fit.
   [[nodiscard]] metal::MetalBuffer borrowTarget(metal::MetalBackend &backend, uint64_t bytes, uint32_t slot) const {
     const TargetArenaLayout &target = layout_.target;
-    if (!bytes || bytes > (target.bytes - target.carriedBytes) / 2 || slot > 1)
+    if (!base_ || !bytes || bytes > (target.bytes - target.carriedBytes) / 2 || slot > 1)
       return {};
     return backend.view(base_, target.carriedBytes + slot * bytes, bytes);
   }
@@ -528,13 +646,24 @@ public:
   }
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
   [[nodiscard]] uint64_t bytes() const noexcept { return layout_.bytes; }
+  [[nodiscard]] bool sharesRows() const noexcept { return target_.shape().sharesRows; }
 
 private:
+  static PrefillArenaLayout ownedArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+    if (geometry.sharesRows)
+      throw std::invalid_argument("a prefill arena whose chunks share rows lies as its plan says");
+    return prefillArenaLayout(geometry, operators);
+  }
+
   PrefillArenaLayout layout_;
   metal::MetalBuffer base_;
   TargetArena target_;
   ArenaTensors<PrefillTensor> tensors_;
   std::optional<GdnParityBuffers> groupCell_;
+  // Captured rows are stored consecutively by chunk; mostCaptured_ is the starting row of the last chunk that captured
+  // any.
+  uint64_t capturedRowBytes_ = 0;
+  uint32_t mostCaptured_ = 0;
 };
 
 // A decode step's own tensors, beside the target step tensors: per row of the step (decodeRowTensor) or per lane.

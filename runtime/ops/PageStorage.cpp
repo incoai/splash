@@ -221,6 +221,30 @@ void PageStorage::writeIndexEntries(std::span<const uint32_t> pages,
     });
 }
 
+std::vector<uint32_t> PageStorage::tablePages(const metal::MetalBuffer &table, uint32_t count) const {
+    const auto *entries = static_cast<const SplashKvPage *>(table.contents());
+    if (!entries || table.sizeBytes() / sizeof(SplashKvPage) < count)
+        throw std::logic_error("KV page table is not CPU-visible or too small for its entries");
+    std::vector<uint32_t> pages;
+    pages.reserve(count);
+    const uint64_t step = layout_.mixed() ? layout_.bytesPerModelPage() : 1;
+    // Return pages for the first `count` table entries written by `writeEntries()`. Throws std::logic_error if an entry
+    // is outside an allocated Full extent.
+    size_t extent = 0;
+    const auto within = [&](SplashKvPage entry) {
+        const Extent &record = extents_[extent];
+        return record.buffer && record.form == PageForm::Full && entry >= record.address &&
+               entry - record.address < extentPages_ * step && (entry - record.address) % step == 0;
+    };
+    for (uint32_t index = 0; index < count; ++index) {
+        const SplashKvPage entry = entries[index];
+        for (size_t tried = 0; !within(entry); ++tried, extent = (extent + 1) % extents_.size())
+            if (tried == extents_.size()) throw std::logic_error("a KV page table entry reaches no page");
+        pages.push_back(static_cast<uint32_t>(extent * extentPages_ + (entry - extents_[extent].address) / step));
+    }
+    return pages;
+}
+
 std::vector<std::span<std::byte>> PageStorage::spans(uint32_t page) const {
     return spans(page, layout_.regions(form(page)));
 }

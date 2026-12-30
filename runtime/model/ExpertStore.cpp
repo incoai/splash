@@ -1324,8 +1324,10 @@ ExpertStore::~ExpertStore() = default;
 uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
 
 uint32_t ExpertStore::commandLoads() const noexcept {
-  // A buffer a round, one beside the first and one that reads ahead (addLoad), and 32 for the command's other steps.
-  return (metal::MetalBackend::kMaximumCommandBuffers - 32) / (impl_->rounds(SPLASH_PREFILL_TOKEN_BUDGET) + 2);
+  // Each round uses one command buffer, plus one for the first round and one for addLoad read-ahead. Reserve 32 of the
+  // queue's 512 buffers for other command steps.
+  constexpr uint32_t kCommandBuffers = 512;
+  return (kCommandBuffers - 32) / (impl_->rounds(SPLASH_PREFILL_TOKEN_BUDGET) + 2);
 }
 
 void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {

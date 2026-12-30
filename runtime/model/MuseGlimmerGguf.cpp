@@ -89,10 +89,14 @@ GgufTargetPlan ggufTargetPlan(const MuseGlimmerLayout &layout) {
             requireMetadata(file, layout);
             const gguf::RowOrder paired{.pairedHeadRows = layout.attentionHeadDimension};
             return gguf::planUniformQ4K(options, [&](const gguf::PlanOptions &planned) {
-              return gguf::planTargetImages(
+              std::vector<gguf::Image> images = gguf::planTargetImages(
                   file, layout, layout.layers, planned,
                   [&](uint32_t index) { return muse_glimmer::layerSections(layout, index, paired); },
                   muse_glimmer::headSections(layout));
+              // The token table is the last image; each step gathers one row per token (QwenTarget::gatherTokens).
+              if (planned.streamTable)
+                images.back().streamedRows = gguf::tableRows(file, "token_embd.weight", layout.hiddenSize);
+              return images;
             });
           }};
 }

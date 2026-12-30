@@ -3,7 +3,9 @@
 #include "metal/abi/Vision.h"
 #include "model/SafetensorsCheckpoint.hpp"
 
+#include <algorithm>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -137,16 +139,9 @@ void bindMuseGlimmerMmproj(const GgufFile &gguf, const ops::VisionLayout &layout
   vision::bindPlannedSections(gguf, kMuseGlimmerVisionFormats, plan);
 }
 
-ops::VisionWeights readMuseGlimmerVision(WeightFile &file, const ops::VisionLayout &layout, const Plan &plan) {
-  vision::ImageReader read(file, plan, layout.hiddenSize);
-  ops::VisionWeights result;
-  result.layout = layout;
-  result.patchEmbedding = read.affine(layout.hiddenSize, layout.paddedPatchDimension, "patch-embed");
-  result.positionTable =
-      read.values(uint64_t{layout.positionGridSide} * layout.positionGridSide, layout.hiddenSize, "position-table");
-  result.inputNorm = read.norm("input-norm");
-  result.blocks.reserve(layout.depth);
-  for (uint32_t index = 0; index < layout.depth; ++index) {
+namespace {
+
+ops::VisionBlock readBlock(vision::ImageReader &read, const ops::VisionLayout &layout, uint32_t index) {
     const std::string name = "v.blk." + std::to_string(index) + ".";
     ops::VisionBlock block;
     block.norm1 = read.norm("norm1");
@@ -156,14 +151,74 @@ ops::VisionWeights readMuseGlimmerVision(WeightFile &file, const ops::VisionLayo
     block.norm2 = read.norm("norm2");
     block.upProjection = read.affine(layout.intermediateSize, layout.hiddenSize, "fc1", name + "ffn_up.weight");
     block.downProjection = read.affine(layout.hiddenSize, layout.intermediateSize, "fc2", name + "ffn_down.weight");
-    result.blocks.push_back(std::move(block));
+  return block;
   }
+
+void readBegin(vision::ImageReader &read, const ops::VisionLayout &layout, ops::VisionWeights &result) {
+  result.patchEmbedding = read.affine(layout.hiddenSize, layout.paddedPatchDimension, "patch-embed");
+  result.positionTable =
+      read.values(uint64_t{layout.positionGridSide} * layout.positionGridSide, layout.hiddenSize, "position-table");
+  result.inputNorm = read.norm("input-norm");
+}
+
+void readEnd(vision::ImageReader &read, const ops::VisionLayout &layout, ops::VisionWeights &result) {
   result.mergerNorm = read.norm("output-norm");
   const uint32_t projector = layout.projectorHiddenSize;
   result.mergerUpProjection = read.affine(projector, layout.mergedHiddenSize, "projector-fc1", "mm.0.weight");
   result.mergerHiddenProjection = read.affine(projector, projector, "projector-fc2", "mm.1.weight");
   result.mergerDownProjection = read.affine(layout.outputHiddenSize, projector, "projection", "mm.2.weight");
+}
+
+} // namespace
+
+ops::VisionWeights readMuseGlimmerVision(WeightFile &file, const ops::VisionLayout &layout, const Plan &plan) {
+  vision::ImageReader read(file, plan, layout.hiddenSize);
+  ops::VisionWeights result;
+  result.layout = layout;
+  readBegin(read, layout, result);
+  result.blocks.reserve(layout.depth);
+  for (uint32_t index = 0; index < layout.depth; ++index) result.blocks.push_back(readBlock(read, layout, index));
+  readEnd(read, layout, result);
   return result;
+}
+
+std::optional<MuseGlimmerVisionParts> splitMuseGlimmerVision(const Plan &plan) {
+  MuseGlimmerVisionParts parts;
+  parts.ends = {plan.depth, plan.patchSize, 0, {}};
+  parts.blocks.assign(plan.depth, {plan.depth, plan.patchSize, 0, {}});
+  for (const vision::Section &section : plan.sections) {
+    constexpr std::string_view kBlock = "v.blk.";
+    if (!section.gguf.starts_with(kBlock)) {
+      parts.ends.sections.push_back(section);
+      continue;
+    }
+    parts.blocks.at(std::stoul(section.gguf.substr(kBlock.size()))).sections.push_back(section);
+  }
+  vision::placeSections(parts.ends);
+  for (Plan &block : parts.blocks) vision::placeSections(block);
+  // Every block uses the same section views, so another block's image can supply its weights.
+  const std::vector<vision::Section> &first = parts.blocks.front().sections;
+  for (const Plan &block : parts.blocks)
+    if (first.empty() ||
+        !std::ranges::equal(first, block.sections, [](const vision::Section &a, const vision::Section &b) {
+          return a.offset == b.offset && a.storedRows == b.storedRows && a.storedColumns == b.storedColumns &&
+                 a.planeFormat == b.planeFormat;
+        }))
+      return std::nullopt;
+  return parts;
+}
+
+void readMuseGlimmerEnds(WeightFile &file, const ops::VisionLayout &layout, const Plan &ends,
+                         ops::VisionWeights &result) {
+  vision::ImageReader read(file, ends, layout.hiddenSize);
+  readBegin(read, layout, result);
+  readEnd(read, layout, result);
+}
+
+ops::VisionBlock readMuseGlimmerBlock(WeightFile &file, const ops::VisionLayout &layout, const Plan &block,
+                                      uint32_t index) {
+  vision::ImageReader read(file, block, layout.hiddenSize);
+  return readBlock(read, layout, index);
 }
 
 } // namespace splash::model

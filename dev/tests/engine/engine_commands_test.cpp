@@ -16,6 +16,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -573,6 +574,43 @@ void testAHigherPriorityTakesWhatACommandBetweenPassesHolds() {
               passing.commands.at(arrived).lanes == std::vector<uint64_t>{3} && rerun != passing.commands.end() &&
               rerun->pass == 0 && passing.events.completedCount == 3 && passing.events.failedCount == 0,
           "a higher priority's refused KV suspended a lane of a command between its passes");
+}
+
+// A target whose split takes several steps a command (CommandLimits::loneRows)
+// runs a lone prompt in long commands, each with at most the captured rows the
+// draft's memory holds: none is cut where the checkpoints lie a command apart,
+// and one a head's state shortens ends where that memory is full. A warm-up's
+// commands keep to a chunk.
+void testALonePromptsLongCommandsHoldTheirCaptures() {
+  constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget, kLong = 3 * kChunk;
+  const auto commandsOf = [&](uint32_t tokens, uint32_t apart, uint32_t head, uint32_t output) {
+    std::vector<uint32_t> rows;
+    test::EngineHarness h({.pages = 2048,
+                           .engine = {.maxContext = 40'000, .prefillCheckpointTokens = apart},
+                           .shape = [&](Executor &model) { model.loneRows = kLong; }});
+    h.model.commandTimes = [&](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
+      if (plan.kind == WorkKind::Prefill) rows.push_back(items.front().tokenCount);
+      return test::CommandTimes{10.0, 5.0};
+    };
+    EngineRequest prompt = request(1, std::vector<uint32_t>(tokens, 7));
+    prompt.maxNewTokens = output;
+    prompt.headTokens = head;
+    h.engine.submit(std::move(prompt));
+    runUntilIdle(h.engine);
+    require(h.events.completedCount == 1 && std::accumulate(rows.begin(), rows.end(), 0u) == tokens,
+            "a prompt of long commands did not run each row once");
+    return rows;
+  };
+  using Rows = std::vector<uint32_t>;
+  // The last two share their rows evenly, and the last captures the page past the replay point too.
+  require(commandsOf(32'768, kLong, 0, 8) == Rows{kLong, kLong, kLong, kLong, 2 * kChunk, 2 * kChunk},
+          "a lone prompt's long commands were cut though their checkpoints lie a command apart");
+  require(commandsOf(6000, kLong, 0, 8) == Rows{6000}, "a prompt of less than a command did not run as one");
+  require(commandsOf(32'768, 4096, 0, 8).size() > 6, "checkpoints two windows apart cut no command");
+  // The head's window ends at 2,900 and the first checkpoint's begins at 4,096: a page of it fits.
+  require(commandsOf(32'768, kLong, 2900, 8).front() == 4096 + 32, "the first command captures the head's window and more");
+  for (const uint32_t rows : commandsOf(20'000, kLong, 0, 1))
+    require(rows <= kChunk, "a warm-up ran a command of " + std::to_string(rows) + " rows");
 }
 
 // Each later pass runs every lane's page table cut anew: a memory-control pass between passes that moves a page is
@@ -1680,6 +1718,248 @@ void testAGpuShareChangeEndsThePause() {
                   "the GPU share must be from 50 to 100 percent", "a GPU share outside 50 to 100 percent was taken");
 }
 
+// The draft's proposal weights, in four images, and the prefill split's buffers, as an engine that holds one of them at
+// a time sees them (EngineConfig::turns).
+struct TurnParts final {
+  static constexpr uint32_t kImages = 4;
+  uint32_t images = kImages, refusals = 0;
+  // Until when the Neural Engine still runs what the split gave up on.
+  double busyUntil = 0.0;
+  bool lent = false, split = false;
+  std::function<double()> now;
+  [[nodiscard]] MemoryTurnsConfig config() {
+    MemoryTurnsConfig turns;
+    turns.lendProposals = [this] {
+      lent = true;
+      images = 0;
+    };
+    turns.restoreProposals = [this](const metal::AllocationAdmission &) {
+      require(!split, "a proposal weight was written while the split has its memory");
+      if (refusals) {
+        --refusals;
+        throw metal::MetalAllocationError("refused", metal::AllocationFailure::EngineBudget);
+      }
+      if (images < kImages) {
+        ++images;
+        return false;
+      }
+      lent = false;
+      return true;
+    };
+    turns.proposalsLent = [this] { return lent; };
+    // Without ready-made copies, as where the disk has no room for them.
+    turns.readsBeside = [] { return false; };
+    turns.proposalsReading = [] { return false; };
+    turns.parkSplit = [this] {
+      if (now() < busyUntil) return false;
+      split = false;
+      return true;
+    };
+    turns.unparkSplit = [this] {
+      require(!images, "the split took memory the proposals still had");
+      return split = true;
+    };
+    turns.splitParked = [this] { return !split; };
+    turns.splitServes = [] { return true; };
+    turns.admit = [](uint64_t, const std::function<void()> &allocate) -> metal::AllocationResult {
+      allocate();
+      return {};
+    };
+    turns.leastTokens = 600;
+    return turns;
+  }
+};
+
+// A request of `tokens` equal tokens for `reply` more, without a deadline the fakes' time would reach.
+EngineRequest turnRequest(uint64_t id, uint32_t tokens, uint32_t reply) {
+  EngineRequest result = request(id, std::vector<uint32_t>(tokens, uint32_t(id) + 6));
+  result.maxNewTokens = reply;
+  result.deadlineMilliseconds = 1e9;
+  return result;
+}
+
+// Runs `harness` until it is idle and its loop would sleep, and requires of each command what it takes in memory: a
+// decode every proposal weight, a prefill the split's buffers where `split` says so of its first lane.
+void runTurns(test::EngineHarness &harness, const TurnParts &parts, const std::function<bool(uint64_t)> &split) {
+  size_t seen = harness.commands().size();
+  for (uint32_t step = 0; step < 4000; ++step) {
+    const bool progressed = harness.tick();
+    for (; seen < harness.commands().size(); ++seen) {
+      const test::EngineHarness::Command &command = harness.commands()[seen];
+      if (command.kind == WorkKind::Decode)
+        require(!parts.lent && parts.images == TurnParts::kImages, "a decode ran without the draft's proposal weights");
+      else
+        require(parts.split == split(command.lanes.front()), "a prompt's chunk ran in the other turn");
+    }
+    if (progressed) continue;
+    if (idle(harness.engine) && !parts.lent) return;
+    harness.sleep();
+  }
+  require(false, "the engine did not become idle with the draft's weights in memory");
+}
+
+void testTurnsInMemoryFollowTheLanes() {
+  TurnParts parts;
+  test::HarnessOptions options{.pages = 1024, .timing = &test::kDense27B};
+  options.engine.turns = parts.config();
+  options.turnState = [&parts] { return uint64_t{parts.images} << 2 | uint64_t{parts.lent} << 1 | uint64_t{parts.split}; };
+  test::EngineHarness harness(std::move(options));
+  harness.model.decodeFinishes = false;  // a reply runs to its limit
+  parts.now = [&harness] { return harness.now(); };
+  // A long prompt's chunks run with the split, and its reply's decodes, once every weight is back, without.
+  harness.engine.submit(turnRequest(1, 3000, 6));
+  runTurns(harness, parts, [](uint64_t) { return true; });
+  require(harness.events.completedCount == 1 && harness.engine.memoryTurns() == 2 && !parts.lent,
+          "a long prompt and its reply did not take a turn each");
+  // A short prompt changes nothing.
+  harness.engine.submit(turnRequest(2, 300, 3));
+  runTurns(harness, parts, [](uint64_t) { return false; });
+  require(harness.engine.memoryTurns() == 2, "a short prompt changed the turn");
+  // A long prompt beside a lane that decodes runs without the split until that lane ends.
+  harness.engine.submit(turnRequest(3, 300, 40));
+  harness.runUntil([&] { return harness.events.tokenTimes[3].size() > 2; }, "the first lane did not decode");
+  harness.engine.submit(turnRequest(4, 1200, 1));
+  const uint64_t before = harness.engine.memoryTurns();
+  harness.runUntil([&] { return harness.events.completedCount == 3; }, "neither lane beside the other ended");
+  require(harness.engine.memoryTurns() == before, "the turn changed beside a decoding lane");
+  runTurns(harness, parts, [&](uint64_t) { return parts.split; });
+  // A prompt whose request ends with its first token leaves the proposals back.
+  harness.engine.submit(turnRequest(5, 2000, 1));
+  runTurns(harness, parts, [](uint64_t) { return true; });
+  require(!parts.lent && parts.images == TurnParts::kImages && !parts.split, "an idle engine kept the split's turn");
+  // So does one cancelled before its last chunk, which no decode follows.
+  harness.engine.submit(turnRequest(6, 6000, 4));
+  const size_t commands = harness.commands().size();
+  harness.runUntil([&] { return harness.commands().size() > commands; }, "a long prompt did not start");
+  require(parts.split, "a long prompt's first chunk ran without the split");
+  harness.engine.cancel(6, 0.0);
+  runTurns(harness, parts, [](uint64_t) { return true; });
+  require(!parts.lent && parts.images == TurnParts::kImages && !parts.split, "a cancelled prompt kept the split's turn");
+  // What counts is what a prompt has left past the cache: here the first request's, and some hundred tokens more.
+  const uint64_t cached = harness.engine.memoryTurns();
+  EngineRequest again = turnRequest(7, 3200, 3);
+  std::ranges::fill(again.prompt, uint32_t{1 + 6});
+  harness.engine.submit(std::move(again));
+  runTurns(harness, parts, [](uint64_t) { return false; });
+  require(harness.engine.memoryTurns() == cached, "a prompt mostly in the cache changed the turn");
+}
+
+// A prompt is worth a turn by all its rows, wherever its replay point lies: one command reads them, the point's state
+// captured inside it. The point is the last page's start before the prompt's last token, up to 32 rows before the end.
+void testATurnCountsEveryRowOfAPrompt() {
+  TurnParts parts;
+  test::HarnessOptions options{.pages = 1024, .timing = &test::kDense27B};
+  options.engine.turns = parts.config();
+  options.turnState = [&parts] { return uint64_t{parts.images} << 2 | uint64_t{parts.lent} << 1 | uint64_t{parts.split}; };
+  test::EngineHarness harness(std::move(options));
+  harness.model.decodeFinishes = false;  // a reply runs to its limit
+  parts.now = [&harness] { return harness.now(); };
+  uint64_t id = 0;
+  for (const uint32_t tokens : {598U, 599U, 600U, 601U, 608U, 609U, 631U, 640U, 641U}) {
+    const size_t before = harness.commands().size();
+    harness.engine.submit(turnRequest(++id, tokens, 3));
+    runTurns(harness, parts, [&](uint64_t) { return tokens >= 600; });
+    const auto prefills = std::ranges::count_if(harness.commands().begin() + before, harness.commands().end(),
+                                                [](const auto &command) { return command.kind == WorkKind::Prefill; });
+    require(prefills == 1, "a short prompt was read in more than one command");
+  }
+}
+
+// The proposals refused memory: the decode waits, tried again at a time to come, and goes on once they are back; refused
+// past the wait's limit, its request fails, and the next one runs.
+void testADecodeWaitsForItsTurnInMemory() {
+  TurnParts parts;
+  test::HarnessOptions options{.pages = 1024, .timing = &test::kDense27B};
+  options.engine.turns = parts.config();
+  options.turnState = [&parts] { return uint64_t{parts.images} << 2 | uint64_t{parts.lent} << 1 | uint64_t{parts.split}; };
+  options.engine.resourceWaitTimeoutMilliseconds = 400.0;
+  test::EngineHarness harness(std::move(options));
+  harness.model.decodeFinishes = false;  // a reply runs to its limit
+  parts.now = [&harness] { return harness.now(); };
+  parts.refusals = 5;
+  harness.engine.submit(turnRequest(1, 2000, 4));
+  runTurns(harness, parts, [](uint64_t) { return true; });
+  require(!parts.refusals && harness.events.completedCount == 1 && !harness.events.failedCount,
+          "a decode did not wait for the draft's weights");
+  parts.refusals = 1'000'000;
+  harness.engine.submit(turnRequest(2, 2000, 4));
+  harness.runUntil([&] { return harness.events.failedCount == 1; }, "a decode waited past the limit", 2000);
+  parts.refusals = 0;
+  harness.engine.submit(turnRequest(3, 2000, 4));
+  runTurns(harness, parts, [&](uint64_t) { return parts.split; });
+  require(harness.events.completedCount == 2, "the engine did not go on after a refused turn");
+}
+
+// A cancelled prompt leaves no request, and its split the proposals' memory for a tick or more: weights are not released
+// before the proposals are the weights' again, for the split's surfaces lie over the pages a release gives back.
+void weightsAreNotReleasedWhileLent(bool atRequest) {
+  struct Weights final : model::WeightMemory {
+    const TurnParts &parts;
+    bool gone = false;
+    explicit Weights(const TurnParts &turns) : parts(turns) {}
+    [[nodiscard]] bool released() const noexcept override { return gone; }
+    void release() override {
+      require(!parts.lent && !parts.split, "weights were released under the split");
+      gone = true;
+    }
+    [[nodiscard]] bool restore(const metal::AllocationAdmission &) override { return !(gone = false); }
+    [[nodiscard]] bool writing() const noexcept override { return false; }
+    void setCompletionNotifier(std::function<void()>) override {}
+  };
+  TurnParts parts;
+  Weights weights(parts);
+  test::HarnessOptions options{.pages = 1024, .timing = &test::kDense27B};
+  options.engine.turns = parts.config();
+  options.turnState = [&parts] { return uint64_t{parts.images} << 2 | uint64_t{parts.lent} << 1 | uint64_t{parts.split}; };
+  options.engine.weights = WeightResidencyConfig{
+      .weights = &weights, .admit = [](uint64_t, const std::function<void()> &allocate) -> metal::AllocationResult {
+        allocate();
+        return {};
+      },
+      .idleReleaseMilliseconds = 1e-3};
+  test::EngineHarness harness(std::move(options));
+  parts.now = [&harness] { return harness.now(); };
+  harness.engine.submit(turnRequest(1, 6000, 4));
+  harness.runUntil([&] { return !harness.commands().empty(); }, "a long prompt did not start");
+  harness.engine.cancel(1, 0.0);
+  uint32_t refused = 0;
+  for (uint32_t step = 0; step < 4000 && !weights.gone; ++step) {
+    const bool lent = parts.lent, wasIdle = idle(harness.engine);
+    const bool released = atRequest ? harness.engine.releaseWeights()
+                                    : harness.engine.releaseIdleWeights(harness.now() + 1.0);
+    require(!released || (!lent && wasIdle), "weights were released while lent");
+    refused += wasIdle && lent;
+    if (!released && !harness.tick()) harness.sleep();
+  }
+  require(weights.gone && refused, "the weights were not released once back, or never asked for while lent");
+}
+
+void testWeightsAreNotReleasedWhileLent() {
+  for (const bool atRequest : {true, false}) weightsAreNotReleasedWhileLent(atRequest);
+}
+
+// A split that stopped with an evaluation outstanding keeps the proposals' memory until that ends, which its reply waits
+// for; one that does not end in time fails the engine, for nothing may write there again.
+void testAReplyWaitsForTheNeuralEngineToEnd() {
+  TurnParts parts;
+  test::HarnessOptions options{.pages = 1024, .timing = &test::kDense27B};
+  options.engine.turns = parts.config();
+  options.turnState = [&parts] { return uint64_t{parts.images} << 2 | uint64_t{parts.lent} << 1 | uint64_t{parts.split}; };
+  test::EngineHarness harness(std::move(options));
+  harness.model.decodeFinishes = false;  // a reply runs to its limit
+  parts.now = [&harness] { return harness.now(); };
+  parts.busyUntil = 6000.0;
+  harness.engine.submit(turnRequest(1, 2000, 4));
+  runTurns(harness, parts, [](uint64_t) { return true; });
+  require(harness.events.completedCount == 1 && harness.now() >= parts.busyUntil, "a reply did not wait for the evaluation");
+  parts.busyUntil = 1e12;
+  harness.engine.submit(turnRequest(2, 2000, 4));
+  const double start = harness.now();
+  test::rejects([&] { runTurns(harness, parts, [](uint64_t) { return true; }); }, "did not end what it runs",
+                "a reply waited for an evaluation without end");
+  require(harness.now() - start < 40'000.0 && parts.split, "the wait's limit came late");
+}
+
 } // namespace
 
 std::span<const test::TestCase> commandsTests() {
@@ -1707,6 +1987,7 @@ std::span<const test::TestCase> commandsTests() {
       {"testTheLaneThatYieldsIsChosenAfterTheLadder", testTheLaneThatYieldsIsChosenAfterTheLadder},
       {"testALaneThatEndedBetweenPassesIsNotSuspended", testALaneThatEndedBetweenPassesIsNotSuspended},
       {"testLaterPassesFollowEveryLanesMovedPages", testLaterPassesFollowEveryLanesMovedPages},
+    {"testALonePromptsLongCommandsHoldTheirCaptures", testALonePromptsLongCommandsHoldTheirCaptures},
       {"testADeadlineEndsALaneOfACommandInPasses", testADeadlineEndsALaneOfACommandInPasses},
       {"testRecoveryAdmitsBetweenPasses", testRecoveryAdmitsBetweenPasses},
       {"testAResidentLaneHoldingSpilledBlocksRunsPrefillGroups",
@@ -1735,6 +2016,11 @@ std::span<const test::TestCase> commandsTests() {
       {"testAnIdleEnginePaysWhatItsCommandsOwed", testAnIdleEnginePaysWhatItsCommandsOwed},
       {"testAWholeGpuShareNeverWaits", testAWholeGpuShareNeverWaits},
       {"testAGpuShareChangeEndsThePause", testAGpuShareChangeEndsThePause},
+      {"testTurnsInMemoryFollowTheLanes", testTurnsInMemoryFollowTheLanes},
+      {"testATurnCountsEveryRowOfAPrompt", testATurnCountsEveryRowOfAPrompt},
+      {"testADecodeWaitsForItsTurnInMemory", testADecodeWaitsForItsTurnInMemory},
+      {"testAReplyWaitsForTheNeuralEngineToEnd", testAReplyWaitsForTheNeuralEngineToEnd},
+      {"testWeightsAreNotReleasedWhileLent", testWeightsAreNotReleasedWhileLent},
   };
   return kTests;
 }

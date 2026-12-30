@@ -2352,6 +2352,58 @@ chunk, which returns the table and layer of the history staged for it; and
 next. A command none of whose requests holds such a page encodes as without
 them.
 
+## Neural Engine programs of a layer
+
+`--ane-layers DIRECTORY` selects prepared programs whose weights belong to
+each model layer. This path is separate from the runtime-built split described
+in [Neural Engine prefill](#neural-engine-prefill). The directory must contain
+the programs for every layer before the server starts; startup reports how
+many are missing and prints the `splash ane-layers` command to create them.
+
+`splash ane-layers DIRECTORY MODEL_ROOT` loads the model, then writes missing
+layer programs and resumes at the next missing layer. `splash ane-layers
+DIRECTORY remove` removes the prepared files and the Neural Engine service's
+compiled copies. `AneLayers` (`runtime/ops/AneLayers.cpp`) builds two programs
+per layer: one for gate and up products, and one for the down product and,
+where the model family supports it, the attention output projection. A Metal
+kernel converts the selected quantized weights into int8 constants and stores
+their row scales beside the program files. The layer key includes the model's
+target fingerprint and the program shape, so files from another model or
+share do not satisfy startup's check. Use the same resolved model root for
+preparation and serving. The global installation and a source checkout can
+resolve the same model to different manifests. If startup reports other
+program keys, check the model root before preparing another copy.
+
+The prepared split uses CPU matrix units when available. Without them the
+GPU handles the remaining channels and attention history. The split is
+optional. In one M5 Max test reported on [#1609](https://github.com/incoai/splash/pull/1609),
+the same build read 4,912 tokens at 1,147 tokens/s without prepared layers
+and 759 tokens/s with them. Compare both modes on your workload. Include
+generation speed as well as time to first token.
+
+The Neural Engine may discard its compiled copies while leaving the program
+files in place. Before use, `AneLayers` checks whether the copies remain
+compiled and can compile them again when disk space allows. The writer keeps a
+disk reserve and checks available space before each layer. A layer is marked
+complete only after its program files and row scales have been written.
+
+At runtime, `AneLayerSteps` owns reusable input, intermediate and partial
+buffers for each step. `ane::Window` loads programs ahead of the current layer
+and unloads each after its evaluations finish; the window bounds how many
+programs stay loaded. For each layer, the GPU rotates and quantizes the input,
+the Neural Engine evaluates gate and up, and the GPU applies the activation
+and packs the selected channels for the down product. The GPU then joins the
+Neural Engine's partial result with its own work before the layer loop reads
+the rows. Shared Metal events order this work within the prefill command.
+Buffers lent by the draft are returned between commands, and the command keeps
+all borrowed buffers alive until its GPU and Neural Engine work completes.
+
+The prepared programs are used only for supported dense FFN layers and the
+optional supported attention output projection. A model with an unsupported
+layer shape cannot use this path. If a prepared program cannot be used during
+execution, the runtime reports the failure and runs the affected work through
+the existing split or the GPU, according to the available fallback.
+
 ## Neural Engine prefill
 
 For dense targets, Splash can split each layer's FFN by intermediate

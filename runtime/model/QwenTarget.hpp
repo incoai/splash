@@ -17,12 +17,14 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -70,6 +72,8 @@ struct QwenTargetWeightsBase {
   std::string manifestFingerprintSha256;
   std::shared_ptr<ExpertStore> experts;
   std::shared_ptr<SparseRowStore> streamedTable;
+  // Set the GGUF_FMT_* for streamedTable's token rows (Muse Glimmer); leave unset for other tables or resident rows.
+  std::optional<uint32_t> streamedTokenFormat;
 };
 
 template <class Layout, class Layer> struct QwenTargetWeights final : QwenTargetWeightsBase {
@@ -275,6 +279,12 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer laneRows;
   ops::MoeScratch moe;
   metal::MetalBuffer transient;
+  // Whether other chunks in the command also write `normalized` (RuntimeGeometry::sharesRows).
+  bool sharesNormalized = false;
+  // When set, capture a prompt chunk's layer rows in capturedLayer, then copy them by layer slot into captured. The
+  // draft context selects its rows there (DFlashDraftLayout::contextByLayers).
+  metal::MetalBuffer capturedLayer;
+  std::function<void(metal::CommandGraph &, uint32_t slot)> takeCapturedLayer;
 
   [[nodiscard]] ops::PrefillFfnBuffers ffn() const {
     return {normalized, denseGateScratch, denseIntermediate, linearScratch};
@@ -372,6 +382,16 @@ template <class Layer> [[nodiscard]] std::optional<ops::SwiGluProjections> dense
   return std::nullopt;
 }
 
+// A gate is a whole group of 128 unrotated rows of one GGUF type in an attention input projection. Return it only for
+// families that declare per-layer gates; otherwise return none.
+template <class Layer> [[nodiscard]] std::optional<ops::Projection::RowRange> attentionGate(const Layer &) noexcept {
+  return std::nullopt;
+}
+
+// Return a layer's attention output projection when its rows go to the Neural Engine and its rest is encoded separately
+// (addPrefillRest); otherwise return none.
+template <class Layer> [[nodiscard]] const ops::Projection *attentionOutput(const Layer &) noexcept { return nullptr; }
+
 template <class Mixer> void includeMixer(QwenTargetGeometry &geometry, const Mixer &mixer) {
   geometry.include(mixer.inputProjection);
   geometry.include(mixer.outputProjection);
@@ -444,6 +464,12 @@ public:
   // The embeddings of the draft's own tokens, normed where the target's first layer reads them through a norm.
   virtual void addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                                  metal::MetalBuffer hidden, uint32_t rows) const;
+  // Whether token rows stream from file. When they do, addDraftEmbedding requires host-written tokens.
+  [[nodiscard]] bool streamsTokens() const noexcept { return weightsBase_.streamedTokenFormat.has_value(); }
+  // Gather token rows into hidden. For a streamed table, the CPU stages rows first; hostTokens means they are already
+  // host-written, otherwise stage them in a host step.
+  void gatherTokens(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
+                    uint32_t rows, ops::FloatOutput element, bool hostTokens) const;
   // Each lane's auxiliary state after its retained rows, before another decode step reuses the step's scratch.
   virtual void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                               const ops::StepRows &step) const;
@@ -494,10 +520,20 @@ protected:
     }
     // Read rows alone run on the GPU.
     [[nodiscard]] bool splitsFfn() const noexcept { return aneFfn && readRows.empty(); }
+    // Whether the split projects attention output too. When true, this layer's rest follows the next step's mixer
+    // (addPrefillLayers sets `rolls`).
+    bool rolls = false;
+    [[nodiscard]] bool splitsOutput() const noexcept { return rolls && splitsFfn(); }
+    // Whether the previous step's FFN waits until this step's layer, then joins the oldest step.
+    bool restBefore = false;
     std::optional<ops::MoePlan> moe{};
     // Shared by the layer's routing, its load and its routed work.
     ops::MoeBuffers ffn{};
     ops::AneFfn *aneFfn = nullptr;
+    // Host history pages are shared by every step in a command and committed before attention reads them. Zero means no
+    // host pages; hostStorage supplies their storage.
+    uint32_t hostPages = 0;
+    const kv::PageStorage *hostStorage = nullptr;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
     // The layer's rows that something reads, ascending; empty for all. State writes run on every row, output on these.
@@ -539,6 +575,58 @@ protected:
     }
     return steps;
   }
+  // Split dense FFN layers join just before their next mixer reads the rows, letting the Neural Engine run beside other
+  // steps. With ops::AneFfn::rolls, a layer's rest follows the next step's mixer.
+  template <class Step, class Layers>
+  void addSplitLayers(std::span<Step> steps, const Layers &layers, QwenPrefillLayers range) const {
+    auto &split = *steps.front().aneFfn;
+    // Unjoined steps and their layers, oldest first.
+    std::deque<std::pair<size_t, uint32_t>> unjoined;
+    const auto endLayers = [&](size_t most) {
+      while (unjoined.size() > most) {
+        layers.addPrefillLayerEnd(steps[unjoined.front().first], unjoined.front().second);
+        unjoined.pop_front();
+      }
+    };
+    const bool rolls = steps.size() > 1 && split.rolls();
+    for (Step &step : steps) step.rolls = rolls;
+    // The step and layer whose rest has not been added yet.
+    std::optional<std::pair<size_t, uint32_t>> begun;
+    const auto addRest = [&] {
+      if constexpr (requires { layers.addPrefillRest(steps.front(), 0); }) {
+        if (!begun) return;
+        const auto [at, index] = *std::exchange(begun, std::nullopt);
+        layers.addPrefillRest(steps[at], index);
+        // The joined step is oldest; its next mixer belongs to the next step.
+        unjoined.emplace_back(at, index);
+        endLayers(steps.size() - 2);
+      } else if (rolls) {
+        throw std::logic_error("a family whose layers run whole is given a split of their attention's output");
+      }
+    };
+    for (uint32_t index = range.first; index < range.end; ++index) {
+      const uint32_t attentionLayer = steps.front().attentionLayer;
+      for (size_t at = 0; at < steps.size(); ++at) {
+        steps[at].restBefore = begun.has_value();
+        layers.addPrefillLayer(steps[at], index);
+        const bool rests = steps[at].splitsOutput();
+        if (rolls) addRest();
+        if (rests) {
+          begun = {at, index};
+          continue;
+        }
+        // With no other step mixer to overlap, join immediately.
+        if (steps.size() == 1) split.join(steps[at].graph);
+        unjoined.emplace_back(at, index);
+        endLayers(steps.size() - 1);
+      }
+      if (steps.front().attentionLayer != attentionLayer)
+        steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
+    }
+    if (rolls) addRest();
+    for (size_t left = unjoined.size(); left; --left) split.join(steps.front().graph);
+    endLayers(0);
+  }
   // Runs of the expert passes share scratch, so each ends before the next; streamed experts load once for all.
   template <class Step, class Layers>
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefillLayers(std::span<Step> steps, const Layers &layers,
@@ -560,18 +648,20 @@ protected:
       run.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, run.rows, ops::StepKind::Prefill);
       ++ends.back();
     }
-    // A split FFN joins before its step's next mixer, so that the Neural Engine runs beside the other step's layer.
-    auto *const split = steps.front().aneFfn;
-    const auto endLayer = [&](size_t at, uint32_t index) {
-      if (split) split->join(steps[at].graph, static_cast<uint32_t>(at));
-      layers.addPrefillLayerEnd(steps[at], index);
-    };
-    for (uint32_t index = range.first; index < range.end; ++index) {
-      const uint32_t attentionLayer = steps.front().attentionLayer;
-      for (size_t at = 0; at < steps.size(); ++at) {
-        if (split && index > range.first) endLayer(at, index - 1);
+    // Without a split, chunks sharing normalized rows run all layers in one chunk before the next chunk starts.
+    const bool split = steps.front().aneFfn;
+    const bool whole = !split && steps.size() > 1 && steps.front().buffers.sharesNormalized;
+    if (whole && geometry_.ffnKind == QwenFfnKind::SparseMoe)
+      throw std::logic_error("steps of routed experts share their normalized rows");
+    for (size_t at = 0; whole && at < steps.size(); ++at)
+      for (uint32_t index = range.first; index < range.end; ++index) {
         layers.addPrefillLayer(steps[at], index);
+        layers.addPrefillLayerEnd(steps[at], index);
       }
+    if (split) addSplitLayers(steps, layers, range);
+    for (uint32_t index = range.first; !whole && !split && index < range.end; ++index) {
+      const uint32_t attentionLayer = steps.front().attentionLayer;
+      for (Step &step : steps) layers.addPrefillLayer(step, index);
       const ops::BlockMoeWeights *ffn = layers.moe(index);
       const bool joins = !joined.empty() && joined.size() < steps.size() && ffn && !ffn->sharedLora &&
                          std::ranges::all_of(steps, [](const Step &step) { return step.readRows.empty(); });
@@ -592,10 +682,10 @@ protected:
       for (size_t run = 0, at = 0; run < runs.size(); ++run) {
         if (streams && run) ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
         if (ffn) layers.addPrefillExperts(runs[run], index);
-        for (const size_t end = joins ? ends[run] : run + 1; !split && at < end; ++at) endLayer(at, index);
+        for (const size_t end = joins ? ends[run] : run + 1; at < end; ++at)
+          layers.addPrefillLayerEnd(steps[at], index);
       }
     }
-    for (size_t at = 0; split && at < steps.size(); ++at) endLayer(at, range.end - 1);
     std::vector<metal::MetalBuffer> outputs;
     if (range.end != geometry_.layers) return outputs;
     outputs.reserve(steps.size());
@@ -611,6 +701,15 @@ protected:
   void requireDraftRows(bool inputs, bool normedTokens) const;
   // Call after prefillSteps and before the step's layers.
   void planAttention(PrefillStep &step) const;
+  // Plan CPU history shares for split steps only when the split exists, all steps use one sequence, and no step reads
+  // spilled K/V.
+  template <class Step> void planHostHistory(std::span<Step> steps, const kv::PageStorage &kv) const {
+    std::vector<PrefillStep *> planned;
+    planned.reserve(steps.size());
+    for (Step &step : steps) planned.push_back(&step);
+    planHostPages(planned, kv);
+  }
+  void planHostPages(std::span<PrefillStep *const> steps, const kv::PageStorage &kv) const;
   // Writes the layer's placements into `histories` and returns their page tables, not the step's where K/V is spilled.
   [[nodiscard]] ops::LaneTable addPrefillHistories(PrefillStep &step, uint32_t layer,
                                                    std::span<ops::AttentionHistory> histories,
@@ -678,6 +777,12 @@ protected:
 
   const QwenTargetWeightsBase &weightsBase_;
   QwenTargetGeometry geometry_;
+  // Each in-flight command has a distinct gather destination, so each gets separate staging buffers for streamed token
+  // rows.
+  struct TokenStaging final {
+    metal::MetalBuffer hidden, rows, slots;
+  };
+  mutable std::vector<TokenStaging> tokenStaging_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
 

@@ -29,11 +29,16 @@ double median(const std::function<double()> &run) {
 
 Measurement::Measurement(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
                          const PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden,
-                         std::function<bool()> interrupted)
+                         std::function<bool()> interrupted, uint32_t cpuUnits, std::vector<metal::MetalBuffer> loan,
+                         uint32_t mostAneUnits, uint32_t prefillRows)
     : backend_(backend), layers_(layers), ffn_(ffn), hidden_(hidden), interrupted_(std::move(interrupted)),
-      linear_(linear) {
+      linear_(linear), cpuUnits_(cpuUnits), loan_(std::move(loan)),
+      mostAneUnits_(mostAneUnits), prefillRows_(prefillRows) {
   if (const char *reason = AneFfn::unsupported(layers)) throw std::invalid_argument(reason);
+  if (cpuUnits_ >= AneFfn::units(layers)) throw std::invalid_argument("the CPU's FFN share leaves the Neural Engine none");
   if (layers.size() < 2) throw std::invalid_argument("ANE FFN split timed on fewer than two layers");
+  if (!prefillRows_ || prefillRows_ > AneFfn::kMaximumRows)
+    throw std::invalid_argument("ANE FFN prefill warmup row count is out of range");
   // Timing depends on the values only in their being finite.
   AneFfn::fillNormalized(ffn_.normalized);
   for (const metal::MetalBuffer &buffer : hidden_)
@@ -75,6 +80,10 @@ double Measurement::layer(std::span<const SwiGluProjections> layers, uint32_t co
 
 // The difference of a command of all but the last layer and one of the first cancels a command's fixed costs.
 double Measurement::gpuPart(std::span<const SwiGluProjections> layers, AneFfn &split) {
+  for (const AneFfn::StepRows &step : split.memory_.steps)
+    std::memset(step.partial.buffer.contents(), 0, step.partial.buffer.sizeBytes());
+  for (const AneFfn::CpuRows &step : split.memory_.cpuSteps)
+    std::memset(step.partial.contents(), 0, step.partial.sizeBytes());
   const auto command = [&](uint32_t count) {
     return median([&] {
       metal::CommandGraph graph;
@@ -106,8 +115,9 @@ Readers Measurement::readers(std::span<const SwiGluProjections> layers, std::uni
   return {[this, layers, &split](uint32_t aneUnits, bool half) {
             // No two splits are held at once.
             split.reset();
-            split.reset(new AneFfn(backend_, linear_, layers, {aneUnits, 0}, interrupted_,
-                                   {half ? std::vector{kRows / 2, kRows} : std::vector{kRows}, {}}));
+            split.reset(new AneFfn(backend_, linear_, layers, {aneUnits, 0, cpuUnits_}, interrupted_,
+                                   {half ? std::vector{kRows / 2, kRows} : std::vector{kRows}, {}}, std::nullopt,
+                                   AneFfn::End::Residual, loan_));
           },
           [this, layers, &split] { return gpuPart(layers, *split); },
           [this, layers](uint32_t rows) { return layer(layers, kCount, rows); },
@@ -121,7 +131,14 @@ Timings Measurement::timeWithin(uint32_t most) {
   const std::vector<SwiGluProjections> layers = sampled();
   std::unique_ptr<AneFfn> split;
   const uint32_t units = AneFfn::units(layers_);
-  return ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split), std::min(most, AneFfn::limitedUnits(units)));
+  Timings timings = ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split),
+                                  std::min({most, AneFfn::limitedUnits(units), units - cpuUnits_,
+                                            mostAneUnits_ ? mostAneUnits_ : units}));
+  timings.prefillRows = prefillRows_;
+  timings.prefillGpuAlone = prefillRows_ == AneFfn::kMaximumRows
+                                ? timings.gpuAlone
+                                : layer(layers, kSampledLayers - 1, prefillRows_);
+  return timings;
 }
 
 Timing Measurement::time(uint32_t aneUnits) {
@@ -136,10 +153,14 @@ ChunkTimings Measurement::chunks(AneFfn::Shares shares) {
   const std::array<std::vector<uint32_t>, 2> functionRows = AneFfn::programRows(shares);
   const std::vector<uint32_t> &rows = functionRows[static_cast<size_t>(AneFfn::Steps::One)];
   if (rows.empty()) throw std::invalid_argument("ANE FFN chunks timed of a split without one step's share");
-  AneFfn split(backend_, linear_, layers, shares, interrupted_, functionRows);
+  AneFfn split(backend_, linear_, layers, shares, interrupted_, functionRows, std::nullopt, AneFfn::End::Residual, loan_);
   constexpr uint32_t kCount = kSampledLayers - 1;
   const auto gpu = [&](uint32_t chunk) { return ChunkTimings::Gpu{chunk, layer(layers, kCount, chunk)}; };
-  ChunkTimings timings{{gpu(AneFfn::kMinimumRows), gpu(AneFfn::kMaximumRows)}, {}};
+  const ChunkTimings::Gpu low = gpu(AneFfn::kMinimumRows), high = gpu(AneFfn::kMaximumRows);
+  const ChunkTimings::Gpu prefill = prefillRows_ == AneFfn::kMaximumRows ? high
+                                    : prefillRows_ == AneFfn::kMinimumRows ? low
+                                                                           : gpu(prefillRows_);
+  ChunkTimings timings{{low, high}, {}, prefill};
   const Line alone = gpuAlone(timings.gpu);
   for (size_t function = rows.size(); function-- > 0;)
     timings.functions.push_back({function ? rows[function - 1] + 1 : rows.front(), rows[function],

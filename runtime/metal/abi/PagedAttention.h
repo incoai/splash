@@ -174,6 +174,7 @@ struct SplashAttentionParams {
   uint32_t trees;
   // Nonzero: the reduce writes only each sequence's last row, as output row first_sequence + s.
   uint32_t last_rows;
+  uint32_t shared_pages;
   SplashKvLayer kv;
   SplashAttentionSequence sequence[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint8_t tile_sequence[SPLASH_ATTENTION_DISPATCH_TILES];
@@ -181,7 +182,7 @@ struct SplashAttentionParams {
 
 static_assert(SPLASH_MAXIMUM_BATCH_WIDTH <= 256, "a tile's sequence is a byte");
 static_assert(sizeof(SplashAttentionParams) ==
-                  28 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES,
+                  32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES,
               "Attention parameters are the same size on both sides");
 
 // Bounded by the bytes a dispatch binds inline.

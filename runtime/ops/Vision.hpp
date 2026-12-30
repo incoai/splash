@@ -6,7 +6,9 @@
 #include "ops/DenseLinear.hpp"
 #include "ops/Normalization.hpp"
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -111,6 +113,9 @@ struct VisionBlock final {
   DenseWeights values{};
 };
 
+// With streaming, only the layout is stored here; the encoder opens the remaining weights for its lifetime.
+class VisionStream;
+
 // bf16, or projections as their source quantizes them. The members with initializers belong to some towers alone.
 struct VisionWeights final {
   VisionLayout layout;
@@ -125,6 +130,28 @@ struct VisionWeights final {
   // Norms the embeddings before the blocks.
   LayerNormWeights inputNorm{};
   DenseWeights mergerHiddenProjection{};
+  // Stream blocks through two slots: the GPU runs one while the CPU loads the next block into the freed slot. Blocks
+  // must share sizes and formats.
+  std::shared_ptr<const VisionStream> stream{};
+};
+
+// Weights for the tower, with each block's weights in its assigned slot.
+class VisionStream {
+public:
+  static constexpr uint32_t kSlots = 2;
+  struct Opened final {
+    // Load `block` into its slot unless already present. The host step owns touched data, calls no backend, and throws
+    // if the source cannot be read or changed.
+    VisionWeights weights;
+    std::array<metal::MetalBuffer, kSlots> slots;
+    // Bytes allocated by `open()`.
+    std::function<void(uint32_t block)> load;
+  };
+  virtual ~VisionStream() = default;
+  // Allocate shared weights and the first blocks, and write them.
+  [[nodiscard]] virtual uint64_t bytes() const noexcept = 0;
+  // Image patches are 16-pixel RGB squares; at most 16,384 patches are supported.
+  [[nodiscard]] virtual Opened open(metal::MetalBackend &backend) const = 0;
 };
 
 // The protocol's defaults for RGB pixels in square patches, and the most patches of an image.
@@ -201,6 +228,8 @@ public:
   virtual ~ImageEncoder() = default;
 
   [[nodiscard]] static uint64_t scratchBytes(const VisionLayout &layout, uint32_t maximumPatches);
+  // Return encoder scratch and streamed tower allocation bytes for `model` and `maximumPatches`.
+  [[nodiscard]] static uint64_t plannedBytes(const VisionWeights &model, uint32_t maximumPatches);
   // Throws unless the weights are complete for the tower their layout names.
   [[nodiscard]] static std::shared_ptr<ImageEncoder> make(metal::MetalBackend &backend, const VisionWeights &model,
                                                           uint32_t maximumPatches);

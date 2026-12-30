@@ -64,6 +64,8 @@ struct LoadedModel final {
   std::shared_ptr<WeightImages> images;
   TargetWeights target;
   DFlashDraftWeights draft;
+  // [firstProposalImage, lastProposalImage) contains proposal images that no prompt chunk reads.
+  size_t firstProposalImage = 0, lastProposalImage = 0;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
 
@@ -136,6 +138,9 @@ struct RuntimeContext final {
   bool joinsExperts = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
+  // The split borrows its arena from the draft (RuntimeGeometry::splitGeometry); transient workspace stays in the
+  // runtime arena. The caller writes lent buffers unless the split is parked.
+  std::vector<metal::MetalBuffer> splitArena{};
 };
 
 // The key measured step costs are kept under: all they depend on.
@@ -163,9 +168,17 @@ loadModel(metal::MetalBackend &backend,
 
 // The FFN layers of a target whose every layer's FFN is dense, else none.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
-// Runs `use` on a prefill arena allocated for the call: a full chunk's dense FFN buffers and the two hidden rows.
+// One attention output projection per layer may be used by the split's programs (ops::AneLayers::Layer::output,
+// attentionOutput). None when family prefill does not roll.
+[[nodiscard]] std::vector<const ops::Projection *> aneAttentionOutputs(const LoadedModel &model);
+// One attention gate per eligible layer may be used by the split's CPU share (ops::AneFfn::Shares::gate,
+// attentionGate). None if the layer has no gate or the projection is another layer's output.
+[[nodiscard]] std::vector<ops::AttentionGate> aneFfnGates(const metal::MetalBackend &backend, const LoadedModel &model);
+// Allocate a full chunk's dense FFN buffers and two hidden rows for use. With lent (RuntimeContext::splitArena),
+// allocate only transient workspace; the split owns the chunk buffers.
 void withPrefillArena(
     metal::MetalBackend &backend, const LoadedModel &model, const ops::ExecutionPlans &operators, kv::Format format,
+    uint32_t lanes, std::span<const metal::MetalBuffer> lent,
     const std::function<void(const ops::PrefillFfnBuffers &, const std::array<metal::MetalBuffer, 2> &)> &use);
 // What of a model streams from the SSD; tableRowBytes is zero where the table loads.
 struct StreamedParts final {

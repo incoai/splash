@@ -495,9 +495,8 @@ void prefill(model::Runtime &executor, Lane &lane,
   executor.beginColdRequest(request.modelView(), lane.stateLane);
   uint32_t offset = 0;
   while (offset < prompt.size()) {
-    const uint32_t count = std::min<uint32_t>(
-        model::ExecutionLimits::prefillTokenBudget,
-        static_cast<uint32_t>(prompt.size()) - offset);
+    const uint32_t count = std::min({model::ExecutionLimits::prefillTokenBudget, executor.commandLimits().commandRows,
+                                     static_cast<uint32_t>(prompt.size()) - offset});
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{lane.id, count, offset}},
                    .decodeStage = DecodeStage::Regular};
@@ -800,7 +799,8 @@ int main(int argc, char **argv) {
         // A start's prefill warmups (Bootstrap): the first layers of the prefill of
         // the most rows, then a chunk of each row class, and the pipelines they created.
         const auto prefillStarted = std::chrono::steady_clock::now();
-        static_cast<void>(executor.warmupPrefill(model::ExecutionLimits::prefillTokenBudget,
+        static_cast<void>(executor.warmupPrefill(std::min(model::ExecutionLimits::prefillTokenBudget,
+                                                          executor.commandLimits().commandRows),
                                                  model::PrefillWarmup::RunFirstLayers));
         const size_t mostPipelines = BackendInstrumentation::cachedPipelines(backend);
         const auto classesStarted = std::chrono::steady_clock::now();
@@ -839,7 +839,7 @@ int main(int argc, char **argv) {
 
       std::printf("device %s, %zu prompt tokens in commands of %u, %u cycles per width, %s state\n",
                   backend.capabilities().deviceName.c_str(), prompts.front().size(),
-                  model::ExecutionLimits::prefillTokenBudget,
+                  std::min(model::ExecutionLimits::prefillTokenBudget, executor.commandLimits().commandRows),
                   cycles, std::string(ops::formatName(stateFormat)).c_str());
 
       std::array<Lane, model::ExecutionLimits::maximumBatchWidth> lanes;

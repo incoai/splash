@@ -333,7 +333,7 @@ template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim
 inline void splash_paged_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, uint splits,
-    uint split, device float *partials, device float *statistics, ulong slot,
+    uint split, uint shared_pages, device float *partials, device float *statistics, ulong slot,
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
@@ -348,7 +348,7 @@ inline void splash_paged_attention_tile(
   const bool in_tree = tree.rows != nullptr;
   uint visible_tokens = committed_tokens + active_rows;
   uint pages = splash_attention_pages(visible_tokens);
-  uint first_page = 0;
+  uint first_page = shared_pages;
   if constexpr (Window != 0)
     first_page = splash_attention_first_page<Window>(
         splash_attention_window_position(in_tree, tree.anchor, committed_tokens));
@@ -567,7 +567,7 @@ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Parts, uint HeadDim,
           uint Window, class... GroupSinks>
 inline bfloat splash_attention_reduce_row(
     device const float *partials, device const float *statistics, SplashAttentionTile whole, uint slot_stride,
-    bool tree, uint anchor, uint fused_row, uint thread_index, threadgroup float2 *weights,
+    bool tree, uint anchor, uint shared_pages, uint fused_row, uint thread_index, threadgroup float2 *weights,
     threadgroup float *group_values, GroupSinks... group_sinks) {
   constexpr uint PartRows = RowsPerTile / Parts;
   constexpr uint PartM = PartRows * QueryHeadsPerKVHead;
@@ -579,8 +579,11 @@ inline bfloat splash_attention_reduce_row(
   uint pages = splash_attention_pages(tile.first_position + tile.active_rows);
   if constexpr (Window != 0)
     pages -= splash_attention_first_page<Window>(splash_attention_window_position(tree, anchor, tile.first_position));
-  const uint per_split = splash_attention_pages_per_split(pages, tile.splits);
-  const uint written = (pages + per_split - 1) / per_split;
+  else
+    pages -= shared_pages;
+  const uint shared = shared_pages ? 1u : 0u;
+  const uint per_split = splash_attention_pages_per_split(pages, tile.splits - shared);
+  const uint written = (pages + per_split - 1) / per_split + shared;
   return splash_attention_combine_splits<QueryHeadsPerKVHead, PartRows, HeadDim>(
       partials, statistics, tile.active_rows, written, tile.first_slot, fused_row % PartM, thread_index, weights,
       group_values, group_sinks...);

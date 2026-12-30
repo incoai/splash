@@ -1,4 +1,5 @@
 #include "metal/kernels/common/attention_gate.h"
+#include "metal/kernels/common/paged_attention_lanes.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 
 // A decode step's split binds its tree rows; a prompt's binds any buffer in their place, unread.
@@ -27,14 +28,22 @@ inline void splash_attention_split_phase(
           splash_attention_tile<KVHeads, QueryHeadsPerKVHead, HeadDim>(
               params, sequence, rows, kv_head, part / Parts, splits.first_slot[s], split_count),
           part % Parts, split_count);
-  if (!tile.active || split >= tile.splits)
+  // The host history owns one slot, so this split does not run there.
+  const uint own_splits = tile.splits - (params.shared_pages ? 1u : 0u);
+  if (!tile.active || split >= own_splits)
     return;
-  splash_paged_attention_tile<KVHeads, QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS / Parts, HeadDim, Window,
-                              CacheElement, Int8Queries>(
-      queries + tile.offset, splash_attention_page_table(page_tables, params, s),
-      params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,
-      tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
-      splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index, stage);
+  constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS / Parts;
+  const SplashAttentionTree path = splash_attention_tree(params, sequence, rows, tree, tile.first_position);
+  if constexpr (splash_attention_in_lanes<QueryHeadsPerKVHead, Rows, HeadDim, CacheElement, Int8Queries>())
+    splash_paged_attention_lanes<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement>(
+        queries + tile.offset, splash_attention_page_table(page_tables, params, s), params.kv, kv_head,
+        tile.first_position, tile.active_rows, own_splits, split, params.shared_pages, partials, statistics, tile.first_slot + split, path,
+        thread_index);
+  else
+    splash_paged_attention_tile<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement, Int8Queries>(
+        queries + tile.offset, splash_attention_page_table(page_tables, params, s), params.kv, kv_head,
+        tile.first_position, tile.active_rows, own_splits, split, params.shared_pages, partials, statistics, tile.first_slot + split,
+        scores, probabilities, row_max, row_sum, previous_scale, rescale, path, thread_index, stage);
 }
 
 // A threadgroup of HeadDim threads writes one fused row of tile group.z.
@@ -57,7 +66,7 @@ inline void splash_attention_reduce_phase(
     return;
   const bfloat value = splash_attention_reduce_row<QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS,
                                                    SPLASH_ATTENTION_TILE_PARTS(QueryHeadsPerKVHead), HeadDim, Window>(
-      partials, statistics, tile, split_count, params.trees != 0, sequence.committed_tokens, fused_row,
+      partials, statistics, tile, split_count, params.trees != 0, sequence.committed_tokens, params.shared_pages, fused_row,
       thread_index, weights, group_values, splash_group_sinks<QueryHeadsPerKVHead>(group.x, sinks)...);
   const SplashAttentionOutput place = splash_attention_output(
       params, s, rows, tile.first_position - sequence.committed_tokens + fused_row / QueryHeadsPerKVHead);

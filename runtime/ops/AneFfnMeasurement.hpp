@@ -17,7 +17,8 @@ class Measurement final {
 public:
   Measurement(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
               const PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden,
-              std::function<bool()> interrupted);
+              std::function<bool()> interrupted, uint32_t cpuUnits = 0, std::vector<metal::MetalBuffer> loan = {},
+              uint32_t mostAneUnits = 0, uint32_t prefillRows = AneFfn::kMaximumRows);
 
   // The GPU alone and full chunks at the two shares calibration fits, of `most` units at most, on layers spread over
   // the model; no mixer.
@@ -43,6 +44,12 @@ private:
   std::array<metal::MetalBuffer, 2> hidden_;
   std::function<bool()> interrupted_;
   const Linear linear_;
+  const uint32_t cpuUnits_;
+  // Loan buffers used to time split construction.
+  const std::vector<metal::MetalBuffer> loan_;
+  // Maximum ANE units allowed by timing and loan capacity; zero when only CPU units are constrained.
+  const uint32_t mostAneUnits_;
+  const uint32_t prefillRows_;
 };
 
 } // namespace splash::ops::ane_ffn

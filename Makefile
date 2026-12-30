@@ -237,11 +237,20 @@ ENGINE_MAIN_OBJECT := $(ENGINE_BUILD)/main.o
 # object the linker then never pulls.
 ENGINE_INSTRUMENTED_METAL_OBJECT := $(ENGINE_BUILD)/metal/MetalBackendInstrumented.o
 ENGINE_INSTRUMENTED_ANE_OBJECT := $(ENGINE_BUILD)/ane/ProgramInstrumented.o
+ENGINE_INSTRUMENTED_ANE_LAYER_STEPS_OBJECT := $(ENGINE_BUILD)/ops/AneLayerStepsInstrumented.o
+# The CPU's share of the FFN with the faults of cpu/MatrixFfnInstrumentation.hpp.
+ENGINE_INSTRUMENTED_CPU_OBJECT := $(ENGINE_BUILD)/cpu/MatrixFfnInstrumented.o
 ENGINE_INSTRUMENTED_RUNTIME_OBJECT := $(ENGINE_BUILD)/model/RuntimeInstrumented.o
 ENGINE_CPP_SOURCES := \
+	runtime/cpu/HistoryAttention.cpp \
+	runtime/cpu/MatrixFfn.cpp \
 	runtime/ops/AneFfn.cpp \
+	runtime/ops/HistoryShare.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \
+	runtime/ops/AneProducts.cpp \
+	runtime/ops/AneLayers.cpp \
+	runtime/ops/AneLayerSteps.cpp \
 	runtime/ops/DenseAttention.cpp \
 	runtime/ops/DenseLinear.cpp \
 	runtime/ops/DraftAttention.cpp \
@@ -369,6 +378,7 @@ ENGINE_OBJECTS := \
 	$(patsubst runtime/%.mm,$(ENGINE_BUILD)/%.o,$(ENGINE_MM_SOURCES))
 PRODUCTION_CONFIG_TARGETS := $(ENGINE_OBJECTS) $(ENGINE_MAIN_OBJECT) \
 	$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_INSTRUMENTED_ANE_OBJECT) \
+	$(ENGINE_INSTRUMENTED_ANE_LAYER_STEPS_OBJECT) $(ENGINE_INSTRUMENTED_CPU_OBJECT) \
 	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
 	$(ENGINE_LIBRARY) $(TARGET)
 
@@ -395,6 +405,15 @@ $(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm
 $(ENGINE_INSTRUMENTED_ANE_OBJECT): runtime/ane/Program.mm
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
 		-DSPLASH_ANE_INSTRUMENTATION=1 -c $< -o $@
+
+$(ENGINE_INSTRUMENTED_ANE_LAYER_STEPS_OBJECT): runtime/ops/AneLayerSteps.cpp
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) \
+		-DSPLASH_ANE_INSTRUMENTATION=1 -c $< -o $@
+
+$(ENGINE_INSTRUMENTED_CPU_OBJECT): runtime/cpu/MatrixFfn.cpp
+	@mkdir -p $(@D)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) \
+		-DSPLASH_CPU_INSTRUMENTATION=1 -c $< -o $@
 
 $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT): runtime/model/Runtime.cpp
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) \

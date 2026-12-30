@@ -80,6 +80,8 @@ struct DFlashDraftLayout final {
   bool causalAttention = false;
   // Muse Glimmer's packed INT4 assistant: its context, attention and MLP projections are fractional_q4.
   bool fractionalQ4 = false;
+  // A captured row from a target layer kept for the draft by a prompt command.
+  bool contextByLayers = false;
   double rmsEpsilon = SPLASH_RMS_EPSILON;
   // The target layers whose rows the draft reads, ascending: the first targetLayerCount.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
@@ -98,6 +100,12 @@ struct DFlashDraftLayout final {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
             attentionHeadDimension, causalAttention, rmsEpsilon, block};
+  }
+  // Whether prompt context projection runs one target layer at a time, accumulating each projection into `hiddenSize`
+  // sum rows, or keeps all rows side by side using `targetHiddenSize()`. Layer-at-a-time projection can run beside
+  // other split parts and produces one quantized tensor of whole meta units per layer.
+  [[nodiscard]] constexpr uint32_t promptCaptureSize() const noexcept {
+    return contextByLayers ? hiddenSize : targetHiddenSize();
   }
   // The key and value columns of the fused QKV projection.
   [[nodiscard]] constexpr uint32_t contextKvSize() const noexcept {
@@ -176,6 +184,7 @@ struct DFlashWindowCapture final {
 };
 
 struct DFlashPrefillBuffers final {
+  // Captured target-layer rows, stored side by side or as the contextByLayers projection sum.
   metal::MetalBuffer capturedTargetHidden;
   ops::LinearScratch linearScratch;
   metal::MetalBuffer projected;
@@ -239,16 +248,20 @@ public:
   DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBlock, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators, const ops::Projection &head,
                ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-               ops::DraftVocabulary narrowSubset = {});
+               ops::DraftVocabulary narrowSubset = {}, uint32_t misses = 0);
 
   static constexpr uint32_t kVocabularyWindow = 64;
-  // Whether a lane's last kVocabularyWindow tokens, the tail of `tokens` and `anchor`, lie in `vocabulary`.
+  // Whether at most `misses` tokens in the last kVocabularyWindow positions through `anchor` fall outside `vocabulary`.
   [[nodiscard]] static bool proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens,
-                                         uint32_t anchor);
+                                         uint32_t anchor, uint32_t misses = 0);
   // `tokens` are each lane's before its anchor.
   [[nodiscard]] DFlashDraftStep step(std::span<const std::span<const uint32_t>> tokens,
                                      std::span<const ops::DraftTreeLane> lanes) const;
 
+  // With contextByLayers, projects one target layer's `rows` bf16 inputs into the bf16 `sum`. Slot 0 initializes the
+  // sum; later slots add in order.
+  void addContextLayer(metal::CommandGraph &graph, uint32_t slot, const metal::MetalBuffer &layer,
+                       const metal::MetalBuffer &sum, uint32_t rows, const ops::LinearScratch &scratch) const;
   void addContextPrefill(metal::CommandGraph &graph,
                          DFlashPrefillBuffers buffers, uint32_t rows,
                          std::span<const DFlashPrefillSpan> spans,
@@ -301,8 +314,12 @@ private:
   ops::LogitFinishValues finish_;
   // Their heads are planned as the subset's (ops::Projection::plannedAs), so none may add more rows than it holds.
   std::vector<Vocabulary> vocabularies_;
+  // Tokens outside the lane's vocabulary subset that it may hold and propose from.
+  uint32_t misses_ = 0;
   // Each layer's key and value rows of its QKV projection, views of its planes.
   std::vector<ops::Projection> contextKvProjections_;
+  // Inputs to the context projection for each target layer when contextByLayers is enabled.
+  std::vector<ops::Projection> contextLayers_;
 };
 
 } // namespace splash::model

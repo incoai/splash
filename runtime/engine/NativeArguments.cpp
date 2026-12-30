@@ -115,6 +115,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
+  std::optional<std::filesystem::path> aneLayers;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -194,6 +195,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "again")
         throw UsageError("--ane-calibration requires again");
       resources.aneFfn.recalibrate = true;
+    } else if (option == "--ane-layers") {
+      if (value.empty()) throw UsageError("--ane-layers requires a directory");
+      aneLayers = std::filesystem::path(value);
     } else if (option == "--activations") {
       resources.int8Activations = isFirst("auto", "bf16") ? ops::Int8Activations::On : ops::Int8Activations::Off;
     } else if (option == "--weights") {
@@ -226,6 +230,14 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!resources.cacheRoot.empty() && !resources.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
+  if (resources.aneFfn.recalibrate && !resources.aneFfn.enabled)
+    throw UsageError("--ane-calibration again requires --ane on");
+  if (aneLayers && !resources.aneFfn.enabled)
+    throw UsageError("--ane-layers requires --ane on");
+  if (aneLayers && resources.aneFfn.recalibrate)
+    throw UsageError("--ane-calibration again cannot be used with --ane-layers");
+  if (aneLayers)
+    resources.aneFfn = AneFfnSetting::throughLayers(*aneLayers);
   resources.modelRoot = requireModelRoot(argv[2]);
   model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);

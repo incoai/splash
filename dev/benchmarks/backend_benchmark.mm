@@ -962,8 +962,10 @@ int main(int argc, char **argv) {
       std::cerr << "usage: backend-benchmark METALLIB MODEL_ROOT "
                    "[--samples COUNT] [--progress PATH] "
                    "[--scenario NAME[,NAME...]] [--ane-ffn-share SHARE "
-                   "[--ane-ffn-minimum-rows ROWS]] [--ane-calibration again] [--max-context TOKENS] "
+                   "[--ane-ffn-minimum-rows ROWS]] [--ane-layers DIRECTORY] "
+                   "[--ane-calibration again] [--max-context TOKENS] "
                    "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] [--lanes LANES] "
+                   "[--kv-format FORMAT] [--max-memory BYTES] [--ple-memory BYTES] "
                    "[--logits DIR [--logits-from DIR] [--logits-width LANES] [--logits-cache evict|keep]] "
                    "[--context-lengths TOKENS[,TOKENS...]] [--short-idle SECONDS] [--prompts PATH]\n"
                    "  NAME: decode, partial, short, transcripts, context, exact, logits or resume "
@@ -1007,6 +1009,7 @@ int main(int argc, char **argv) {
     std::optional<std::filesystem::path> progressPath;
     std::optional<double> aneFfnShare;
     std::optional<uint32_t> aneFfnMinimumRows;
+    std::optional<std::filesystem::path> aneLayersDirectory;
     bool recalibrateAne = false;
     std::vector<uint32_t> contextLengths{2048, 10000, 50000, 128000};
     uint32_t maxContext = 0;
@@ -1014,6 +1017,10 @@ int main(int argc, char **argv) {
     model::gguf::Float16Weights weights = model::gguf::Float16Weights::Q8_0;
     model::VerifyRows verifyRows = model::VerifyRows::All;
     std::optional<std::filesystem::path> logitsDirectory, logitsFrom, promptsPath;
+    // As serve's --kv-format, --max-memory and --ple-memory, in bytes.
+    std::optional<kv::Format> kvFormat;
+    std::optional<uint64_t> maximumMemory;
+    std::optional<engine::StreamedSetting> pleMemory;
     uint32_t logitsWidth = 1;
     uint32_t startLanes = model::ExecutionLimits::defaultLanes;
     bool logitsKeepCache = false;
@@ -1036,12 +1043,28 @@ int main(int argc, char **argv) {
         recalibrateAne = true;
       } else if (option == "--ane-ffn-minimum-rows") {
         aneFfnMinimumRows = parseCount(argv[index + 1], 1, UINT32_MAX, option);
+      } else if (option == "--ane-layers") {
+        if (argv[index + 1][0] == '\0')
+          throw std::invalid_argument("--ane-layers requires a directory");
+        aneLayersDirectory = std::filesystem::path(argv[index + 1]);
       } else if (option == "--max-context") {
         maxContext = parseCount(argv[index + 1], 1, UINT32_MAX, option);
       } else if (option == "--activations") {
         int8Activations = parseInt8Activations(argv[index + 1]);
       } else if (option == "--weights") {
         weights = parseWeights(argv[index + 1]);
+      } else if (option == "--kv-format") {
+        const std::optional<kv::Format> parsed = kv::parseFormat(argv[index + 1]);
+        if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
+        kvFormat = *parsed;
+      } else if (option == "--max-memory" || option == "--ple-memory") {
+        const std::string_view value(argv[index + 1]);
+        uint64_t bytes = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), bytes);
+        if (error != std::errc{} || end != value.data() + value.size() || !bytes)
+          throw std::invalid_argument(std::string(option) + " takes a byte count");
+        if (option == "--max-memory") maximumMemory = bytes;
+        else pleMemory = engine::StreamedSetting{engine::StreamedSetting::Mode::Size, bytes};
       } else if (option == "--verify-rows") {
         const std::string_view value(argv[index + 1]);
         if (value != "all" && value != "auto")
@@ -1077,6 +1100,8 @@ int main(int argc, char **argv) {
       throw std::invalid_argument("the logits scenario and --logits go together");
     if (logitsOptions && !logitsDirectory)
       throw std::invalid_argument("--logits-from, --logits-width and --logits-cache need --logits");
+    if (aneLayersDirectory && (aneFfnShare || aneFfnMinimumRows || recalibrateAne))
+      throw std::invalid_argument("--ane-layers cannot be combined with ANE FFN split options");
     // A new output directory need not exist yet.
     std::error_code pathError;
     if (logitsFrom && std::filesystem::equivalent(*logitsFrom, *logitsDirectory, pathError))
@@ -1090,7 +1115,14 @@ int main(int argc, char **argv) {
     config.modelRoot = std::filesystem::path(argv[2]);
     config.model = model::servedFor(model::inspectModelRoot(config.modelRoot), maxContext);
     config.buildId = SPLASH_BUILD_ID;
-    config.aneFfn = engine::AneFfnSetting::fromGiven(aneFfnShare, aneFfnMinimumRows);
+    config.aneFfn = aneLayersDirectory
+                        ? engine::AneFfnSetting::throughLayers(*aneLayersDirectory)
+                        : engine::AneFfnSetting::fromGiven(aneFfnShare, aneFfnMinimumRows);
+    engine::applyAneLayers(config.aneFfn, config.model.target,
+                           bootstrapConfig.nativeLoop.engine.prefillCheckpointTokens);
+    if (kvFormat) config.kvFormat = *kvFormat;
+    if (maximumMemory) config.maximumMemoryBytes = *maximumMemory;
+    if (pleMemory) config.pleMemory = *pleMemory;
     config.aneFfn.recalibrate = recalibrateAne;
     config.int8Activations = int8Activations;
     config.weights = weights;
@@ -1172,16 +1204,16 @@ int main(int argc, char **argv) {
     std::optional<MemoryGovernor::Scope> warmupScope(std::in_place, governor, warmups);
     std::optional<engine::KvPool::RunwayHold> runway(std::in_place, resources->kvPool(),
                                                      resources->kvPool().runwayPages());
+    const uint32_t prefillWarmupRows =
+        std::min(model::ExecutionLimits::prefillTokenBudget, executor->commandLimits().commandRows);
     if (progress)
-      progress->begin("warmup", "prefill_2048", 0,
-                      model::ExecutionLimits::prefillTokenBudget);
+      progress->begin("warmup", "prefill", 0, prefillWarmupRows);
     const model::WarmupStepResult prefillWarmup =
-        executor->warmupPrefill(model::ExecutionLimits::prefillTokenBudget);
+        executor->warmupPrefill(prefillWarmupRows);
     const double prefillWarmupGpuMilliseconds =
         executor->telemetry().lastPrefillGpuSeconds * 1000.0;
     if (progress) {
-      progress->complete("prefill_warmup", "prefill_2048", 0,
-                         model::ExecutionLimits::prefillTokenBudget, 0,
+      progress->complete("prefill_warmup", "prefill", 0, prefillWarmupRows, 0,
                          prefillWarmup.wallSeconds * 1000.0,
                          prefillWarmupGpuMilliseconds, 0.0);
     }
@@ -1206,6 +1238,8 @@ int main(int argc, char **argv) {
     engine::EngineConfig engineConfig;
     engineConfig.maxContext = bootstrap->nativeLoop().statusSnapshot().maximumContextTokens;
     engineConfig.vocabularySize = capabilities.vocabularySize;
+    engineConfig.prefillCheckpointTokens = bootstrapConfig.nativeLoop.engine.prefillCheckpointTokens;
+    engineConfig.turns = resources->memoryTurns();
     engine::connectToGovernor(engineConfig, resources->memoryGovernor());
     engine::Engine engine(engineConfig, resources->cache(),
                                   *executor, events);
@@ -1645,9 +1679,10 @@ int main(int argc, char **argv) {
               << ",\"kv_block_tokens\":"
               << kv::kPageTokens
               << "},\"start_wait_ms\":" << startWaitMilliseconds
-              << ",\"warmup\":{\"prefill_2048_wall_ms\":"
+              << ",\"warmup\":{\"prefill_warmup_rows\":" << prefillWarmupRows
+              << ",\"prefill_warmup_wall_ms\":"
               << prefillWarmup.wallSeconds * 1000.0
-              << ",\"prefill_2048_gpu_ms\":"
+              << ",\"prefill_warmup_gpu_ms\":"
               << prefillWarmupGpuMilliseconds
               << ",\"decode_widths\":[";
     writeNumbers(std::cout, warmedWidths);

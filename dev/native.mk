@@ -9,14 +9,15 @@ TEST_CONFIG_DIGEST := $(call digest,$(CONFIG_DIGEST)|$(ENGINE_TEST_CXXFLAGS)|$(s
 CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-plan memory-audit memory-ledger \
 	runtime-status json-writer slot-file kv-page-tier-host sparse-row-store ssd-readers slot-recycler cache-directory \
 	disk-space engine-cache persistent-cache ragged-scheduler model-boundary fake-memory timing-profile engine \
-	elastic-kv-pool protocol native-engine-loop native-fd-transport ane-ffn-calibration
+	elastic-kv-pool protocol native-engine-loop native-fd-transport ane-ffn-calibration ane-feed ane-window memory-turns
 # The CPU tests, in the order they run: engine-sim, the slowest, last.
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
 	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
 	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
-	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv $(CONTROL_PLANE_TESTS) \
+	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv matrix-ffn history-attention \
+	$(CONTROL_PLANE_TESTS) \
 	cache-property engine-sim
 # Every hash the weight tests compare against, and how to update them.
 WEIGHT_GOLDENS := dev/tests/fixtures/weight-goldens/goldens.json
@@ -62,9 +63,19 @@ $T/lora-peft $(LIB) muse
 $T/lora-peft $(LIB) formats
 $(METAL_TEST_ENV) $T/ane-ffn $(LIB) kernels
 $T/ane-ffn $(LIB) split
+$T/ane-ffn $(LIB) cpu
+$T/ane-ffn $(LIB) gate
+$T/ane-ffn $(LIB) park
+$T/ane-ffn $(LIB) giveup
+$T/ane-ffn $(LIB) steps
+$T/ane-ffn $(LIB) stages
+$T/ane-ffn $(LIB) layers
+$T/ane-ffn $(LIB) staged
 $T/ane-ffn $(LIB) faults
 $T/ane-ffn $(LIB) program
 $T/ane-program-faults $(LIB)
+$T/ane-products $(LIB)
+$T/ane-layers $(LIB)
 $(METAL_TEST_ENV) $T/gguf-moe $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-e512 $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe $T/production-and-test.metallib chained-stress 1
@@ -80,6 +91,8 @@ $(METAL_TEST_ENV) $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target
 $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target bitwise
 $(METAL_TEST_ENV) $T/muse-glimmer-target $(LIB) dev/tests/fixtures/muse-glimmer-target
 $T/muse-glimmer-target $(LIB) dev/tests/fixtures/muse-glimmer-target bitwise
+$T/muse-glimmer-target $(LIB) layers
+$T/muse-glimmer-target $(LIB) stop
 $(METAL_TEST_ENV) $T/convolution-mix-kernels $T/production-and-test.metallib
 $T/convolution-mix-kernels $T/production-and-test.metallib bitwise
 $(METAL_TEST_ENV) $T/paged-attention-plan $T/production-and-test.metallib
@@ -181,6 +194,11 @@ $T/native-engine-loop: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/native
 $T/native-fd-transport: dev/tests/engine/metal_stand_in.cpp dev/tests/engine/ProtocolPeer.cpp \
 	dev/tests/engine/native_fd_transport_test.cpp
 $T/ane-ffn-calibration: dev/tests/engine/ane_ffn_calibration_test.cpp
+$T/ane-feed: dev/tests/engine/ane_feed_test.cpp
+$T/ane-window: dev/tests/engine/ane_window_test.cpp
+$T/memory-turns: dev/tests/engine/memory_turns_test.cpp
+$T/matrix-ffn: dev/tests/engine/matrix_ffn_test.cpp $(ENGINE_INSTRUMENTED_CPU_OBJECT)
+$T/history-attention: dev/tests/engine/history_attention_test.cpp
 $T/cache-property: dev/tests/engine/cache_property_test.cpp
 $T/engine-sim: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/TimingProfile.cpp \
 	dev/tests/engine/engine_sim_test.cpp
@@ -229,8 +247,11 @@ $T/trellis-linear: dev/tests/engine/trellis_linear_test.mm $(LIB)
 $T/trellis-moe: dev/tests/engine/trellis_moe_test.cpp $(LIB)
 $T/lora-projection: dev/tests/engine/lora_projection_test.mm $(LIB)
 $T/lora-peft: dev/tests/engine/lora_peft_test.mm $(LIB)
-$T/ane-ffn: dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
+$T/ane-ffn: dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) \
+	$(ENGINE_INSTRUMENTED_ANE_LAYER_STEPS_OBJECT) $(ENGINE_INSTRUMENTED_CPU_OBJECT) $(LIB)
 $T/ane-program-faults: dev/tests/engine/ane_program_faults_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
+$T/ane-products: dev/tests/engine/ane_products_test.mm $(LIB)
+$T/ane-layers: dev/tests/engine/ane_layers_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/gguf-moe $T/gguf-moe-e512 $T/gguf-moe-sigmoid $T/gguf-moe-biased: dev/tests/engine/gguf_moe_test.mm \
 	$(ENGINE_INSTRUMENTED_METAL_OBJECT) $T/production-and-test.metallib
 # Qwen3.8-Flash-Next's 512 experts, 10 per token, of width 640.

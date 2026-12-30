@@ -255,7 +255,7 @@ inline void gguf_leading_planes(thread device uchar *&w0, thread device uchar *&
       output += first * p.out_stride;                                                                              \
       aux += first * p.out_stride;                                                                                 \
     }                                                                                                              \
-    if (Ep == EpResidual) gguf_leading_planes<F>(w0, w1, meta, origin, p.input_size, params.plane_input_size);     \
+    if (Ep != EpUpWithGate) gguf_leading_planes<F>(w0, w1, meta, origin, p.input_size, params.plane_input_size);   \
     gguf_prefill_group<F>(at.y < whole_groups, input, w0, w1, meta, p.input_size, origin, stage, tl, simd_lane,    \
                           simd_group, [&](uint row, uint column, float v) {                                        \
                             const ulong o = ulong(row) * p.out_stride + column0 + column;                          \
@@ -323,7 +323,7 @@ kernel void gguf_prefill_fused(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS
       output += ulong(first) * p.out_stride;                                                                       \
       aux += ulong(first) * p.out_stride;                                                                          \
     }                                                                                                              \
-    if (Ep == EpResidual) gguf_leading_planes<F>(w0, w1, meta, origin, p.input_size, params.plane_input_size);     \
+    if (Ep != EpUpWithGate) gguf_leading_planes<F>(w0, w1, meta, origin, p.input_size, params.plane_input_size);   \
     auto acc = staged_accumulator<Rows, Cols, KS>(input, p.input_size, stage);                                     \
     gguf_zero(acc);                                                                                                \
     gguf_staged_steps<F, Rows, Cols, KS, GGUF_PREFILL_SHARED_THREADS>(                                             \

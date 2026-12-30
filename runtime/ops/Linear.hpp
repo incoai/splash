@@ -77,7 +77,7 @@ enum class LinearTile : uint8_t {
   GgufPrefill,      // the same for bf16 matmuls of any rows, in row groups of 48 and 32; unsplit
   GgufRegister,     // bf16 8x8 matrix operations over an activation table, up to kMaximumRegisterRows
   GgufPrefillInt8,  // int8 activations against the weights' exact codes; not exact, K splits in one threadgroup
-  GgufColumn,       // at most GGUF_COLUMN_ROWS rows as a GEMV in registers
+  GgufColumn,       // at most ProjectionCalibration::columnRows rows as a GEMV in registers
   GgufMatrix,       // matmul2d on 16-row fragments from registers, on the column tile's grid
   GgufMatrixInt8    // the same of GgufPrefillInt8's codes, for up to kMatrixGroupRows rows
 };
@@ -224,6 +224,17 @@ struct SwiGluProjections final {
   const Projection *gate = nullptr;
   const Projection *up = nullptr;
   const Projection *down = nullptr;
+};
+
+// Split an attention input projection into the gate's output view and the remaining output columns.
+struct AttentionGate final {
+  [[nodiscard]] static AttentionGate of(const metal::MetalBackend &backend, const Projection &input,
+                                        Projection::RowRange gate) {
+    const uint32_t end = gate.first + gate.count;
+    return {input.outputView(backend, {gate}),
+            input.outputView(backend, {{0, gate.first}, {end, input.outputSize - end}})};
+  }
+  Projection gate, rest;
 };
 // `normalized` holds the FFN's input rows.
 struct PrefillFfnBuffers final {

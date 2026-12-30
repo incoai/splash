@@ -72,7 +72,8 @@ protected:
     return item;
   }
 
-  // One prefill command and one decode step of every lane.
+  // One prefill command and one decode step of every lane; a lane whose rows the command has no room for ends its
+  // prompt in one of its own.
   std::vector<LaneLogits> runLanes(model::Runtime &executor, const std::vector<std::vector<uint32_t>> &prompts,
                                    uint32_t flags = 0) {
     using namespace engine;
@@ -86,6 +87,7 @@ protected:
     BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular},
         decode{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
     std::vector<ModelBatchItem> items, steps;
+    uint32_t room = executor.commandLimits().commandRows;
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       EngineRequest request;
       request.id = ++id_;
@@ -93,19 +95,29 @@ protected:
       request.maxNewTokens = 2;
       request.flags = flags;
       executor.beginColdRequest(request.modelView(), lane);
-      const auto rows = static_cast<uint32_t>(prompts[lane].size());
+      const auto all = static_cast<uint32_t>(prompts[lane].size());
+      const uint32_t rows = all <= room ? all : room / SPLASH_ATTENTION_TILE_ROWS * SPLASH_ATTENTION_TILE_ROWS;
+      room -= rows;
       prefill.items.push_back({request.id, rows, 0});
       decode.items.push_back({request.id, 0});
       items.push_back(windowed({request.id, 0, rows, tables[lane], 1}));
-      items.back().inputTokens = prompts[lane];
-      steps.push_back(windowed({request.id, rows, 0, tables[lane], 1}));
+      items.back().inputTokens = std::span(prompts[lane]).first(rows);
+      steps.push_back(windowed({request.id, all, 0, tables[lane], 1}));
     }
     std::vector<LaneLogits> result(lanes);
-    const std::vector<ModelStepResult> prefilled = executor.prefill(prefill, items);
+    std::vector<ModelStepResult> prefilled = executor.prefill(prefill, items);
     require(prefilled.size() == lanes, "a prefill of several sequences returned another count of results");
+    for (uint32_t lane = 0; lane < lanes; ++lane) result[lane].prompt = logits(lane);
     for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const uint32_t done = items[lane].tokenCount, left = static_cast<uint32_t>(prompts[lane].size()) - done;
+      if (left) {
+        ModelBatchItem item = windowed({items[lane].requestId, done, left, tables[lane], 1});
+        item.inputTokens = std::span(prompts[lane]).subspan(done);
+        prefilled[lane] = executor.prefill({.kind = WorkKind::Prefill, .items = {{item.requestId, left, done}},
+                                            .decodeStage = DecodeStage::Regular}, std::span(&item, 1)).at(0);
+        result[lane].prompt = logits(0);
+      }
       require(prefilled[lane].failure.empty() && prefilled[lane].firstToken, "a lane's prefill failed");
-      result[lane].prompt = logits(lane);
       result[lane].firstToken = *prefilled[lane].firstToken;
     }
     const std::vector<ModelStepResult> decoded = executor.decode(decode, steps);

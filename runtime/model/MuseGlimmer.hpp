@@ -66,6 +66,11 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
                           .rmsEpsilon = SPLASH_RMS_EPSILON_E5,
                           .maskToken = 201818,
                           .stopTokens = {200001, 200008},
+                          // The draft vocabulary includes the first 102,400 tokens and last 2,048 chat tokens, over
+                          // half the head rows (51.7%). Merge order leaves at most five misses in 96% of 64-token
+                          // windows; replay on a 20-core M4 Pro lost 0.4% tokens per cycle at three rows.
+                          .draftVocabulary = {102'400, 200'000},
+                          .draftVocabularyMisses = 5,
                           .logitSoftcap = 20.0F,
                           .draftSoftcap = false,
                           .ffnKind = QwenFfnKind::Dense,
@@ -75,6 +80,14 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
                           .int8EveryStep = true,
                           .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Q4)},
                          "Muse-Glimmer-1.5-30B"} {}
+  // Chunks use 1,024 rows, half the other families' rows, to halve prompt buffers. The 2,048-token draft window is
+  // rebuilt in parts (Runtime's addDraftRebuild).
+  uint32_t prefillRows = 1024;
+  // The split takes two 1,024-row halves. Their buffers use memory lent by the draft (engine::aneFfnModel), so the
+  // split allocates none.
+  uint32_t splitPrefillRows = 2048;
+  // A split command runs at most two steps of 1,024 rows, one chunk's worth.
+  uint32_t splitPrefillSteps = 2;
   bool operator==(const MuseGlimmerLayout &) const = default;
 };
 
@@ -100,6 +113,12 @@ struct MuseGlimmerWeights final : QwenTargetWeightsBase {
 
 [[nodiscard]] GgufTargetPlan ggufTargetPlan(const MuseGlimmerLayout &layout);
 [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const MuseGlimmerLayout &layout);
+
+[[nodiscard]] SparseRowStoreOptions streamedTableRows(const MuseGlimmerLayout &layout);
+// The gate rows follow the query rows, in the same tensor or a separate one (QwenTarget.hpp's attentionGate).
+[[nodiscard]] std::optional<ops::Projection::RowRange> attentionGate(const MuseGlimmerLayerWeights &layer) noexcept;
+// Layer rests are encoded separately (MuseGlimmerTarget::addPrefillRest).
+[[nodiscard]] const ops::Projection *attentionOutput(const MuseGlimmerLayerWeights &layer) noexcept;
 
 [[nodiscard]] std::unique_ptr<QwenTarget> makeQwenTarget(const MuseGlimmerWeights &weights,
                                                          const QwenTargetGeometry &geometry,

@@ -3,6 +3,7 @@
 #include "ops/Vision.hpp"
 #include "engine/AneFfnStartup.hpp"
 #include "engine/MemoryPlan.hpp"
+#include "engine/MemoryTurns.hpp"
 #include "engine/Cache.hpp"
 #include "engine/CacheDirectory.hpp"
 #include "engine/DiskSpace.hpp"
@@ -241,7 +242,8 @@ public:
   [[nodiscard]] const AneFfnOutcome &aneFfnOutcome() const noexcept { return aneFfnOutcome_; }
   // True until a full chunk ran on the GPU alone, whose GPU time finishAneFfn takes; the split then serves.
   [[nodiscard]] bool aneFfnPending() const noexcept { return aneFfnPending_.has_value(); }
-  void finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime);
+  void finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime,
+                    uint32_t prefillRows = ops::AneFfn::kMaximumRows);
   [[nodiscard]] AneFfnSnapshot aneFfnSnapshot() const;
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
   [[nodiscard]] std::optional<model::ExpertStoreStats> streamedExpertStats() const;
@@ -253,6 +255,9 @@ public:
 
   [[nodiscard]] model::RuntimeContext modelContext();
   [[nodiscard]] ReleasableMemory &releasableMemory() noexcept { return releasableMemory_; }
+  // Turn proposal weights and split buffers when setup finds they can share memory. Start with proposals restored and
+  // split parked. Empty without a split, before or after setup, or when proposals cannot hold it.
+  [[nodiscard]] std::optional<MemoryTurnsConfig> memoryTurns();
   [[nodiscard]] ActualMemoryReport
   actualMemoryReport(const model::ModelMemoryActual &modelMemory) const;
 
@@ -307,6 +312,10 @@ private:
   kv::Format kvFormat_;
   std::string buildId_;
   std::function<bool()> cancelled_;
+  // Weight image range lent to the split.
+  std::optional<std::pair<size_t, size_t>> lentImages_;
+  // Split chunk arena memory within the lent images.
+  std::vector<metal::MetalBuffer> splitArena_;
   bool spillAlways_ = false;
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
   // Ends the persistent tier's probation after its time, unless the process stops first.
@@ -323,9 +332,18 @@ struct AneFfnTiming final {
   std::function<void(const Use &)> buffers;
 };
 
-// Valid while `backend`, `loaded` and `operators` are. Calibrations are cached by shape, device, macOS and `buildId`.
+// Valid while backend, loaded, and operators are valid. Cache calibration by shape, device, macOS, and buildId. With
+// lend, a target with smaller split chunks stores its split buffers and chunk arena in draft proposal weights, sized
+// for lanes; otherwise it has no split loan.
 [[nodiscard]] AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
-                                      const ops::ExecutionPlans &operators, kv::Format format,
-                                      std::string_view buildId, AneFfnTiming timing);
+                                      const ops::ExecutionPlans &operators, kv::Format format, uint32_t lanes,
+                                      std::string_view buildId, AneFfnTiming timing,
+                                      const AneFfnSetting &setting = {}, bool lend = false);
+
+// Programs for each loaded layer in setting.layers, whether written or not. Throws std::invalid_argument if the model
+// is unsupported.
+[[nodiscard]] std::unique_ptr<ops::AneLayers> aneLayersOf(metal::MetalBackend &backend, const model::LoadedModel &loaded,
+                                                          const AneFfnSetting &setting,
+                                                          const ane::Program::Limits &limits);
 
 } // namespace splash::engine

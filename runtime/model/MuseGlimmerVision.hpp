@@ -8,6 +8,9 @@
 #include "model/WeightStore.hpp"
 #include "ops/Vision.hpp"
 
+#include <optional>
+#include <vector>
+
 namespace splash::model {
 
 // The quantized types its mmproj's projections may have.
@@ -25,5 +28,18 @@ void bindMuseGlimmerMmproj(const GgufFile &gguf, const ops::VisionLayout &layout
 
 [[nodiscard]] ops::VisionWeights readMuseGlimmerVision(WeightFile &file, const ops::VisionLayout &layout,
                                                        const vision::Plan &plan);
+
+// The bound plan puts non-block sections first and one section layout per block. Block layouts must match so any block
+// image fits every block's views; return none if stored formats differ.
+struct MuseGlimmerVisionParts final {
+  vision::Plan ends;
+  std::vector<vision::Plan> blocks;
+};
+[[nodiscard]] std::optional<MuseGlimmerVisionParts> splitMuseGlimmerVision(const vision::Plan &plan);
+// Read non-block weights from the ends image and each block's weights from its own image.
+void readMuseGlimmerEnds(WeightFile &file, const ops::VisionLayout &layout, const vision::Plan &ends,
+                         ops::VisionWeights &result);
+[[nodiscard]] ops::VisionBlock readMuseGlimmerBlock(WeightFile &file, const ops::VisionLayout &layout,
+                                                    const vision::Plan &block, uint32_t index);
 
 } // namespace splash::model

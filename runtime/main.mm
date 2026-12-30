@@ -133,6 +133,7 @@ void printUsage(std::string_view executable) {
       " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off] [--ane-calibration again]"
+      " [--ane-layers DIRECTORY]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
@@ -144,6 +145,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " device-check");
   writeStderrLine("       " + command + " families");
   writeStderrLine("       " + command + " video-frames VIDEO_FILE");
+  writeStderrLine("       " + command + " ane-layers DIRECTORY MODEL_ROOT|remove");
 }
 
 // Reports the exception in flight on stderr and returns its exit status from sysexits(3).
@@ -194,6 +196,8 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling = arguments.scheduling;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
+  engine::applyAneLayers(config.resources.aneFfn, config.resources.model.target,
+                         config.nativeLoop.engine.prefillCheckpointTokens);
   return config;
 }
 
@@ -454,6 +458,43 @@ int videoFrames(int argc, char **argv) {
   }
 }
 
+// Write missing programs used by --ane-layers DIRECTORY under MODEL_ROOT, resuming stopped writes. DIRECTORY remove
+// deletes them. Return EX_CANTCREAT if disk space is insufficient.
+int aneLayers(int argc, char **argv) {
+  if (argc != 4) throw engine::UsageError("ane-layers takes DIRECTORY MODEL_ROOT, or DIRECTORY remove");
+  const std::filesystem::path directory(argv[2]), root(argv[3]);
+  const ane::Program::Limits limits{std::chrono::minutes(3), {}};
+  if (root == "remove") {
+    std::printf("removed %u layers\n", ops::AneLayers::clear(directory, limits));
+    return 0;
+  }
+  if (const std::optional<std::string> why = ane::unavailable()) throw std::runtime_error(*why);
+  metal::MetalBackend backend(executablePath().parent_path() / "splash.metallib");
+  const model::LoadedModel model = model::loadModel(backend, root, model::inspectModelRoot(root));
+  const std::unique_ptr<ops::AneLayers> layers = engine::aneLayersOf(backend, model, {.layers = directory}, limits);
+  std::filesystem::create_directories(directory);
+  std::vector<uint32_t> missing;
+  for (uint32_t layer = 0; layer < layers->layers(); ++layer)
+    if (!layers->kept(layer)) missing.push_back(layer);
+  for (size_t at = 0; at < missing.size(); ++at) {
+    // Recheck free space before each layer because other programs may write concurrently.
+    const uint64_t needed = (missing.size() - at) * layers->layerBytes(),
+                   free = std::filesystem::space(directory).available;
+    if (free < needed + ops::AneLayers::kDiskReserve) {
+      writeStderrLine("error: " + std::to_string(missing.size() - at) + " layers take " +
+                      std::to_string(needed / 1'000'000'000) + " GB of the disk, which has " +
+                      std::to_string(free / 1'000'000'000) + " GB free and keeps " +
+                      std::to_string(ops::AneLayers::kDiskReserve / 1'000'000'000) + " GB so");
+      return EX_CANTCREAT;
+    }
+    layers->build(missing[at]);
+    std::printf("layer %u written, %zu of %zu\n", missing[at], at + 1, missing.size());
+    std::fflush(stdout);
+  }
+  std::printf("%u layers in %s\n", layers->layers(), directory.c_str());
+  return 0;
+}
+
 } // namespace
 } // namespace splash
 
@@ -471,6 +512,8 @@ int main(int argc, char **argv) {
         return splash::printFamilies(argc);
       if (command == "serve-native")
         return splash::serveNative(argc, argv);
+      if (command == "ane-layers")
+        return splash::aneLayers(argc, argv);
       if (command == "video-frames")
         return splash::videoFrames(argc, argv);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")

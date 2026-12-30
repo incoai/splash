@@ -30,6 +30,7 @@ inline void addStagedStore(metal::CommandGraph &graph, SplashKvLayer layer, cons
                              .rows = rows.rows,
                              .trees = 0,
                              .last_rows = 0,
+                             .shared_pages = 0,
                              .kv = layer,
                              .sequence = {},
                              .tile_sequence = {}};

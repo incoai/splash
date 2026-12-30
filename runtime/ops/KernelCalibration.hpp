@@ -90,6 +90,9 @@ struct ProjectionCalibration final {
   // Whether the int8 prefill tile of uniform Q4_K runs in one row of grid, and simdgroups of a threadgroup share a short
   // chunk's few long tiles.
   bool int8Teams = false;
+  // Maximum dense projection rows supported by the column tile. Above `GGUF_COLUMN_ROWS`, pipelines are specialized by
+  // row count.
+  uint32_t columnRows = GGUF_COLUMN_ROWS;
   // Column tiles a core from which an unsplit Q4_K decode plan runs one 48-row group.
   uint32_t q4kWideFromTiles = kNever;
 };
@@ -235,6 +238,8 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .matrixSplits = kMatrixLaw,
     .prefillSharedStage = {.ownGroups = kNever, .cachedRowBytes = kNever, .fromThreadgroups = 0},
     .prefillFused = false,
+    // Other tiles compute eight rows for three or four threadgroups.
+    .columnRows = GGUF_COLUMN_MOST_ROWS,
 };
 inline constexpr SharedStageLaw kApple10SharedStage{
     .ownGroups = 4, .cachedRowBytes = kNever, .fromThreadgroups = 4};

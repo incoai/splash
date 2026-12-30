@@ -46,7 +46,12 @@ from pathlib import Path
 # wrote; (handed over) or (fenced) where a kernel fences for the device.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
-        "dense_linear_*_residual gguf_prefill_*_dense_*residual ane_ffn_join",
+        "ane_ffn_turn",
+        "gate",
+        "each lane overwrites only the gate channels and four rows it read",
+    ),
+    (
+        "dense_linear_*_residual gguf_prefill_*_dense_*residual",
         "output",
         "each thread adds to its own elements",
     ),

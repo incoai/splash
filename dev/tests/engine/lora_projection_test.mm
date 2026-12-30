@@ -476,6 +476,11 @@ void updates(MetalBackend &backend, const Linear &linear) {
       checkPlan(backend, linear, linear.plan(view, rows, LinearEpilogue::None), view, update,
                 "leading rows, rows " + std::to_string(rows));
     if (p.leadingInputs(512).lora) fail("a view of leading inputs keeps an update of all the inputs");
+    // Views of blocks of the inputs are added up in place of the projection, whose update none of them would hold.
+    try {
+      static_cast<void>(p.inputs(backend, 0, 512));
+      fail("a view of a block of inputs drops the projection's update");
+    } catch (const std::invalid_argument &) {}
   }
   section("update: a view of a tensor's leading rows keeps the update over them, a view of leading inputs none");
 }

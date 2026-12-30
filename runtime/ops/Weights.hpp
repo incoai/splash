@@ -31,7 +31,12 @@ inline constexpr uint32_t kRegisterTableTiles = 4;
 
 // The most table tiles at which the register tile is faster than the staged tile.
 [[nodiscard]] constexpr uint32_t registerTiles(uint32_t format) noexcept {
-  return gridLookup(format) ? 0 : format == GGUF_FMT_Q2K ? 1 : kRegisterTableTiles;
+  switch (format) {
+  case GGUF_FMT_IQ1S: case GGUF_FMT_IQ1M: return 0;
+  case GGUF_FMT_Q2K: return 1;
+  case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS: case GGUF_FMT_IQ2S: return 2;
+  default: return kRegisterTableTiles;
+  }
 }
 
 // Whether decoding costs next to nothing beside the matmul, so that few prefill threadgroups are not worth it.
@@ -256,8 +261,14 @@ public:
   // Whether Linear::addRankedHead takes it at `rows`: one row group's at most, as past it top-k ranks cost more than a
   // whole read.
   [[nodiscard]] bool ranks(uint32_t rows) const noexcept;
+  // Input views require whole quant groups and meta units. Products of disjoint views over all inputs combine to the
+  // original projection.
+  [[nodiscard]] Projection inputs(const metal::MetalBackend &backend, uint32_t first, uint32_t count) const;
   // Segments [first, first + count), clipped, at their own columns, without the LoRA update.
   [[nodiscard]] Projection segmentView(size_t first, size_t count) const;
+  // Output ranges must ascend and cover whole `QUANT_TILE_ROWS` tiles of unrotated quantized segments. Each view keeps
+  // its segment columns; other columns are absent.
+  [[nodiscard]] Projection outputView(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const;
   // Whether leadingInputs() takes it: one unrotated quantized tensor, not itself a view.
   [[nodiscard]] bool takesPlaneViews() const noexcept;
   // The inputs a row of the planes holds if the projection reads only the first of them, else 0.

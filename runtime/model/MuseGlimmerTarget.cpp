@@ -29,6 +29,7 @@ std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGrap
     planAttention(step);
     if (layers.first) step.normalized = ops::PreparedInput{step.buffers.normalized, ops::LinearInput::Plain};
   }
+  planHostHistory(std::span(steps), kv);
   return addPrefillLayers(std::span(steps), *this, layers);
 }
 
@@ -52,8 +53,6 @@ void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const
   const ops::Linear &linear = this->linear(step);
   const uint32_t width = geometry_.hiddenSize;
   const metal::MetalBuffer &stream = b.hidden[0];
-  // Each sublayer's projected rows before its post norm.
-  const metal::MetalBuffer &sublayerOutput = b.attentionOutput;
   planOutputRows(step, index);
 
   std::optional<ops::PreparedInput> normalized = std::exchange(step.normalized, std::nullopt);
@@ -61,7 +60,22 @@ void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const
     normalized = ops::Normalization::addRms(step.graph, {stream, geometry_.residualElement()}, layer.inputNorm,
                                             b.normalized, width, step.rows, b.linearScratch,
                                             linear.plan(layer.mixer.inputProjection, step.rows).input());
-  addPrefillMixer(step, layer.mixer, *normalized, BlockOutput{sublayerOutput, {}});
+  addPrefillMixer(step, layer.mixer, *normalized, BlockOutput{b.attentionOutput, {}});
+  if (!step.splitsOutput()) addPrefillRest(step, index);
+}
+
+// The split joins before processing the layer after attention projection, where the Neural Engine wrote the projected
+// rows.
+void MuseGlimmerTarget::addPrefillRest(PrefillStep &step, uint32_t index) const {
+  const MuseGlimmerLayerWeights &layer = weights_.layers[index];
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const ops::Linear &linear = this->linear(step);
+  const uint32_t width = geometry_.hiddenSize;
+  const metal::MetalBuffer &stream = b.hidden[0];
+  // Each sublayer writes projected rows into the attention output buffer before its post norm: attention output first,
+  // then FFN down projection.
+  const metal::MetalBuffer &sublayerOutput = b.attentionOutput;
+  if (step.splitsOutput()) step.aneFfn->joinOutput(step.graph, sublayerOutput);
   const metal::MetalBuffer output = addReadResidual(step, stream, b.hidden[1]);
   const ops::PreparedInput ffnInput = ops::Normalization::addRmsResidualRms(
       step.graph, sublayerOutput, layer.attentionPostNorm, output, layer.ffnNorm, b.normalized, width,

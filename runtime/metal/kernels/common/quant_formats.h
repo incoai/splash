@@ -286,6 +286,11 @@ constant constexpr auto kIQ2SHalves = quant_grid_halves(kIQ2SGrid);
 #define QUANT_GRID(grid)                                                         \
   static uint2 halves(uint word) { return grid##Halves.words[word]; }            \
   static uint bytes(uint word) { return quant_grid_word(grid##Grid, word); }
+// Half h contains exact signed magnitudes for elements 16h + 4c through 16h + 4c + 3 of a grid-format chunk.
+template <class F> inline half4 quant_grid_values(typename F::Chunk q, uint h) {
+  const half4 v = as_type<half4>(F::halves(F::words(q)[h]));
+  return select(v, -v, bool4(F::negated(q, 2 * h), F::negated(q, 2 * h + 1)));
+}
 // The signs of pair p in a sign byte, element i's at bit 2p + i.
 inline bool2 quant_byte_signs(uint signs, uint p) { return bool2(signs & (1u << (2 * p)), signs & (2u << (2 * p))); }
 // IQ3_S: plane0 word c = the 8-bit grid indices of pairs 0, 1 and 2, 3, chunk c's sign bits, the two ninth index

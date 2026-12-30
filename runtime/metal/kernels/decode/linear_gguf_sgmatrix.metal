@@ -116,6 +116,85 @@ template <class F> inline Coef<F> coefficient(CoefSource<F> src, uint u, uint j)
   else return s;
 }
 
+// Grid-format sums over 256-input blocks [first, last). Each lane unpacks its two columns' whole groups once because
+// unpacking costs more than multiplication. A simdgroup steps through four groups; each MMA takes two elements. Weight
+// times group scale is exact in half (at most 62 * 31 quarters); block scale multiplies the input sum.
+template <class F, uint L>
+inline void accumulate_grid(device const vec<bfloat, 8> *table, device uchar *w0, device uchar *w1, device uchar *meta,
+                            uint K, uint plane_tile, uint plane_row, uint first, uint last, sgmatrix::Lane l,
+                            thread float2 (&acc)[L][2]) {
+  static_assert(F::Kind == QuantGrid && F::MetaGroups == 8 && F::MetaBytes == sizeof(half) && F::ScaleInChunk &&
+                    Shape<F>::UnitSpans == 4,
+                "a block of eight groups under one scale is a coefficient unit");
+  const uint groups = K / 32, c = l.fn / 2;
+  // Read whole payloads and scales using 32-bit indices, as decode() does.
+  struct Plane0 { uchar b[F::P0]; };
+  struct Plane1 { uchar b[F::P1 ? F::P1 : 1]; };
+  device Plane0 *g0 = reinterpret_cast<device Plane0 *>(w0) + (plane_tile * groups * QUANT_TILE_ROWS + plane_row + l.fm);
+  device Plane1 *g1 = reinterpret_cast<device Plane1 *>(w1) + (plane_tile * groups * QUANT_TILE_ROWS + plane_row + l.fm);
+  device ushort *scales = reinterpret_cast<device ushort *>(meta) +
+                          (plane_tile * (groups / 8) * QUANT_TILE_ROWS + plane_row + l.fm);
+  // MMA input row `fm` selects element `fm % 2` of group `fm / 2` in the current step.
+  table += (l.fm / 2 * 8 + l.fm % 2) * 4 + c;
+  // Prefetch the next step's groups and block scale.
+  typename F::Payload next[2];
+  ushort next_scale[2];
+  const auto load = [&](uint group) __attribute__((always_inline)) {
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      const uint at = (group + c) * QUANT_TILE_ROWS + nf * 8;
+      next[nf] = F::load(g0[at].b, g1[at].b);
+      if (group % 8 == 0) next_scale[nf] = scales[group / 8 * QUANT_TILE_ROWS + nf * 8];
+    }
+  };
+  load(first * 8);
+  for (uint block = first; block < last; ++block) {
+    float scale[2];
+    float2 sums[L][2];
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      scale[nf] = float(as_type<half>(next_scale[nf]));
+#pragma unroll
+      for (uint r = 0; r < L; ++r) sums[r][nf] = float2(0.0f);
+    }
+#pragma unroll
+    for (uint step = 0; step < 2; ++step) {
+      const uint group = block * 8 + step * 4;
+      const typename F::Payload w[2] = {next[0], next[1]};
+      if (group + 4 < last * 8) load(group + 4);
+      half2 own[2];
+#pragma unroll
+      for (uint nf = 0; nf < 2; ++nf) own[nf] = half2(F::coef(as_type<ushort>(1.0h), F::chunk(w[nf], 0)).s);
+#pragma unroll
+      for (ushort a = 0; a < 4; ++a) {
+        float4 lo[2], hi[2];
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf) {
+          const typename F::Chunk q = F::chunk(w[nf], a);
+          lo[nf] = float4(quant_grid_values<F>(q, 0) * own[nf].x);
+          hi[nf] = float4(quant_grid_values<F>(q, 1) * own[nf].y);
+        }
+#pragma unroll
+        for (uint r = 0; r < L; ++r) {
+          const vec<bfloat, 8> x = table[r * K + group * 32 + a * 8];
+          const float4 x0 = float4(x.lo), x1 = float4(x.hi);
+#pragma unroll
+          for (uint nf = 0; nf < 2; ++nf) {
+            sgmatrix::mma_acc<float>(sums[r][nf], lo[nf].xy, x0.xy);
+            sgmatrix::mma_acc<float>(sums[r][nf], lo[nf].zw, x0.zw);
+            sgmatrix::mma_acc<float>(sums[r][nf], hi[nf].xy, x1.xy);
+            sgmatrix::mma_acc<float>(sums[r][nf], hi[nf].zw, x1.zw);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (uint r = 0; r < L; ++r)
+#pragma unroll
+      for (uint nf = 0; nf < 2; ++nf) acc[r][nf] = fma(sums[r][nf], float2(scale[nf]), acc[r][nf]);
+  }
+}
+
 // A threadgroup decodes GGUF_TILE_COLUMNS columns of one segment and K partition tg.y for L request lanes of eight
 // rows, into bf16 rows or, for the epilogue GGUF_DECODE_FLOAT32, fp32 ones.
 template <class F, uint L>
@@ -162,8 +241,9 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   float2 acc[L][2];
 #pragma unroll
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
-  load(cur);
-  for (uint u = u0; u < u1; ++u) {
+  if constexpr (F::Kind == QuantGrid) accumulate_grid<F, L>(xt, w0, w1, meta, K, plane_tile, plane_row, u0, u1, l, acc);
+  else load(cur);
+  for (uint u = u0; F::Kind != QuantGrid && u < u1; ++u) {
     // Each coefficient is decoded once, and every source load is issued before the first decode waits for one.
     constexpr uint I = (NC * S::J + 31) / 32;
     CoefSource<F> src[I];

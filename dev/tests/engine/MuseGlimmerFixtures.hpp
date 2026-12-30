@@ -20,6 +20,9 @@ inline model::MuseGlimmerLayout museGlimmerLayout(uint32_t hidden, uint32_t voca
   layout.layers = 4;
   layout.hiddenSize = hidden;
   layout.vocabularySize = vocabulary;
+  // The family's draft subset lies past a small vocabulary.
+  layout.draftVocabulary = {};
+  layout.draftVocabularyMisses = 0;
   layout.slidingLayers = 0b0111;
   layout.unrotatedLayers = 0b1000;
   layout.maskToken = vocabulary - 3;

@@ -52,12 +52,13 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
       const uint32_t rowBytes = image.streamedRows->rowBytes;
       result.tableRowBytes = rowBytes;
       const uint64_t working = SparseRowStore::workingBytes(rowBytes, rows.prefetchRows, rows.stageRows);
-      // The cache holds every row read ahead until its stage.
-      result.tableMinimumBytes = working + SparseRowStore::cacheBytesFor(rows.prefetchRows, rowBytes);
-      // A stage takes a prefill chunk's ids (SparseRowStoreOptions::stageRows).
+      // The cache keeps every prefetched row until its stage and holds at least one row.
+      result.tableMinimumBytes = working + SparseRowStore::cacheBytesFor(std::max(rows.prefetchRows, 1U), rowBytes);
+      // A stage takes ids for stageRows from a prefill chunk. The share reserves the same token count for every family
+      // chunk.
       result.tableShareBytes =
           working + SparseRowStore::cacheBytesFor(
-                        kTableShareTokens / ExecutionLimits::prefillTokenBudget * rows.stageRows, rowBytes);
+                        kTableShareTokens / familySplitPrefillRows(layout) * rows.stageRows, rowBytes);
     }
   if (streams.streamExperts) {
     result.expertBytes =
@@ -103,7 +104,10 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
     result.loadedBytes += loraAdapterBytes(
         root / "lora", *descriptor.lora,
         std::visit([](const auto &layout) { return loraTargetShapes(layout); }, descriptor.target));
-  if (const auto vision = planVisionLoader(root, descriptor)) result.loadedBytes += vision->image().bytes;
+  // The image uses the source's stored format: Inkling mmproj Q8_0 projections use 329 MiB versus 610 MiB for BF16. A
+  // streamed tower retains no image between loads.
+  if (const auto vision = planVisionLoader(root, descriptor); vision && !vision->stream())
+    result.loadedBytes += vision->image().bytes;
   return result;
 }
 

@@ -1566,6 +1566,53 @@ void testACommandHoldsOneLanePastAChunk() {
 
 // --- Groups, the bound, passes -----------------------------------------------------------------------------
 
+// A dense prompt alone runs whole: nothing waits for its units.
+void testALoneDenseCommandRunsWhole() {
+  Sim sim(test::kDense27B, limits(kChunk, test::kDense27B.layers));
+  sim.lane(1, 0, 4096);
+  const BatchPlan plan = sim.plan();
+  require(plan.items[0].tokenCount == kChunk && plan.passes == 1, "a lone dense command did not run whole");
+}
+
+// A command of the split's steps runs to its end whatever arrives, so only a
+// prompt someone waits for takes one, with more than a chunk left and no other
+// request in the engine; its rows spread evenly over its commands.
+void testOnlyALonePromptTakesALongCommand() {
+  constexpr uint32_t kLong = 3 * kChunk;
+  model::CommandLimits steps = limits(kLong);
+  steps.loneRows = kLong;
+  const auto rowsOf = [&](uint32_t processed, uint32_t left, bool answers = true) {
+    Sim sim(test::kDense27B, steps);
+    sim.scheduler.submit({.id = 1, .prefillTokens = processed + left, .answers = answers});
+    sim.scheduler.resourcesReady(1, processed);
+    return sim.plan();
+  };
+  for (const auto &[left, rows] : {std::pair{32'768u, kLong}, {20'000u, kLong}, {kLong, kLong}, {7'856u, 2 * kChunk},
+                                   {kChunk + 1, kChunk + 1}, {kChunk, kChunk}, {300u, 300u}}) {
+    const BatchPlan plan = rowsOf(4096, left);
+    require(plan.items[0].tokenCount == rows && plan.passes == 1,
+            "a lone prompt with " + std::to_string(left) + " rows left took " + std::to_string(plan.items[0].tokenCount));
+    require(rowsOf(4096, left, false).items[0].tokenCount == std::min(left, kChunk),
+            "a warm-up with " + std::to_string(left) + " rows left took a long command");
+  }
+  {
+    Sim sim(test::kDense27B, steps);
+    sim.lane(1, 0, 20'000);
+    sim.shapes = {{.requestId = 1, .rowCap = 4100}};
+    require(sim.plan().items[0].tokenCount == 4096, "a long command ran past its lane's cap, or cut a tile");
+    sim.shapes.clear();
+    // Another request, whether it waits, prefills or decodes, bounds the next command.
+    sim.scheduler.submit(request(2, 40));
+    require(sim.plan().items[0].tokenCount == kChunk, "a long command ran before a request that waits");
+    sim.scheduler.cancel(2);
+    require(sim.plan().items[0].tokenCount == kLong, "a request that ended bounds the commands after it");
+    sim.scheduler.remove(2);
+    sim.lane(3, 0, 5000);
+    for (const BatchItem &item : sim.plan().items)
+      require(item.tokenCount <= kChunk, "a long command ran beside another prompt");
+  }
+}
+
 // A lone streamed request: a long prompt takes a group of the model's command
 // rows, and a turn runs in passes each within G once a command was measured.
 void testALoneStreamedRequestRunsPassesWithinG() {
@@ -3118,6 +3165,8 @@ constexpr test::TestCase kTests[] = {
     {"testAReadyPeerDoesNotBoundAStreamingLeader", testAReadyPeerDoesNotBoundAStreamingLeader},
     {"testUntimedUnitsSizeNothing", testUntimedUnitsSizeNothing},
     {"testACommandHoldsOneLanePastAChunk", testACommandHoldsOneLanePastAChunk},
+    {"testALoneDenseCommandRunsWhole", testALoneDenseCommandRunsWhole},
+    {"testOnlyALonePromptTakesALongCommand", testOnlyALonePromptTakesALongCommand},
     {"testALoneStreamedRequestRunsPassesWithinG", testALoneStreamedRequestRunsPassesWithinG},
     {"testThePairBoundIsPerLayerAndOnlyRowsMeetIt", testThePairBoundIsPerLayerAndOnlyRowsMeetIt},
     {"testEveryContendedUnitWithinItsBound", testEveryContendedUnitWithinItsBound},

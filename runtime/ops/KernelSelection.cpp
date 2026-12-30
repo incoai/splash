@@ -100,7 +100,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
     return {.tile = LinearTile::GgufPrefill};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
   // The column tile's only gate/up form is one format in one pass, and it reads no split planes.
-  if (w.rows <= GGUF_COLUMN_ROWS && !unit.segments.split && w.epilogue != LinearEpilogue::UpWithGate &&
+  if (w.rows <= p.columnRows && !unit.segments.split && w.epilogue != LinearEpilogue::UpWithGate &&
       (!gateUp || unit.oneFormat))
     return {.tile = LinearTile::GgufColumn,
             .splits = columnSplits(n, k, unit.segments.weightBits16, cores),
@@ -155,7 +155,9 @@ bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8
 
 uint32_t projectionClassRows(const KernelCalibration &calibration, uint32_t rows, bool trellis) noexcept {
   const auto whole = [&](uint32_t step) { return (rows + step - 1) / step * step; };
-  if (rows <= GGUF_COLUMN_ROWS) return GGUF_COLUMN_ROWS;
+  // Select a fixed-row pipeline when the column tile supports more than `GGUF_COLUMN_ROWS`.
+  const uint32_t columnRows = calibration.projection.columnRows;
+  if (rows <= columnRows) return columnRows > GGUF_COLUMN_ROWS ? rows : GGUF_COLUMN_ROWS;
   if (calibration.matmulLanes == MatmulLanes::Quads) return whole(rows <= 8 ? 8 : rows <= 64 ? 16 : rows <= 128 ? 32 : 64);
   if (rows > kMaximumStagedRows) return whole(128);
   // Past the decode tiles an oQh projection computes whole halves of the prefill tile, not staged row groups.
@@ -297,7 +299,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
     configurations.push_back(int8StepTile(calibration, w, unit.segments));
   if (int8Activations != Int8Activations::Off && runsDecodeInt8(calibration, step, w, unit))
     for (const bool onePass : {false, true}) configurations.push_back(decodeInt8Config(calibration, w, onePass));
-  if (w.epilogue == LinearEpilogue::GateUp && w.rows <= GGUF_COLUMN_ROWS)
+  if (w.epilogue == LinearEpilogue::GateUp && w.rows <= calibration.projection.columnRows)
     configurations.push_back({.tile = LinearTile::GgufColumn,
                               .splits = columnSplits(n, k, kLeastWeightBits16, cores),
                               .oneGateUpPass = true});

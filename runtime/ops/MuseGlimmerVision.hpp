@@ -18,7 +18,7 @@ public:
   MuseGlimmerVision(const MuseGlimmerVision &) = delete;
   MuseGlimmerVision &operator=(const MuseGlimmerVision &) = delete;
 
-  [[nodiscard]] uint64_t arenaBytes() const noexcept override { return arena_.allocatedBytes(); }
+  [[nodiscard]] uint64_t arenaBytes() const noexcept override { return arena_.allocatedBytes() + streamedBytes_; }
   [[nodiscard]] uint32_t maximumPatches() const noexcept override { return maximumPatches_; }
 
   // Writes the projector's rows; the text model's norm of its input rows is still to be applied.
@@ -42,6 +42,9 @@ private:
   [[nodiscard]] const metal::MetalBuffer &scratch(Scratch tensor) const noexcept {
     return arena_[static_cast<uint32_t>(tensor)];
   }
+  // Consecutive page-table entries usually map to one extent.
+  VisionStream::Opened opened_;
+  uint64_t streamedBytes_ = 0;
   const VisionWeights &model_;
   uint32_t maximumPatches_ = 0;
   DenseLinear dense_;

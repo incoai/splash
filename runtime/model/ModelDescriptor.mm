@@ -1212,6 +1212,8 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       throw std::invalid_argument("only Muse Glimmer's fractional_q4 draft loads quantized weights");
     requireFractionalQ4Quantization(quantization, schemes);
     dflashLayout.fractionalQ4 = true;
+    // The context projection uses one Q4_K tensor; each quantization block covers 256 inputs.
+    dflashLayout.contextByLayers = dflashLayout.hiddenSize % 256 == 0;
   }
   const ops::VisionLayout vision = std::visit(
       [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);
@@ -1367,7 +1369,8 @@ std::vector<FamilyFacts> familyFacts() {
     facts.push_back({.family = layout.family,
                      .experts = layout.ffnKind == QwenFfnKind::SparseMoe,
                      .recurrentState = layout.gdnStateLayout().layers > 0,
-                     .pleTable = layout.pleNgram > 0,
+                     // Or stream the token table as one table (streamedTableRows).
+                     .pleTable = layout.pleNgram > 0 || layout.family == MuseGlimmerLayout{}.family,
                      .sparseKv = sparseKvShape(layout).has_value(),
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,

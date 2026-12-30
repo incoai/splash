@@ -91,7 +91,8 @@ public:
   }
 
   [[nodiscard]] ane::Handoff::Start start() {
-    return [this](const SharedEvent &event, uint64_t wait, uint64_t signal, ane::Handoff::Report report) {
+    return [this](const SharedEvent &ready, uint64_t wait, const SharedEvent &done, uint64_t signal,
+                  ane::Handoff::Report report) {
       std::unique_lock lock(mutex_);
       const uint32_t index = started_++;
       if (index == faulty_ && behaviour_ == Behaviour::ThrowAtStart)
@@ -101,7 +102,7 @@ public:
         report(false);
         return;
       }
-      jobs_.push_back({index, event, wait, signal, std::move(report)});
+      jobs_.push_back({index, ready, done, wait, signal, std::move(report)});
       changed_.notify_all();
     };
   }
@@ -117,11 +118,16 @@ public:
       if (seen.index < count && (seen.before != seen.index % kLayers + 1 || seen.passed)) return false;
     return true;
   }
+  // Whether the GPU had passed none of the waits of the jobs it ran when the agent saw their readies.
+  [[nodiscard]] bool waited() const {
+    std::lock_guard lock(mutex_);
+    return std::ranges::none_of(seen_, &Seen::passed);
+  }
 
 private:
   struct Job {
     uint32_t index;
-    SharedEvent event;
+    SharedEvent ready, done;
     uint64_t wait, signal;
     ane::Handoff::Report report;
   };
@@ -140,7 +146,7 @@ private:
         job = std::move(jobs_.front());
         jobs_.pop_front();
       }
-      if (!awaitValue(job.event, job.wait, std::chrono::seconds(5))) continue;
+      if (!awaitValue(job.ready, job.wait, std::chrono::seconds(5))) continue;
       const uint32_t layer = job.index % kLayers;
       {
         std::lock_guard lock(mutex_);
@@ -154,7 +160,7 @@ private:
         case Behaviour::Never: continue;
         case Behaviour::Late: std::this_thread::sleep_for(3 * kBound); break;
         case Behaviour::Twice:
-          job.event.signal(job.signal);
+          job.done.signal(job.signal);
           report(job, true);
           report(job, false);
           continue;
@@ -162,7 +168,7 @@ private:
         }
       }
       std::this_thread::sleep_for(pace_);
-      job.event.signal(job.signal);
+      job.done.signal(job.signal);
       report(job, true);
     }
   }
@@ -200,17 +206,24 @@ struct Layers {
     counter = backend.view(markers, 0, 4);
     scratch = backend.view(markers, 4 * (1 + kLayers), 4);
   }
-  // The milliseconds the command took once committed.
-  double run(MetalBackend &backend, ane::Handoff &handoff, const ane::Handoff::Start &start) {
+  // Runs one command; the milliseconds it took to complete once committed. With `ahead` each layer signals its ready
+  // before the wait for the layer before it, as the FFN split's two steps do (AneFfn::add).
+  double run(MetalBackend &backend, ane::Handoff &handoff, const ane::Handoff::Start &start, bool ahead = false) {
     std::vector<ComputeDispatch> dispatches;
     std::vector<EventStep> events;
+    const auto finish = [&](uint32_t layer, uint64_t done) {
+      events.push_back({dispatches.size(), handoff.done(), done, EventStep::Kind::Wait});
+      dispatches.push_back(addition(words[layer], kOne, kOne));
+    };
+    uint64_t before = 0;
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       const uint64_t ready = handoff.next(), done = handoff.next();
       dispatches.push_back(addition(counter, kOne, kOne));
-      events.push_back({dispatches.size(), handoff.event(), ready, EventStep::Kind::Signal});
+      events.push_back({dispatches.size(), handoff.ready(), ready, EventStep::Kind::Signal});
+      if (ahead && layer) finish(layer - 1, before);
       dispatches.push_back(addition(scratch, kOne, kOne));
-      events.push_back({dispatches.size(), handoff.event(), done, EventStep::Kind::Wait});
-      dispatches.push_back(addition(words[layer], kOne, kOne));
+      if (!ahead || layer + 1 == kLayers) finish(layer, done);
+      before = done;
       handoff.queue(ready, done, start);
     }
     const auto committed = AwakeClock::now();
@@ -282,17 +295,35 @@ void times(MetalBackend &backend) {
               " for 8 jobs of " + std::to_string(kPace.count()) + " ms in a command of " + std::to_string(command) +
               " ms");
   // Of two jobs ready at once, one a lane, the second's wait behind the first is in no time.
-  ane::Handoff lanes(backend, kBound);
+  ane::Handoff concurrent(backend, kBound);
   Agent one(Behaviour::Succeed, kLayers, markers, kPace);
   const auto start = AwakeClock::now();
-  for (uint32_t lane = 0; lane < ane::Handoff::kLanes; ++lane) {
-    const uint64_t ready = lanes.next(lane), done = lanes.next(lane);
-    lanes.event(lane).signal(ready);
-    lanes.queue(ready, done, one.start(), lane);
-  }
-  const std::optional<ane::Handoff::Ran> both = lanes.finish();
+  const uint64_t ready = concurrent.next(), done = concurrent.next();
+  concurrent.ready().signal(ready);
+  concurrent.queue(ready, done, one.start());
+  const std::optional<ane::Handoff::Ran> both = concurrent.finish();
   require(both && both->total <= AwakeClock::now() - start, "finish() counted a job's wait behind the other lane's");
   std::cout << "PASS finish() reports the agent's time over a command's jobs\n";
+}
+
+// Jobs handed over while the agent runs the one before: the GPU passes no job's wait before it is done, which on one
+// event for both it would at the next job's ready, and a job's time leaves out its wait for the one before.
+void ahead(MetalBackend &backend) {
+  constexpr auto kPace = std::chrono::milliseconds(40), kNotice = std::chrono::milliseconds(20);
+  ane::Handoff handoff(backend, kBound);
+  const MetalBuffer markers = zeroed(backend);
+  Agent agent(Behaviour::Succeed, kLayers, markers, kPace);
+  Layers layers(backend, markers);
+  const double command = layers.run(backend, handoff, agent.start(), true);
+  const std::optional<ane::Handoff::Ran> ran = handoff.finish();
+  require(ran && agent.waited() && agent.reported() == kLayers,
+          "the GPU passed the wait for a job before it was done, as the next was handed over");
+  require(milliseconds(ran->total) >= kLayers * milliseconds(kPace - kNotice) &&
+              milliseconds(ran->total) <= command + milliseconds(kNotice) &&
+              milliseconds(ran->longest) <= milliseconds(kPace + kNotice),
+          "finish() reported " + std::to_string(milliseconds(ran->total)) + " ms, " +
+              std::to_string(milliseconds(ran->longest)) + " ms the longest, for 8 jobs of 40 ms handed over ahead");
+  std::cout << "PASS jobs handed over ahead run in turn, their waits kept, their times their own\n";
 }
 
 // cancel() and the destructor wait at most a bound, and a report after the handoff is gone does nothing.
@@ -318,7 +349,7 @@ void cancels(MetalBackend &backend) {
             "cancel() did not stop the handoff");
     const uint64_t ready = handoff.next(), done = handoff.next();
     handoff.queue(ready, done, agent.start());
-    require(!handoff.finish() && agent.started() == kLayers && reached(handoff.event()) >= done,
+    require(!handoff.finish() && agent.started() == kLayers && reached(handoff.ready()) >= done && reached(handoff.done()) >= done,
             "a job queued after cancel() started or was not released");
   }
   {
@@ -348,6 +379,47 @@ void cancels(MetalBackend &backend) {
     std::this_thread::sleep_for(4 * kBound);
   }
   std::cout << "PASS cancel() and the destructor return within the bound\n";
+}
+
+// giveUp() of a command whose jobs the GPU got through three of: the agent runs the five it holds at once, their done()
+// passes only then, finish() finds them all run, and the handoff goes on. A job never reported costs one bound and
+// stops it.
+void givesUp(MetalBackend &backend) {
+  constexpr uint32_t kReached = 3;
+  constexpr auto kPace = std::chrono::milliseconds(5);
+  const MetalBuffer markers = zeroed(backend);
+  for (const Behaviour behaviour : {Behaviour::Succeed, Behaviour::Never}) {
+    ane::Handoff handoff(backend, kBound);
+    Agent agent(behaviour, 5, markers, kPace);
+    for (uint32_t command = 0; command < 2; ++command) {
+      std::vector<std::pair<uint64_t, uint64_t>> jobs;
+      for (uint32_t job = 0; job < kLayers; ++job) {
+        const uint64_t ready = handoff.next();
+        jobs.emplace_back(ready, handoff.next());
+        handoff.queue(jobs.back().first, jobs.back().second, agent.start());
+      }
+      handoff.ready().signal(jobs[kReached - 1].first);
+      require(awaitValue(handoff.done(), jobs[kReached - 1].second, std::chrono::seconds(2)), "a job did not run");
+      std::this_thread::sleep_for(2 * kPace);
+      require(reached(handoff.done()) == jobs[kReached - 1].second, "a job ran before its ready");
+      const auto start = AwakeClock::now();
+      handoff.giveUp();
+      const double elapsed = milliseconds(AwakeClock::now() - start);
+      require(reached(handoff.done()) >= jobs.back().second, "giveUp() left a wait of the GPU unmet");
+      const bool ran = handoff.finish().has_value();
+      if (behaviour == Behaviour::Succeed) {
+        require(agent.reported() == (command + 1) * kLayers && elapsed >= (kLayers - kReached) * milliseconds(kPace) &&
+                    elapsed < milliseconds(kBound),
+                "giveUp() returned in " + std::to_string(elapsed) + " ms with " + std::to_string(agent.reported()) + " reports");
+        require(ran && !handoff.retired(), "giveUp() stopped the handoff");
+      } else {
+        require(elapsed < milliseconds(kBound + kSlack), "giveUp() waited " + std::to_string(elapsed) + " ms for a job never run");
+        require(!ran && handoff.retired(), "a job never run after giveUp() did not stop the handoff");
+        break;
+      }
+    }
+  }
+  std::cout << "PASS giveUp() runs what the agent holds and lets the GPU's waits pass\n";
 }
 
 // The handoff relies on it: a signal below the event's value leaves it, and a wait on a passed value completes.
@@ -390,7 +462,9 @@ int main(int argc, const char *argv[]) {
         std::cout << "PASS " << name(behaviour) << " at jobs 0, 3 and 7 of 8\n";
       }
       times(backend);
+      ahead(backend);
       cancels(backend);
+      givesUp(backend);
     } catch (const std::exception &error) {
       std::cout << "FAIL " << error.what() << '\n';
       return 1;

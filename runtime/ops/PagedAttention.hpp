@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -164,6 +165,11 @@ public:
     // A chunk of one split may read its history in several passes; its parts keep their state between them.
     uint32_t passes = 1;
     uint32_t listRows = kv::kAttentionListRows;
+    // Build a host plan for one dense prompt sequence: the host attends whole pages committed before the command, while
+    // GPU splits attend pages from `pages` onward. Host partials and statistics go to `hostSlot()` before reduce.
+    // Returns `plan` when `pages` is zero. Throws std::invalid_argument for an unsupported plan, pages not wholly past
+    // the step, or insufficient workspace.
+    uint32_t sharedPages = 0;
     [[nodiscard]] uint32_t tiles() const noexcept { return kv::attentionTiles(rows); }
     [[nodiscard]] uint32_t lists() const noexcept { return kv::attentionLists(rows, listRows); }
   };
@@ -268,6 +274,13 @@ public:
                                           AttentionVariant variant = {});
   // Same kernels and splits as `plan`, so that each last tile or part computes the same as there.
   [[nodiscard]] static AttentionPlan lastTiles(const AttentionPlan &plan);
+  // Return the partial and statistics slot for a host tile part. Rows are fused as [row][query head within KV head].
+  [[nodiscard]] static AttentionPlan shared(const AttentionPlan &plan, uint32_t pages);
+  // `output.hidden` must not alias queries. `sinks` has one F32 per query head when enabled by the plan.
+  // `AttentionOutput::Last` requires a lastTiles plan; `beforeReduce` runs between split and reduce.
+  [[nodiscard]] static uint64_t hostSlot(const AttentionPlan &plan, uint32_t tile, uint32_t kvHead, uint32_t part);
+  [[nodiscard]] static uint32_t hostParts(const AttentionPlan &plan) noexcept;
+  [[nodiscard]] static uint32_t hostRows(const AttentionPlan &plan) noexcept;
 
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, uint32_t queryHeads, kv::Layout layout);
   // The most tile splits that the lanes of a decode step take together.
@@ -290,14 +303,14 @@ public:
                             uint32_t queryHeads, kv::Layout layout, AttentionVariant variant = {});
   // After the rows' layout is written, once for all layers of the plan.
   static void addStepSplits(metal::CommandGraph &graph, const AttentionPlan &plan, const AttentionRows &rows);
-  // output.hidden must not alias the queries. `sinks`: one F32 a query head, if the plan's `sinks` is set.
-  // AttentionOutput::Last needs a lastTiles plan.
+  // Vision tower weights; projections may use their source format. Tower-specific initialized members are optional.
   static PreparedInput addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                     metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                     const metal::MetalBuffer &statistics,
                                     std::span<const kv::ChunkedPrefillParams> sequences, const LaneTable &pageTables,
                                     std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {});
+                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {},
+                                    const std::function<void()> &beforeReduce = {});
   // `mask` has `maskWords` words a packed row. No list may need more than blocks.stride entries.
   static void addBlockLists(metal::CommandGraph &graph, const metal::MetalBuffer &mask, uint32_t maskWords,
                             std::span<const BlockListRows> sequences, const AttentionRows &rows,

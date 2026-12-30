@@ -77,6 +77,9 @@ struct QwenTargetDimensions {
   ops::DraftVocabulary draftVocabulary{};
   // A narrower subset, tried first; empty for none.
   ops::DraftVocabulary narrowDraftVocabulary{};
+  // A lane may propose with out-of-subset tokens only when a script's text crosses the subset boundary; merge-ordered
+  // vocabularies can leave rare words outside it (Muse Glimmer's).
+  uint32_t draftVocabularyMisses = 0;
   // c tanh(l / c), zero for none. Head rows past vocabularyTokens (zero for all) are padding
   // nothing selects.
   float logitSoftcap = 0.0F;

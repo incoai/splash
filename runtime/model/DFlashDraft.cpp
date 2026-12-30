@@ -84,10 +84,14 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBloc
                          const ops::ExecutionPlans &operators,
                          const ops::Projection &head, ops::DraftVocabulary subset,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-                         ops::DraftVocabulary narrowSubset)
+                         ops::DraftVocabulary narrowSubset, uint32_t misses)
     : weights_(weights), longestBlock_(longestBlock), backend_(backend), operators_(operators),
       selector_(finish.tokens, stopTokens), finish_(finish),
-      contextKvProjections_(contextKvRows(backend, weights)) {
+      misses_(misses), contextKvProjections_(contextKvRows(backend, weights)) {
+  if (weights.layout.contextByLayers)
+    for (uint32_t slot = 0; slot < weights.layout.targetLayerCount; ++slot)
+      contextLayers_.push_back(
+          weights.contextProjection.inputs(backend, slot * weights.layout.hiddenSize, weights.layout.hiddenSize));
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
   if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||
@@ -112,10 +116,13 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBloc
   }
 }
 
-bool DFlashDraft::proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens, uint32_t anchor) {
-  const auto holds = [&](uint32_t token) { return vocabulary.holds(token); };
-  return holds(anchor) &&
-         std::ranges::all_of(tokens.last(std::min<size_t>(tokens.size(), kVocabularyWindow - 1)), holds);
+bool DFlashDraft::proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens, uint32_t anchor,
+                               uint32_t misses) {
+  if (vocabulary == ops::DraftVocabulary{}) return true;
+  const auto outside = [&](uint32_t token) { return !vocabulary.holds(token); };
+  return std::ranges::count_if(tokens.last(std::min<size_t>(tokens.size(), kVocabularyWindow - 1)), outside) +
+             outside(anchor) <=
+         misses;
 }
 
 DFlashDraftStep DFlashDraft::step(std::span<const std::span<const uint32_t>> tokens,
@@ -125,7 +132,8 @@ DFlashDraftStep DFlashDraft::step(std::span<const std::span<const uint32_t>> tok
     throw std::invalid_argument("a draft step's lanes, a batch's at most, each have tokens and a tree");
   std::array<size_t, ExecutionLimits::maximumBatchWidth> narrowest{};
   for (size_t lane = 0; lane < lanes.size(); ++lane)
-    while (!proposesFrom(vocabularies_[narrowest[lane]].tokens, tokens[lane], lanes[lane].anchor)) ++narrowest[lane];
+    while (!proposesFrom(vocabularies_[narrowest[lane]].tokens, tokens[lane], lanes[lane].anchor, misses_))
+      ++narrowest[lane];
   uint32_t place = 0;
   for (size_t vocabulary = vocabularies_.size(); vocabulary-- > 0;) {
     for (size_t lane = 0; lane < lanes.size(); ++lane)
@@ -160,6 +168,16 @@ void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
                 operators_.draftSelectorShards(lanes, positions), finish_.softcap, positions);
 }
 
+void DFlashDraft::addContextLayer(metal::CommandGraph &graph, uint32_t slot, const metal::MetalBuffer &layer,
+                                  const metal::MetalBuffer &sum, uint32_t rows,
+                                  const ops::LinearScratch &scratch) const {
+  if (slot >= contextLayers_.size() || !rows || rows > ExecutionLimits::prefillTokenBudget)
+    throw std::invalid_argument("invalid draft context layer");
+  const ops::Linear &linear = operators_.draftLinear();
+  if (slot) linear.addResidualProjection(graph, layer, contextLayers_[slot], sum, sum, rows, scratch);
+  else linear.addProjection(graph, layer, contextLayers_[slot], sum, rows, scratch);
+}
+
 void DFlashDraft::addContextPrefill(
     metal::CommandGraph &graph, DFlashPrefillBuffers buffers, uint32_t rows,
     std::span<const DFlashPrefillSpan> spans,
@@ -171,9 +189,11 @@ void DFlashDraft::addContextPrefill(
     if (span.ring.size() != layout.layers)
       throw std::invalid_argument("draft prefill ring layer mismatch");
   }
+  if (!layout.contextByLayers)
   operators_.draftLinear().addProjection(graph, buffers.capturedTargetHidden, weights_.contextProjection,
                                          buffers.projected, rows, buffers.linearScratch);
-  ops::Normalization::addRms(graph, buffers.projected, weights_.hiddenNorm, buffers.hidden, layout.hiddenSize,
+  ops::Normalization::addRms(graph, layout.contextByLayers ? buffers.capturedTargetHidden : buffers.projected,
+                             weights_.hiddenNorm, buffers.hidden, layout.hiddenSize,
                              rows);
   const uint64_t rowBytes = uint64_t{layout.hiddenSize} * sizeof(uint16_t);
   const auto store = [&](uint32_t compactRow, uint32_t count, uint32_t startPosition,
@@ -194,10 +214,9 @@ void DFlashDraft::addContextRebuild(metal::CommandGraph &graph,
                                     const metal::MetalBuffer &window,
                                     std::span<const DFlashDraftRingLayer> ring,
                                     uint32_t rows, uint32_t startPosition) const {
-  static_assert(ExecutionLimits::draftContextTokens <= ExecutionLimits::prefillTokenBudget,
-                "a whole draft window passes through buffers of one prefill chunk's rows");
   const DFlashDraftLayout &layout = weights_.layout;
-  if (!rows || rows > ExecutionLimits::draftContextTokens || ring.size() != layout.layers)
+  // Layers whose rows the draft reads, limited to the first `targetLayerCount` entries and kept in ascending order.
+  if (!rows || rows > ExecutionLimits::prefillTokenBudget || ring.size() != layout.layers)
     throw std::invalid_argument("invalid draft context rebuild");
   ops::DraftAttention::addWindowLoad(graph, window, buffers.hidden, rows, startPosition,
                                      layout.hiddenSize);
@@ -408,19 +427,35 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
   const auto norm = [&](WeightFile &file, std::string_view label) {
     return readNorm(file, layout.hiddenSize, false, label, layout.rmsEpsilon);
   };
+  const auto finish = [&](WeightFile &file) {
+    result.files.push_back(file.finish());
+  };
   for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
-    WeightFile file = files.layer(layerIndex);
-    DFlashDraftLayerWeights layer;
+    WeightFile file = files.layerContext(layerIndex);
+    DFlashDraftLayerWeights &layer = result.layers.emplace_back();
+    layer.qkvProjection = readBlockProjection(
+        file, layout.qkvSize, layout.hiddenSize, "qkv");
+    layer.keyNorm = file.section(headNormBytes, "key-norm");
+    finish(file);
+  }
+  {
+    WeightFile file = files.modelContext();
+    result.contextProjection = readBlockProjection(
+        file, layout.hiddenSize, layout.targetHiddenSize(),
+        "context-projection");
+    result.hiddenNorm = norm(file, "hidden-norm");
+    finish(file);
+  }
+  for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
+    WeightFile file = files.layerProposal(layerIndex);
+    DFlashDraftLayerWeights &layer = result.layers[layerIndex];
     layer.inputNorm = norm(file, "input-norm");
     layer.attentionConvolution =
         file.section(convolutionBytes, "attention-convolution");
     layer.attentionDynamic = readBlockProjection(
         file, layout.dynamicSize, layout.hiddenSize,
         "attention-dynamic");
-    layer.qkvProjection = readBlockProjection(
-        file, layout.qkvSize, layout.hiddenSize, "qkv");
     layer.queryNorm = file.section(headNormBytes, "query-norm");
-    layer.keyNorm = file.section(headNormBytes, "key-norm");
     layer.outputProjection = readBlockProjection(
         file, layout.hiddenSize, layout.attentionSize,
         "attention-output");
@@ -434,16 +469,11 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         file, layout.intermediateSize, layout.hiddenSize, "mlp-up");
     layer.downProjection = readBlockProjection(
         file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
-    result.files.push_back(file.finish());
-    result.layers.push_back(std::move(layer));
+    finish(file);
   }
 
   {
-    WeightFile file = files.model();
-    result.contextProjection = readBlockProjection(
-        file, layout.hiddenSize, layout.targetHiddenSize(),
-        "context-projection");
-    result.hiddenNorm = norm(file, "hidden-norm");
+    WeightFile file = files.modelProposal();
     result.finalNorm = norm(file, "final-norm");
     result.selectorProjection = readBlockProjection(
         file, layout.selectorRank, layout.hiddenSize, "selector");
@@ -454,7 +484,7 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         file.section(codebookBytes, "successor-codebook");
     if (files.hasMaskEmbedding())
       result.maskEmbedding = file.section(uint64_t{layout.hiddenSize} * kBFloat16Bytes, "mask-embedding");
-    result.files.push_back(file.finish());
+    finish(file);
   }
 
   result.actualAllocatedBytes = metal::allocationDelta(

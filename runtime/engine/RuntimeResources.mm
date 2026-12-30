@@ -1,4 +1,5 @@
 #include "engine/RuntimeResources.hpp"
+#include "engine/SplitLoan.hpp"
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
@@ -494,7 +495,7 @@ std::string startMemoryRefusal(std::string_view why) {
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
       !loaded.draft.actualAllocatedBytes ||
-      (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
+      (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes && !loaded.vision.tensors.stream) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
     throw std::invalid_argument(
@@ -646,18 +647,110 @@ RuntimeResources::RuntimeResources(
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
 }
 
-void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime) {
+namespace {
+
+// Maximum time a start waits for split memory to return.
+constexpr auto kTakeProposalsLimit = std::chrono::seconds(30);
+
+// Configure proposal image lending and split parking; both turns are absent when there is no split.
+MemoryTurnsConfig turnsOf(model::LoadedModel &loaded, std::pair<size_t, size_t> lent, MemoryGovernor &governor,
+                          std::function<ops::AneFfn *()> split) {
+  model::WeightImages *const images = loaded.images.get();
+  MemoryTurnsConfig turns;
+  turns.lendProposals = [images, lent] { images->lend(lent.first, lent.second); };
+  turns.restoreProposals = [images](const metal::AllocationAdmission &admit) { return images->restore(admit); };
+  turns.proposalsLent = [images] { return images->lent(); };
+  turns.readsBeside = [images] { return images->keepsCopies(); };
+  turns.proposalsReading = [images] { return images->reading(); };
+  turns.parkSplit = [split] { return split()->park(); };
+  turns.unparkSplit = [split] { return split()->unpark(); };
+  turns.splitParked = [split] {
+    const ops::AneFfn *const ffn = split();
+    return !ffn || ffn->parked();
+  };
+  turns.splitServes = [split] {
+    const ops::AneFfn *const ffn = split();
+    return ffn && !ffn->retired();
+  };
+  turns.admit = governor.allocationAdmission();
+  // A prompt left to the GPU is below the threshold for a memory turn; its reply runs after proposals are restored.
+  const ops::AneFfn *const ffn = split();
+  turns.leastTokens = ffn ? ffn->minimumRows() : ops::AneFfn::kMinimumRows;
+  return turns;
+}
+
+// Restore all proposal images before serving, as for a decode; wait until every image is present.
+void takeProposals(const MemoryTurnsConfig &config, const model::WeightImages &images,
+                   const std::function<bool()> &cancelled) {
+  MemoryTurns turns(config);
+  const auto start = AwakeClock::now();
+  const auto taken = [&] {
+    const MemoryTurns::Step step = turns.advance({.decode = true});
+    return step.ready && step.proposes;
+  };
+  while (!taken()) {
+    do {
+      if (cancelled && cancelled()) throw metal::MetalBackendError("startup cancelled");
+      if (AwakeClock::now() - start > kTakeProposalsLimit)
+        throw std::runtime_error("the draft's weights did not come back from the Neural Engine split");
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (images.writing());
+  }
+}
+
+} // namespace
+
+std::optional<MemoryTurnsConfig> RuntimeResources::memoryTurns() {
+  if (!lentImages_ || (!aneFfn_ && !aneFfnPending_)) return std::nullopt;
+  MemoryTurnsConfig turns = turnsOf(model_, *lentImages_, *memoryGovernor_, [this] { return aneFfn_.get(); });
+  turns.decodesBeside = verifyRows_ != model::VerifyRows::All;
+  return turns;
+}
+
+void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime, uint32_t prefillRows) {
   if (!aneFfnPending_) throw std::logic_error("the Neural Engine split was not left to set up");
+  // Time the split while it uses memory borrowed from proposal images.
+  const std::optional<MemoryTurnsConfig> turns = memoryTurns();
+  if (turns) turns->lendProposals();
   AneFfnTiming timing;
   timing.cancelled = cancelled_;
   timing.buffers = [&runtime](const AneFfnTiming::Use &use) { runtime.withPrefillFfn(use); };
   AneFfnFinished finished =
-      engine::finishAneFfn(aneFfnModel(*backend_, model_, operators_, kvFormat_, buildId_, std::move(timing)),
-                           *aneFfnPending_, prefillMilliseconds, cancelled_);
+      engine::finishAneFfn(aneFfnModel(*backend_, model_, operators_, kvFormat_,
+                                       memoryPlan_.breakdown().maximumBatchWidth, buildId_, std::move(timing), {},
+                                       lentImages_.has_value()),
+                           *aneFfnPending_, prefillMilliseconds, cancelled_, prefillRows);
   aneFfnPending_.reset();
   aneFfn_ = std::move(finished.split);
   aneFfnOutcome_ = std::move(finished.outcome);
   runtime.setAneFfn(aneFfn_.get());
+  if (turns) takeProposals(*turns, *model_.images, cancelled_);
+}
+
+static std::string shellPath(const std::filesystem::path &path) {
+  std::string quoted = "'";
+  for (char byte : path.native()) {
+    if (byte == '\'') quoted += "'\\''";
+    else quoted += byte;
+  }
+  return quoted + "'";
+}
+
+void requireAneLayers(metal::MetalBackend &backend, const model::LoadedModel &loaded, const RuntimeResourcesConfig &config) {
+  const std::filesystem::path &directory = config.aneFfn.layers;
+  const std::unique_ptr<ops::AneLayers> layers = aneLayersOf(backend, loaded, config.aneFfn, {std::chrono::minutes(2), config.cancelled});
+  uint32_t kept = 0;
+  for (uint32_t layer = 0; layer < layers->layers(); ++layer) kept += layers->kept(layer);
+  if (kept == layers->layers()) return;
+  std::string mismatch;
+  if (kept == 0 && layers->hasForeignPrograms())
+    mismatch = " Found other program keys. Prepare and serve with the same resolved model root and build.";
+  const uint64_t missingBytes = (layers->layers() - kept) * layers->layerBytes();
+  throw std::invalid_argument(std::to_string(kept) + " of " + std::to_string(layers->layers()) +
+                              " layers match in " + directory.string() + " (--ane-layers)." + mismatch +
+                              " Prepare the missing layers (" + gibibytes(missingBytes) +
+                              ") with: " + shellPath(config.metallibPath.parent_path() / "splash") + " ane-layers " +
+                              shellPath(directory) + " " + shellPath(config.modelRoot));
 }
 
 ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesConfig &config,
@@ -916,7 +1009,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // The automatic tier gives way where the start holds more without its staging and floors.
     if (stateStagingBytes && config.cacheDisk.automatic) {
       const AneFfnModel split =
-          aneFfnModel(*backend, files.target, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
+          aneFfnModel(*backend, files.target, operators, config.kvFormat, config.lanes, config.buildId,
+                      {config.cancelled, {}}, config.aneFfn, false);
       // From what a start needs most to least.
       const std::array<std::string, 5> parts{
           "the model", "more of a " + std::to_string(requestedContextTokens) + "-token context",
@@ -976,6 +1070,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .verifyRows = config.verifyRows,
                                .lanes = config.lanes});
     requireLoadedModel(loaded);
+    if (!config.aneFfn.layers.empty()) requireAneLayers(*backend, loaded, config);
     const std::chrono::duration<double> loading = AwakeClock::now() - started;
     logLine("Weights loaded in ", std::fixed, std::setprecision(2), loading.count(), " s.");
   } catch (const model::WeightStoreError &error) {
@@ -1003,7 +1098,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     weights.hostHeldBackBytes = stats.chargedBytes - (stats.liveBytes - stats.loanBytes);
   }
   const AneFfnModel splitModel =
-      aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
+      aneFfnModel(*backend, loaded, operators, config.kvFormat, config.lanes, config.buildId, {config.cancelled, {}},
+                  config.aneFfn, config.aneFfn.enabled);
   reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
 
   const auto requirePlan = [&] {
@@ -1076,7 +1172,26 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         requestedContextTokens ? RequestedContext{.tokens = requestedContextTokens}
                                : RequestedContext{.tokens = config.relaunchContext,
                                                   .relaunch = config.relaunchContext != 0};
+    std::unique_ptr<ops::AneFfn> *started = nullptr;
+    std::optional<MemoryTurnsConfig> turns;
+    if (splitModel.lent) {
+      turns = turnsOf(loaded, *splitModel.lent, *memoryGovernor, [&started] { return started ? started->get() : nullptr; });
+      turns->lendProposals();
+    }
     AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
+    started = &aneFfn.split;
+    if (turns) {
+      takeProposals(*turns, *loaded.images, config.cancelled);
+      // Use the persistent cache directory when set; otherwise use the system temporary directory.
+      const std::filesystem::path folder = config.persistentCache && !config.cacheRoot.empty()
+                                               ? config.cacheRoot
+                                               : std::filesystem::temp_directory_path();
+      if (!loaded.images->keepCopies(splitModel.lent->first, splitModel.lent->second, folder))
+        logLine("The disk of ", folder.string(), " has no room for copies of the draft's weights: a reply after a long "
+                "prompt waits longer for them.");
+    }
+    // End the start's turn before destroying the resources it references.
+    turns.reset();
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
@@ -1188,6 +1303,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+    result->lentImages_ = splitModel.lent;
+    result->splitArena_ = splitModel.splitArena;
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1319,7 +1436,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
           memoryPlan_.model().footprint.runtime.joinsExperts,
-          memoryGovernor_->unheldAdmission()};
+          memoryGovernor_->unheldAdmission(), splitArena_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
@@ -1406,9 +1523,30 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
   return report;
 }
 
+std::unique_ptr<ops::AneLayers> aneLayersOf(metal::MetalBackend &backend, const model::LoadedModel &loaded,
+                                            const AneFfnSetting &setting, const ane::Program::Limits &limits) {
+  const std::vector<ops::SwiGluProjections> ffns = model::aneFfnLayers(loaded);
+  const std::vector<const ops::Projection *> outputs = model::aneAttentionOutputs(loaded);
+  if (ffns.empty() || outputs.size() != ffns.size())
+    throw std::invalid_argument("the model's layers have no programs of the Neural Engine's");
+  if (const char *reason = ops::AneFfn::unsupported(ffns)) throw std::invalid_argument(reason);
+  const uint32_t unit = ffns.front().gate->outputSize / ops::AneFfn::units(ffns);
+  std::vector<ops::AneLayers::Layer> layers;
+  for (size_t index = 0; index < ffns.size(); ++index)
+    layers.push_back({ffns[index].gate, ffns[index].up, ffns[index].down, outputs[index]});
+  return std::make_unique<ops::AneLayers>(backend, layers,
+                                          ops::AneLayers::Options{setting.layerUnits * unit},
+                                          loaded.targetManifestFingerprint(), setting.layers, limits);
+}
+
+// Bound CPU history work per command to two seconds; a timeout fails the command so it runs on the GPU alone.
+constexpr std::chrono::seconds kHistoryBound{2};
+
 AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
-                        const ops::ExecutionPlans &operators, kv::Format format, std::string_view buildId,
-                        AneFfnTiming timing) {
+                        const ops::ExecutionPlans &operators, kv::Format format, uint32_t lanes,
+                        std::string_view buildId, AneFfnTiming timing, const AneFfnSetting &setting, bool lend) {
+  const uint32_t cpuUnits = setting.cpuUnits;
+  double history = setting.history;
   auto layers = std::make_shared<const std::vector<ops::SwiGluProjections>>(model::aneFfnLayers(loaded));
   AneFfnModel model;
   model.dense = !layers->empty();
@@ -1417,29 +1555,116 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     model.unsupported = reason;
     return model;
   }
+  // Split programs, buffers, and calibration cover chunks up to kMaximumRows. Smaller prompt chunks need a separate
+  // arena, so lend one from draft memory when the target uses them.
+  const auto rowsOf = [&](const auto &rows) { return std::visit(rows, loaded.descriptor.target); };
+  const uint32_t familyRows = rowsOf([](const auto &layout) { return model::familyPrefillRows(layout); });
+  const uint32_t prefillRows = std::min(ops::AneFfn::kMaximumRows, familyRows);
+  const bool ownArena = familyRows < ops::AneFfn::kMaximumRows;
+  if (ownArena && rowsOf([](const auto &layout) { return model::familySplitPrefillRows(layout); }) <
+                      ops::AneFfn::kMaximumRows) {
+    model.unsupported = "the target prefills in smaller chunks than the split's";
+    return model;
+  }
   model.unavailable = [] { return ane::unavailable(); };
   model.units = ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
+  if (cpuUnits && !cpu::MatrixFfn::supported()) {
+    model.unsupported = "this Mac's CPU has no matrix units for its share of the FFN";
+    return model;
+  }
+  if (cpuUnits >= model.units) {
+    model.unsupported = "the CPU's share of the FFN leaves the Neural Engine none";
+    return model;
+  }
+  model.cpuUnits = cpuUnits;
+  const uint32_t steps = rowsOf([](const auto &layout) { return model::familySplitPrefillSteps(layout); });
+  model.steps = steps;
+  // Use attention gates only when the CPU has a share and the model family supplies gates.
+  const auto gates = std::make_shared<const std::vector<ops::AttentionGate>>(
+      cpuUnits ? model::aneFfnGates(backend, loaded) : std::vector<ops::AttentionGate>{});
+  const uint32_t cpuGate = gates->empty() ? 0 : gates->front().gate.blocks().segments.front().outputSize;
+  model.cpuGate = cpuGate;
   const ops::AneFfn::End end =
       std::visit([](const auto &layout) { return layout.ffnEndsOnResidual; }, loaded.descriptor.target)
           ? ops::AneFfn::End::Residual
           : ops::AneFfn::End::PostNorm;
-  model.plannedBytes = [layers, end](uint32_t aneUnits) {
-    // Commands of one step alone hold twice the rows a step, of one step's surfaces.
-    return std::max(ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits}, end),
-                    ops::AneFfn::plannedBytes(*layers, {aneUnits, 0}, end));
+  const auto splitShares = [cpuUnits, cpuGate, steps, units = model.units, end](uint32_t aneUnits) {
+    return ops::AneFfn::withStages({aneUnits, aneUnits, cpuUnits, cpuGate, steps}, units, end);
   };
-  const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
+  std::vector<metal::MetalBuffer> loan;
+  if (ownArena && lend) {
+    // Calibration may choose any share up to the largest that fits; reserve memory for each candidate.
+    std::optional<SplitLoan> lent;
+    const auto lends = [&](uint32_t most) {
+      std::vector<ops::AneFfn::Shares> shares;
+      for (uint32_t units = 1; units <= most; ++units) shares.push_back(splitShares(units));
+      lent = splitLoan(backend, loaded, operators, format, lanes, *layers, shares, end);
+      return lent.has_value();
+    };
+    const uint32_t all = model.mostAneUnits();
+    model.lentUnits = mostLent(all, lends);
+    if (lent) {
+      if (model.lentUnits < all)
+        logLine("The draft's weights hold the buffers of a split that gives the Neural Engine ", model.lentUnits, " of ",
+                model.units, " units at most.");
+      model.lent = lent->images;
+      model.splitArena = std::move(lent->arena);
+      loan = std::move(lent->split);
+    }
+  }
+  if (ownArena && !model.lent) {
+    model.unsupported = "the draft's weights do not hold the buffers of the split's chunks";
+    return model;
+  }
+  model.end = end;
+  const ane::Program::Limits programLimits{std::chrono::seconds(120), timing.cancelled};
+  std::shared_ptr<const ops::ane_products::Source> products;
+  if (!setting.layers.empty())
+    products = std::make_shared<const ops::ane_products::Source>(
+        aneLayersOf(backend, loaded, setting, programLimits)->source());
+  // CPU share of attention in long prompts.
+  const uint32_t queryHeads = std::visit(
+      [](const auto &layout) -> uint32_t {
+        if constexpr (requires { layout.attentionQueryHeads; }) return layout.attentionQueryHeads;
+        return 0;
+      },
+      loaded.descriptor.target);
+  const kv::Layout pages = loaded.targetKvLayout(format);
+  if (history > 0 && !ops::HistoryShare::attends(queryHeads, pages)) {
+    logLine("The CPU takes no part of a long prompt's attention: its matrix units attend int8 or bf16 pages of ",
+            cpu::HistoryAttention::kDimensions, " values a head alone.");
+    history = 0.0;
+  }
+  const uint64_t historyBytes = history > 0 ? ops::HistoryShare::plannedBytes(queryHeads, pages) : 0;
+  // Place split buffers in its own arena when possible; otherwise use the memory left by its share.
+  model.plannedBytes = [layers, products, historyBytes, splitShares, end, cpuUnits, cpuGate, steps,
+                        lent = model.lent.has_value()](uint32_t aneUnits) {
+    const auto bytesOf = [&](const ops::AneFfn::Shares &shares) {
+      return (lent ? ops::AneFfn::keptBytes(*layers, shares) : ops::AneFfn::plannedBytes(*layers, shares, end)) +
+             (products ? ops::AneFfn::layersBytes(*layers, *products, shares) : 0) + historyBytes;
+    };
+    // A single-step command with all rows of one command needs more memory than several commands.
+    return std::max(bytesOf(splitShares(aneUnits)),
+                    bytesOf({aneUnits, 0, cpuUnits, cpuGate, steps}));
+  };
+  const auto on = [&backend, &loaded, &operators, format, lanes, buffers = timing.buffers,
+                   arena = model.splitArena](const AneFfnTiming::Use &use) {
     if (buffers)
       buffers(use);
     else
-      model::withPrefillArena(backend, loaded, operators, format, use);
+      model::withPrefillArena(backend, loaded, operators, format, lanes, arena, use);
   };
   const ops::Linear &linear = operators.linear();
   const std::function<bool()> cancelled = timing.cancelled;
-  const auto measured = [&backend, &linear, layers, cancelled, on](const auto &measure) {
+  // Measure the split using the buffers supplied by on.
+  model.prefillRows = prefillRows;
+  const uint32_t mostAneUnits = model.mostAneUnits();
+  const auto measured = [&backend, &linear, layers, cancelled, on, cpuUnits, mostAneUnits, prefillRows,
+                         loan](const auto &measure) {
     on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
-      ops::ane_ffn::Measurement measurement(backend, linear, *layers, ffn, hidden, cancelled);
+      ops::ane_ffn::Measurement measurement(backend, linear, *layers, ffn, hidden, cancelled, cpuUnits, loan,
+                                            mostAneUnits, prefillRows);
       measure(measurement);
     });
   };
@@ -1453,20 +1678,45 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     measured([&](ops::ane_ffn::Measurement &measurement) { timing = measurement.time(aneUnits); });
     return timing;
   };
-  model.prepare = [&backend, &linear, layers, cancelled, on, end](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
+  model.prepare = [&backend, &loaded, &linear, layers, gates, cancelled, on, end, loan, cpuUnits, setting, programLimits,
+                   history, queryHeads, pages, prefillRows, units = model.units](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
                                                                   bool timeChunks) {
+    shares = ops::AneFfn::withStages(shares, units, end);
     AneFfnPrepared prepared;
     on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
       // Timed on a split of its own before this one is made, so that no two splits are held at once.
       if (timeChunks)
-        prepared.chunks = ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(shares);
+        prepared.chunks = ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled, cpuUnits, loan,
+                                                    0, prefillRows)
+                              .chunks({shares.oneStep, shares.twoSteps, shares.cpu});
       prepared.split =
-          std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled, std::nullopt, end);
+          std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled, std::nullopt, end, loan, *gates);
       prepared.error = prepared.split->verify(*layers, ffn, hidden);
     });
+    if (history > 0) {
+      prepared.split->setHistory(std::make_unique<ops::HistoryShare>(backend, history, queryHeads, pages, kHistoryBound));
+      logLine("The CPU attends ", std::lround(history * 100), "% of a long prompt's history.");
+    }
+    if (!setting.layers.empty()) {
+      // If layer programs are unavailable, the split serves without them.
+      try {
+        std::unique_ptr<ops::AneLayers> own = aneLayersOf(backend, loaded, setting, programLimits);
+        if (const uint32_t mended = own->mend(std::filesystem::space(setting.layers).available))
+          logLine("Compiled ", mended, " of the Neural Engine's ", own->layers(), " layers again, which macOS had cleared.");
+        prepared.split->takeLayers(*layers, std::move(own));
+        logLine("Long prompts run the Neural Engine's programs in ", setting.layers.string(), ", a layer each.");
+      } catch (const ane::Interrupted &) {
+        throw;
+      } catch (const std::exception &error) {
+        if (!backend.healthy()) throw;
+        logLine("The Neural Engine's programs of a layer each are not used: ", error.what(), ".");
+      }
+    }
     return prepared;
   };
-  const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " device " +
+  const std::string key = ops::AneFfn::calibrationKey(*layers, linear) +
+                          (cpuUnits ? " cpu-units " + std::to_string(cpuUnits) : std::string()) +
+                          (cpuGate ? " cpu-gate " + std::to_string(cpuGate) : std::string()) + " device " +
                           backend.capabilities().deviceName + " macos " +
                           [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String + " build " +
                           std::string(buildId) + " most ";

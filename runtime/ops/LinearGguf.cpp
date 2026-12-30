@@ -235,12 +235,13 @@ void LinearPlan::requireConfiguration() const {
     return;
   }
   if (c.tile == LinearTile::GgufColumn) {
-    if (workload_.rows > GGUF_COLUMN_ROWS || !c.validSplits() ||
+    if (workload_.rows > (workload_.epilogue == LinearEpilogue::HyperMix ? GGUF_COLUMN_ROWS : GGUF_COLUMN_MOST_ROWS) ||
+        !c.validSplits() ||
         (c.splits > 1 && k / 32 < c.splits * GGUF_COLUMN_SPLITS) ||
         workload_.epilogue == LinearEpilogue::UpWithGate ||
         c.oneGateUpPass != (workload_.epilogue == LinearEpilogue::GateUp))
       throw std::invalid_argument(
-          "the column block tile takes up to GGUF_COLUMN_ROWS rows, a group per simdgroup, no up-with-gate");
+          "the column block tile takes up to GGUF_COLUMN_MOST_ROWS rows, a group per simdgroup, no up-with-gate");
     return;
   }
   if (c.tile == LinearTile::GgufMatrix) {
@@ -707,12 +708,17 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   const uint32_t splits = plan.configuration().splits;
   const auto [partials, counters] = splitScratch(b, splits);
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  const auto specialize = [&](std::span<const QuantizedSegment *const> decoded) {
+    specializeFormats(graph, decoded);
+    if (calibration_.projection.columnRows > GGUF_COLUMN_ROWS && w.epilogue != LinearEpilogue::HyperMix)
+      graph.specialize({{GGUF_CONSTANT_COLUMN_ROWS, w.rows}});
+  };
   const auto add = [&](std::string name, metal::BufferList bindings, const QuantizedSegment &s) {
     bindings.insert(bindings.end(), {partials, counters});
     graph.add(std::move(name), std::move(bindings),
               GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits},
               {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
-    specializeFormats(graph, std::array{&s});
+    specialize(std::array{&s});
   };
   if (gate) {
     const auto [g, u] = onePassTensors(p, *gate);
@@ -729,7 +735,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     bindings.insert(bindings.end(), {b.output, partials, counters});
     graph.add("gguf_column_fused", std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
               {GGUF_COLUMN_THREADS, 1, 1});
-    specializeFormats(graph, order);
+    specialize(order);
     return;
   }
   if (w.epilogue == LinearEpilogue::HyperMix) {
@@ -739,7 +745,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     graph.add("gguf_column_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
               GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits},
               {hidden / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
-    specializeFormats(graph, std::array{&s});
+    specialize(std::array{&s});
     return;
   }
   for (const QuantizedSegment &s : segments) {
@@ -925,7 +931,8 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
   const LinearConfig &config = plan.configuration();
   const LinearTile tile = config.tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
+  const bool column = tile == LinearTile::GgufColumn && plan.workload().rows <= GGUF_COLUMN_ROWS;
+  return (column || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
          config.splits == 1 && plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
          segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;

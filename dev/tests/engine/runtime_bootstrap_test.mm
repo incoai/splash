@@ -150,6 +150,11 @@ public:
   }
   void end(uint64_t) override {}
 
+  model::CommandLimits commandLimits() const noexcept override {
+    model::CommandLimits limits = model::RuntimeModel::commandLimits();
+    limits.commandRows = commandRows;
+    return limits;
+  }
   std::vector<uint32_t> prefillRowClasses() const override { return {}; }
   std::string activationsDescription(uint32_t) const override { return "bf16"; }
   model::WarmupStepResult warmupPrefill(uint32_t rows, model::PrefillWarmup warmupKind) override {
@@ -191,6 +196,7 @@ public:
   std::vector<uint32_t> prefillRows;
   std::vector<model::PrefillWarmup> prefillWarmups;
   bool firstStart = true;
+  uint32_t commandRows = model::ExecutionLimits::prefillTokenBudget;
   // The widths whose pipelines a start created without their warmup, and
   // what a test has each preparation do.
   std::vector<uint32_t> preparedWidths;
@@ -708,10 +714,12 @@ void testTheSplitSetsUpLast() {
           ++audits;
           return validActual(plan);
         },
-        [&](double gpuMilliseconds) {
+        [&](double gpuMilliseconds, uint32_t prefillRows) {
           before = harness.executor().calls;
           auditsBefore = audits;
           given = gpuMilliseconds;
+          require(prefillRows == model::ExecutionLimits::prefillTokenBudget,
+                  "requireWarmup did not pass the warmed prefill row count");
           return rows;
         });
     std::vector<int> calls{0, 1, 2, 3, 4, 5};
@@ -732,7 +740,7 @@ void testTheSplitSetsUpLast() {
     };
     const RuntimeBootstrapReport report = ServingRuntime::requireWarmup(
         plan, {}, harness.executor(), harness.pool(), harness.recorder(), [&] { return validActual(plan); },
-        [](double) { return 512u; });
+        [](double, uint32_t) { return 512u; });
     require(report.stage == RuntimeBootstrapStage::Ready && harness.progress == counted(7, 7),
             "a start whose split's kernel prefill memory refused did not go on without it");
   }
@@ -740,7 +748,7 @@ void testTheSplitSetsUpLast() {
   try {
     static_cast<void>(ServingRuntime::requireWarmup(
         plan, {}, harness.executor(), harness.pool(), harness.recorder(), [&] { return validActual(plan); },
-        [](double) -> uint32_t {
+        [](double, uint32_t) -> uint32_t {
           throw ane::Interrupted("the wait for the Neural Engine ended: the start was cancelled");
         }));
     throw std::runtime_error("a start cancelled while its split set up went on");
@@ -785,7 +793,9 @@ void testTheSplitRestoresItsRunwayPages() {
           ++audits;
           return actual;
         },
-        [&](double) {
+        [&](double, uint32_t prefillRows) {
+          require(prefillRows == model::ExecutionLimits::prefillTokenBudget,
+                  "requireWarmup did not pass the warmed prefill row count");
           require(audits == 1 && !backing.allocated(0) && backing.allocated(1),
                   "the audit did not trim the first extent of the runway");
           backing.growthBlocked = refuse;
@@ -965,6 +975,27 @@ void testAStartCommandOutOfMemoryIsCommandMemoryAndNotRetried() {
   }
 }
 
+void testWarmupPassesMatchedPrefillRows() {
+  const EngineMemoryPlan plan = memoryPlan();
+  for (const uint32_t commandRows : {1024u, model::ExecutionLimits::prefillTokenBudget,
+                                     2 * model::ExecutionLimits::prefillTokenBudget}) {
+    const uint32_t expected = std::min(commandRows, model::ExecutionLimits::prefillTokenBudget);
+    Harness harness;
+    harness.executor().commandRows = commandRows;
+    std::optional<uint32_t> passed;
+    const RuntimeBootstrapReport report = ServingRuntime::requireWarmup(
+        plan, {}, harness.executor(), harness.pool(), harness.recorder(), [&] { return validActual(plan); },
+        [&](double, uint32_t prefillRows) {
+          passed = prefillRows;
+          return 0u;
+        });
+    requireReady(report);
+    require(harness.executor().prefillRows == std::vector<uint32_t>{expected} && passed == expected,
+            "requireWarmup passed " + std::to_string(passed.value_or(0)) + " rows for a " +
+                std::to_string(expected) + "-row prefill warmup");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -985,6 +1016,7 @@ int main() {
     testExceptionsAndMemoryAreFailClosed();
     testTheSplitSetsUpLast();
     testTheSplitRestoresItsRunwayPages();
+    testWarmupPassesMatchedPrefillRows();
     testStartupRetryWindowOpensAtFirstFailure();
     testProtocolLimitsFollowTheModel();
     testReadyEventForTheServedModel();

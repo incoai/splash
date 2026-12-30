@@ -823,6 +823,36 @@ void unmeasuredAndBounds() {
             "measured lanes of no chance took more than their anchors");
 }
 
+// A lane's average of its trees' estimates (VerifyBudget::averageChances): its
+// first tree's as they are, the mean of its first few, then one whose newest
+// weighs kNewestTree, so that one tree of no chance moves it by that much and
+// a lasting change of the text's moves it all the way; a row a tree lacks
+// counts 0, and best first stays best first.
+void laneChancesAverage() {
+  const auto near = [](float left, float right) { return std::abs(left - right) < 1.0e-5F; };
+  std::vector<float> average;
+  VerifyBudget::averageChances(average, std::vector<float>{0.8F, 0.4F}, 1);
+  require(average.size() == 2 && near(average[0], 0.8F) && near(average[1], 0.4F), "the first tree is not the average");
+  VerifyBudget::averageChances(average, std::vector<float>{0.4F, 0.2F, 0.2F}, 2);
+  require(average.size() == 3 && near(average[0], 0.6F) && near(average[1], 0.3F) && near(average[2], 0.1F),
+          "two trees' average is not their mean");
+  std::vector<float> settled{0.9F, 0.5F, 0.3F};
+  VerifyBudget::averageChances(settled, std::vector<float>{}, 1000);
+  require(near(settled[0], 0.9F * (1 - VerifyBudget::kNewestTree)) && std::ranges::is_sorted(settled, std::greater<>()),
+          "one tree of no chance moves the average by more or less than its weight");
+  for (uint32_t tree = 0; tree < 100; ++tree)
+    VerifyBudget::averageChances(settled, std::vector<float>{0.2F, 0.1F, 0.1F}, 1001 + tree);
+  require(std::abs(settled[0] - 0.2F) < 1.0e-3F && std::abs(settled[2] - 0.1F) < 1.0e-3F,
+          "the average does not follow a lasting change");
+  bool refused = false;
+  try {
+    VerifyBudget::averageChances(settled, std::vector<float>{0.5F}, 0);
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  require(refused, "an average of no trees was accepted");
+}
+
 // A lane's chances: its tree's and its lookup chain's, largest first, at most a block's rows past its anchor and its
 // tree's depth.
 void laneChancesBound() {
@@ -1363,6 +1393,7 @@ int main() {
     choiceOverTheTable();
     unmeasuredAndBounds();
     laneChancesBound();
+    laneChancesAverage();
     recallsTheTable();
     contextPerPass();
     cycleWithinItsTime();

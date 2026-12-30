@@ -47,6 +47,9 @@ struct RequestSpec final {
   RequestPriority priority = RequestPriority::Normal;
   // The prompt, and after resumeFromResources the replayed history.
   uint32_t prefillTokens = 0;
+  // Whether the request waits for a reply. Warm-up fills the cache only; cap its command at a chunk so the next writer
+  // waits for it to finish.
+  bool answers = true;
 };
 
 struct PrefillAdmission final {
@@ -154,6 +157,10 @@ private:
   using Sums = DecayedSums<9>;
   Sums sums_;
 };
+
+// Rows for an uncontended lane with remaining rows: at most a chunk, or evenly split remaining chunks across the fewest
+// groups that fit, avoiding a short final group with a full fixed cost.
+[[nodiscard]] uint32_t uncontendedRows(uint32_t remaining, uint32_t groupRows, uint32_t chunk) noexcept;
 
 // Within the most urgent priority the fewest remaining rows lead, unless a request is overdue.
 class Scheduler final {
@@ -277,7 +284,12 @@ private:
   [[nodiscard]] Lane lane(const Request &request, uint32_t processed, const PlanInputs &in) const;
   // Whether the lane's commands run in layer passes: its target streams experts, or it may read Index pages.
   [[nodiscard]] bool groups(const Lane &lane) const;
+  // Maximum rows for a command alone: model command rows when grouped, otherwise one chunk.
+  [[nodiscard]] uint32_t chunkRows() const;
   [[nodiscard]] uint32_t groupRows(const Lane &lane) const;
+  // Maximum rows for a command alone: CommandLimits::loneRows when a prompt has a waiter, more than one chunk remains,
+  // and no other request is active; otherwise groupRows.
+  [[nodiscard]] uint32_t loneRows(const Lane &lane) const;
   // What later arrivals may take before the request is overdue; it grows with the rest of its prompt.
   [[nodiscard]] double overdueAfter(const Lane &lane) const;
   // The predicted time of the rest of the lane's prompt in commands of its own.

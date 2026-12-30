@@ -167,6 +167,7 @@ void testServerCommandLines(const char *path) {
       {"idle_sleep", [](NativeArguments &read) { read.preventIdleSleep = false; }},
       {"disable_ane", [](NativeArguments &read) { read.resources.aneFfn.enabled = false; }},
       {"recalibrate_ane", [](NativeArguments &read) { read.resources.aneFfn.recalibrate = true; }},
+      {"ane_layers", [](NativeArguments &read) { read.resources.aneFfn = engine::AneFfnSetting::throughLayers("/a/layers"); }},
       {"activations_bf16", [](NativeArguments &read) { read.resources.int8Activations = ops::Int8Activations::Off; }},
       {"verify_rows_all", [](NativeArguments &read) { read.resources.verifyRows = model::VerifyRows::All; }},
       // The defaults the server leaves out are the engine's: each meaning
@@ -238,6 +239,8 @@ void testServerCommandLines(const char *path) {
            a.exactCachedStates == b.exactCachedStates && a.maximumImagePatches == b.maximumImagePatches &&
            a.maximumVideoBytes == b.maximumVideoBytes && a.idleReleaseSeconds == b.idleReleaseSeconds &&
            a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
+           a.aneFfn.layers == b.aneFfn.layers && a.aneFfn.cpuUnits == b.aneFfn.cpuUnits &&
+           a.aneFfn.given.has_value() == b.aneFfn.given.has_value() && a.aneFfn.history == b.aneFfn.history &&
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
@@ -262,10 +265,44 @@ void testServerCommandLines(const char *path) {
 // the server never writes, keeps it on.
 void testNeuralEngine() {
   const ModelDirectory model;
-  require(parse(model, {"auto", "auto"}).resources.aneFfn.enabled &&
-              parse(model, {"auto", "auto", "--ane", "on"}).resources.aneFfn.enabled &&
-              !parse(model, {"auto", "auto", "--ane", "off"}).resources.aneFfn.enabled,
-          "--ane did not reach the arguments as given");
+  const auto sameAne = [](const engine::AneFfnSetting &actual, const engine::AneFfnSetting &expected) {
+    const bool sameGiven = actual.given.has_value() == expected.given.has_value() &&
+                           (!actual.given || (actual.given->share == expected.given->share &&
+                                              actual.given->minimumRows == expected.given->minimumRows &&
+                                              actual.given->shortShare == expected.given->shortShare));
+    return actual.enabled == expected.enabled && actual.recalibrate == expected.recalibrate &&
+           actual.cpuUnits == expected.cpuUnits && actual.layers == expected.layers &&
+           actual.layerUnits == expected.layerUnits && actual.history == expected.history && sameGiven;
+  };
+  const engine::AneFfnSetting defaults{};
+  engine::AneFfnSetting disabled{};
+  disabled.enabled = false;
+  engine::AneFfnSetting recalibrate{};
+  recalibrate.recalibrate = true;
+  const engine::AneFfnSetting layersA = engine::AneFfnSetting::throughLayers("/a/layers");
+  const engine::AneFfnSetting layersB = engine::AneFfnSetting::throughLayers("/b/layers");
+  for (const auto &[arguments, expected] : std::vector<std::pair<std::vector<std::string>, engine::AneFfnSetting>>{
+           {{"auto", "auto"}, defaults},
+           {{"auto", "auto", "--ane", "on"}, defaults},
+           {{"auto", "auto", "--ane", "on", "--ane", "on"}, defaults},
+           {{"auto", "auto", "--ane", "off", "--ane", "on"}, defaults},
+           {{"auto", "auto", "--ane", "off"}, disabled},
+           {{"auto", "auto", "--ane", "off", "--ane", "off"}, disabled},
+           {{"auto", "auto", "--ane", "on", "--ane", "off"}, disabled},
+           {{"auto", "auto", "--ane-calibration", "again"}, recalibrate},
+           {{"auto", "auto", "--ane-calibration", "again", "--ane-calibration", "again"}, recalibrate},
+           {{"auto", "auto", "--ane", "on", "--ane-calibration", "again"}, recalibrate},
+           {{"auto", "auto", "--ane-calibration", "again", "--ane", "on"}, recalibrate},
+           {{"auto", "auto", "--ane", "off", "--ane", "on", "--ane-calibration", "again"}, recalibrate},
+           {{"auto", "auto", "--ane-layers", "/a/layers"}, layersA},
+           {{"auto", "auto", "--ane", "on", "--ane-layers", "/a/layers"}, layersA},
+           {{"auto", "auto", "--ane-layers", "/a/layers", "--ane", "on"}, layersA},
+           {{"auto", "auto", "--ane", "off", "--ane", "on", "--ane-layers", "/a/layers"}, layersA},
+           {{"auto", "auto", "--ane", "off", "--ane-layers", "/a/layers", "--ane", "on"}, layersA},
+           {{"auto", "auto", "--ane-layers", "/a/layers", "--ane-layers", "/b/layers"}, layersB},
+       })
+    require(sameAne(parse(model, arguments).resources.aneFfn, expected),
+            "ANE options did not produce the expected setting");
 }
 
 // Activations may round to int8 under --activations auto and stay bf16 under
@@ -369,7 +406,31 @@ void testRefusals() {
   refuses({"auto", "auto", "--idle-sleep", "never"},
           "--idle-sleep requires prevent or allow");
   refuses({"auto", "auto", "--ane", "gpu"}, "--ane requires on or off");
+  refuses({"auto", "auto", "--ane-layers", ""}, "--ane-layers requires a directory");
+  refuses({"auto", "auto", "--ane-layers", "/a", "--ane-layers", ""}, "--ane-layers requires a directory");
+  refuses({"auto", "auto", "--ane-layers", "/a", "--ane"}, "--ane requires on or off");
+  refuses({"auto", "auto", "--ane-layers", "/a", "--ane-calibration"}, "--ane-calibration requires again");
+  refuses({"auto", "auto", "--ane-layers", "/a", "--ane-calibration", "on"}, "--ane-calibration requires again");
   refuses({"auto", "auto", "--ane-calibration", "on"}, "--ane-calibration requires again");
+  refuses({"auto", "auto", "--ane", "off", "--ane-calibration", "again"},
+          "--ane-calibration again requires --ane on");
+  refuses({"auto", "auto", "--ane-calibration", "again", "--ane", "off"},
+          "--ane-calibration again requires --ane on");
+  refuses({"auto", "auto", "--ane-calibration", "again", "--ane", "on", "--ane", "off"},
+          "--ane-calibration again requires --ane on");
+  refuses({"auto", "auto", "--ane", "off", "--ane-layers", "/a"}, "--ane-layers requires --ane on");
+  refuses({"auto", "auto", "--ane-layers", "/a", "--ane", "off"}, "--ane-layers requires --ane on");
+  refuses({"auto", "auto", "--ane-layers", "/a", "--ane", "on", "--ane", "off"}, "--ane-layers requires --ane on");
+  refuses({"auto", "auto", "--ane-calibration", "again", "--ane-layers", "/a"},
+          "--ane-calibration again cannot be used with --ane-layers");
+  refuses({"auto", "auto", "--ane-layers", "/a", "--ane-calibration", "again"},
+          "--ane-calibration again cannot be used with --ane-layers");
+  refuses({"auto", "auto", "--ane-layers", "/a", "--ane-calibration", "again", "--ane-layers", "/b"},
+          "--ane-calibration again cannot be used with --ane-layers");
+  refuses({"auto", "auto", "--ane", "off", "--ane-calibration", "again", "--ane-layers", "/a"},
+          "--ane-calibration again requires --ane on");
+  refuses({"auto", "auto", "--ane-layers", "/a", "--ane-calibration", "again", "--ane", "off"},
+          "--ane-calibration again requires --ane on");
   for (const char *value : {"on", "off", "BF16", ""})
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})

@@ -39,6 +39,7 @@ video_muse_glimmer |  | auto auto --max-video-bytes 1445068800
 idle_sleep | --allow-idle-sleep | auto auto --idle-sleep allow
 disable_ane | --disable-ane | auto auto --ane off
 recalibrate_ane | --recalibrate-ane | auto auto --ane-calibration again
+ane_layers | --ane-layers /a/layers | auto auto --ane-layers /a/layers
 activations_bf16 | --activations bf16 | auto auto --activations bf16
 activations_auto | --activations auto | auto auto --activations auto
 verify_rows_all | --verify-rows all | auto auto --verify-rows all

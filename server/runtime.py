@@ -617,7 +617,15 @@ class MultiplexedRuntime:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
-            env=dict(os.environ, SPLASH_ENGINE_STOPPED_BY_PARENT="1"),
+            # Without its cache of large blocks, malloc gives the memory of a
+            # freed one back at once: with it, the hundreds of MB a start
+            # reads weights through and frees stayed in the engine's
+            # footprint, swapped out. Whoever sets the variable is heard.
+            env={
+                "MallocLargeCache": "0",
+                **os.environ,
+                "SPLASH_ENGINE_STOPPED_BY_PARENT": "1",
+            },
         )
 
     @property
