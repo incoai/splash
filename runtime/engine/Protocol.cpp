@@ -299,10 +299,6 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::InvalidCount, "head must leave a prompt token");
   }
   if (scoring) {
-    if (!request.imageSpans.empty()) {
-      return invalid(IssueCode::InvalidCount,
-                     "score requests are text-only");
-    }
     if (request.scoreTokens.size() < ExecutionLimits::minimumScoreOptions) {
       return invalid(IssueCode::InvalidCount,
                      "score option count must be in [2, 255]");

@@ -478,16 +478,25 @@ class Frontend:
         )
 
     def _expand_image_pads(
-        self, prompt_tokens, prepared, positions, videos=(), video_positions=()
+        self,
+        prompt_tokens,
+        prepared,
+        positions,
+        videos=(),
+        video_positions=(),
+        *,
+        output_reserve=1,
     ):
-        """Expand every image and video placeholder. Returns the tokens, the spans in prompt order, and each span's
-        source: (image,) or (video, group), by their indices in the request."""
+        """Expand every image and video placeholder. Generation needs room for one output token, scoring for none.
+        Returns the tokens, the spans in prompt order, and each span's source: (image,) or (video, group), by their
+        indices in the request."""
         widened = [self._video_tokens(video) for video in videos]
         token_count = self._image_token_count(
             prompt_tokens, prepared, [tokens for tokens, _ in widened]
         )
-        if token_count >= self.max_context:
-            raise ContextLengthError(token_count, self.max_context - 1)
+        maximum = self.max_context - output_reserve
+        if token_count > maximum:
+            raise ContextLengthError(token_count, maximum)
         expanded, spans, sources, cursor = array("I"), [], [], 0
         ids = self.tokenizer.convert_tokens_to_ids
         pad_id = ids(self.chat_format.image_pad)
@@ -647,7 +656,18 @@ class Frontend:
             remaining_request_time(deadline)
             return tokens
 
-    def score_job(self, prompt_tokens, slot_ids, deadline, priority, cache_salt):
+    def score_job(
+        self,
+        prompt_tokens,
+        slot_ids,
+        deadline,
+        priority,
+        cache_salt,
+        *,
+        image_spans=(),
+        pixel_provider=None,
+        image_source_bytes=0,
+    ):
         """A job that reads the logits of `slot_ids` at the prompt's end and generates nothing."""
         return Job(
             request_id=next(self.ids),
@@ -658,6 +678,9 @@ class Frontend:
             deadline=deadline,
             priority=priority,
             score_tokens=tuple(slot_ids),
+            image_spans=image_spans,
+            pixel_provider=pixel_provider,
+            image_source_bytes=image_source_bytes,
             public_id=secrets.token_hex(16),
             cache_salt=cache_salt,
         )

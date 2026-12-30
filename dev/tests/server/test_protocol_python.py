@@ -482,6 +482,12 @@ class ProtocolPythonTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assert_fatal_event(p.IssueCode.INVALID_COUNT, event)
 
+    def test_score_tokens_follow_the_image_spans(self):
+        request = replace(
+            example_score_request(), image_spans=example_image_request().image_spans
+        )
+        self.assertEqual(decode_client(p.serialize_message(request)), request)
+
     def test_maximum_score_domain_roundtrips_without_truncation(self):
         request = replace(example_score_request(), score_tokens=tuple(range(255)))
         self.assertEqual(decode_client(p.serialize_message(request)), request)
@@ -651,6 +657,9 @@ class ProtocolPythonTests(unittest.TestCase):
             replace(base, cache_salt=1 << 128),
             replace(base, score_tokens=(1, 1 << 32)),
             replace(base, score_tokens=(1, 2.0)),
+            replace(
+                example_score_request(), image_spans=(p.ImageSpan(-1, 1, 2, 2, 1, 2),)
+            ),
             replace(base, prompt_tokens=(1, 2, 3)),
             replace(base, prompt_tokens=array("Q", (1,))),
             replace(base, sampling=p.SamplingParameters(temperature=1e39)),
