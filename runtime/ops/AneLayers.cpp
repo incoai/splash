@@ -452,6 +452,14 @@ bool AneLayers::kept(uint32_t layer) const {
   return true;
 }
 
+bool AneLayers::hasForeignPrograms() const {
+  const std::optional<Descriptor> root = openDirectoryNoFollow(normalizedRootPath(directory_));
+  if (!root) return false;
+  for (const auto &[name, entries] : collectOwnedLayerEntries(root->get()))
+    if (!entries.programs.empty() && std::ranges::find(keys_, name) == keys_.end()) return true;
+  return false;
+}
+
 void AneLayers::forget(uint32_t layer) {
   checked(layer);
   programs_[layer] = {};

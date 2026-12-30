@@ -727,18 +727,30 @@ void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeMo
   if (turns) takeProposals(*turns, *model_.images, cancelled_);
 }
 
-// Reject startup unless --ane-layers contains every model layer.
+static std::string shellPath(const std::filesystem::path &path) {
+  std::string quoted = "'";
+  for (char byte : path.native()) {
+    if (byte == '\'') quoted += "'\\''";
+    else quoted += byte;
+  }
+  return quoted + "'";
+}
+
 void requireAneLayers(metal::MetalBackend &backend, const model::LoadedModel &loaded, const RuntimeResourcesConfig &config) {
   const std::filesystem::path &directory = config.aneFfn.layers;
   const std::unique_ptr<ops::AneLayers> layers = aneLayersOf(backend, loaded, config.aneFfn, {std::chrono::minutes(2), config.cancelled});
   uint32_t kept = 0;
   for (uint32_t layer = 0; layer < layers->layers(); ++layer) kept += layers->kept(layer);
-  if (kept != layers->layers())
-    throw std::invalid_argument(std::to_string(kept) + " of " + std::to_string(layers->layers()) + " layers are in " +
-                                directory.string() + " (--ane-layers); write them, " +
-                                gibibytes(layers->layers() * layers->layerBytes()) + " of the disk, with: " +
-                                (config.metallibPath.parent_path() / "splash").string() + " ane-layers " +
-                                directory.string() + " " + config.modelRoot.string());
+  if (kept == layers->layers()) return;
+  std::string mismatch;
+  if (kept == 0 && layers->hasForeignPrograms())
+    mismatch = " Found other program keys. Prepare and serve with the same resolved model root and build.";
+  const uint64_t missingBytes = (layers->layers() - kept) * layers->layerBytes();
+  throw std::invalid_argument(std::to_string(kept) + " of " + std::to_string(layers->layers()) +
+                              " layers match in " + directory.string() + " (--ane-layers)." + mismatch +
+                              " Prepare the missing layers (" + gibibytes(missingBytes) +
+                              ") with: " + shellPath(config.metallibPath.parent_path() / "splash") + " ane-layers " +
+                              shellPath(directory) + " " + shellPath(config.modelRoot));
 }
 
 ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesConfig &config,

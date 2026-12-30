@@ -641,23 +641,30 @@ void testWeightBudgetBeforeLoading(const char *metallibPath) {
 void testMissingAneLayersRefuseStartup(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-missing-ane-layers");
   RuntimeResourcesConfig config = test::museGlimmerConfig(metallibPath, root.path());
-  const std::filesystem::path layers = root.path() / "layers";
+  const std::filesystem::path layers = root.path() / "user's layers";
   config.aneFfn = engine::AneFfnSetting::throughLayers(layers);
   config.aneFfn.layerUnits = 1;
-
-  try {
-    static_cast<void>(RuntimeResources::create(config, 0));
-  } catch (const std::exception &error) {
-    const std::string_view message(error.what());
-    require(message.find("0 of 4 layers are in " + layers.string() + " (--ane-layers); write them") !=
-                std::string_view::npos,
-            "missing Neural Engine layers were not named in the startup refusal: " + std::string(message));
-    require(message.find("splash ane-layers " + layers.string() + " " + root.path().string()) !=
-                std::string_view::npos,
-            "startup refusal did not give the command to prepare Neural Engine layers: " + std::string(message));
-    return;
-  }
-  throw std::runtime_error("startup accepted a model with missing Neural Engine layers");
+  const auto checkRefusal = [&](bool otherPrograms) {
+    try {
+      static_cast<void>(RuntimeResources::create(config, 0));
+    } catch (const std::exception &error) {
+      const std::string message = error.what();
+      require(message.find("0 of 4 layers match in " + layers.string() + " (--ane-layers)") != std::string::npos,
+              "missing Neural Engine layers were not named in the startup refusal: " + message);
+      require((message.find("same resolved model root") != std::string::npos) == otherPrograms,
+              "startup did not distinguish a different layer key from missing layers: " + message);
+      require(message.ends_with("splash' ane-layers '" + root.path().string() + "/user'\\''s layers' '" +
+                                root.path().string() + "'"),
+              "startup did not quote the command to prepare Neural Engine layers: " + message);
+      return;
+    }
+    throw std::runtime_error("startup accepted a model with missing Neural Engine layers");
+  };
+  checkRefusal(false);
+  const auto foreign = layers / "layers-0123456789abcdef-000-0";
+  std::filesystem::create_directories(foreign);
+  std::ofstream(foreign / "model.mil") << "other program";
+  checkRefusal(true);
 }
 
 // No retry changes it, so it goes before any pressure.

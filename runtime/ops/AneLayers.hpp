@@ -52,6 +52,7 @@ public:
   // True when layer files match these programs; macOS may still have cleared its compiled copy. mend() or load()
   // rebuilds it.
   [[nodiscard]] bool kept(uint32_t layer) const;
+  [[nodiscard]] bool hasForeignPrograms() const;
   // Recompiles kept layers whose compiled copies macOS cleared, returning the count. Throws before compiling if
   // `available` free bytes would leave less than kDiskReserve.
   uint32_t mend(uint64_t available);
