@@ -98,8 +98,11 @@ public:
     std::vector<float> v;
   };
 
+  void injectSparse(const MongrelKvTargetSpec &target, SparseMkkvHydration &&plan);
   void injectSparse(const MongrelKvTargetSpec &target, const SparseMkkvHydration &plan);
+  void injectMhsp(Qwen4MhspHydration &&plan);
   void injectMhsp(const Qwen4MhspHydration &plan);
+  void injectChsp(CascadeChspHydration &&plan);
   void injectChsp(const CascadeChspHydration &plan);
 
   void appendSuffixToken(uint32_t logicalPos, float sentinel);

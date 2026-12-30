@@ -59,8 +59,58 @@ void MongrelKvPrefixGuard::checkMutablePosition(uint32_t writePos) const {
   }
 }
 
-void SplashMongrelKvPool::injectSparse(const MongrelKvTargetSpec &target,
-                                       const SparseMkkvHydration &plan) {
+namespace {
+
+void checkFiniteSpan(std::span<const float> values, const char *label) {
+  for (float v : values) {
+    if (!std::isfinite(v)) {
+      throw MongrelKvError(MongrelKvErrorKind::Validation, std::string("non-finite ") + label);
+    }
+  }
+}
+
+void validateSparseFiniteness(const SparseMkkvHydration &plan) {
+  if (plan.finiteValidated) return;
+  for (const SparseMkkvLayerHydration &layer : plan.layers) {
+    checkFiniteSpan(layer.kHtd, "key during pool staging");
+    checkFiniteSpan(layer.vHtd, "value during pool staging");
+  }
+}
+
+void validateMhspFiniteness(const Qwen4MhspHydration &plan) {
+  if (plan.finiteValidated) return;
+  for (const auto &q : plan.qsaLayers) {
+    checkFiniteSpan(q.kHtd, "QSA key state");
+    checkFiniteSpan(q.vHtd, "QSA value state");
+    checkFiniteSpan(q.rawIndexTail, "QSA raw indexer tail");
+    checkFiniteSpan(q.pooledIndexKeys, "QSA pooled indexer keys");
+  }
+  for (const auto &g : plan.gdnLayers) {
+    checkFiniteSpan(g.convState, "GDN conv state");
+    checkFiniteSpan(g.recurrentState, "GDN recurrent state");
+  }
+  checkFiniteSpan(plan.pleConv, "PLE conv state");
+  checkFiniteSpan(plan.lastHNextn, "MHSP last_h_nextn state");
+}
+
+void validateChspFiniteness(const CascadeChspHydration &plan) {
+  if (plan.finiteValidated) return;
+  for (const auto &m : plan.mambaLayers) {
+    checkFiniteSpan(m.convState, "Cascade Mamba-2 conv state");
+    checkFiniteSpan(m.ssmState, "Cascade Mamba-2 SSM state");
+  }
+  for (const auto &a : plan.attnLayers) {
+    checkFiniteSpan(a.kHtd, "Cascade attention key state");
+    checkFiniteSpan(a.vHtd, "Cascade attention value state");
+  }
+  checkFiniteSpan(plan.lastHidden, "Cascade last_hidden state");
+}
+
+std::vector<SplashMongrelKvPool::LayerSlot> prepareSparseSlots(
+    const MongrelKvTargetSpec &target,
+    const SparseMkkvHydration &plan,
+    uint32_t &outEndPos,
+    uint32_t &outTotalPages) {
   if (target.layerKinds.size() != target.numLayers) {
     throw MongrelKvError(MongrelKvErrorKind::UnsupportedArchitecture,
                          "target layerKinds disagrees with numLayers");
@@ -69,29 +119,52 @@ void SplashMongrelKvPool::injectSparse(const MongrelKvTargetSpec &target,
     throw MongrelKvError(MongrelKvErrorKind::Validation,
                          "sparse KV injection range startPos + totalTokens overflows u32");
   }
-  const uint32_t endPos = plan.startPos + plan.totalTokens;
-  const uint32_t totalPages = kv::pagesOf(endPos);
-  std::vector<LayerSlot> staged(target.numLayers);
+  outEndPos = plan.startPos + plan.totalTokens;
+  outTotalPages = kv::pagesOf(outEndPos);
+  std::vector<SplashMongrelKvPool::LayerSlot> staged(target.numLayers);
   for (uint16_t lid = 0; lid < target.numLayers; ++lid) {
     staged[lid].isGlobal = target.layerKinds[lid] == MongrelKvLayerKind::Global;
-    staged[lid].basePages.assign(totalPages, kv::kAbsentPage);
-    staged[lid].windowPages.assign(totalPages, kv::kAbsentPage);
+    staged[lid].basePages.assign(outTotalPages, kv::kAbsentPage);
+    staged[lid].windowPages.assign(outTotalPages, kv::kAbsentPage);
   }
   for (const SparseMkkvLayerHydration &layer : plan.layers) {
     if (layer.layerId >= staged.size() || staged[layer.layerId].isGlobal != layer.isGlobal) {
       throw MongrelKvError(MongrelKvErrorKind::UnsupportedArchitecture,
                            "staged MKKV layer disagrees with pool slot");
     }
-    for (float v : layer.kHtd) {
-      if (!std::isfinite(v)) {
-        throw MongrelKvError(MongrelKvErrorKind::Validation, "non-finite key during pool staging");
-      }
-    }
-    for (float v : layer.vHtd) {
-      if (!std::isfinite(v)) {
-        throw MongrelKvError(MongrelKvErrorKind::Validation, "non-finite value during pool staging");
-      }
-    }
+  }
+  validateSparseFiniteness(plan);
+  return staged;
+}
+
+} // namespace
+
+void SplashMongrelKvPool::injectSparse(const MongrelKvTargetSpec &target,
+                                       SparseMkkvHydration &&plan) {
+  uint32_t endPos = 0u;
+  uint32_t totalPages = 0u;
+  std::vector<LayerSlot> staged = prepareSparseSlots(target, plan, endPos, totalPages);
+  for (SparseMkkvLayerHydration &layer : plan.layers) {
+    LayerSlot &slot = staged[layer.layerId];
+    slot.populatedTokens = plan.totalTokens;
+    slot.k = std::move(layer.kHtd);
+    slot.v = std::move(layer.vHtd);
+    for (uint32_t p = 0; p < totalPages; ++p) slot.basePages[p] = p;
+  }
+
+  scrub();
+  layers_ = std::move(staged);
+  guard_ = MongrelKvPrefixGuard(endPos);
+  isolation_ = std::move(plan.isolation);
+  plan.scrub();
+}
+
+void SplashMongrelKvPool::injectSparse(const MongrelKvTargetSpec &target,
+                                       const SparseMkkvHydration &plan) {
+  uint32_t endPos = 0u;
+  uint32_t totalPages = 0u;
+  std::vector<LayerSlot> staged = prepareSparseSlots(target, plan, endPos, totalPages);
+  for (const SparseMkkvLayerHydration &layer : plan.layers) {
     LayerSlot &slot = staged[layer.layerId];
     slot.populatedTokens = plan.totalTokens;
     slot.k = layer.kHtd;
@@ -105,55 +178,40 @@ void SplashMongrelKvPool::injectSparse(const MongrelKvTargetSpec &target,
   isolation_ = plan.isolation;
 }
 
-void SplashMongrelKvPool::injectMhsp(const Qwen4MhspHydration &plan) {
-  const auto checkFinite = [](const std::vector<float> &values, const char *label) {
-    for (float v : values) {
-      if (!std::isfinite(v)) {
-        throw MongrelKvError(MongrelKvErrorKind::Validation,
-                             std::string("non-finite ") + label);
-      }
-    }
-  };
-  for (const auto &q : plan.qsaLayers) {
-    checkFinite(q.kHtd, "QSA key state");
-    checkFinite(q.vHtd, "QSA value state");
-    checkFinite(q.rawIndexTail, "QSA raw indexer tail");
-    checkFinite(q.pooledIndexKeys, "QSA pooled indexer keys");
-  }
-  for (const auto &g : plan.gdnLayers) {
-    checkFinite(g.convState, "GDN conv state");
-    checkFinite(g.recurrentState, "GDN recurrent state");
-  }
-  checkFinite(plan.pleConv, "PLE conv state");
-  checkFinite(plan.lastHNextn, "MHSP last_h_nextn state");
+void SplashMongrelKvPool::injectMhsp(Qwen4MhspHydration &&plan) {
+  validateMhspFiniteness(plan);
   scrub();
-  mhsp_ = plan;
-  guard_ = MongrelKvPrefixGuard(plan.nPos);
+  const uint32_t nPos = plan.nPos;
   isolation_ = plan.isolation;
+  mhsp_.emplace(std::move(plan));
+  guard_ = MongrelKvPrefixGuard(nPos);
+}
+
+void SplashMongrelKvPool::injectMhsp(const Qwen4MhspHydration &plan) {
+  validateMhspFiniteness(plan);
+  scrub();
+  const uint32_t nPos = plan.nPos;
+  isolation_ = plan.isolation;
+  mhsp_ = plan;
+  guard_ = MongrelKvPrefixGuard(nPos);
+}
+
+void SplashMongrelKvPool::injectChsp(CascadeChspHydration &&plan) {
+  validateChspFiniteness(plan);
+  scrub();
+  const uint32_t nPos = plan.nPos;
+  isolation_ = plan.isolation;
+  chsp_.emplace(std::move(plan));
+  guard_ = MongrelKvPrefixGuard(nPos);
 }
 
 void SplashMongrelKvPool::injectChsp(const CascadeChspHydration &plan) {
-  const auto checkFinite = [](const std::vector<float> &values, const char *label) {
-    for (float v : values) {
-      if (!std::isfinite(v)) {
-        throw MongrelKvError(MongrelKvErrorKind::Validation,
-                             std::string("non-finite ") + label);
-      }
-    }
-  };
-  for (const auto &m : plan.mambaLayers) {
-    checkFinite(m.convState, "Cascade Mamba-2 conv state");
-    checkFinite(m.ssmState, "Cascade Mamba-2 SSM state");
-  }
-  for (const auto &a : plan.attnLayers) {
-    checkFinite(a.kHtd, "Cascade attention key state");
-    checkFinite(a.vHtd, "Cascade attention value state");
-  }
-  checkFinite(plan.lastHidden, "Cascade last_hidden state");
+  validateChspFiniteness(plan);
   scrub();
-  chsp_ = plan;
-  guard_ = MongrelKvPrefixGuard(plan.nPos);
+  const uint32_t nPos = plan.nPos;
   isolation_ = plan.isolation;
+  chsp_ = plan;
+  guard_ = MongrelKvPrefixGuard(nPos);
 }
 
 void SplashMongrelKvPool::appendSuffixToken(uint32_t logicalPos, float sentinel) {

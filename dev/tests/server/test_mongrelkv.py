@@ -1225,6 +1225,268 @@ class MongrelKvConformanceAndSecurityTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.status, 400)
                 self.assertEqual(ctx.exception.code, "invalid_mongrel_kv_request")
 
+    def test_fast_path_mkkv_skips_fp32_decode_and_supports_lazy_materialize(self):
+        import numpy as np
+
+        mk_sdk = mongrelkv._load_canonical_sdk()
+        cfg = mongrelkv.MongrelKvConfig(
+            allowed_dirs=(self.conf,),
+            strict_bolt_geometry=True,
+            kv_format="bf16",
+            state_format="fp32",
+        )
+        mkkv_vecs = [v for v in self.vectors["positive"] if v["format"] == "MKKV"]
+        self.assertEqual(len(mkkv_vecs), 5)
+
+        for vec in mkkv_vecs:
+            with self.subTest(vector=vec["id"]):
+                spec = {
+                    "path": vec["path"],
+                    "expected_crc32": vec["crc32"],
+                    "expected_sha256": vec["sha256"],
+                }
+                body = self._base_chat_body(spec)
+
+                # Default forwarding path (decode_tensors=False) MUST NOT unpack MKKV to FP32,
+                # and MUST compute CRC32 strictly once per blob.
+                import importlib
+
+                mk_mkkv_mod = importlib.import_module("mongrelkv.mkkv")
+                mk_sec_mod = importlib.import_module("mongrelkv.security")
+                crc_spy = mock.MagicMock(wraps=mk_sec_mod.compute_crc32)
+                with (
+                    mock.patch.object(
+                        mk_sdk,
+                        "parse_mkkv",
+                        side_effect=AssertionError("eager parse_mkkv must not run on fast path"),
+                    ),
+                    mock.patch.object(
+                        mk_mkkv_mod,
+                        "parse_mkkv",
+                        side_effect=AssertionError("eager parse_mkkv must not run on fast path"),
+                    ),
+                    mock.patch.object(
+                        mk_mkkv_mod,
+                        "dequantize_mkkv_tensor",
+                        side_effect=AssertionError("FP32 dequant must not run on fast path"),
+                    ),
+                    mock.patch.object(mk_sec_mod, "compute_crc32", side_effect=crc_spy),
+                ):
+                    fast = mongrelkv.prepare_mongrel_kv_prefix(
+                        cfg,
+                        body,
+                        family_name="Bolt-E4B",
+                        max_context_tokens=131072,
+                    )
+                self.assertEqual(crc_spy.call_count, 1)
+                self.assertEqual(fast.format, "MKKV")
+                self.assertEqual(len(fast.decoded_pages), 1)
+                vpage = fast.decoded_pages[0]
+                self.assertIsInstance(vpage, mongrelkv.ValidatedMkkvPage)
+                self.assertEqual(vpage.version, vec["version"])
+                self.assertEqual(vpage.n_tokens, vec["n_tokens"])
+
+                # Lazy materialization & explicit decode_tensors=True return identical FP32 tensors.
+                materialized = fast.materialize_pages()
+                eager = mongrelkv.prepare_mongrel_kv_prefix(
+                    cfg,
+                    body,
+                    family_name="Bolt-E4B",
+                    max_context_tokens=131072,
+                    decode_tensors=True,
+                )
+                self.assertEqual(fast.isolation_key, eager.isolation_key)
+                self.assertEqual(fast.cache_salt_u128, eager.cache_salt_u128)
+                self.assertEqual(fast.page_sha256s, eager.page_sha256s)
+                self.assertEqual(fast.unpopulated_swa_layers, eager.unpopulated_swa_layers)
+
+                mat_page = materialized[0]
+                eager_page = eager.decoded_pages[0]
+                self.assertIsInstance(mat_page, mk_sdk.MongrelKVPage)
+                self.assertIsInstance(eager_page, mk_sdk.MongrelKVPage)
+                self.assertEqual(mat_page.layer_ids, eager_page.layer_ids)
+                for ml, el in zip(mat_page.layers, eager_page.layers, strict=True):
+                    self.assertTrue(np.array_equal(ml.k, el.k))
+                    self.assertTrue(np.array_equal(ml.v, el.v))
+
+    def test_fast_path_mkkv_manifest_cross_checks_and_binary_rejections(self):
+        import struct
+        import numpy as np
+
+        mk_sdk = mongrelkv._load_canonical_sdk()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = mongrelkv.MongrelKvConfig(
+                allowed_dirs=(root,),
+                strict_bolt_geometry=True,
+                kv_format="bf16",
+            )
+
+            # 1. Manifest cross-checks on fast path (representation_kind, layer_set, quant, dtype, shape).
+            bound = self.vectors["security"]["bound_bundle"]
+            shutil.copyfile(self.conf / bound["page_path"], root / "bound.mkkv")
+            shutil.copyfile(self.conf / bound["raw_path"], root / "bound.raw")
+            base_man = json.loads((self.conf / bound["manifest_path"]).read_text())
+            base_man.pop("manifest_hmac_hex", None)
+            base_man.pop("system_prompt_sha256", None)
+            base_man.pop("base_fingerprint", None)
+            (root / "good.manifest.json").write_text(json.dumps(base_man))
+
+            ok = mongrelkv.prepare_mongrel_kv_prefix(
+                cfg,
+                self._base_chat_body({"path": "bound.mkkv", "manifest_path": "good.manifest.json"}),
+                family_name="Bolt-E4B",
+                max_context_tokens=131072,
+            )
+            self.assertIsInstance(ok.decoded_pages[0], mongrelkv.ValidatedMkkvPage)
+
+            manifest_mutations = (
+                ("bad_rep", {"representation_kind": "qwen4_hybrid_state"}),
+                ("bad_layers", {"layer_set": [5, 11, 17]}),
+                ("bad_layers_type", {"layer_set": [5, True, 17, 23]}),
+                ("bad_quant", {"quantization": "bf16"}),
+                ("bad_dtype", {"dtype": "bf16"}),
+                ("bad_shape", {"shape": [4, 999, 2]}),
+            )
+            for tag, patch in manifest_mutations:
+                with self.subTest(manifest_mutation=tag):
+                    bad_man = {**base_man, **patch}
+                    mname = f"{tag}.manifest.json"
+                    (root / mname).write_text(json.dumps(bad_man))
+                    with self.assertRaises(APIError) as ctx:
+                        mongrelkv.prepare_mongrel_kv_prefix(
+                            cfg,
+                            self._base_chat_body({"path": "bound.mkkv", "manifest_path": mname}),
+                            family_name="Bolt-E4B",
+                            max_context_tokens=131072,
+                        )
+                    self.assertEqual(ctx.exception.code, "mongrel_kv_security_error")
+
+            # CRC32 and SHA-256 mismatches fail closed with security error on fast path.
+            for bad_spec in (
+                {"path": "bound.mkkv", "manifest_path": "good.manifest.json", "expected_crc32": 0x12345678},
+                {"path": "bound.mkkv", "manifest_path": "good.manifest.json", "expected_sha256": "0" * 64},
+            ):
+                with self.assertRaises(APIError) as ctx:
+                    mongrelkv.prepare_mongrel_kv_prefix(
+                        cfg,
+                        self._base_chat_body(bad_spec),
+                        family_name="Bolt-E4B",
+                        max_context_tokens=131072,
+                    )
+                self.assertEqual(ctx.exception.code, "mongrel_kv_security_error")
+
+            # 2. Binary tensor invariant rejections without FP32 unpacking.
+            # BF16 large layer (>65536 elements to cover multi-chunk L2 scratch path): NaN & -Inf.
+            t_bf16 = 80  # 80 * 2 * 512 = 81920 > 65536
+            bf16_arr = np.full((t_bf16, 2, 512), 0.25, dtype=np.float32)
+            bf16_blob = mk_sdk.encode_mkkv_v1(
+                scope="donor_23_only",
+                quant=mk_sdk.KvQuantKind.BF16,
+                n_tokens=t_bf16,
+                layers_kv={23: (bf16_arr, bf16_arr)},
+                strict_bolt_geometry=True,
+            )
+            (root / "bf16_ok.mkkv").write_bytes(bf16_blob)
+            self.assertEqual(
+                mongrelkv.prepare_mongrel_kv_prefix(
+                    cfg,
+                    self._base_chat_body("bf16_ok.mkkv"),
+                    family_name="Bolt-E4B",
+                    max_context_tokens=131072,
+                ).total_tokens,
+                t_bf16,
+            )
+            # Corrupt BF16 element near the end of second 65536-elem chunk (header=20, desc=22).
+            k_off = mk_sdk.MKKV_HEADER_BYTES + mk_sdk.MKKV_V1_LAYER_DESC_BYTES
+            for label, bad_u16 in (("bf16_nan", 0x7FC0), ("bf16_ninf", 0xFF80)):
+                with self.subTest(corruption=label):
+                    corrupt = bytearray(bf16_blob)
+                    struct.pack_into("<H", corrupt, k_off + 70000 * 2, bad_u16)
+                    (root / f"{label}.mkkv").write_bytes(corrupt)
+                    with self.assertRaises(APIError) as ctx:
+                        mongrelkv.prepare_mongrel_kv_prefix(
+                            cfg,
+                            self._base_chat_body(f"{label}.mkkv"),
+                            family_name="Bolt-E4B",
+                            max_context_tokens=131072,
+                        )
+                    self.assertEqual(ctx.exception.code, "invalid_mongrel_kv_page")
+
+            # INT8_G32 corruptions: -128 byte, neg scale, -0.0 scale, zero-scale-nonzero-q, NaN scale.
+            i8_arr = np.linspace(-1.0, 1.0, 4 * 2 * 512, dtype=np.float32).reshape(4, 2, 512)
+            i8_blob = mk_sdk.encode_mkkv_v1(
+                scope="donor_23_only",
+                quant=mk_sdk.KvQuantKind.INT8_G32,
+                n_tokens=4,
+                layers_kv={23: (i8_arr, i8_arr)},
+                strict_bolt_geometry=True,
+            )
+            n_el_i8 = 4 * 2 * 512
+            ks_off_i8 = k_off + 2 * n_el_i8
+            i8_cases = [
+                ("i8_minus128", lambda b: b.__setitem__(k_off + 11, 0x80)),
+                ("i8_neg_scale", lambda b: struct.pack_into("<H", b, ks_off_i8, 0xBC00)),
+                ("i8_neg_zero_scale", lambda b: struct.pack_into("<H", b, ks_off_i8, 0x8000)),
+                ("i8_nan_scale", lambda b: struct.pack_into("<H", b, ks_off_i8, 0x7E00)),
+                (
+                    "i8_zero_scale_nonzero_q",
+                    lambda b: (
+                        struct.pack_into("<H", b, ks_off_i8, 0x0000),
+                        b.__setitem__(k_off + 3, 1),
+                    ),
+                ),
+            ]
+            for label, mutator in i8_cases:
+                with self.subTest(corruption=label):
+                    corrupt = bytearray(i8_blob)
+                    mutator(corrupt)
+                    (root / f"{label}.mkkv").write_bytes(corrupt)
+                    with self.assertRaises(APIError) as ctx:
+                        mongrelkv.prepare_mongrel_kv_prefix(
+                            cfg,
+                            self._base_chat_body(f"{label}.mkkv"),
+                            family_name="Bolt-E4B",
+                            max_context_tokens=131072,
+                        )
+                    self.assertEqual(ctx.exception.code, "invalid_mongrel_kv_page")
+
+            # INT4_G32 +Inf scale, trailing byte, truncated payload, and v2 quant_id=0.
+            i4_blob = mk_sdk.encode_mkkv_v1(
+                scope="donor_23_only",
+                quant=mk_sdk.KvQuantKind.INT4_G32,
+                n_tokens=4,
+                layers_kv={23: (i8_arr, i8_arr)},
+                strict_bolt_geometry=True,
+            )
+            ks_off_i4 = k_off + 2 * (n_el_i8 // 2)
+            v2_blob = mk_sdk.encode_mkkv_v2(
+                scope="donor_23_only",
+                n_tokens=4,
+                layers_kv={23: (i8_arr, i8_arr)},
+                layer_quants={23: mk_sdk.KvQuantKind.INT4_G32},
+                strict_bolt_geometry=True,
+            )
+            other_corrupts = [
+                ("i4_inf_scale", bytearray(i4_blob)),
+                ("trailing_byte", bytearray(i4_blob) + b"\x00"),
+                ("truncated_byte", bytearray(i4_blob[:-1])),
+                ("v2_quant0", bytearray(v2_blob)),
+            ]
+            struct.pack_into("<H", other_corrupts[0][1], ks_off_i4, 0x7C00)
+            other_corrupts[3][1][mk_sdk.MKKV_HEADER_BYTES + 4] = 0
+            for label, payload in other_corrupts:
+                with self.subTest(corruption=label):
+                    (root / f"{label}.mkkv").write_bytes(payload)
+                    with self.assertRaises(APIError) as ctx:
+                        mongrelkv.prepare_mongrel_kv_prefix(
+                            cfg,
+                            self._base_chat_body(f"{label}.mkkv"),
+                            family_name="Bolt-E4B",
+                            max_context_tokens=131072,
+                        )
+                    self.assertEqual(ctx.exception.code, "invalid_mongrel_kv_page")
+
 
 if __name__ == "__main__":
     unittest.main()

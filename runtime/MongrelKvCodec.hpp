@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -214,6 +215,25 @@ struct IsolationToken final {
   bool skipDiskTier = true;
 };
 
+struct ValidatedFinitenessFlag final {
+  bool value = false;
+
+  ValidatedFinitenessFlag() = default;
+  explicit ValidatedFinitenessFlag(bool v) noexcept : value(v) {}
+  ValidatedFinitenessFlag(const ValidatedFinitenessFlag &) noexcept : value(false) {}
+  ValidatedFinitenessFlag &operator=(const ValidatedFinitenessFlag &) noexcept {
+    value = false;
+    return *this;
+  }
+  ValidatedFinitenessFlag(ValidatedFinitenessFlag &&other) noexcept
+      : value(std::exchange(other.value, false)) {}
+  ValidatedFinitenessFlag &operator=(ValidatedFinitenessFlag &&other) noexcept {
+    if (this != &other) value = std::exchange(other.value, false);
+    return *this;
+  }
+  [[nodiscard]] explicit operator bool() const noexcept { return value; }
+};
+
 struct SparseMkkvLayerHydration final {
   uint16_t layerId = 0;
   uint16_t headDim = 0;
@@ -231,6 +251,7 @@ struct SparseMkkvHydration final {
   std::vector<uint16_t> unpopulatedSwaLayers;
   uint32_t swaSkipTokens = 0;
   IsolationToken isolation;
+  ValidatedFinitenessFlag finiteValidated;
 
   void scrub() noexcept;
   ~SparseMkkvHydration() { scrub(); }
@@ -283,6 +304,7 @@ struct Qwen4MhspHydration final {
   std::vector<int64_t> pleTokenHistory; // exact context_len = pleNgram - 1, EOS-padded
   std::vector<float> lastHNextn;
   IsolationToken isolation;
+  ValidatedFinitenessFlag finiteValidated;
 
   void scrub() noexcept;
   ~Qwen4MhspHydration() { scrub(); }
@@ -317,6 +339,7 @@ struct CascadeChspHydration final {
   std::vector<CascadeAttnHydration> attnLayers;
   std::vector<float> lastHidden;
   IsolationToken isolation;
+  ValidatedFinitenessFlag finiteValidated;
 
   void scrub() noexcept;
   ~CascadeChspHydration() { scrub(); }
@@ -330,6 +353,10 @@ struct CascadeChspHydration final {
 using HydratedPrefix = std::variant<SparseMkkvHydration, Qwen4MhspHydration, CascadeChspHydration>;
 
 void secureZeroBytes(void *ptr, size_t len) noexcept;
+void sha256(std::span<const uint8_t> data, uint8_t outDigest[MK_SHA256_BYTES]) noexcept;
+void sha256Scalar(std::span<const uint8_t> data, uint8_t outDigest[MK_SHA256_BYTES]) noexcept;
+[[nodiscard]] bool hasHardwareSha256() noexcept;
+[[nodiscard]] uint32_t crc32(std::span<const uint8_t> data, uint32_t initialCrc = 0u) noexcept;
 [[nodiscard]] std::string escapeStandardCacheSalt(std::string_view salt);
 [[nodiscard]] IsolationToken computeIsolationToken(
     std::optional<std::string_view> tenantId,
@@ -341,7 +368,27 @@ void secureZeroBytes(void *ptr, size_t len) noexcept;
     std::span<const float> ring, uint32_t nPos, uint32_t stride, uint32_t idxHd);
 [[nodiscard]] std::vector<int64_t> trailingPleTokenHistory(
     std::span<const int32_t> tokHist, uint32_t ngramSize, int64_t eosTokenId);
+void narrowF32CheckedInto(std::span<const float> values, std::span<uint16_t> out, bool toFp16);
 [[nodiscard]] std::vector<uint16_t> narrowF32Checked(std::span<const float> values, bool toFp16);
+void dequantizeMkkvToNarrowedHtd(
+    const mk_mkkv_layer_view_t &layer,
+    uint32_t srcTokens,
+    uint32_t dstTotalTokens,
+    uint32_t dstTokenOffset,
+    uint16_t nKvHeads,
+    bool toFp16,
+    std::span<uint16_t> dstKHtd,
+    std::span<uint16_t> dstVHtd);
+void dequantizeHybridKvToNarrowedHtd(
+    std::span<const uint8_t> kBytes,
+    std::span<const uint8_t> vBytes,
+    uint8_t kvType,
+    uint32_t nPos,
+    uint32_t nKvHeads,
+    uint32_t headDim,
+    bool toFp16,
+    std::span<uint16_t> dstKHtd,
+    std::span<uint16_t> dstVHtd);
 
 [[nodiscard]] HydratedPrefix loadAndHydrate(
     const Policy &policy,
