@@ -1144,10 +1144,13 @@ void Engine::suspendLane(Request &active, uint64_t workEnd, metal::AllocationFai
     throw std::logic_error("request cannot be suspended");
   }
   // A decoding lane holds an anchor unless its first mask has yet to select one.
-  if (scheduler_.phase(active.request.id) == Phase::Decode)
+  const Phase phase = scheduler_.phase(active.request.id);
+  if (phase == Phase::Decode)
     active.suspendedWithAnchor =
         scheduler_.decodeStage(active.request.id) == DecodeStage::Regular;
   active.suspendedAt = std::max(active.suspendedAt.value_or(0), static_cast<uint32_t>(completedTokens(active)));
+  ++active.timing.suspensions;
+  active.timing.decodeSuspensions += phase != Phase::Prefill;
   vacateLane(active, true);
   active.resumeKvTargetTokens = workEnd;
   active.replayTokens = static_cast<uint32_t>(active.exactTokens.size());

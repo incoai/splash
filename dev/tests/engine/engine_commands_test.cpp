@@ -181,10 +181,14 @@ TEST(ImageUnitsInterleaveDecodeAndEndAtACancel) {
       require(ran == "idididp",
               "image units ran " + ran + ", not each followed by the decoding lane and then the rows");
       require(model.prefillRows == 100 + 300, "a prompt's rows ran other than once after its images");
+      tickUntil(engine, now, "the prompt with images sent no token", [&] { return events.outputs.contains(2); });
     }
     engine.cancel(1, 0.0);
     if (!cancel) engine.cancel(2, 0.0);
     runUntilIdle(engine);
+    require(std::ranges::count(commands, 'i') > 0 &&
+                events.timings.at(2).prefillWallMicros == uint64_t(std::ranges::count(commands, 'p')) * 250'000,
+            "a request's prefill wall is not that of its rows without its image units");
   }
 }
 
@@ -379,6 +383,8 @@ TEST(PrefillPassesInterleaveDecodeAndEndAtACancel) {
     if (!cancel)
       engine.cancel(2, 0.0);
     runUntilIdle(engine);
+    require(events.timings.at(2).prefillWallMicros == uint64_t(passes()) * 500'000,
+            "a prefill in passes did not charge every pass's wall to its request");
   }
 }
 

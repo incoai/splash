@@ -27,6 +27,7 @@ empty; Messages requires it.
 | `POST /v1/memory/release` | Frees the model's memory now, as `--idle-release` does; the next request loads it again. No body, or `{}`. Answers `200` with `{"released": true, "weights": …}`; `409 engine_busy` while a request runs or the weights load; `503 engine_busy` when the engine does not answer within 5 s; `503 engine_recovering` or `server_shutdown`; `500 engine_failed` once the engine has stopped for good |
 | `POST /v1/gpu-share` | Sets `--gpu-share` while the server runs. The body is `{"percent": P}`, 50 to 100. Answers `200` with `{"gpu_share": …}`; `202` when the engine takes it only after a long command; `400` for another body, `401` without the key, `415` for a body not sent as JSON; `503 engine_busy`, `engine_recovering`, `server_shutdown` or `runtime_unavailable` |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
+| `GET /requests` | The newest finished requests' timing records ([status](#status-readiness-and-metrics)) |
 | `GET /health` | 200 while the server answers; public |
 | `GET /ready` | 200 while the server takes requests, else 503; public |
 | `GET /` | The chat page; public, off with `--no-webui` |
@@ -315,8 +316,18 @@ for a drafted request `draft_n` and `draft_n_accepted`. The times start when the
 engine starts the request and leave out the queue; the rates count only the tokens
 of their interval, and one that cannot be given is 0. Chat and text completions
 also return `metrics`: `request_latency` (with `ttft_ms`), `speculation` (the
-draft's counts and `cycles`) and `cache` (with `deduplicated_tokens`, whose KV was
-swapped for a cached copy).
+draft's counts and `cycles`), `cache` (with `deduplicated_tokens`, whose KV was
+swapped for a cached copy) and `engine`, the engine's work on the request:
+
+- `prefill_start_tokens`: the cached tokens its first start resumed from;
+- `prefilled_tokens`, `replay_tokens`: the tokens it read, and those of them it
+  read again after a suspension;
+- `prefill_wall_ms`, `decode_wall_ms`: the time of every command it took part in,
+  in full, so the times of concurrent requests overlap. Encoding its images counts
+  in neither, nor does the command that runs as it is cancelled or stopped;
+- `decode_steps`: the writing steps it took part in;
+- `suspensions`, `decode_suspensions`: how often it gave way, for memory or a
+  higher priority, and those of them while it wrote.
 
 ### Going on from a reply
 
@@ -673,6 +684,19 @@ counters ending in `_total`, with latency histograms in seconds. The memory left
 metrics to be missing while the engine is unavailable, and counters to start over
 after a restart. A request's own counts are in its response's
 [usage](#usage-and-timings).
+
+`GET /requests` returns `{"requests": [...]}`, the newest 1,024 finished requests,
+oldest first, and with `?since=<unix ms>` only those that finished later (400 for a
+malformed value). Each has its `id` without the API's prefix (`chatcmpl-`, `cmpl-`,
+`resp_`, `msg_`), `finished_unix_ms`, `outcome`, `prompt_tokens`, `cached_tokens`,
+`prefill_tokens`, `completion_tokens`, of which `reasoning_tokens` and
+`output_tokens`, `ttft_ms`, `prefill_ms` (start to first token), `decode_ms` (first
+token to end), `wall_ms`, `drafted_tokens`, `accepted_draft_tokens`, `draft_cycles`
+and [`engine`](#usage-and-timings). One that failed has the `outcome` `error`, null
+times and zeros in `engine`; a chat reply's
+`reasoning_tokens` and `output_tokens` are null until the server has read it to the
+end, and stay null where it was cancelled or its client left first. The records are
+lost on a restart.
 
 `GET /status` returns JSON. A later release may add fields. A distribution
 (`p50`, `p95`, `p99`, `max`, `total`, `samples`) is in milliseconds, its

@@ -21,7 +21,7 @@ from .constraints import TokenConstraint
 from .diagnostics import log_unexpected, print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
-from .metrics import metrics_dict
+from .metrics import RequestRecords, engine_dict, metrics_dict
 from .output import Counts, StopSearch, TagMarker
 from .tool_schema import ToolPolicy, offers_calls
 
@@ -142,6 +142,8 @@ class NativeResult:
     draft_cycles: int = 0
     # The engine ended the response before max_new_tokens, as it could not hold more context.
     bounded: bool = False
+    # All zero for a request that never reached the engine.
+    engine_timing: wire.EngineTiming = wire.EngineTiming()
     # Where each token's text starts in the output's text.
     text_starts: array | tuple = ()
 
@@ -168,6 +170,8 @@ class Job:
     # None for no cap.
     thinking_token_budget: int | None = None
     reasoning_tokens: int = 0
+    # Its `GET /requests` record, once it has finished.
+    timing_record: dict | None = None
     events: queue.Queue = field(default_factory=queue.Queue)
     cancelled: threading.Event = field(default_factory=threading.Event)
     # The failure the server cancelled the job for.
@@ -208,6 +212,15 @@ class Job:
     # A 128-bit hash of the request's cache_salt; zero without one.
     cache_salt: int = 0
     latency: RequestLatency | None = None
+
+    def count_reasoning(self, tokens):
+        """Set the reasoning tokens, which the reply's reader counts after the engine's side has recorded the request."""
+        self.reasoning_tokens = tokens
+        if self.timing_record is not None:
+            self.timing_record.update(
+                reasoning_tokens=tokens,
+                output_tokens=max(0, self.timing_record["completion_tokens"] - tokens),
+            )
 
     @property
     def may_call_tools(self):
@@ -482,6 +495,8 @@ class NativeBackend:
         self.runtime = runtime
         self.tokenizer = tokenizer
         self.request_logger = request_logger
+        # Every finished request's record, for `GET /requests`.
+        self.request_records = RequestRecords()
         # None: only the chat format's own close of thinking.
         self.thinking_end = thinking_end
         self.active = {}
@@ -1380,6 +1395,7 @@ class NativeBackend:
                 accepted_draft_tokens=done.accepted_draft_tokens,
                 draft_cycles=done.draft_cycles,
                 bounded=done.bounded,
+                engine_timing=done.timing,
                 text_starts=state.streamer.text_starts,
             )
             if job.keep_reply is not None and stop_sequence is None:
@@ -1501,6 +1517,8 @@ class NativeBackend:
         return APIError(500, "internal server error", "internal_server_error")
 
     def _record(self, job, result=None, error=None, request_id=None):
+        job.timing_record = self._timing_record(job, result)
+        self.request_records.append(job.timing_record)
         record = {
             "outcome": result.reason if result else "error",
             "prompt_tokens": len(job.prompt_tokens),
@@ -1528,6 +1546,37 @@ class NativeBackend:
                 record["engine_reason"] = error.message
             error.logged = True
         self._log(record)
+
+    @staticmethod
+    def _timing_record(job, result):
+        """The `GET /requests` record of a finished request; one that ended in an error has no tokens and no timing.
+        A chat reply's split into reasoning and output is None until its reader has counted it (Job.count_reasoning),
+        and stays None where the reader left first: a cancelled reply, or a client lost at the end."""
+        completion_tokens = result.completion_tokens if result else 0
+        unread = completion_tokens and job.chat_format is not None
+        metrics = result.metrics if result else None
+        latency = metrics["request_latency"] if metrics else {}
+        return {
+            "id": job.public_id,
+            "finished_unix_ms": int(time.time() * 1000),
+            "outcome": result.reason if result else "error",
+            "prompt_tokens": len(job.prompt_tokens),
+            "cached_tokens": job.cache.matched_tokens,
+            "prefill_tokens": result.prefill_tokens if result else 0,
+            "completion_tokens": completion_tokens,
+            "reasoning_tokens": None if unread else 0,
+            "output_tokens": None if unread else completion_tokens,
+            "ttft_ms": latency.get("ttft_ms"),
+            "prefill_ms": latency.get("start_to_first_token_ms"),
+            "decode_ms": latency.get("first_token_to_done_ms"),
+            "wall_ms": latency.get("wall_ms"),
+            "drafted_tokens": result.drafted_tokens if result else 0,
+            "accepted_draft_tokens": result.accepted_draft_tokens if result else 0,
+            "draft_cycles": result.draft_cycles if result else 0,
+            "engine": (
+                metrics["engine"] if metrics else engine_dict(wire.EngineTiming())
+            ),
+        }
 
     def _log(self, record):
         try:

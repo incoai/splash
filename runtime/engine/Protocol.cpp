@@ -36,7 +36,7 @@ constexpr uint64_t kPromptProgressFixedBytes = 20;
 constexpr uint64_t kTokensFixedBytes = 16;
 constexpr uint64_t kMaskRequestFixedBytes = 24;
 constexpr uint64_t kPixelsRequestFixedBytes = 12;
-constexpr uint64_t kDoneFixedBytes = 62;
+constexpr uint64_t kDoneFixedBytes = 102;
 constexpr uint64_t kErrorFixedBytes = 27;
 constexpr uint64_t kStatusJsonFixedBytes = 8;
 constexpr uint64_t kStartFailedFixedBytes = 26;
@@ -515,9 +515,11 @@ std::optional<ProtocolIssue> validate(const DoneEvent &event, const ProtocolLimi
       return invalidEvent(IssueCode::InvalidCount, event.requestId,
                           "done option logit count must be in [2, 255]");
     }
+    const engine::EngineRequestTiming &timing = event.timing;
     if (event.reason != EngineFinishReason::Stop ||
         event.completionTokens != 0 || event.decodeMicros != 0 ||
-        speculation.draftedTokens != 0) {
+        speculation.draftedTokens != 0 || timing.decodeWallMicros != 0 ||
+        timing.decodeSteps != 0 || timing.decodeSuspensions != 0) {
       return invalidEvent(IssueCode::InvalidCount, event.requestId,
                           "scored done events must stop and carry no "
                           "completion or decode activity");
@@ -698,6 +700,14 @@ Writer encode(const DoneEvent &event) {
   writer.u32(event.speculation.draftedTokens);
   writer.u32(event.speculation.acceptedDraftTokens);
   writer.u32(event.speculation.cycles);
+  writer.u32(event.timing.prefillStartTokens);
+  writer.u32(event.timing.prefilledTokens);
+  writer.u64(event.timing.prefillWallMicros);
+  writer.u64(event.timing.decodeWallMicros);
+  writer.u32(event.timing.decodeSteps);
+  writer.u32(event.timing.suspensions);
+  writer.u32(event.timing.decodeSuspensions);
+  writer.u32(event.timing.replayTokens);
   writer.u32(static_cast<uint32_t>(event.optionLogits.size()));
   for (float logit : event.optionLogits)
     writer.f32(logit);

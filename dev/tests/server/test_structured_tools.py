@@ -572,6 +572,7 @@ class StructuredToolProjectionTest(unittest.TestCase):
         return SimpleNamespace(
             public_id="request",
             chat_format=QWEN,
+            count_reasoning=mock.Mock(),
             tool_policy=policy(),
             response_validator=validator,
             thinking=False,

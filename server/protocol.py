@@ -13,7 +13,7 @@ from enum import IntEnum, IntFlag
 from pathlib import Path
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 21
+PROTOCOL_VERSION = 22
 # Magic, protocol version, frame type and payload length.
 FRAME_HEADER_BYTES = 16
 STATUS_SCHEMA_VERSION = 9
@@ -65,7 +65,7 @@ _TOKENS = struct.Struct("<QII")
 _MASK_REQUEST = struct.Struct("<QQII")
 # Request id, span count; the span indices follow.
 _PIXELS_REQUEST = struct.Struct("<QI")
-_DONE = struct.Struct("<QBBIIQQQIIIII")
+_DONE = struct.Struct("<QBBIIQQQIIIIIIQQIIIII")
 # Failure class, retryable, retry after, request, capacity limit, fits tokens,
 # code bytes, message bytes.
 _ERROR = struct.Struct("<BBIQBIII")
@@ -85,7 +85,7 @@ assert _REQUEST.size == 142
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
-assert _DONE.size == 62
+assert _DONE.size == 102
 assert _ERROR.size == 27
 assert _STATUS_JSON.size == 8
 assert _START_FAILED.size == 26
@@ -485,6 +485,21 @@ class FinishReason(IntEnum):
 
 
 @dataclass(slots=True, frozen=True)
+class EngineTiming:
+    """The engine's work on one request (EngineRequestTiming). A wall is the full wall of
+    every command the request rode in, so concurrent requests' walls overlap."""
+
+    prefill_start_tokens: int = 0
+    prefilled_tokens: int = 0
+    prefill_wall_micros: int = 0
+    decode_wall_micros: int = 0
+    decode_steps: int = 0
+    suspensions: int = 0
+    decode_suspensions: int = 0
+    replay_tokens: int = 0
+
+
+@dataclass(slots=True, frozen=True)
 class DoneEvent:
     request_id: int
     reason: FinishReason
@@ -504,6 +519,7 @@ class DoneEvent:
     # A LENGTH end short of the request's own maximum, at a memory or SSD quota
     # bound of the engine.
     bounded: bool = False
+    timing: EngineTiming = EngineTiming()
 
 
 class CapacityLimit(IntEnum):
@@ -1167,6 +1183,14 @@ def _decode_event(frame: Frame) -> EngineEvent:
             drafted,
             accepted,
             cycles,
+            prefill_start_tokens,
+            prefilled_tokens,
+            prefill_wall_micros,
+            decode_wall_micros,
+            decode_steps,
+            suspensions,
+            decode_suspensions,
+            replay_tokens,
             logit_count,
         ) = _DONE.unpack_from(payload)
         logits = _tail(
@@ -1200,6 +1224,16 @@ def _decode_event(frame: Frame) -> EngineEvent:
             accepted,
             cycles,
             bool(bounded),
+            EngineTiming(
+                prefill_start_tokens,
+                prefilled_tokens,
+                prefill_wall_micros,
+                decode_wall_micros,
+                decode_steps,
+                suspensions,
+                decode_suspensions,
+                replay_tokens,
+            ),
         )
         # Each cycle verified at least one drafted token and accepted at most all.
         if accepted > drafted or cycles > drafted or (drafted and not cycles):
@@ -1215,6 +1249,9 @@ def _decode_event(frame: Frame) -> EngineEvent:
             or event.completion_tokens
             or event.decode_micros
             or drafted
+            or event.timing.decode_wall_micros
+            or event.timing.decode_steps
+            or event.timing.decode_suspensions
         ):
             _fatal(
                 IssueCode.INVALID_COUNT,

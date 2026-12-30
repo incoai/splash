@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from install import assembly, hub
 from install.models import ModelError
@@ -117,6 +117,9 @@ CHAT_ASSETS = {
     )
 }
 FAVICON_SVG = Path(__file__).with_name("favicon.svg").read_bytes()
+# `GET /requests?since=` takes non-negative integer Unix milliseconds; 19
+# digits bound the parse while covering any real timestamp.
+SINCE_UNIX_MS_PATTERN = re.compile(r"[0-9]{1,19}")
 
 
 def _content_length(value):
@@ -127,6 +130,21 @@ def _content_length(value):
         return int(value)
     except ValueError:
         return None
+
+
+def _requests_since(raw_path):
+    """Parse the optional `since` query value of `GET /requests`.
+
+    Returns None without one. A repeated, empty, negative or non-integer value
+    raises a 400 APIError.
+    """
+    query = raw_path.partition("?")[2].partition("#")[0]
+    values = parse_qs(query, keep_blank_values=True).get("since")
+    if values is None:
+        return None
+    if len(values) != 1 or not SINCE_UNIX_MS_PATTERN.fullmatch(values[0]):
+        raise APIError(400, "since must be one integer of Unix milliseconds")
+    return int(values[0])
 
 
 def _normalize_path(raw_path):
@@ -524,6 +542,15 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def _get_status(self):
         self.send_json(200, self.server.status())
 
+    def _get_requests(self):
+        try:
+            since = _requests_since(self.path)
+        except APIError as error:
+            self.safe_error(error)
+            return
+        records = self.app.backend.request_records.finished_after(since)
+        self.send_json(200, {"requests": records})
+
     def _get_metrics(self):
         self._send(
             200,
@@ -817,7 +844,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         stopped = result.stop_sequence is not None
         if reader:
             publish(reader.finish(at_length, stopped))
-            job.reasoning_tokens = reader.reasoning_tokens(result.text_starts)
+            job.count_reasoning(reader.reasoning_tokens(result.text_starts))
         content = "".join(read["content"])
         calls = reader.calls if reader else []
         if not (at_length or stopped or calls):
@@ -937,6 +964,7 @@ ROUTES = {
     ("GET", "/health"): Route(FrontendHandler._get_health, public=True),
     ("GET", "/ready"): Route(FrontendHandler._get_ready, public=True),
     ("GET", "/status"): Route(FrontendHandler._get_status),
+    ("GET", "/requests"): Route(FrontendHandler._get_requests),
     ("GET", "/metrics"): Route(FrontendHandler._get_metrics),
     ("GET", dialects.responses.RESPONSE_PATH): Route(dialects.responses.get),
     ("DELETE", dialects.responses.RESPONSE_PATH): Route(dialects.responses.delete),

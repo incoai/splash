@@ -1755,6 +1755,11 @@ with how it exited.
 `Stop` ends a request whose text met a stop condition as completed; `Cancel`
 ends it as cancelled. An engine whose input closes stops as on a stop signal.
 
+`Done` carries the engine's record of its request's work (`EngineRequestTiming`):
+the depth its start restored, the rows it prefilled, the full walls of the
+commands it rode in, its decode steps, and its suspensions with what they
+replayed. A command that several requests share counts in full for each.
+
 `runtime/Supervision.hpp` holds every time limit that one process holds another
 to, with its reason. The server derives its own from these
 (`server/supervision.py`), and the app mirrors one. Change them there alone.
