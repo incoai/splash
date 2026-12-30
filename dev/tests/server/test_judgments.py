@@ -356,6 +356,44 @@ class JudgmentTests(HarnessTestCase):
                 )
         self.assertEqual(runtime.requests, [])
 
+    def test_systemone_limits_score_levels_separately_from_choice_options(self):
+        runtime = FakeRuntime(Plan(logits=(0.0,) * 10), Plan(logits=(0.0,) * 11))
+        harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
+        levels = [str(i) for i in range(11)]
+        path = "/v1/systemone"
+        body = {"model": "test-model", "state": "evidence"}
+        questions = {
+            "rating": {"type": "score", "criteria": levels[:10]},
+            "team": {"type": "choice", "criteria": dict.fromkeys(levels)},
+        }
+        result = harness.post(path, body | {"questions": questions})
+        self.assertEqual(len(result["answers"]["rating"]["legend"]), 10)
+        self.assertEqual(len(result["answers"]["team"]["probabilities"]), 11)
+        questions["rating"]["criteria"] = levels
+        [error] = harness.post(path, body | {"questions": questions}, status=422)[
+            "detail"
+        ]
+        self.assertEqual(error["loc"], ["body", "questions", "rating", "criteria"])
+        self.assertIn("10", error["msg"])
+        self.assertEqual(len(runtime.requests), 2)
+
+    def test_systemone_assets_must_be_a_nonempty_map_when_supplied(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        body = {
+            "model": "test-model",
+            "state": {},
+            "questions": {"q": {"type": "choice", "criteria": {"one": None}}},
+        }
+        for assets in ({}, [], "file", None):
+            with self.subTest(assets=assets):
+                payload = harness.post(
+                    "/v1/systemone", body | {"assets": assets}, status=422
+                )
+                [error] = payload["detail"]
+                self.assertEqual(error["loc"], ["body", "assets"])
+        self.assertEqual(runtime.requests, [])
+
     def test_systemone_refuses_a_field_it_does_not_read(self):
         runtime = FakeRuntime(*(Plan(logits=(1.0, 0.0)) for _ in range(9)))
         harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
@@ -365,13 +403,62 @@ class JudgmentTests(HarnessTestCase):
         body = {"state": "evidence", "model": "test-model", "questions": questions}
         unset = {"type": "noul", "instructions": None, "criteria": None, "assets": None}
         nulls = body | {"questions": questions | {"first": unset}}
-        for sent in (body, body | {"temperature": 0.0}, nulls):
+        for sent in (body, body | {"temperature": 0.0}, nulls | {"priority": None}):
             payload = harness.post("/v1/systemone", sent)
             self.assertEqual(payload["answers"].keys(), questions.keys())
-        [error] = harness.post("/v1/systemone", body | {"images": []}, status=422)[
-            "detail"
-        ]
-        self.assertEqual(error["loc"], ["body", "images"])
+        for images in ([], None):
+            error = harness.post("/v1/systemone", body | {"images": images}, status=400)
+            self.assertEqual(
+                error, {"detail": {"message": "Unknown top-level field: images"}}
+            )
+        self.assertEqual(len(runtime.requests), 9)
+
+    def test_systemone_distinguishes_unknown_models_from_missing_fields(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        path = "/v1/systemone"
+        body = {"state": {}, "questions": {"q": {"type": "noul"}}}
+        error = harness.post(path, body | {"model": "jev"}, status=400)
+        self.assertEqual(error, {"detail": {"message": "Unknown model: jev"}})
+        long_name = "模型" * 2048
+        error = harness.post(path, body | {"model": long_name}, status=400)
+        message = error["detail"]["message"]
+        self.assertTrue(message.startswith("Unknown model: 模型"))
+        self.assertLess(len(message), len(long_name))
+        self.assertTrue(message.endswith("…"))
+        error = harness.post(path, {"questions": body["questions"]}, status=422)
+        self.assertEqual(
+            [item["loc"] for item in error["detail"]],
+            [["body", "model"], ["body", "state"]],
+        )
+        self.assertEqual(runtime.requests, [])
+
+    def test_systemone_counts_nesting_from_each_input_field(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime)
+        nested = "value"
+        for _ in range(32):
+            nested = [{"key": nested}]
+        question = {
+            "type": "choice",
+            "instructions": nested,
+            "criteria": {"a": nested[0]},
+        }
+        body = {"model": "test-model", "state": nested, "questions": {"q": question}}
+        harness.post("/v1/systemone", body)
+        for key, value in (
+            ("state", [nested]),
+            ("instructions", [nested]),
+            ("criteria", {"a": nested}),
+        ):
+            with self.subTest(key=key):
+                extra = {key: value}
+                if key != "state":
+                    extra = {"questions": {"q": question | extra}}
+                error = harness.post("/v1/systemone", body | extra, status=400)
+                self.assertIn(key, error["detail"]["message"])
+                self.assertIn("64", error["detail"]["message"])
+        self.assertEqual(runtime.requests, [])
 
     def test_systemone_singleton_domains_need_no_native_request(self):
         runtime = FakeRuntime()
@@ -392,8 +479,45 @@ class JudgmentTests(HarnessTestCase):
         )
         self.assertEqual(response["answers"]["choice"]["probabilities"], {"only": 1.0})
         self.assertEqual(response["answers"]["score"]["score"], 0.0)
+        for answer in response["answers"].values():
+            self.assertEqual(answer["confidence"], 1.0)
         self.assertEqual(response["usage"], {"input_tokens": 0, "output_tokens": 0})
         self.assertEqual(runtime.requests, [])
+
+    def test_systemone_confidence_uses_the_peak_and_ordered_level_distances(self):
+        def scores(*weights):
+            return Plan(logits=tuple(map(math.log, weights)))
+
+        runtime = FakeRuntime(
+            scores(1, 3),
+            scores(2, 1, 1),
+            scores(1, 8, 1),
+            scores(6, 1, 1, 2),
+            scores(1, 1, 1, 1),
+        )
+        harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
+        result = harness.post(
+            "/v1/systemone",
+            {
+                "model": "test-model",
+                "state": "evidence",
+                "questions": {
+                    "present": {"type": "noul"},
+                    "team": {"type": "choice", "criteria": dict.fromkeys("abc")},
+                    "middle": {"type": "score", "criteria": list("abc")},
+                    "edge": {"type": "score", "criteria": list("abcd")},
+                    "flat": {"type": "score", "criteria": list("abcd")},
+                },
+            },
+        )
+        answers = result["answers"]
+        self.assertNotIn("confidence", answers["present"])
+        self.assertAlmostEqual(answers["team"]["confidence"], 0.25)
+        self.assertAlmostEqual(answers["middle"]["confidence"], 0.7)
+        self.assertAlmostEqual(answers["edge"]["confidence"], 0.1)
+        self.assertAlmostEqual(answers["edge"]["score"], 0.9)
+        self.assertEqual(answers["flat"]["confidence"], 0.0)
+        self.assertEqual(result["usage"]["output_tokens"], 0)
 
     def test_systemone_render_failure_is_a_request_error(self):
         class QuestionRenderFails(CharTokenizer):
@@ -419,8 +543,8 @@ class JudgmentTests(HarnessTestCase):
                     status=400,
                 )
                 self.assertEqual(
-                    payload["error"]["message"],
-                    "question prompt could not be rendered",
+                    payload,
+                    {"detail": {"message": "question prompt could not be rendered"}},
                 )
                 self.assertEqual(runtime.requests, [])
 

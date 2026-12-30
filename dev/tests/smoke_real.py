@@ -63,6 +63,8 @@ def request(
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     payload = None if body is None else json.dumps(body).encode()
     headers = request_headers(payload is not None)
+    if path == "/v1/systemone" and body and body.get("assets"):
+        headers["TypeSafe-Danger-Zone-Images"] = "true"
     try:
         connection.request(method, path, payload, headers)
         response = connection.getresponse()
@@ -903,6 +905,7 @@ def run(port: int, model: str) -> None:
     vision = "image" in modalities
     if vision:
         run_images(port, model, nonce, switch)
+        run_image_judgments(port, model, nonce)
     else:
         run_text_only(port, model, nonce)
     run_protocol_extensions(port, model, vision, switch)
@@ -1410,6 +1413,58 @@ def wait_for_timeout_cleanup(port: int, before: dict) -> None:
             return
         require(time.monotonic() < limit, "scoring timeout cleanup did not finish")
         time.sleep(0.5)
+
+
+def run_image_judgments(port: int, model: str, nonce: str) -> None:
+    """A visual judgment and a mixed batch, sharing only this smoke's cache."""
+    from PIL import Image
+
+    image = Image.new("RGB", (448, 448), "white")
+    image.paste("red", (112, 112, 336, 336))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    asset = {
+        "type": "image",
+        "format": "png",
+        "data_base64": base64.b64encode(buffer.getvalue()).decode(),
+    }
+    body = {
+        "model": model,
+        "cache_salt": nonce,
+        "state": {"picture": nonce},
+        "assets": {nonce: asset},
+    }
+
+    def ask(**questions):
+        code, result = request(
+            port, "POST", "/v1/systemone", {**body, "questions": questions}
+        )
+        require(code == 200, f"visual System One failed with HTTP {code}: {result!r}")
+        require(result["usage"]["input_tokens"] > 0, "missing image prompt usage")
+        return result["answers"], result["usage"]["output_tokens"]
+
+    answers, generated = ask(
+        present={"type": "noul", "instructions": "Is there a red square?"}
+    )
+    require(generated == 0, "a visual judgment generated output")
+    require(answers["present"]["noul"] > 0.5, f"missed the red square: {answers!r}")
+    answers, generated = ask(
+        color={
+            "type": "choice",
+            "instructions": "What color is the square on the white background?",
+            "criteria": {"blue": None, "red": None},
+        },
+        location={"type": "box", "instructions": "the colored square in `picture`"},
+    )
+    require(answers["color"]["choice"] == "red", f"wrong square color: {answers!r}")
+    box = answers["location"]["box"]
+    require(
+        0 <= box["left"] < 0.5 < box["right"] <= 1
+        and 0 <= box["top"] < 0.5 < box["bottom"] <= 1,
+        f"box misses the center of the square: {box!r}",
+    )
+    require(0 < generated <= 32, f"unexpected box token count: {generated}")
+    print(f"system one images: PASS ({generated} box tokens, {box})", flush=True)
 
 
 def run_judgments(port: int, model: str, nonce: str) -> None:

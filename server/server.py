@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from install import assembly, hub
 from install.models import ModelError
@@ -328,9 +328,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", self._allow_origin)
             if self._allow_origin != ANY_ORIGIN:
                 self.send_header("Vary", "Origin")
-            self.send_header(
-                "Access-Control-Expose-Headers", "Retry-After, WWW-Authenticate"
-            )
+            exposed = "Retry-After, WWW-Authenticate"
+            if self.errors is dialects.scoring.ERRORS:
+                exposed += ", " + dialects.scoring.REQUEST_ID_HEADER
+            self.send_header("Access-Control-Expose-Headers", exposed)
         super().end_headers()
 
     def _send(self, status, data, content_type, retry_after=1):
@@ -388,28 +389,33 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # Inactivity allowed at any point, plus the body at the upload rate.
         return HTTP_IO_TIMEOUT + length / HTTP_UPLOAD_BYTES_PER_SECOND
 
-    def _read_json_body(self, deadline):
+    def _read_upload(self, deadline, *, systemone):
+        """Read and charge one upload, keeping the time bound finite on every route."""
         if self.headers.get_all("Transfer-Encoding"):
             raise APIError(400, "transfer encoding is not supported")
         encodings = self.headers.get_all("Content-Encoding", [])
+        encoding = encodings[0].strip().lower() if encodings else "identity"
         if len(encodings) > 1 or (
-            encodings and encodings[0].strip().lower() != "identity"
+            encoding != "identity"
+            and not (systemone and encoding in ("gzip", "x-gzip", "zstd"))
         ):
-            raise APIError(
-                415,
-                "compressed request bodies are not supported; turn compression off in "
-                "the client (in TypeSafe's SDKs, set compression to false)",
-            )
+            raise APIError(415, "unsupported Content-Encoding")
         content_types = self.headers.get_all("Content-Type", [])
         content_type = self.headers.get_content_type().lower()
         if len(content_types) != 1 or not (
             content_type == "application/json"
+            or (systemone and content_type == "multipart/form-data")
             or (
                 content_type.startswith("application/")
                 and content_type.endswith("+json")
             )
         ):
-            raise APIError(415, "Content-Type must be application/json")
+            types = (
+                "application/json or multipart/form-data"
+                if systemone
+                else "application/json"
+            )
+            raise APIError(415, f"Content-Type must be {types}")
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1:
             raise APIError(400, "exactly one Content-Length header is required")
@@ -425,6 +431,13 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 f"{self.server.max_request_bytes} bytes (--max-request-size)",
                 "request_too_large",
             )
+        limit = self.server.max_request_bytes
+        if systemone:
+            limit = min(limit, 32 << 20)
+            if length > limit:
+                raise APIError(
+                    413, "System One body exceeds 32 MiB", "request_too_large"
+                )
         # Bound total upload time even when a client keeps the socket active.
         deadline = min(deadline, time.monotonic() + self._upload_seconds(length))
         self._body_reservation = RequestBodyReservation(
@@ -444,6 +457,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
         finally:
             self._unread_body = length - len(payload)
             self.connection.settimeout(HTTP_IO_TIMEOUT)
+        return payload, content_types[0], encoding, limit
+
+    def _read_json_body(self, deadline):
+        payload, _, _, _ = self._read_upload(deadline, systemone=False)
         try:
             text = payload.decode(json.detect_encoding(payload), "surrogatepass")
             payload.clear()
@@ -458,6 +475,32 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 [field_error([], "request body must be an object")]
             )
         return body
+
+    def _read_systemone_body(self, deadline):
+        from .systemone_upload import parse_upload
+
+        upload = self._read_upload(deadline, systemone=True)
+        body, files = parse_upload(*upload, self.reserve_input)
+        self._check_systemone(body, files)
+        return body, files
+
+    def _check_systemone(self, body, files):
+        # A multipart client can name its model in the URL. Never let it
+        # select a different model from the one in the request part.
+        query = self.path.partition("?")[2].partition("#")[0]
+        models = parse_qs(query, keep_blank_values=True).get("model", [])
+        if models:
+            if len(models) != 1 or body.setdefault("model", models[0]) != models[0]:
+                raise APIError(400, "conflicting System One model names")
+        questions = body.get("questions")
+        box = isinstance(questions, dict) and any(
+            isinstance(q, dict) and q.get("type") == "box" for q in questions.values()
+        )
+        assets = body.get("assets")
+        if files or (isinstance(assets, dict) and assets) or box:
+            header = "TypeSafe-Danger-Zone-Images"
+            if self.headers.get_all(header, []) != ["true"]:
+                raise APIError(400, f"images and box require {header}: true")
 
     def do_HEAD(self):
         self.do_GET()
@@ -644,16 +687,25 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def _serve(self, route, started_at):
         """Answer, or return the prepared job and what answers with its output."""
+        files = None
         if route.fieldless and not self._unread_body:
             body = {}
         else:
             with self.app.latencies.measure("upload"):
-                body = self._read_json_body(started_at + self.app.request_timeout)
-            # Some clients write null for every field that they do not set.
-            body = {key: value for key, value in body.items() if value is not None}
+                upload_deadline = started_at + self.app.request_timeout
+                if route.handler is dialects.scoring.post_systemone:
+                    body, files = self._read_systemone_body(upload_deadline)
+                else:
+                    body = self._read_json_body(upload_deadline)
+            # System One checks top-level names before dropping unset fields.
+            if files is None:
+                body = {key: value for key, value in body.items() if value is not None}
             if route.fieldless and body:
                 raise APIError(400, "this endpoint takes no fields")
-        return route.handler(self, body, self.app.request_deadline(body, started_at))
+        deadline = self.app.request_deadline(body, started_at)
+        if files is not None:
+            return route.handler(self, body, deadline, files=files)
+        return route.handler(self, body, deadline)
 
     def _generate(self, job, respond, started_at):
         """The input bytes stay reserved only for what the job retains."""
@@ -674,6 +726,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def reserve_input(self, size):
         """Reserve body budget for input that preparation adds, like stored history."""
         self._body_reservation.grow(size)
+
+    def retain_images(self, size, providers):
+        self._body_reservation.share_images(size, providers)
 
     def _cancel_submitted(self):
         if self._submitted is not None:

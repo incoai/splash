@@ -3,6 +3,7 @@ import base64
 import concurrent.futures
 import functools
 import gc
+import gzip
 import http.client
 import io
 import json
@@ -54,6 +55,107 @@ class HttpBodyBudgetTests(unittest.TestCase):
         connection.putheader("Content-Length", str(length))
         connection.endheaders()
         return connection
+
+    def test_shared_images_stay_charged_until_the_last_pixel_read(self):
+        budget = api.HttpAdmission(500)
+        body = api.RequestBodyReservation(budget, 100)
+        body.grow(300)
+        providers = [functools.partial(bytes, n) for n in (1, 2, 3)]
+        body.share_images(300, providers)
+        del providers[1]
+        self.assertEqual(budget.active, 400)
+        body.release()
+        del providers[0]
+        self.assertEqual(budget.active, 300)
+        providers.clear()
+        self.assertEqual(budget.active, 0)
+
+    def test_systemone_checks_expanded_body_against_server_limit(self):
+        harness = self.harness(max_request_bytes=256)
+        for encoding, size, expected in (
+            ("gzip", 256, 200),
+            ("x-gzip", 256, 200),
+            ("gzip", 257, 413),
+        ):
+            body = {
+                "state": "example",
+                "questions": {"q": {"type": "choice", "criteria": {"one": None}}},
+            }
+            compressed = gzip.compress(json.dumps(body).encode().ljust(size))
+            connection = harness.connection()
+            self.addCleanup(connection.close)
+            connection.request(
+                "POST",
+                "/v1/systemone?model=test-model",
+                compressed,
+                {"Content-Type": "application/json", "Content-Encoding": encoding},
+            )
+            response = connection.getresponse()
+            self.assertEqual(response.status, expected, response.read())
+            self.wait_bytes(harness, 0)
+        self.assertEqual(harness.frames, [])
+
+    def test_bad_systemone_upload_reports_detail_before_preparation(self):
+        harness = self.harness()
+        for encoding in ("gzip", "x-gzip", "zstd"):
+            with self.subTest(encoding=encoding):
+                connection = harness.connection()
+                self.addCleanup(connection.close)
+                connection.request(
+                    "POST",
+                    "/v1/systemone?model=test-model",
+                    b"not compressed",
+                    {"Content-Type": "application/json", "Content-Encoding": encoding},
+                )
+                response = connection.getresponse()
+                payload = json.loads(response.read())
+                self.assertEqual(response.status, 400)
+                self.assertTrue(response.getheader("x-typesafe-request-id"))
+                self.assertEqual(set(payload), {"detail"})
+                self.assertIn(encoding.removeprefix("x-"), payload["detail"]["message"])
+                self.wait_bytes(harness, 0)
+        self.assertEqual(harness.frames, [])
+
+    def test_systemone_http_errors_include_a_request_id(self):
+        origin = "https://client.example"
+        harness = self.harness(
+            api_key="secret", max_request_bytes=64 << 20, allowed_origins=(origin,)
+        )
+        auth = {"Authorization": "Bearer secret"}
+        ids = set()
+        for status, headers in (
+            (401, {}),
+            (401, {"Authorization": "Bearer wrong"}),
+            (413, auth | {"Content-Length": str((32 << 20) + 1)}),
+            (415, auth | {"Content-Encoding": "deflate"}),
+            (415, auth | {"Content-Encoding": "gzip, zstd"}),
+        ):
+            with self.subTest(status=status, headers=headers):
+                connection = harness.connection()
+                self.addCleanup(connection.close)
+                connection.request(
+                    "POST",
+                    "/v1/systemone",
+                    b"{}",
+                    {"Content-Type": "application/json", "Origin": origin, **headers},
+                )
+                response = connection.getresponse()
+                data = json.loads(response.read())
+                self.assertEqual(response.status, status, data)
+                self.assertEqual(response.getheader("Content-Type"), "application/json")
+                self.assertTrue(data["error"]["message"])
+                if status == 401:
+                    self.assertEqual(response.getheader("WWW-Authenticate"), "Bearer")
+                request_id = response.getheader("x-typesafe-request-id")
+                self.assertTrue(request_id)
+                self.assertIn(
+                    "x-typesafe-request-id",
+                    response.getheader("Access-Control-Expose-Headers").lower(),
+                )
+                self.assertNotIn(request_id, ids)
+                ids.add(request_id)
+                self.wait_bytes(harness, 0)
+        self.assertEqual(harness.frames, [])
 
     def test_config_and_exact_body_boundary(self):
         for value in ("128M", "128MB", "128MiB", "134217728"):

@@ -423,6 +423,28 @@ class RequestBodyReservation:
             weakref.finalize(owner, self.admission.release, shared)
         self.release()
 
+    def share_images(self, size, providers):
+        """A batch of jobs can share the same image strings. A pixel read
+        can outlive the HTTP request that cancelled it, so transfer their
+        one charge to the providers until the last read is over."""
+        if not providers:
+            return
+        remaining = len(providers)
+        admission = self.admission
+
+        def finished():
+            nonlocal remaining
+            with admission.lock:
+                remaining -= 1
+                if not remaining:
+                    admission.release(size)
+
+        if size > self.size:
+            raise RuntimeError("image sources were not reserved")
+        self.size -= size
+        for provider in providers:
+            weakref.finalize(provider, finished)
+
     def retain_for(self, job):
         # Only the original image URLs are shared with the provider.
         policy = job.tool_policy

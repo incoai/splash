@@ -924,6 +924,52 @@ TEST(ScoreRequestCompletesAfterFullPrompt) {
   require(doneCount == 1 && tokensEvents == 0, "score request did not complete without generating tokens");
 }
 
+// Two questions share the image and diverge on the next page. The third keeps the second question but changes the
+// picture, which has the same placeholders. Only the second start can omit pixels and restore the state.
+TEST(ImageScoresReuseTheStateBeforeTheQuestion) {
+  LoopFixture fixture;
+  auto &loop = fixture.loop;
+  loop.announceReady(protocol::peer::kTestReady);
+  auto score = scoreRequest(1, 129);
+  score.imageSpans = {{8, 16, 8, 8, 1, 2}};
+  score.headTokens = KvCache::pageTokens;
+  const size_t bytes = score.imageSpans.front().pixelBytes(splash::ops::kImagePatchPixels);
+  for (uint64_t id : {1, 2, 3}) {
+    fixture.output.clear();
+    score.requestId = id;
+    if (id == 2)
+      ++score.promptTokens[40];
+    if (id == 3)
+      ++score.imageSpans.front().digestLo;
+    require(loop.receive(protocol::peer::serialize(score)), "image score submission failed");
+    if (id != 2) {
+      for (uint32_t step = 0; step < 32 && fixture.output.empty(); ++step)
+        static_cast<void>(loop.tick());
+      const auto events = fixture.events();
+      require(events.size() == 1 && events.front() == protocol::EngineEvent{protocol::PixelsRequestEvent{id, {0}}},
+              "a new score image did not request its pixels");
+      const protocol::ImagePixelsFrame pixels{id, 0, std::vector<uint8_t>(bytes, id)};
+      require(loop.receive(protocol::peer::serialize(pixels)), "image score pixels failed");
+    }
+    runUntilIdle(loop);
+    require(fixture.executor.lastRestoredTokens == (id == 2 ? score.headTokens : 0) &&
+                fixture.executor.lastImagePixels.size() == (id == 2 ? 0 : bytes),
+            "the score restored the wrong prefix or supplied the wrong image");
+    uint32_t done = 0;
+    for (const auto &message : fixture.events()) {
+      require(!std::holds_alternative<protocol::TokensEvent>(message), "image score streamed tokens");
+      if (const auto *end = std::get_if<protocol::DoneEvent>(&message)) {
+        require(end->requestId == id && end->reason == EngineFinishReason::Stop && end->promptTokens == 129 &&
+                    !end->completionTokens && !end->decodeMicros && end->speculation == SpeculativeCounts{} &&
+                    end->optionLogits == std::vector<float>{0.5f, 1.5f, 2.5f},
+                "image score lost its logits or ran generation");
+        ++done;
+      }
+    }
+    require(done == 1, "image score did not finish once");
+  }
+}
+
 TEST(CancelledScoreReturnsEmptyLogits) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;

@@ -21,8 +21,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Finite-option scoring for Splash's /v1/judgments and TypeSafe's /v1/systemone, both with SemIf's direct-options-v1
-prompt. Answers are read from the raw logits of single-token slots; question and row ids never enter the prompt."""
+"""Judgments and System One. Finite options use SemIf's direct-options-v1
+prompt and single-token logits. Only a box generates a constrained answer."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from array import array
 from dataclasses import dataclass
 
 from .. import request_fields
+from ..chat_messages import VISION_UNAVAILABLE, media_content, media_urls
 from ..chat_templates import render_chat_template, template_options
 from ..errors import (
     APIError,
@@ -63,6 +64,11 @@ PROBABILITY_STATUS = "conditional option score; uncalibrated as decision confide
 # A batch prepares all of its questions before the first inference and shares one deadline, so it has caps of its own.
 MAX_SYSTEMONE_QUESTIONS = 64
 MAX_SYSTEMONE_TOTAL_TOKENS = 1 << 20
+_MAX_SCORE_LEVELS = 10
+_MAX_INPUT_DEPTH = 64
+_MAX_ERROR_MESSAGE = 1024
+# A cached state must be on a complete page (KvCache::pageTokens).
+_PAGE_TOKENS = 32
 
 
 class ScoringUnsupported(RuntimeError):
@@ -130,12 +136,18 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def concentration(probabilities):
-    """1 minus the normalized entropy, in [0, 1]: how spread the distribution is, not a calibrated confidence."""
-    if len(probabilities) < 2:
+def _confidence(kind, probabilities):
+    """System One's concentration measure. Only a score has ordered levels."""
+    n = len(probabilities)
+    if n == 1:
         return 1.0
-    entropy = -sum(p * math.log(p) for p in probabilities if p > 0.0)
-    return max(0.0, 1.0 - entropy / math.log(len(probabilities)))
+    peak = max(probabilities)
+    if kind == "choice":
+        return max(0.0, (n * peak - 1) / (n - 1))
+    mode = probabilities.index(peak)
+    spread = sum(p * abs(i - mode) for i, p in enumerate(probabilities))
+    uniform = sum(abs(i - (n - 1) / 2) for i in range(n)) / n
+    return max(0.0, 1.0 - spread / uniform)
 
 
 @functools.cache
@@ -167,9 +179,10 @@ def encode_prompt(
     `admit` gets the token count before the slot checks, `checkpoint` runs once per slot; either may raise to stop."""
     tokenizer = prompt_tokenizer.tokenizer
     # Quoted, so that evidence which spells a turn's end stays evidence.
+    quoted = prompt_tokenizer.quote(messages)
     rendered, _ = render_chat_template(
         tokenizer,
-        prompt_tokenizer.quote(messages),
+        quoted,
         {
             "chat_template": chat_template,
             "tokenize": False,
@@ -181,6 +194,10 @@ def encode_prompt(
             ),
         },
     )
+    # A template's context and macros can hold each other until collection.
+    # Release any image URLs before a batch prepares its next question.
+    for message in quoted:
+        message.clear()
     # Past an empty reasoning block and the answer's opening frame, where the format has them, the model answers.
     answer = ""
     if chat_format.opens_own_reasoning:
@@ -244,13 +261,14 @@ class SystemOneQuestion:
     descriptions: tuple
 
 
-_QUESTION_TYPES = {"noul", "choice", "score"}
+_QUESTION_TYPES = {"noul", "choice", "score", "box"}
 _QUESTION_FIELDS = {"type", "instructions", "criteria"}
-# temperature has no effect, as nothing is sampled, but clients send it.
+# Clients may send temperature. Scores use logits and a box always uses greedy decoding.
 _SYSTEMONE_FIELDS = {
     "model",
     "state",
     "questions",
+    "assets",
     "timeout",
     "priority",
     "cache_salt",
@@ -271,12 +289,23 @@ def _json_description(value):
     return value is None or isinstance(value, (str, dict, list))
 
 
+def _check_nesting(field, value, depth=0):
+    """TypeSafe counts containers from the field, excluding the request and question."""
+    if not isinstance(value, (dict, list)):
+        return
+    if depth >= _MAX_INPUT_DEPTH:
+        raise APIError(400, f"{field} nests deeper than {_MAX_INPUT_DEPTH} levels")
+    for item in value.values() if isinstance(value, dict) else value:
+        if isinstance(item, (dict, list)):
+            _check_nesting(field, item, depth + 1)
+
+
 def _question_spec(qid, question):
     """Returns (spec, error details)."""
     loc = ["questions", qid]
     if not isinstance(question, dict):
         return None, [field_error(loc, "question must be an object", "model_type")]
-    # As at the top level, a field set to null is one left out.
+    # Some clients send null for every unset field.
     question = {key: value for key, value in question.items() if value is not None}
     details = _unsupported_fields(loc, question, _QUESTION_FIELDS)
 
@@ -285,14 +314,20 @@ def _question_spec(qid, question):
 
     kind = question.get("type")
     if not isinstance(kind, str) or kind not in _QUESTION_TYPES:
-        refuse("type", "type must be noul, choice, or score")
+        refuse("type", "type must be noul, choice, score, or box")
         return None, details
     instructions = question.get("instructions")
+    _check_nesting("instructions", instructions)
     if not _json_description(instructions):
         refuse("instructions", "instructions must be a string, object, or array")
     criteria = question.get("criteria")
+    _check_nesting("criteria", criteria)
     labels = descriptions = None
-    if kind == "noul":
+    if kind == "box":
+        if criteria is not None:
+            refuse("criteria", "box takes no criteria")
+        labels = descriptions = ()
+    elif kind == "noul":
         labels = ("true", "false")
         criteria = {} if criteria is None else criteria
         mapped = isinstance(criteria, dict)
@@ -334,8 +369,8 @@ def _question_spec(qid, question):
                 "criteria",
                 "score criteria must be a nonempty array of level descriptions",
             )
-        elif len(criteria) > MAX_SCORE_TOKENS:
-            refuse("criteria", f"score supports at most {MAX_SCORE_TOKENS} levels")
+        elif len(criteria) > _MAX_SCORE_LEVELS:
+            refuse("criteria", f"score supports at most {_MAX_SCORE_LEVELS} levels")
         elif not all(isinstance(value, (str, dict, list)) for value in criteria):
             refuse("criteria", "score descriptions must be strings, objects, or arrays")
         else:
@@ -348,14 +383,21 @@ def _question_spec(qid, question):
 
 def validate_systemone(body):
     """Returns (state, [(question_id, spec), ...], details); the caller must raise when details is nonempty."""
-    details = _unsupported_fields([], body, _SYSTEMONE_FIELDS)
+    for name in body:
+        if name not in _SYSTEMONE_FIELDS:
+            raise APIError(400, f"Unknown top-level field: {name[:_MAX_ERROR_MESSAGE]}")
+    details = []
     state = body.get("state")
+    _check_nesting("state", state)
     if state is None:
         details.append(field_error(["state"], "field required", "missing"))
     elif not isinstance(state, (str, dict, list)):
         details.append(
             field_error(["state"], "state must be a string, object, or array")
         )
+    assets = body.get("assets")
+    if "assets" in body and (not isinstance(assets, dict) or not assets):
+        details.append(field_error(["assets"], "assets must be a nonempty object"))
     questions = body.get("questions")
     specs = []
     if questions is None:
@@ -379,8 +421,10 @@ def validate_systemone(body):
     return state, specs, details
 
 
-def systemone_messages(state, spec, slots):
+def systemone_messages(state, spec, slots, *, assets=None, criteria=None):
     """Structured instructions and descriptions stay JSON values in the payload."""
+    if assets is not None:
+        return _image_messages(state, spec, slots, assets, criteria)
     options = [
         {"slot": slot, "label": label, "description": description}
         for slot, label, description in zip(slots, spec.labels, spec.descriptions)
@@ -392,6 +436,47 @@ def systemone_messages(state, spec, slots):
     return [
         {"role": "system", "content": SYSTEMONE_SYSTEM},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+    ]
+
+
+def _image_messages(state, spec, slots, assets, criteria):
+    """Interleave images only in supplied values. A generated slot, a
+    label, or a label copied as a default description is always text."""
+    parts = []
+    text = ['{"evidence": ']
+
+    def value(item):
+        for part in assets.parts(item):
+            if part["type"] == "text":
+                text.append(part["text"])
+            else:
+                if text:
+                    parts.append({"type": "text", "text": "".join(text)})
+                    text.clear()
+                parts.append(part)
+
+    value(state)
+    if spec.instructions is not None:
+        text.append(', "criterion": ')
+        value(spec.instructions)
+    text.append(', "options": [')
+    for i, (slot, label, description) in enumerate(
+        zip(slots, spec.labels, spec.descriptions, strict=True)
+    ):
+        if i:
+            text.append(", ")
+        option = json.dumps({"slot": slot, "label": label}, ensure_ascii=False)
+        text.append(option[:-1] + ', "description": ')
+        if spec.kind == "score" or (criteria or {}).get(label) is not None:
+            value(description)
+        else:
+            text.append(json.dumps(description, ensure_ascii=False))
+        text.append("}")
+    text.append("]}")
+    parts.append({"type": "text", "text": "".join(text)})
+    return [
+        {"role": "system", "content": SYSTEMONE_SYSTEM},
+        {"role": "user", "content": media_content(parts, apart=False)},
     ]
 
 
@@ -409,7 +494,7 @@ def systemone_answer(spec, probabilities):
         "type": spec.kind,
         **answer,
         "probabilities": dict(zip(spec.labels, probabilities)),
-        "confidence": concentration(probabilities),
+        "confidence": _confidence(spec.kind, probabilities),
     }
 
 
@@ -418,11 +503,21 @@ REQUEST_ID_HEADER = "x-typesafe-request-id"
 
 
 class SystemOneErrors(ErrorDialect):
-    """Answers as the FastAPI service it stands in for: 422 with details, 529 for an overload, else as OpenAI does."""
+    """TypeSafe uses an object for bad requests, a list for field errors and 529 for overload."""
 
     def answer(self, error):
         if isinstance(error, RequestValidationError):
             return 422, "unprocessable_entity", {"detail": error.details}
+        if error.status == 400:
+            message = error.message
+            if len(message) > _MAX_ERROR_MESSAGE:
+                message = message[: _MAX_ERROR_MESSAGE - 1] + "…"
+            detail = {"message": message}
+            if isinstance(error, ContextLengthError):
+                detail["code"] = "max_tokens_exceeded"
+            elif error.code != "invalid_request_error":
+                detail["code"] = error.code
+            return 400, error.code, {"detail": detail}
         status, code, payload = super().answer(error)
         return 529 if status == 503 else status, code, payload
 
@@ -454,14 +549,17 @@ def post_judgments(exchange, body, deadline):
     )
 
 
-def post_systemone(exchange, body, deadline):
+def post_systemone(exchange, body, deadline, *, files=None):
     answers = {}
-    input_tokens = 0
+    input_tokens = output_tokens = 0
     entries = prepare_systemone(
         exchange.app,
         body,
         deadline=deadline,
         disconnected=exchange.client_disconnected,
+        files=files,
+        reserve=exchange.reserve_input,
+        retain=exchange.retain_images,
     )
     for qid, spec, job in entries:
         if job is None:
@@ -470,15 +568,21 @@ def post_systemone(exchange, body, deadline):
             continue
         # One job at a time keeps the queue bound, and later questions reuse the prefix of the state.
         exchange.submit(job)
-        result = await_done(exchange, job)
+        if spec.kind == "box":
+            from ..systemone_box import read_box
+
+            answers[qid], result = read_box(exchange, job)
+            output_tokens += result.completion_tokens
+        else:
+            result = await_done(exchange, job)
+            answers[qid] = systemone_answer(spec, softmax(result.option_logits))
         input_tokens += result.prompt_tokens
-        answers[qid] = systemone_answer(spec, softmax(result.option_logits))
     exchange.send_json(
         200,
         {
             "model": exchange.app.response_model,
             "answers": answers,
-            "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+            "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
         },
     )
 
@@ -502,12 +606,20 @@ def _preparation_checkpoint(deadline, disconnected):
 
 
 def _encode_score_prompt(
-    app, messages, labels, checkpoint, what, admit=lambda prompt_tokens: None
+    app,
+    messages,
+    labels,
+    checkpoint,
+    what,
+    admit=lambda prompt_tokens: None,
+    *,
+    extra_tokens=0,
 ):
     """Encodes a prompt within the context; a render failure is the request's error, as its input drives the template."""
 
     def fits(prompt_tokens):
         checkpoint()
+        prompt_tokens += extra_tokens
         if prompt_tokens > app.max_context:
             raise ContextLengthError(prompt_tokens, app.max_context)
         admit(prompt_tokens)
@@ -565,18 +677,76 @@ def prepare_judgment(app, body, *, deadline, disconnected):
     return job, digest(prompt)
 
 
-def prepare_systemone(app, body, *, deadline, disconnected):
+def _question_job(
+    app, messages, labels, deadline, priority, cache_salt, checkpoint, admit
+):
+    urls = media_urls(messages, "image_url")
+    images = (
+        app._prepare_images(messages, deadline, check_context=False) if urls else ()
+    )
+    tokens, slot_ids, _ = _encode_score_prompt(
+        app,
+        messages,
+        labels,
+        checkpoint,
+        "question",
+        admit,
+        extra_tokens=app._image_token_count((), images) if images else 0,
+    )
+    if not images:
+        return app.score_job(tokens, slot_ids, deadline, priority, cache_salt)
+    pad = app.tokenizer.convert_tokens_to_ids(app.chat_format.image_pad)
+    positions = [i for i, token in enumerate(tokens) if token == pad]
+    if len(positions) != len(images):
+        raise APIError(400, "image count does not match the rendered template")
+    tokens, spans, _ = app._expand_image_pads(
+        tokens, images, positions, output_reserve=0
+    )
+    return app.score_job(
+        tokens,
+        slot_ids,
+        deadline,
+        priority,
+        cache_salt,
+        image_spans=spans,
+        pixel_provider=functools.partial(app._image_pixels, urls),
+        image_source_bytes=sum(map(len, urls)),
+    )
+
+
+def _keep_image_prefix(job, state_images):
+    # Reusing image KV also needs the recurrent state. Prefer the last
+    # shared image, even when the question brings its own examples.
+    if job.image_spans:
+        # Without an image in state the question's last image is the only hint.
+        last = job.image_spans[state_images - 1]
+        end = last.offset + last.tokens
+        page = (end + _PAGE_TOKENS - 1) // _PAGE_TOKENS * _PAGE_TOKENS
+        if page < len(job.prompt_tokens):
+            job.head_tokens = page
+
+
+def prepare_systemone(
+    app,
+    body,
+    *,
+    deadline,
+    disconnected,
+    files=None,
+    reserve=lambda size: None,
+    retain=None,
+):
     """Returns (question id, spec, job) for each question; the job is None where the spec alone answers."""
     details = []
     model = body.get("model")
     if not isinstance(model, str) or not model:
         details.append(field_error(["model"], "field required", "missing"))
     elif not app.accepts_model(model):
-        details.append(
-            field_error(["model"], f"model {model} is not served by this endpoint")
-        )
+        raise APIError(400, f"Unknown model: {model[:_MAX_ERROR_MESSAGE]}")
     state, specs, question_details = validate_systemone(body)
     details.extend(question_details)
+    # Some clients write null for every optional field they leave unset.
+    body = {key: value for key, value in body.items() if value is not None}
     try:
         priority = request_fields.priority(body)
     except APIError as error:
@@ -590,24 +760,27 @@ def prepare_systemone(app, body, *, deadline, disconnected):
     jobs = []
     total_tokens = 0
     checkpoint = _preparation_checkpoint(deadline, disconnected)
-    with app.preparation(deadline):
+    assets = None
+    with app.preparation(deadline) as without_slot:
+        if "assets" in body or files:
+            from ..systemone_images import Assets
+
+            if not app.vision:
+                raise APIError(400, VISION_UNAVAILABLE)
+            assets = Assets(
+                body.get("assets"),
+                files or {},
+                reserve=reserve,
+                checkpoint=checkpoint,
+                cache=app.systemone_uploads,
+                cache_salt=cache_salt,
+            )
+            assets.validate_references(**body)
         for qid, spec in specs:
+            checkpoint()
             if len(spec.labels) == 1:
                 jobs.append((qid, spec, None))
                 continue
-            slots = slot_labels(app.tokenizer)
-            if len(spec.labels) > len(slots):
-                raise RequestValidationError(
-                    [
-                        field_error(
-                            ["questions", qid, "criteria"],
-                            f"the served tokenizer supports "
-                            f"{len(slots)} answer slots; "
-                            f"{len(spec.labels)} were requested",
-                        )
-                    ]
-                )
-            labels = slots[: len(spec.labels)]
 
             def admit(prompt_tokens):
                 if total_tokens + prompt_tokens > MAX_SYSTEMONE_TOTAL_TOKENS:
@@ -621,11 +794,59 @@ def prepare_systemone(app, body, *, deadline, disconnected):
                         ]
                     )
 
-            messages = systemone_messages(state, spec, labels)
-            tokens, slot_ids, _ = _encode_score_prompt(
-                app, messages, labels, checkpoint, "question", admit
-            )
-            total_tokens += len(tokens)
-            job = app.score_job(tokens, slot_ids, deadline, priority, cache_salt)
+            if spec.kind == "box":
+                from ..systemone_box import prepare_box
+
+                if assets is None:
+                    raise APIError(400, "a box question requires an image")
+                job = prepare_box(
+                    app,
+                    body,
+                    state,
+                    spec.instructions,
+                    assets,
+                    deadline=deadline,
+                    without_slot=without_slot,
+                )
+                admit(len(job.prompt_tokens))
+            else:
+                slots = slot_labels(app.tokenizer)
+                if len(spec.labels) > len(slots):
+                    raise RequestValidationError(
+                        [
+                            field_error(
+                                ["questions", qid, "criteria"],
+                                f"the served tokenizer supports "
+                                f"{len(slots)} answer slots; "
+                                f"{len(spec.labels)} were requested",
+                            )
+                        ]
+                    )
+                labels = slots[: len(spec.labels)]
+                messages = systemone_messages(
+                    state,
+                    spec,
+                    labels,
+                    assets=assets,
+                    criteria=body["questions"][qid].get("criteria"),
+                )
+                job = _question_job(
+                    app,
+                    messages,
+                    labels,
+                    deadline,
+                    priority,
+                    cache_salt,
+                    checkpoint,
+                    admit,
+                )
+            total_tokens += len(job.prompt_tokens)
+            if assets is not None:
+                _keep_image_prefix(job, assets.state_images)
             jobs.append((qid, spec, job))
+    if assets is not None and retain is not None:
+        retain(
+            assets.source_bytes,
+            [job.pixel_provider for _, _, job in jobs if job and job.pixel_provider],
+        )
     return jobs

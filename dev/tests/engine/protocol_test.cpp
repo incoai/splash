@@ -512,9 +512,7 @@ void testVideoSpans() {
   CHECK(test, roundTrip(image, kVideoLimits) == image);
 }
 
-void testScoreRequestAndDoneLogits() {
-  constexpr std::string_view test = "score request and done logits";
-  RequestFrame request = exampleScoreRequest();
+void checkScoreRequest(std::string_view test, const RequestFrame &request) {
   CHECK(test, roundTrip(request) == request);
 
   RequestFrame emptyScores = request;
@@ -540,10 +538,6 @@ void testScoreRequestAndDoneLogits() {
   withOutput.logicalMaxOutputTokens = 8;
   expectRequestIssue(test, withOutput, IssueCode::InvalidCount);
 
-  RequestFrame withImage = request;
-  withImage.imageSpans = {exampleSpan(0, 0x1111222233334444ULL, 0x5555666677778888ULL)};
-  expectRequestIssue(test, withImage, IssueCode::InvalidCount);
-
   RequestFrame constrained = request;
   constrained.constraint = ConstraintMode::TokenMask;
   expectRequestIssue(test, constrained, IssueCode::InvalidConstraint);
@@ -562,6 +556,16 @@ void testScoreRequestAndDoneLogits() {
   RequestFrame topP = request;
   topP.sampling.topP = 0.9f;
   expectRequestIssue(test, topP, IssueCode::InvalidSampling);
+}
+
+void testScoreRequestAndDoneLogits() {
+  constexpr std::string_view test = "score request and done logits";
+  RequestFrame request = exampleScoreRequest();
+  checkScoreRequest(test, request);
+  request.imageSpans = exampleImageRequest().imageSpans;
+  checkScoreRequest(test, request);
+  request.imageSpans.front().offset = 3;
+  expectRequestIssue(test, request, IssueCode::InvalidCount);
 
   DoneEvent scored{91, EngineFinishReason::Stop, 4096, 0, 1000, 0, 3500,
                    {1.5f, -2.0f, 0.25f}, 96};

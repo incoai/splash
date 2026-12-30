@@ -178,7 +178,7 @@ struct RequestFrame {
   // Score requests require the defaults, seed aside.
   SamplingParameters sampling;
   ConstraintMode constraint = ConstraintMode::None;
-  // Score-only mode: 2..255 distinct ids, no output tokens, text-only, unconstrained and greedy.
+  // Score-only mode: 2..255 distinct ids, no output tokens, unconstrained and greedy.
   std::vector<uint32_t> scoreTokens{};
   // Trailing prompt tokens of the chat template's generation prompt, fewer than the prompt's; zero when unknown.
   uint32_t generationPromptTokens = 0;
