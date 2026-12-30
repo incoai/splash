@@ -161,9 +161,9 @@ TEST(SharedPrefillRebuildsTheMissingJunctionOnce) {
   std::vector<uint32_t> branch(6575, 7);
   std::fill(branch.begin() + 6517, branch.end(), 8);
   {
-    // The prompt kept its last checkpoint, at 4096; the branch point has KV and no state.
+    // The prompt kept its last checkpoint, its tail at 6272; the branch point has KV and no state.
     auto hit = cache.lookup(branch, {});
-    require(hit.kvBoundary == 6496 && hit.resumeBoundary() == 4096,
+    require(hit.kvBoundary == 6496 && hit.resumeBoundary() == 6272,
             "fixture did not recreate an internal branch past the kept checkpoint");
   }
   const uint32_t before = model.prefillRows;
@@ -172,7 +172,7 @@ TEST(SharedPrefillRebuildsTheMissingJunctionOnce) {
     engine.submit(request(id, branch));
   }
   h.runUntilIdle();
-  require(model.prefillRows - before == (6496 - 4096) + 4 * (6575 - 6496) && model.restored == 4096 + 3 * 6496 &&
+  require(model.prefillRows - before == (6496 - 6272) + 4 * (6575 - 6496) && model.restored == 6272 + 3 * 6496 &&
               events.completedCount == 5,
           "concurrent internal branches each rebuilt the missing GDN state");
 }
@@ -326,11 +326,22 @@ TEST(SharedPrefillHonorsPriorityAndLateArrival) {
   }
 }
 
-// The first 2048 rows are in flight; a shared boundary is captured where its whole draft window lies ahead.
+// The first 2048 rows are in flight; a shared boundary is captured where its whole draft window lies ahead, or past the
+// tail checkpoint at 4000, whose window it continues. Refused, it leaves nothing: it retires the tail for its buffers.
 TEST(LateSharedPrefixBeforeFirstCheckpoint) {
-  const std::array<std::pair<uint32_t, bool>, 4> cases{{{4064, false}, {4096, false}, {4224, false}, {4224, true}}};
-  for (const auto &[shared, denied] : cases) {
-    test::EngineHarness h({.pages = 4096, .window = CacheWindowPolicy{64, 10}});
+  struct Case final {
+    uint32_t shared;
+    bool denied;
+    uint32_t checkpointTokens, reused;
+  };
+  constexpr uint32_t interval = kPrefillCheckpointTokens;
+  for (const auto [shared, denied, checkpointTokens, reused] :
+       {Case{4064, false, 0, 0}, Case{4096, false, 0, 4096}, Case{4224, false, 0, 4224}, Case{4224, true, 0, 0},
+        Case{4064, false, interval, 4064}, Case{4096, false, interval, 4096}, Case{4224, false, interval, 4224},
+        Case{4224, true, interval, 0}}) {
+    test::EngineHarness h({.pages = 4096,
+                           .engine = {.prefillCheckpointTokens = checkpointTokens},
+                           .window = CacheWindowPolicy{64, 10}});
     if (denied)
       h.model.denyReservationAt = shared;
     std::vector<uint32_t> prompt(4272, 7);
@@ -339,7 +350,6 @@ TEST(LateSharedPrefixBeforeFirstCheckpoint) {
             "the producer's first chunk did not start");
     std::fill(prompt.begin() + shared, prompt.end(), 8);
     h.serve(request(2, prompt));
-    const uint32_t reused = shared >= 4096 && !denied ? shared : 0;
     require(h.events.completedCount == 2 && h.events.failedCount == 0 && h.model.restored == reused &&
                 h.model.prefillRows == 2 * prompt.size() - reused,
             "a late sibling recomputed an available prefix or restored an incomplete draft window");
@@ -380,10 +390,11 @@ TEST(LateSiblingBoundaryNeedsAWholeDraftWindow) {
     return result;
   };
   // The producer resumes at its replay point; another conversation's KV goes on to 6400, where the producer plans a
-  // junction, and that one's checkpoint at 4096 is evicted.
+  // junction, and that one's checkpoints, at 4096 and its tail's at 6336, are evicted.
   h.serve(request(1, std::vector<uint32_t>(prompt.begin(), prompt.begin() + 1057)));
   h.serve(request(2, branch(6400, 900'000)));
-  require(test::evictStep(resources).gave() && resources.snapshot().stateCache.checkpointEntries == 0,
+  require(test::evictStep(resources).gave() && test::evictStep(resources).gave() &&
+              resources.snapshot().stateCache.checkpointEntries == 0,
           "the other conversation's checkpoint was not evicted");
   engine.submit(request(3, prompt));
   double now = 1;
@@ -415,13 +426,15 @@ TEST(LateSiblingBoundaryNeedsAWholeDraftWindow) {
   };
   require(start(3) == 1056 && start(4) == 4096 && start(5) == 6976 && start(6) == 7232 && start(7) == 8192,
           "a late sibling did not resume from the producer's state it shares");
+  // Two conversations published their checkpoint at 4096 and their tail's; the producer's at 8192 became a junction.
   const auto counters = engine.snapshot();
-  require(counters.checkpointPublications == 2 && events.completedCount == 7 && events.failedCount == 0 &&
+  require(counters.checkpointPublications == 4 && events.completedCount == 7 && events.failedCount == 0 &&
               resources.lookup(branch(8192, 2'000'000), {}).resumeBoundary() == 8192,
           "the checkpoint a late sibling shares was not published as a junction");
 }
 
-// A late sibling sharing the prompt up to a checkpoint or past it gets that or a junction in its place.
+// A late sibling sharing the prompt up to a checkpoint or past it gets that or a junction in its place. The
+// producer publishes its checkpoints at 4096 and 8192 and its tail's at 11744.
 TEST(LateSiblingJunctionAtOrPastAPlannedCheckpoint) {
   for (const uint32_t shared : {6144u, 6784u}) {
     test::EngineHarness h({.pages = 2048, .engine = {.prefillCheckpointTokens = 2048}});
@@ -456,7 +469,7 @@ TEST(LateSiblingJunctionAtOrPastAPlannedCheckpoint) {
     const auto counters = engine.snapshot();
     require(events.completedCount == 3 && events.failedCount == 0 && events.starts.back() == shared &&
                 counters.captureCuts == 1 && counters.junctionMaterializations == 1 &&
-                counters.checkpointPublications == 2 && counters.checkpointPublicationFailures == 0 &&
+                counters.checkpointPublications == 3 && counters.checkpointPublicationFailures == 0 &&
                 resources.lookup(branch(2'000'000), {}).resumeBoundary() == shared,
             "the sibling did not resume from the producer's junction after one command");
   }
@@ -466,7 +479,7 @@ TEST(LateSiblingJunctionAtOrPastAPlannedCheckpoint) {
 TEST(SharedJunctionAtACheckpointIsReusable) {
   test::EngineHarness h({.pages = 512});
   auto [resources, executor, events, engine] = h.parts();
-  // The producer checkpoints at 4096; the sibling shares its first 4100 tokens.
+  // The producer checkpoints at 4096 and at its tail, 7936; the sibling shares its first 4100 tokens.
   std::vector<uint32_t> prompt = test::tokensFrom(1, 8193);
   auto producer = request(1, prompt);
   // Admitted first, it plans the sibling's junction on its own checkpoint.
@@ -478,9 +491,9 @@ TEST(SharedJunctionAtACheckpointIsReusable) {
   const auto counters = engine.snapshot();
   require(events.starts.at(1) == 4096 && executor.restored == 4096,
           "the sibling did not resume from the producer's shared boundary");
-  require(counters.junctionMaterializations == 1 && counters.checkpointPublications == 0 &&
+  require(counters.junctionMaterializations == 1 && counters.checkpointPublications == 1 &&
               counters.resources.stateCache.checkpointRetirements == 0 &&
-              counters.resources.stateCache.checkpointEntries == 0,
+              counters.resources.stateCache.checkpointEntries == 1,
           "the shared boundary was published as a rolling checkpoint");
   std::vector<uint32_t> next(prompt.begin(), prompt.begin() + 4100);
   next.resize(4140, 1);

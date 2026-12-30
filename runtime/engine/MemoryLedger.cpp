@@ -108,6 +108,7 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
           .unwritten = critical,
           .waitsForLandings = waits && !host,
           .inUse = (inService && waits && spec.reach == ReclaimClass::InUse) || hostCritical,
+          .expendableOnly = spec.expendableOnly,
           .certainReuse = spec.cls == ClaimClass::Growth || (host && !critical && !spec.takesReuse) ? Reuse::None
                           : spec.cls == ClaimClass::Optional || exchange ? Reuse::ResumePoint
                                                                          : Reuse::All,

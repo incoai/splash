@@ -179,6 +179,18 @@ public:
   [[nodiscard]] bool ordinary(uint64_t kvBlock) const noexcept {
     return has(kvBlock, [](const Entry &at) { return !at.invalid && !at.checkpoint; });
   }
+  // A prompt's tail checkpoint, which a reclaim writes only as it does history (Cache::keptLeaving).
+  void markTail(uint64_t kvBlock) noexcept;
+  [[nodiscard]] bool tail(uint64_t kvBlock) const noexcept {
+    return has(kvBlock, [](const Entry &at) { return at.tail && at.checkpoint; });
+  }
+  // A conversation keeps one branch point, an ordinary state that the states published past it record.
+  void markBranchPoint(uint64_t kvBlock) noexcept;
+  void recordBranchPoint(uint64_t kvBlock, uint64_t branchPoint) noexcept;
+  // The block's own branch point, or the one it recorded; 0 for none.
+  [[nodiscard]] uint64_t branchPointOf(uint64_t kvBlock) const noexcept;
+  // Unless a request pins or uses it.
+  void retireBranchPoint(uint64_t kvBlock) noexcept;
   [[nodiscard]] size_t entryCount() const noexcept { return entries_.size(); }
   // 0 without a state.
   [[nodiscard]] uint64_t bytes(uint64_t kvBlock) const noexcept;
@@ -244,18 +256,24 @@ public:
   [[nodiscard]] bool stages(uint64_t kvBlock) const noexcept {
     return !pending_ && has(kvBlock, [](const Entry &at) { return at.ram && at.ram->canOffload(); });
   }
-  // Spans the count or the take of one claim. With `unwritten`, a reclaim writes only through the staging buffer.
+  // Spans the count or the take of one claim. With `unwritten`, a reclaim writes only through the staging buffer; with
+  // `inRoom`, only where that gives up no other copy.
   class ClaimScope final {
   public:
-    ClaimScope(const StateCache &states, bool unwritten) noexcept
-        : states_(states), before_(std::exchange(states.stagedOnly_, unwritten)) {}
-    ~ClaimScope() { states_.stagedOnly_ = before_; }
+    ClaimScope(const StateCache &states, bool unwritten, bool inRoom) noexcept
+        : states_(states), before_(std::exchange(states.stagedOnly_, unwritten)),
+          roomBefore_(std::exchange(states.inRoom_, inRoom)) {}
+    ~ClaimScope() {
+      states_.stagedOnly_ = before_;
+      states_.inRoom_ = roomBefore_;
+    }
     ClaimScope(const ClaimScope &) = delete;
     ClaimScope &operator=(const ClaimScope &) = delete;
 
   private:
     const StateCache &states_;
     bool before_;
+    bool roomBefore_;
   };
   // Whether the tier would take the write of a RAM copy now; false without a writable one of that class.
   [[nodiscard]] bool takesWrite(bool inUse) const noexcept;
@@ -327,6 +345,10 @@ private:
     uint64_t copyUsed = 0;
     bool checkpoint = false;
     Reply reply = Reply::None;
+    bool tail = false;
+    // Whether this is its conversation's branch point, else the block of the one it recorded.
+    bool branchPoint = false;
+    uint64_t branchParent = 0;
     bool invalid = false;
     uint64_t publication = 0;
     RecencyOrder::Node ramNode;
@@ -400,6 +422,7 @@ private:
   bool persistent_;
   // Set by ClaimScope while a claim is counted or taken.
   mutable bool stagedOnly_ = false;
+  mutable bool inRoom_ = false;
   std::function<void()> completion_;
   std::unordered_map<uint64_t, Entry> entries_;
   RecencyOrder ordinary_;

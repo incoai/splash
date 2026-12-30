@@ -1437,7 +1437,9 @@ TEST(APooledLaneNeedsItsOwnKvWhileTheHostIsShort) {
         crowded({.pages = 4096, .extentPages = 16, .shape = [](Executor &m) { m.maximumLanes = m.lanes = 2; }}));
     h.model.restoreControl->ready = true;
     decodeOn(h, 384);
-    h.serve(waitRequest(100, unrelated ? 8199 : 2304, 10, 1));
+    // 6375 tokens keep one checkpoint: their replay point at 6368 is too near the one at 4096 for a tail checkpoint.
+    // With a second idle state, the pressure pass frees that state alone and settles before it frees the prefix.
+    h.serve(waitRequest(100, unrelated ? 6375 : 2304, 10, 1));
     if (unrelated)
       require(h.cache.snapshot().stateCache.checkpointEntries == 1, "the unrelated checkpoint is missing");
     h.engine.submit(waitRequest(1, unrelated ? 47 : 60, 1, 240));

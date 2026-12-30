@@ -221,10 +221,12 @@ public:
     const ClaimClass cls = std::array{ClaimClass::InService, ClaimClass::Start, ClaimClass::Optional,
                                       ClaimClass::Growth, ClaimClass::Host}[pick(0, 4)];
     // A request's claim, but the host's.
-    const ClaimSpec claim{.cls = cls,
-                          .requestId = cls == ClaimClass::Host ? 0u : 1u,
-                          .reach = chance(50) ? ReclaimClass::InUse : ReclaimClass::Ordinary,
-                          .timing = chance(50) ? NeedTiming::Immediate : NeedTiming::CanWait};
+    ClaimSpec claim{.cls = cls,
+                    .requestId = cls == ClaimClass::Host ? 0u : 1u,
+                    .reach = chance(50) ? ReclaimClass::InUse : ReclaimClass::Ordinary,
+                    .timing = chance(50) ? NeedTiming::Immediate : NeedTiming::CanWait};
+    // A tail checkpoint's claim, which never waits.
+    claim.expendableOnly = cls == ClaimClass::Optional && claim.timing == NeedTiming::Immediate && chance(50);
     const kv::PageForm form = !chance(50) || windowed_ ? kv::PageForm::Full : kv::PageForm::Index;
     const uint32_t stateBuffers = chance(30) ? 1u : 0u;
     // A device need, a page need, or a need of state buffers alone.
@@ -245,6 +247,7 @@ public:
                                     .stateBuffers = stateBuffers},
                     chance(10));
     const bool immediate = !query.rights.waitsForWrites;
+    const StateCacheSnapshot statesBefore = cache_.snapshot().stateCache;
     std::vector<uint64_t> inUse;
     for (const auto &[_, request] : requests_)
       if (request.state && cache_.stateResident(request.state))
@@ -450,6 +453,10 @@ public:
                   (query.need.hostRefused ? ", scan" : "") + (immediate ? ", immediate" : "") +
                   "); its takes:" + record.takes);
     }
+    const StateCacheSnapshot after = cache_.snapshot().stateCache;
+    require(!claim.expendableOnly || after.evictions - statesBefore.evictions ==
+                                         after.checkpointEvictions - statesBefore.checkpointEvictions,
+            "a tail's claim evicted an ordinary state");
     for (const uint64_t block : inUse)
       require(query.rights.inUse || cache_.stateResident(block),
               "a claim that does not reach what is in use took a state in use");

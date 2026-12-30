@@ -1357,7 +1357,18 @@ captures these:
   once it is published, so a command that fails leaves the lane something to
   resume from. The last ones below the replay point and below the head stay
   cached, for prompts that differ just before those.
-- Junctions, where a later request parts from a cached chain.
+- The tail: a checkpoint 256 tokens before the replay point, if that is a
+  prefill chunk (2,048 tokens) or more past the state before it. Agents often
+  rewrite the end of their last message, and the next turn then resumes there.
+  It replaces no checkpoint, so a request leaves at most three states of its
+  prompt: its last checkpoint, its tail and its replay point.
+- Junctions, where a later request parts from a cached chain. A checkpoint just
+  before that point serves as the junction instead, unless a reply's decode
+  captured it. A conversation keeps one of these at a time.
+- One more checkpoint for a turn that resumed from a tail or from such a
+  checkpoint, and so off the 4,096-token grid. If it plans no other before its
+  own tail, it keeps the next grid point that lies a chunk or more before that,
+  for a next turn that trims more than a tail.
 - The reply's states, one at each whole page while it decodes, each replacing
   the last.
 
@@ -1369,8 +1380,26 @@ one.
 The replay point is in use until its request ends, and so is the KV that it
 restores through. Then it becomes the cache's newest state. A prefill command
 reserves the buffers of the states it will reach before it runs. If they are
-refused, the replay point can take the buffers of the lane's checkpoint once the
-command has completed. A checkpoint does without.
+refused, the replay point can take the buffers of the lane's checkpoint, its tail
+if it has one, once the command has completed. A checkpoint does without, and a
+refused tail does not end its command.
+
+While the SSD takes both K/V and states, the tail and the replay point beside it
+first let the ledger make room, as an agent's next turn resumes from the tail.
+For them it frees only a checkpoint that a deeper state of its chain follows, or a
+state that the SSD already holds. It never frees an ordinary state or a chain's
+last one that only RAM holds, nor the checkpoint that a running lane recovers from.
+The checkpoint it frees is written as any reclaimed one: not one that lies within
+`--cache-history-spacing` of a copy before it, nor where the SSD has no room, as
+this write displaces no other copy. When nothing is freed, the replay point takes
+the tail's buffers. In this mode a refused tail does end its command if the SSD
+can take it from the lane at once.
+
+Without an SSD, once either file has stopped taking writes, or while the write
+budget is spent, the ledger makes no room for a tail: a checkpoint without a copy
+would be lost, and a turn of another conversation that trims past it could start
+over. That is asked before each claim, as one claim's write can spend the budget.
+After the budget reopens, it also waits until the staging buffer is back.
 
 ### Replies
 
@@ -1416,7 +1445,8 @@ As a conversation grows, its older states become history. Under memory pressure
 only some of these are written to the SSD cache: the first of a chain, then one
 for every 8,192 tokens (`--cache-history-spacing`). Going back in a conversation
 then costs at most about that much prefill, as long as the SSD cache has room
-and takes writes.
+and takes writes. A prompt's tail checkpoint follows the same spacing at once:
+beside its request's last checkpoint it leaves without a write.
 
 ## Prefill and decode scheduling
 

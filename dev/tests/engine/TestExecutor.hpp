@@ -78,6 +78,10 @@ struct OffloadControl {
   bool released = false;
   // Without it a state writes in place alone, as while claims keep the staging buffer from growing back.
   bool staging = true;
+  // Without it the file takes no more writes, as while the write budget is spent.
+  bool writes = true;
+  // Runs as a write starts.
+  std::function<void()> started = [] {};
 };
 
 // Executor::statesLacked of a model that cannot count them.
@@ -87,7 +91,7 @@ inline std::optional<uint32_t> uncounted() { return std::nullopt; }
 class OffloadTicket final : public StateOffload {
 public:
   explicit OffloadTicket(std::shared_ptr<OffloadControl> control)
-      : control_(std::move(control)) {}
+      : control_(std::move(control)) { control_->started(); }
   bool ready() const noexcept override { return control_->ready; }
   bool finish() override { return true; }
   const std::shared_ptr<const CompositeState> &state() const noexcept override {
@@ -112,8 +116,8 @@ public:
   }
   uint64_t bytes() const noexcept override { return 64; }
   bool writable() const noexcept override { return true; }
-  bool canOffload() const noexcept override { return control_->staging; }
-  bool canPersist() const noexcept override { return true; }
+  bool canOffload() const noexcept override { return canPersist() && control_->staging; }
+  bool canPersist() const noexcept override { return control_->writes; }
   std::unique_ptr<StateOffload> offload(std::function<void()>) const override {
     return std::make_unique<OffloadTicket>(control_);
   }
@@ -747,7 +751,7 @@ public:
     return seal(static_cast<Reservation &>(*buffers));
   }
   // The model writes a lane's state to the disk tier where it has no cache slot; the fake where `stateTier` is set.
-  bool canSnapshotToDisk() const noexcept override { return stateTier != nullptr; }
+  bool canSnapshotToDisk() const noexcept override { return stateTier && stateTier->writes; }
   std::unique_ptr<StateOffload> snapshotToDisk(uint64_t, std::function<void()>) override {
     ++diskSnapshots;
     return std::make_unique<OffloadTicket>(stateTier);
