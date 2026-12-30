@@ -786,6 +786,91 @@ class ClientTests(unittest.TestCase):
                     )
                     self.assertEqual(argv, ["/bin/opencode", *expected])
 
+    def test_opencode_two_registers_the_splash_provider_in_the_v2_format(self):
+        # OpenCode 2 reads "providers", not the legacy "provider".
+        _, env = self.command(
+            "opencode",
+            client_version=2,
+            reasoning={"thinks": True, "efforts": ["low", "high"], "default": "low"},
+        )
+        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        self.assertNotIn("provider", config)
+        splash = config["providers"]["splash"]
+        self.assertEqual(splash["package"], "@opencode/ai/providers/openai-compatible")
+        self.assertEqual(splash["settings"]["baseURL"], "http://127.0.0.1:8000/v1")
+        model = splash["models"][MODEL]
+        self.assertEqual(
+            model["capabilities"],
+            {
+                "tools": True,
+                "input": ["text", "image", "pdf"],
+                "output": ["text"],
+                "reasoning": {
+                    "supported": True,
+                    "toggle": True,
+                    "effort": ["none", "low", "high"],
+                    "default": "low",
+                },
+            },
+        )
+        self.assertEqual(
+            model["variants"],
+            [
+                {"id": effort, "settings": {"reasoningEffort": effort}}
+                for effort in ("none", "low", "high")
+            ],
+        )
+        self.assertEqual(
+            model["limit"],
+            {"context": 102400, "input": 102400 - 25600, "output": 25600},
+        )
+
+    def test_opencode_gui_config_writes_live_limits_into_the_global_config(self):
+        # The desktop app reads the global file, so the provider is written
+        # there with the served model's limits, leaving the rest untouched.
+        config_dir = self.home / ".config/opencode"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "opencode.jsonc"
+        config_path.write_text(
+            '{\n  // keep this comment\n  "model": "splash/old",\n'
+            '  "providers": {\n    "other": {"name": "Other"}\n  }\n}\n'
+        )
+        with mock.patch.object(
+            clients,
+            "find_opencode_gui",
+            return_value="/Applications/OpenCode.app/Contents/MacOS/OpenCode",
+        ):
+            gui, path = clients.configure_opencode_gui(
+                {"HOME": self.home},
+                "http://127.0.0.1:8000",
+                MODEL,
+                102400,
+                input_modalities=["text", "image", "pdf"],
+                reasoning={"thinks": True, "efforts": ["low"], "default": "low"},
+            )
+        self.assertEqual(path, config_path)
+        self.assertEqual(gui, "/Applications/OpenCode.app/Contents/MacOS/OpenCode")
+        text = config_path.read_text()
+        self.assertIn("// keep this comment", text)
+        self.assertIn('"name": "Other"', text)
+        self.assertIn(f'"model": "splash/{MODEL}"', text)
+        self.assertNotIn("splash/old", text)
+        self.assertIn('"context": 102400', text)
+        self.assertIn('"input": 76800', text)
+        self.assertIn('"output": 25600', text)
+        self.assertTrue((config_dir / "opencode.jsonc.splash-bak").exists())
+        # A second write with the same report changes nothing.
+        with mock.patch.object(clients, "find_opencode_gui", return_value=gui):
+            clients.configure_opencode_gui(
+                {"HOME": self.home},
+                "http://127.0.0.1:8000",
+                MODEL,
+                102400,
+                input_modalities=["text", "image", "pdf"],
+                reasoning={"thinks": True, "efforts": ["low"], "default": "low"},
+            )
+        self.assertEqual(config_path.read_text(), text)
+
     def test_major_version_reads_a_client_version_output(self):
         for text, expected in (
             ("1.18.31\n", 1),

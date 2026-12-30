@@ -224,6 +224,61 @@ def _claude(path, server, environment, arguments):
     ]
 
 
+def _opencode_efforts(server):
+    """The server's reasoning efforts, plus "none" where thinking can be turned off."""
+    reasoning = server.reasoning if isinstance(server.reasoning, dict) else {}
+    efforts = reasoning.get("efforts")
+    if not isinstance(efforts, list) or not all(isinstance(e, str) for e in efforts):
+        efforts = list(OPENCODE_EFFORTS)
+    return efforts if reasoning.get("off") is False else ["none", *efforts]
+
+
+def _opencode_splash_provider(server):
+    """The ``providers.splash`` entry in OpenCode 2's config format, from the
+    server's ``/v1/models`` report: model id, input modalities, reasoning
+    efforts and the context/input/output limits. The terminal launch puts it
+    in ``OPENCODE_CONFIG_CONTENT``; the GUI launch writes it to the global
+    config file, which the GUI's background service reads."""
+    output = server.response_tokens
+    reasoning = server.reasoning if isinstance(server.reasoning, dict) else {}
+    return {
+        "name": "Splash",
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {"baseURL": server.endpoint, "apiKey": server.api_key},
+        "models": {
+            server.model: {
+                "name": server.model,
+                "capabilities": {
+                    "tools": True,
+                    "input": list(server.input_modalities),
+                    "output": ["text"],
+                    "reasoning": {
+                        "supported": bool(reasoning.get("thinks", True)),
+                        "toggle": True,
+                        "effort": _opencode_efforts(server),
+                        **(
+                            {"default": reasoning["default"]}
+                            if isinstance(reasoning.get("default"), str)
+                            and reasoning["default"]
+                            else {}
+                        ),
+                    },
+                },
+                "variants": [
+                    {"id": effort, "settings": {"reasoningEffort": effort}}
+                    for effort in _opencode_efforts(server)
+                ],
+                # An explicit input budget lets OpenCode keep its compaction reserve.
+                "limit": {
+                    "context": server.context,
+                    "input": max(1, server.context - output),
+                    "output": output,
+                },
+            }
+        },
+    }
+
+
 def _opencode(path, server, environment, arguments, version):
     try:
         config = json.loads(environment.get("OPENCODE_CONFIG_CONTENT", "{}"))
@@ -237,31 +292,41 @@ def _opencode(path, server, environment, arguments, version):
     agents = config["agent"] = _opencode_object(config, "agent")
     for agent in OPENCODE_AGENTS:
         agents[agent] = {**_opencode_object(agents, agent), "model": served}
-    provider = config["provider"] = _opencode_object(config, "provider")
-    variants = {effort: {"reasoningEffort": effort} for effort in OPENCODE_EFFORTS}
-    variants |= _opencode_object(provider, "splash", "models", server.model, "variants")
-    output = server.response_tokens
-    provider["splash"] = {
-        "npm": "@ai-sdk/openai-compatible",
-        "name": "Splash",
-        "options": {"baseURL": server.endpoint, "apiKey": server.api_key},
-        "models": {
-            server.model: {
-                "name": server.model,
-                "reasoning": True,
-                "variants": variants,
-                # Attachments are images and PDFs.
-                "attachment": server.input_modalities != ["text"],
-                "modalities": {"input": server.input_modalities, "output": ["text"]},
-                # An explicit input budget lets OpenCode keep its compaction reserve.
-                "limit": {
-                    "context": server.context,
-                    "input": max(1, server.context - output),
-                    "output": output,
-                },
-            }
-        },
-    }
+    if type(version) is int and version >= 2:
+        # OpenCode 2 reads "providers"; the legacy "provider" form below is not
+        # honoured there.
+        providers = config["providers"] = _opencode_object(config, "providers")
+        providers["splash"] = _opencode_splash_provider(server)
+    else:
+        provider = config["provider"] = _opencode_object(config, "provider")
+        variants = {effort: {"reasoningEffort": effort} for effort in OPENCODE_EFFORTS}
+        variants |= _opencode_object(
+            provider, "splash", "models", server.model, "variants"
+        )
+        output = server.response_tokens
+        provider["splash"] = {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": "Splash",
+            "options": {"baseURL": server.endpoint, "apiKey": server.api_key},
+            "models": {
+                server.model: {
+                    "name": server.model,
+                    "reasoning": True,
+                    "variants": variants,
+                    # Attachments are images and PDFs.
+                    "attachment": server.input_modalities != ["text"],
+                    "modalities": {
+                        "input": server.input_modalities,
+                        "output": ["text"],
+                    },
+                    "limit": {
+                        "context": server.context,
+                        "input": max(1, server.context - output),
+                        "output": output,
+                    },
+                }
+            },
+        }
     environment["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
     argv = [path, *arguments]
     # This environment never reaches OpenCode 2's background service, which loads the
@@ -296,6 +361,196 @@ def _selects_opencode_server(arguments):
         or argument.startswith("--server=")
         for argument in arguments
     )
+
+
+def find_opencode_gui():
+    """The OpenCode desktop app's binary, where macOS installs it."""
+    for candidate in (
+        Path("/Applications/OpenCode.app/Contents/MacOS/OpenCode"),
+        Path.home() / "Applications/OpenCode.app/Contents/MacOS/OpenCode",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise ClientError(
+        "OpenCode.app is not installed in /Applications. "
+        "Install the desktop app first: https://opencode.ai/docs/"
+    )
+
+
+def _skip_json_space(text, index):
+    """Past whitespace and // or /* */ comments (JSONC) from index."""
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+        elif text.startswith("//", index):
+            index = text.find("\n", index) + 1
+        elif text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = len(text) if end < 0 else end + 2
+        else:
+            break
+    return index
+
+
+def _json_value_span(text, index):
+    """(start, end) of the JSON value at index, respecting strings and comments."""
+    index = _skip_json_space(text, index)
+    if index >= len(text):
+        raise ClientError("Global OpenCode config ends unexpectedly")
+    if text[index] in "{[":
+        value_start, depth, in_string, escaped = index, 0, False, False
+        while index < len(text):
+            char = text[index]
+            if in_string:
+                escaped = char == "\\" and not escaped
+                if char == '"' and not escaped:
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif text.startswith("//", index):
+                index = text.find("\n", index)
+                if index < 0:
+                    break
+            elif text.startswith("/*", index):
+                end = text.find("*/", index + 2)
+                index = len(text) if end < 0 else end + 2
+                continue
+            elif char in "{[":
+                depth += 1
+            elif char in "}]":
+                depth -= 1
+                if depth == 0:
+                    return value_start, index + 1
+            index += 1
+        raise ClientError("Global OpenCode config has unbalanced brackets")
+    end = index
+    while end < len(text) and text[end] not in ",}]\n":
+        end += 1
+    return index, end
+
+
+def _find_key(text, key, start=0, end=None):
+    """The span of the value of the first `"key":` at or after start within
+    text[:end], or None. Keys inside strings and comments do not match."""
+    index = start
+    while index < len(text) and (end is None or index < end):
+        if text.startswith("//", index):
+            index = text.find("\n", index) + 1
+            continue
+        if text.startswith("/*", index):
+            close = text.find("*/", index + 2)
+            index = len(text) if close < 0 else close + 2
+            continue
+        if text[index] == '"':
+            stop = index + 1
+            while stop < len(text) and (text[stop] != '"' or text[stop - 1] == "\\"):
+                stop += 1
+            if text[index + 1 : stop] == key:
+                colon = _skip_json_space(text, stop + 1)
+                if colon < len(text) and text[colon] == ":":
+                    return _json_value_span(text, _skip_json_space(text, colon + 1))
+            index = stop + 1
+            continue
+        index += 1
+    return None
+
+
+def _set_providers_splash(text, provider_json, served):
+    """Replace (or insert) ``providers.splash`` in global config text,
+    byte-for-byte elsewhere: comments and unrelated providers and settings
+    are preserved. A ``model``/``small_model`` already naming a splash
+    model is repointed at the newly served one."""
+    found = _find_key(text, "providers")
+    if found is None:
+        opening = _skip_json_space(text, 0)
+        if opening >= len(text) or text[opening] != "{":
+            raise ClientError("Global OpenCode config is not a JSON object")
+        return (
+            text[: opening + 1]
+            + f'\n  "providers": {{\n    "splash": {provider_json}\n  }},\n'
+            + text[opening + 1 :]
+        )
+    providers_start, providers_end = found
+    if text[providers_start] != "{":
+        raise ClientError('Global OpenCode config: "providers" is not an object')
+    splash = _find_key(text, "splash", providers_start + 1, providers_end)
+    if splash is not None:
+        start, end = splash
+        text = text[:start] + provider_json + text[end:]
+    else:
+        insert_at = _skip_json_space(text, providers_start + 1)
+        text = (
+            text[:insert_at] + f'\n    "splash": {provider_json},\n' + text[insert_at:]
+        )
+    for key in ("model", "small_model"):
+        hit = _find_key(text, key)
+        if hit is not None:
+            start, end = hit
+            if text[start:end].strip().startswith('"splash/'):
+                text = text[:start] + json.dumps(served) + text[end:]
+    return text
+
+
+def configure_opencode_gui(
+    environment, base_url, model, context, *, input_modalities, reasoning=None
+):
+    """Write the live ``splash`` provider into the global OpenCode config
+    the desktop app's background service reads — ``OPENCODE_CONFIG_CONTENT``
+    never reaches it — and return (gui_path, config_path). The existing
+    file is edited in place, preserving comments and other providers, and a
+    backup is kept beside it. The model and limits come from the caller's
+    ``/v1/models`` report, as for the terminal launch."""
+    if not isinstance(model, str) or not model:
+        raise ClientError("The server did not report a model name")
+    if type(context) is not int or context <= 0:
+        raise ClientError("The server did not report a valid context limit")
+    if (
+        not isinstance(input_modalities, list)
+        or "text" not in input_modalities
+        or not all(isinstance(m, str) for m in input_modalities)
+    ):
+        raise ClientError(
+            "The server did not report its input modalities; it predates this "
+            "launcher, so restart it with this version of Splash"
+        )
+    env = dict(os.environ if environment is None else environment)
+    server = _Server(
+        base_url.rstrip("/"),
+        model,
+        context,
+        input_modalities,
+        env.get("SPLASH_API_KEY") or "local",
+        False,
+        reasoning,
+    )
+    config_dir = (
+        Path(env.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "opencode"
+    )
+    config_dir.mkdir(parents=True, exist_ok=True)
+    path = next(
+        (
+            candidate
+            for candidate in (
+                config_dir / "opencode.jsonc",
+                config_dir / "opencode.json",
+            )
+            if candidate.is_file()
+        ),
+        config_dir / "opencode.json",
+    )
+    if path.is_file():
+        text = path.read_text()
+        backup = path.with_name(path.name + ".splash-bak")
+        if not backup.exists():
+            backup.write_text(text)
+    else:
+        text = '{\n  "$schema": "https://opencode.ai/config.json"\n}\n'
+    updated = _set_providers_splash(
+        text, json.dumps(_opencode_splash_provider(server), indent=2), f"splash/{model}"
+    )
+    if updated != text:
+        _replace_file(path, updated)
+    return find_opencode_gui(), path
 
 
 def _codex(path, server, environment, arguments):
