@@ -22,6 +22,7 @@
 
 #include "benchmarks/ExpertRouting.hpp"
 #include "benchmarks/Sweep.hpp"
+#include "benchmarks/WeightCensus.hpp"
 #include "engine/Types.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
@@ -119,14 +120,68 @@ std::string routesHistogram(const Routing &routing) {
 
 // The routed experts of a cycle (--experts on).
 void printExperts(const std::string &title, const Routing &routing) {
-  if (!routing.visits) {
+  if (routing.distinctByVisit.empty()) {
     std::printf("%s routed experts: no MoE visit\n", title.c_str());
     return;
   }
   std::printf("%s routed experts: %zu visits of %u rows, %u a row: %.2f distinct experts a visit, %.3f of its "
               "routes; experts a visit of 1/2-4/5-8/9-16/17+ routes %s\n",
-              title.c_str(), routing.visits, routing.rows, routing.topK, routing.distinct,
+              title.c_str(), routing.distinctByVisit.size(), routing.rows, routing.topK, routing.distinct,
               routing.distinct / (double(routing.rows) * routing.topK), routesHistogram(routing).c_str());
+}
+
+// One slot of each verified grouping, in layer application order. In the first chunk the up planes can also
+// stand in for an absent gate and a format without plane 1 binds its metadata twice.
+std::vector<uint64_t> expertSlotBytes(const model::LoadedModel &model) {
+  std::vector<uint64_t> slots;
+  std::visit([&](const auto &weights) {
+    for (uint32_t i = 0; i < weights.layout.layers; ++i) {
+      uint32_t index = i;
+      if constexpr (requires { weights.layout.loop(); }) index = weights.layout.loop().weightLayer(i);
+      if constexpr (requires { weights.layout.schedule(); }) index = weights.layout.schedule().weightLayer(i);
+      const auto &layer = weights.layers.at(index);
+      const ops::BlockMoeWeights *block = nullptr;
+      if constexpr (requires { layer.mixture; }) {
+        if (layer.mixture) block = &layer.mixture->experts;
+      } else {
+        block = model::qwenMoeBlock(layer);
+      }
+      if (!block) continue;
+      const auto planes = std::span(*block->chunks.planes()).first(MOE_EXPERT_CHUNK_ADDRESSES);
+      uint64_t bytes = 0;
+      for (size_t p = 0; p < planes.size(); ++p)
+        if (!std::ranges::any_of(planes.first(p), [&](const auto &view) { return view.sameView(planes[p]); }))
+          bytes += planes[p].sizeBytes();
+      slots.push_back(bytes / block->chunks.floorSlots());
+    }
+  }, model.target);
+  return slots;
+}
+
+void printWeights(const char *title, const model::LoadedModel &model,
+                  const std::vector<std::vector<metal::CapturedCommand>> &cycles,
+                  std::span<const Routing> routing, uint64_t tokens) {
+  if (!tokens) return;
+  const auto images = model.images->contents();
+  const auto slots = expertSlotBytes(model);
+  benchmark::WeightCensus bytes;
+  std::vector<benchmark::WeightCensus::View> views;
+  for (const Routing &cycle : routing) bytes.routed += cycle.expertBytes(slots);
+  for (const auto &commands : cycles)
+    for (const auto &command : commands)
+      for (const auto &dispatch : command.dispatches) {
+        views.clear();
+        for (const auto &[index, buffer] : dispatch.buffers) {
+          if (buffer.sameView(model.draft.predecessorCodebook) || buffer.sameView(model.draft.successorCodebook)) continue;
+          views.push_back({buffer.contents(), buffer.sizeBytes()});
+        }
+        bytes.addDispatch(images, views);
+      }
+  const double divisor = double(tokens) * (1 << 20);
+  std::printf("%s census weights over %llu retained tokens, logical MiB/token: %.2f total, %.2f target layers, "
+              "%.2f routed experts, %.2f head, %.2f draft\n",
+              title, static_cast<unsigned long long>(tokens), bytes.total() / divisor, bytes.layers / divisor,
+              bytes.routed / divisor, bytes.head / divisor, bytes.draft / divisor);
 }
 
 // The fused census of `cycles` captured cycles (--census on, --census-cycles): each pipeline's dispatches of a cycle, in
@@ -190,10 +245,10 @@ void printCensus(metal::MetalBackend &backend, const std::string &title,
               "cycle (%.2f-%.2f), %.2f ms as each pipeline alone ==\n",
               title.c_str(), cycles.size(), dispatches, fusedGpuSeconds * 1e3, whole.median * 1e3, whole.least * 1e3,
               whole.most * 1e3, sum.median * 1e3);
-  if (!routing.empty() && routing.front().visits) {
+  if (!routing.empty() && !routing.front().distinctByVisit.empty()) {
     std::printf("routed experts a visit, cycle by cycle, distinct and by their routes 1/2-4/5-8/9-16/17+:\n");
     for (const Routing &cycle : routing)
-      std::printf("  %zu visits of %u rows, %u a row: %.2f (%s)\n", cycle.visits, cycle.rows, cycle.topK,
+      std::printf("  %zu visits of %u rows, %u a row: %.2f (%s)\n", cycle.distinctByVisit.size(), cycle.rows, cycle.topK,
                   cycle.distinct, routesHistogram(cycle).c_str());
   }
   std::vector<std::pair<std::string, Spread>> order;
@@ -1006,29 +1061,34 @@ int main(int argc, char **argv) {
         // before the last (lane rows). Prefetch predictions don't dispatch a verified grouping.
         const auto routedCycle = [&] {
           BackendInstrumentation::snapshotEvery(backend, "moe_group_routes_verified", 7);
-          static_cast<void>(decodeCycle(backend, executor, active));
+          const auto timing = decodeCycle(backend, executor, active);
           BackendInstrumentation::snapshotEvery(backend, {}, 0);
           uint32_t verifiedRows = 0;
           for (uint32_t lane = 0; lane < active.size(); ++lane)
             verifiedRows += model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
-          return routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken, verifiedRows);
+          return std::pair{routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken, verifiedRows),
+                           timing.tokens};
         };
         if (routedExperts) {
-          printExperts(title, routedCycle());
+          printExperts(title, routedCycle().first);
           refill(active);
         }
         if (census) {
           // Each captured cycle runs as usual, its MoE selections copied.
           std::vector<std::vector<metal::CapturedCommand>> captured;
           std::vector<Routing> routing;
+          uint64_t retained = 0;
           for (uint32_t cycle = 0; cycle < censusCycles; ++cycle) {
             BackendInstrumentation::captureCommands(backend, true);
-            routing.push_back(routedCycle());
+            auto [route, count] = routedCycle();
+            routing.push_back(std::move(route));
+            retained += count;
             BackendInstrumentation::captureCommands(backend, false);
             captured.push_back(BackendInstrumentation::takeCapturedCommands(backend));
             refill(active);
           }
           printCensus(backend, title, captured, routing, replayed, median.gpuSeconds);
+          printWeights(title, model, captured, routing, retained);
         }
         return measured;
       };
