@@ -394,6 +394,10 @@ struct ExpertStore::Impl {
     std::memcpy(grid.contents(), groups.data(), sizeof(groups));
   }
   void readPiece(const Group &group, const Piece &piece, bool cached = false) const;
+  [[nodiscard]] bool useCachedFiles(uint32_t block, bool decode) const noexcept {
+    return decodeFiles && decodeFiles->pages->cached() && decode &&
+           !sizes[blocks[block].size].wholeFloor(shape.experts);
+  }
   void stage(uint32_t block, uint32_t capacity, uint32_t room, ExpertStoreStats::Use &use, bool decode);
   std::span<const uint32_t> likelyExperts(uint32_t block, const RoutedRows &routed);
   void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use, uint32_t rows);
@@ -711,9 +715,8 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, uint32_t room, 
     std::ranges::fill(taken, uint8_t{0});
     for (const Group &group : now.groups) taken[group.place] = 1;
   }
-  // Sampled once per batch. A read-ahead always uses the original files.
-  const bool cached = decodeFiles && decodeFiles->pages->cached() && decode &&
-                      !sizes[blocks[index].size].wholeFloor(shape.experts);
+  // Sampled once per batch, for both staged decode loads and decode read-ahead.
+  const bool cached = useCachedFiles(index, decode);
   // Experts of a source each are built from uncached reads unless staged one by one.
   const bool alone = cached && std::ranges::any_of(blocks[index].experts.projections, [](const gguf::Repack &repack) {
                        return repack.sources.size() > 1;
@@ -815,11 +818,12 @@ void ExpertStore::Impl::startAhead() {
     ahead.use = plan.use;
     ahead.counted.assign(ahead.reads.groups.size(), 0);
     ahead.whole = 0;
+    const bool cached = useCachedFiles(block, cycleLoad(plan.rows));
     ahead.batch = readers->start(
         ahead.reads.pieces.size(),
-        [this](size_t task) {
+        [this, cached](size_t task) {
           const Piece &piece = ahead.reads.pieces[task];
-          readPiece(ahead.reads.groups[piece.group], piece);
+          readPiece(ahead.reads.groups[piece.group], piece, cached);
         },
         kAheadReaders);
   } catch (const std::exception &error) {
