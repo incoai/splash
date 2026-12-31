@@ -317,19 +317,26 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
 // The same for an MLX affine, MXFP4 or MXFP8 tensor kept as stored planes; `bytes[p]` is plane p's bytes per row.
 // Must give the same bits as repacking the native block built from those planes.
 static inline void gguf_repack_stored_group(device const uchar *codes, device const uchar *scales,
-                                            device const uchar *biases, constant uint *bytes, uint fmt, uint G,
-                                            uint n, uint g, device uchar *plane0, device uchar *plane1,
+                                            device const uchar *biases, constant uint *bytes, uint windows, uint fmt,
+                                            uint G, uint n, uint g, device uchar *plane0, device uchar *plane1,
                                             device uchar *meta_plane) {
   constant QuantFormat &f = kQuantFormats[fmt];
   const uint b = g / f.meta_groups, j = g % f.meta_groups, blocks = G / f.meta_groups;
   const uint codesBytes = bytes[0] / blocks, scaleBytes = bytes[1] / blocks;
-  codes += ulong(n) * bytes[0] + ulong(b) * codesBytes;
-  scales += ulong(n) * bytes[1] + ulong(b) * scaleBytes;
+  const uint stride = windows ? windows : 1u;
+  codes += ulong(n) * bytes[0] * stride + ulong(b) * codesBytes;
+  scales += ulong(n) * bytes[1] * stride + ulong(b) * scaleBytes;
   const GgufRepackOutput o = gguf_repack_output(f, G, n, g, plane0, plane1, meta_plane);
   if (quant_affine_format(fmt)) {
     gguf_repack_affine_codes(codes, fmt, j, o.out0, o.out1);
-    biases += ulong(n) * bytes[2] + ulong(b) * scaleBytes;
+    biases += ulong(n) * bytes[2] * stride + ulong(b) * scaleBytes;
     if (j == 0) for (uint i = 0; i < 2; ++i) { o.meta[i] = scales[i]; o.meta[2 + i] = biases[i]; }
+  } else if (fmt == GGUF_FMT_NVFP4 || fmt == GGUF_FMT_NVFP464) {
+    gguf_repack_nibbles(codes, j, o.out0);
+    if (j == 0) {
+      for (uint i = 0; i < scaleBytes; ++i) o.meta[i] = scales[i];
+      *(device uint *)(o.meta + scaleBytes) = as_type<uint>(1.0f);
+    }
   } else {   // MXFP4's codes or MXFP8's E4M3 values, and the group's exponent
     if (fmt == GGUF_FMT_MXFP8) {
       uchar values[32];
@@ -370,8 +377,8 @@ kernel void moe_expert_load(device const uchar *staging [[buffer(0)]], device co
   device const ulong *at = sources + (ulong(group.y) * 3 + z) * p.source_planes;
   for (uint g = first + index / QUANT_TILE_ROWS; g < end; g += MOE_EXPERT_LOAD_THREADS / QUANT_TILE_ROWS) {
     if (q.stored_bytes[0])
-      gguf_repack_stored_group(staging + at[0], staging + at[1], staging + at[2], q.stored_bytes, q.format, G, n, g,
-                               w0, w1, meta);
+      gguf_repack_stored_group(staging + at[0], staging + at[1], staging + at[2], q.stored_bytes, q.stored_windows,
+                               q.format, G, n, g, w0, w1, meta);
     else
       gguf_repack_group(staging + at[0] + ulong(n) * q.row_bytes, q.format, G, n, g, w0, w1, meta);
   }

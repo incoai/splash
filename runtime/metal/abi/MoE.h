@@ -264,10 +264,12 @@ struct MoeExpertLoadProjection {
   uint32_t stored_bytes[3];
   uint32_t trellis_code; // Nonzero for oQh words, packed signs and FP32 scales.
   uint64_t slot_bytes[3];
+  uint32_t stored_windows; // Interleaved source windows per row (0 or 1 for contiguous rows).
+  uint32_t reserved;
 };
 
-static_assert(sizeof(MoeExpertLoadProjection) == 56,
-              "MoE expert load projections are 56 bytes on both sides");
+static_assert(sizeof(MoeExpertLoadProjection) == 64,
+              "MoE expert load projections are 64 bytes on both sides");
 
 // Source s of job j's projection z is sources[(3 j + z) * source_planes + s].
 struct MoeExpertLoadParams {
@@ -278,8 +280,8 @@ struct MoeExpertLoadParams {
   uint32_t first_projection; // 1 where the experts have no gate; the grid starts there
 };
 
-static_assert(sizeof(MoeExpertLoadParams) == 184,
-              "MoE expert load parameters are 184 bytes on both sides");
+static_assert(sizeof(MoeExpertLoadParams) == 208,
+              "MoE expert load parameters are 208 bytes on both sides");
 
 // The threads of a threadgroup, and the 32-wide K groups of a row it repacks.
 #define MOE_EXPERT_LOAD_THREADS 256u

@@ -79,8 +79,12 @@ struct PlaneRows final {
   const WeightSource *file = nullptr;
   uint64_t offset = 0;
   uint64_t rowBytes = 0;
+  uint32_t windows = 1;
+  uint32_t window = 0;
+  [[nodiscard]] uint64_t rowStride() const noexcept { return rowBytes * windows; }
 };
-// The planes of a repack of one MLX affine tensor of bf16 scales and biases or one mxfp4 or mxfp8 tensor; else none.
+// The planes of a repack of one MLX affine tensor of bf16 scales and biases, or one mxfp4, mxfp8, or
+// unit-tensor-scale nvfp4/nvfp464 tensor (including interleaved windows); else none.
 [[nodiscard]] std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack);
 
 // Checks a streamed expert's stored MXFP8 exponents, which bypass the row reader, before the GPU uses them.

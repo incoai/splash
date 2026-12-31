@@ -57,12 +57,15 @@ struct ProjectionLayout final {
   uint64_t columns = 0;
   uint64_t rowBytes = 0;
   std::array<uint64_t, 3> planes{}; // plane0, plane1, meta
-  std::array<uint64_t, 3> stored{}; // codes, scales, biases; none for native rows
+  std::array<uint64_t, 3> stored{}; // codes, scales, biases per window; none for native rows
   bool wholeSources = false;
   uint32_t trellisCode = 0, rotIn = 0;
+  uint32_t storedWindows = 1;       // 1 for contiguous rows, >1 for interleaved row windows
+  bool sharesPrevStaging = false;   // true when z == 1 shares z == 0's interleaved staging buffer
   // Native rows are staged plane 0.
   [[nodiscard]] uint64_t stagedBytes(size_t p) const noexcept {
-    return rows * (stored[0] ? stored[p] : p ? 0 : rowBytes);
+    if (sharesPrevStaging) return 0;
+    return rows * (stored[0] ? stored[p] * storedWindows : p ? 0 : rowBytes);
   }
   // Each staged plane widened to whole pages plus one, so page-aligned reads of a run of
   // consecutive experts fit (Impl::Run) and every plane starts on a page.
@@ -103,6 +106,7 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
     return layout;
   }
   // Without a gate its projection stays of no rows, planes or reads.
+  std::array<std::optional<std::array<PlaneRows, 3>>, 3> storedInfo;
   for (size_t z = shape.gated() ? 0 : 1; z < layout.size(); ++z) {
     const gguf::Repack &repack = experts.projections[z];
     if (repack.format >= GGUF_FMT_COUNT || repack.rows != shape.experts * rows[z] || repack.columns != columns[z])
@@ -111,9 +115,23 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
     const GgufPlaneBytes planes = ggufPlaneBytes(format, rows[z], columns[z]);
     layout[z] = {repack.format, rows[z], columns[z], ggufRowBytes(format, columns[z]),
                  {planes.plane0, planes.plane1, planes.meta}, {}};
-    if (const auto stored = storedPlanes(repack))
-      for (size_t p = 0; p < 3; ++p) layout[z].stored[p] = (*stored)[p].rowBytes;
+    storedInfo[z] = storedPlanes(repack);
+    if (storedInfo[z]) {
+      for (size_t p = 0; p < 3; ++p) layout[z].stored[p] = (*storedInfo[z])[p].rowBytes;
+      layout[z].storedWindows = (*storedInfo[z])[0].windows;
+    }
     layout[z].wholeSources = readsWholeSources(repack);
+  }
+  if (storedInfo[0] && storedInfo[1] && layout[0].format == layout[1].format && layout[0].rows == layout[1].rows &&
+      layout[0].columns == layout[1].columns && layout[0].storedWindows == 2 && layout[1].storedWindows == 2 &&
+      (*storedInfo[0])[0].window == 0 && (*storedInfo[1])[0].window == 1) {
+    bool shared = true;
+    for (size_t p = 0; p < 3; ++p) {
+      const PlaneRows &a = (*storedInfo[0])[p], &b = (*storedInfo[1])[p];
+      if (a.rowBytes != b.rowBytes) { shared = false; break; }
+      if (a.rowBytes && (a.file != b.file || b.offset != a.offset + a.rowBytes)) { shared = false; break; }
+    }
+    layout[1].sharesPrevStaging = shared;
   }
   return layout;
 }
@@ -366,8 +384,12 @@ struct ExpertStore::Impl {
   const Group &addGroup(Reads &reads, uint32_t block, uint32_t expert, uint32_t count, uint32_t place,
                         const Places &staged, uint64_t pieceBytes) const;
   [[nodiscard]] uint64_t expertAt(const Group &group, uint32_t k, uint32_t z, uint32_t p) const noexcept {
+    const ProjectionLayout &projection = sizes[blocks[group.block].size].layout[z];
+    if (projection.sharesPrevStaging) {
+      return projection.stored[p] ? expertAt(group, k, z - 1, p) + projection.stored[p] : 0;
+    }
     const Run &run = group.runs[z][p];
-    return run.at + run.inPage + k * sizes[blocks[group.block].size].layout[z].stagedBytes(p);
+    return run.at + run.inPage + k * projection.stagedBytes(p);
   }
   // Where expert k of `group` starts in the staging, per staged plane (MoE::addExpertLoad).
   void setSources(size_t job, const Group &group, uint32_t k) const {
@@ -566,7 +588,7 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
   Group &group = reads.groups.emplace_back(Group{index, expert, place, {}});
   for (uint32_t z = 0; z < 3; ++z) {
     const ProjectionLayout &projection = sizes[block.size].layout[z];
-    if (!projection.rows) continue;
+    if (!projection.rows || projection.sharesPrevStaging) continue;
     const gguf::Repack &repack = block.experts.projections[z];
     const uint64_t first = uint64_t{expert} * projection.rows;
     // Where the file stores each staged plane; none where the rows are built.
@@ -578,7 +600,8 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
     } else if (projection.stored[0]) {
       const std::array<PlaneRows, 3> planes = storedPlanes(repack).value();
       for (size_t p = 0; p < 3; ++p)
-        if (planes[p].rowBytes) stored[p] = FileRows{planes[p].file, planes[p].offset + first * planes[p].rowBytes};
+        if (planes[p].rowBytes)
+          stored[p] = FileRows{planes[p].file, planes[p].offset + first * planes[p].rowStride()};
     } else {
       stored[0] = storedRepackRows(repack, first, uint64_t{count} * projection.rows);
     }
@@ -1326,7 +1349,9 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                    static_cast<uint32_t>(projection.stored[1]),
                                    static_cast<uint32_t>(projection.stored[2])},
                                   projection.trellisCode,
-                                  {projection.planes[0], projection.planes[1], projection.planes[2]}};
+                                  {projection.planes[0], projection.planes[1], projection.planes[2]},
+                                  projection.storedWindows,
+                                  0};
       const auto rows = static_cast<uint32_t>(size.slots * projection.rows);
       const auto columns = static_cast<uint32_t>(projection.columns);
       if (projection.trellisCode)

@@ -911,19 +911,26 @@ std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack)
   if (repack.sources.size() != 1) return std::nullopt;
   const gguf::TensorRows &rows = repack.sources.front();
   const uint32_t id = gguf_format_of(rows.type);
+  const bool nvfp4 = id == GGUF_FMT_NVFP4 || id == GGUF_FMT_NVFP464;
   if (rows.origin != RowOrigin::Safetensors ||
       !((quant_affine_format(id) && !rows.safetensors.scalesFloat16) || id == GGUF_FMT_MXFP4 ||
-        id == GGUF_FMT_MXFP8) ||
-      !rows.order.asStored() || rows.windows != 1 || rows.rows != repack.rows ||
-      rows.rowBytes != ggufRowBytes(kQuantFormats[repack.format], repack.columns))
+        id == GGUF_FMT_MXFP8 ||
+        (nvfp4 && !rows.scale.rowsPerValue && (!rows.scale.value || *rows.scale.value == 1.0F))) ||
+      !rows.order.asStored() || !validWindow(rows) || rows.rows != repack.rows ||
+      rows.imageRowBytes() != ggufRowBytes(kQuantFormats[repack.format], repack.columns))
     return std::nullopt;
   const QuantFormat &format = nativeFormat(rows);
   const StoredBlock block = storedBlock(id, format);
-  const uint64_t blocks = rows.rowBytes / format.block_bytes;
+  const uint64_t blocks = rows.imageRowBytes() / format.block_bytes;
+  const uint64_t strideBlocks = rows.rowBytes / format.block_bytes;
   const auto plane = [&](const SourceTensor *tensor, uint64_t bytes) {
     if (!tensor || !bytes) return PlaneRows{};
-    return PlaneRows{tensor->file, tensor->file->dataOffset() + tensor->offset + rows.first * blocks * bytes,
-                     blocks * bytes};
+    return PlaneRows{tensor->file,
+                     tensor->file->dataOffset() + tensor->offset +
+                         (rows.first * strideBlocks + rows.window * blocks) * bytes,
+                     blocks * bytes,
+                     rows.windows,
+                     rows.window};
   };
   const gguf::SafetensorsSource &source = rows.safetensors;
   return std::array{plane(source.codes, block.codes), plane(source.scales, block.scales),
