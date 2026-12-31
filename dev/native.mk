@@ -54,6 +54,7 @@ $(METAL_TEST_ENV) $T/gguf-rotation $(LIB)
 $(METAL_TEST_ENV) $T/gguf-projection $T/production-and-test.metallib
 GGUF_PROJECTION_ONLY=unjudged $T/gguf-projection $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/trellis $(LIB)
+$(METAL_TEST_ENV) $T/exl3 $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/trellis-linear $(LIB)
 $(METAL_TEST_ENV) $T/trellis-moe $(LIB)
 $(METAL_TEST_ENV) $T/lora-projection $(LIB)
@@ -232,6 +233,7 @@ $T/gguf-dequant: dev/tests/engine/gguf_dequant_test.mm $T/production-and-test.me
 $T/gguf-rotation: dev/tests/engine/gguf_rotation_test.mm
 $T/gguf-projection: dev/tests/engine/gguf_projection_test.mm $(LIB)
 $T/trellis: dev/tests/engine/trellis_test.mm $(LIB)
+$T/exl3: dev/tests/engine/exl3_test.mm $T/production-and-test.metallib
 $T/trellis-linear: dev/tests/engine/trellis_linear_test.mm $(LIB)
 $T/trellis-moe: dev/tests/engine/trellis_moe_test.cpp $(LIB)
 $T/lora-projection: dev/tests/engine/lora_projection_test.mm $(LIB)
