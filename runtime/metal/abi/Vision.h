@@ -13,6 +13,10 @@
 // The bases of the axial RoPE.
 #define SPLASH_INKLING_VISION_ROPE_THETA 10000.0
 #define SPLASH_MUSE_GLIMMER_VISION_ROPE_THETA 10000.0
+#define SPLASH_PIXTRAL_VISION_ROPE_THETA 10000.0
+// CLIP's normalization of pixels in [0, 1], by channel.
+#define SPLASH_PIXTRAL_VISION_MEAN {0.48145466, 0.4578275, 0.40821073}
+#define SPLASH_PIXTRAL_VISION_DEVIATION {0.26862954, 0.26130258, 0.27577711}
 
 struct VisionGridParams {
   uint32_t grid_height;

@@ -10,8 +10,7 @@ import gguf
 from dev.tests import fixture_files
 from dev.tools import flint_reference as reference
 
-# unsloth/flint-GGUF's flint-UD-Q4_K_XL.gguf header, which the installer's
-# tests read too (test_gguf_flint).
+# The header the installer's tests read too (test_gguf_flint).
 METADATA = (
     Path(__file__).resolve().parents[1]
     / "fixtures/model-configs/flint/gguf-metadata.json"

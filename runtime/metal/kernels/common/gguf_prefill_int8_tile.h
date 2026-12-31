@@ -34,12 +34,6 @@ inline uint prefill_int8_fifth(uint fifths, int odd) {
   return ((fifths << (4 - 2 * odd)) | (fifths << (19 - 2 * odd))) & 0x10101010u;
 }
 
-// Four int8 codes as elements base to base + 3 of a cooperative tensor.
-template <class T> __attribute__((always_inline)) inline void int8_put(thread T &tensor, int base, uint word) {
-  const char4 quad = as_type<char4>(word);
-  tensor[base] = quad.x; tensor[base + 1] = quad.y; tensor[base + 2] = quad.z; tensor[base + 3] = quad.w;
-}
-
 // Int8 rows in device memory. A row past `last` reads row `last`, which the tile never writes.
 struct Int8DeviceRows {
   device const char *codes;
@@ -55,8 +49,8 @@ struct Int8DeviceRows {
 // THIRD_PARTY_NOTICES). In fragment step t (0-3) of a group, lane column x supplies inputs 16x + 4t to 16x + 4t + 3.
 
 // Sums a simdgroup's 32 columns over groups g_begin, g_begin + stride, ... in the destination's layout. Early loads a
-// group's coefficients before the matmuls; a uniform format's stand for four groups, its stride's unit, unless Parts.
-template <uint F, bool Early, ushort Fragments, bool Parts = false, class Rows>
+// group's scales before the matmuls; else uniform Q4_K's weights' load beside the last of them, the others' after.
+template <uint F, bool Early, ushort Fragments, class Rows>
 __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w0, device const uchar *w1,
                                                            device const uchar *meta, uint plane_input_size,
                                                            uint column0, Rows rows, uint row0, uint g_begin,
@@ -108,36 +102,35 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
       if (f == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
     }
   };
-  // sz0 and sz1 must not be an array: the GPU compiler would keep it in memory, several times slower.
+  // Not in arrays, which the GPU compiler would keep in memory, several times slower.
   struct Coefficients {
-    uint4 sz0, sz1;
-    float4 s0, s1, z0, z1;
+    uint4 sz0, sz1;                    // an affine format's
+    half4 pair0, pair1, pair2, pair3;  // uniform Q4_K's, two columns each
     float2 sa[Fragments][2];
   };
   device const half2 *pairs =
       reinterpret_cast<device const half2 *>(meta) + quant_tile_index(n_run, 0, plane_input_size / 256);
-  const auto uniform_pairs = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
-    device const half4 *at = reinterpret_cast<device const half4 *>(pairs + ulong(g / 4) * T);
-    const float4 a0 = float4(at[0]), b0 = float4(at[1]), a1 = float4(at[8]), b1 = float4(at[9]);
-    c.s0 = float4(a0.xz, b0.xz), c.s1 = float4(a1.xz, b1.xz);
-    c.z0 = c.s0 * float4(a0.yw, b0.yw), c.z1 = c.s1 * float4(a1.yw, b1.yw);
-  };
-  const auto coefficients = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
+  const auto weight_scales = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
     if constexpr (kAffine) {
       c.sz0 = *((device const uint4 *)(ml + ulong(g) * T));
       c.sz1 = *((device const uint4 *)(ml + ulong(g) * T + 16));
-    } else if constexpr (Parts) {
-      uniform_pairs(g, c);
+    } else {
+      device const half4 *at = reinterpret_cast<device const half4 *>(pairs + ulong(g / 4) * T);
+      c.pair0 = at[0], c.pair1 = at[1], c.pair2 = at[8], c.pair3 = at[9];
     }
+  };
+  const auto row_scales = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
 #pragma unroll
     for (int f = 0; f < Fragments; ++f)
 #pragma unroll
       for (int r = 0; r < 2; ++r) c.sa[f][r] = rows.scale(m_base + f * GGUF_FRAGMENT_ROWS + r * 8, g);
   };
   const auto scale = [&](thread const Coefficients &c, int e) __attribute__((always_inline)) {
-    if constexpr (kUniform)
-      return (e >> 3) ? float2(c.s1[e & 3], c.z1[e & 3]) : float2(c.s0[e & 3], c.z0[e & 3]);
-    else return float2(as_type<bfloat2>((e >> 3) ? c.sz1[e & 3] : c.sz0[e & 3]));
+    if constexpr (kUniform) {
+      const half4 of = e >> 3 ? (e & 2 ? c.pair3 : c.pair2) : (e & 2 ? c.pair1 : c.pair0);
+      const float2 sz = float2(e & 1 ? of.zw : of.xy);
+      return float2(sz.x, sz.x * sz.y);
+    } else return float2(as_type<bfloat2>((e >> 3) ? c.sz1[e & 3] : c.sz0[e & 3]));
   };
   const auto group_fold = [&](thread const Coefficients &c) __attribute__((always_inline)) {
 #pragma unroll
@@ -151,32 +144,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     }
   };
 
-  float products[Fragments][kInt8Elements] = {};
-  float2 offsets[Fragments] = {};
-  const auto uniform_fold = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
-#pragma unroll
-    for (int f = 0; f < Fragments; ++f) {
-      offsets[f] += float2(c.sa[f][0].y, c.sa[f][1].y);
-#pragma unroll
-      for (int e = 0; e < kInt8Elements; ++e)
-        products[f][e] = fma(c.sa[f][(e & 7) >> 2].x, float(f ? acc1[e] : acc0[e]), products[f][e]);
-    }
-    if (g % 4 != 3) return;
-    uniform_pairs(g, c);
-#pragma unroll
-    for (int f = 0; f < Fragments; ++f) {
-#pragma unroll
-      for (int e = 0; e < kInt8Elements; ++e) {
-        const float2 sz = scale(c, e);
-        sums[f][e] = fma(sz.x, products[f][e], fma(sz.y, offsets[f][(e & 7) >> 2], sums[f][e]));
-        products[f][e] = 0.0f;
-      }
-      offsets[f] = 0.0f;
-    }
-  };
-
-  constexpr uint kRun = kUniform && !Parts ? 4 : 1;
-  for (uint g = g_begin * kRun; g < g_end; g += (g + 1) % kRun ? 1 : (stride - 1) * kRun + 1) {
+  for (uint g = g_begin; g < g_end; g += stride) {
     const ulong g32 = ulong(2 * g) * T;
     uint2 wv[4];
     uint2 hb[4];
@@ -190,7 +158,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
       }
     }
     Coefficients c;
-    if constexpr (Early) coefficients(g, c);
+    if constexpr (Early || kUniform) row_scales(g, c);
+    if constexpr (Early) weight_scales(g, c);
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
 #pragma unroll
@@ -199,11 +168,13 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
         if (BITS == 5) bits |= prefill_int8_fifth(hb[q][t >> 1], t & 1);
         int8_put(ct_b, (q >> 1) * 8 + (q & 1) * 4, bits);
       }
+      if constexpr (kUniform && !Early)
+        if (t == 3) weight_scales(g, c);
 #pragma unroll
       for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
     }
-    if constexpr (!Early) coefficients(g, c);
-    if constexpr (kUniform && !Parts) uniform_fold(g, c); else group_fold(c);
+    if constexpr (!Early && !kUniform) weight_scales(g, c), row_scales(g, c);
+    group_fold(c);
   }
 }
 

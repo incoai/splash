@@ -4,6 +4,7 @@
 #include "model/Flint.hpp"
 #include "model/Inkling2Loop.hpp"
 #include "model/MuseGlimmer.hpp"
+#include "model/NemoChonk.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
@@ -66,6 +67,15 @@ namespace splash::test {
   constexpr std::array<uint32_t, 5> targetLayers{1, 13, 25, 37, 49};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 19968, 500'000.0F, targetLayers,
                             {.longestBlock = SPLASH_DRAFT_LONG_QUERY_ROWS}, target.rmsEpsilon);
+}
+
+// Its config's ids 5, 21, 39, 57 and 72 name sublayers.
+[[nodiscard]] inline model::DFlashDraftLayout nemoChonkDraft() {
+  constexpr model::NemoChonkLayout target;
+  constexpr std::array<uint32_t, 5> targetLayers{3, 12, 22, 32, 40};
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 6144, 10'000.0F, targetLayers,
+                            {.query = 16, .kv = 2, .causal = true, .longestBlock = SPLASH_DRAFT_LONG_QUERY_ROWS},
+                            SPLASH_RMS_EPSILON);
 }
 
 [[nodiscard]] constexpr ops::VisionLayout qwen3_8Vision() {

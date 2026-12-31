@@ -9,8 +9,7 @@ from dev.benchmarks import chat_prompts
 
 
 class FakeTokenizer:
-    """A chat template of Qwen's shape, and a tokenizer of one id a character and one
-    past 1000 for each special token."""
+    """A template of Qwen's shape, and a tokenizer of one id a character."""
 
     SPECIAL = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
 
