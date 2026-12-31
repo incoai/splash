@@ -1,3 +1,4 @@
+#include "MuseTable.hpp"
 #include "model/GgufImage.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
@@ -374,6 +375,15 @@ public:
     if (!tensor) return;
     if (tensor->rows() != geometry_.vocabularySize || tensor->columns() != geometry_.hiddenSize)
       throw GgufError("unexpected shape for " + name);
+    if (!geometry_.ffnEndsOnResidual && tensor->type == ggml::kBF16 &&
+        tensor->rows() == muse_table::rows && tensor->columns() == muse_table::width &&
+        name == "token_embd.weight" && muse_table::enabled()) {
+      const auto source = tensorRows(*tensor, tensor->rows(), storedRowBytes(*tensor));
+      image_.descriptor(muse_table::descriptor, tensor->rows(), tensor->columns(), {},
+                        {muse_table::capacity, 0, 0}, tensor->name);
+      image_.copy(source, Conversion::MuseTable3);
+      return;
+    }
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
 
@@ -713,6 +723,7 @@ std::string imageFormats(const Image &image) {
   }
   for (const Copy &copy : image.copies) {
     const std::string written = copy.conversion == Conversion::None              ? typeName(copy.source.type)
+                                : copy.conversion == Conversion::MuseTable3 ? std::string("bf16-muse3")
                                 : copy.conversion == Conversion::NarrowToBfloat16 ? std::string("bf16")
                                                                                  : std::string("f32");
     lines.push_back(copy.source.name + " " + std::to_string(copy.source.first) + "+" +
@@ -774,6 +785,10 @@ uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_
     if (sourceBytes % source.rowBytes) throw GgufError("decoded bytes are not whole rows: " + source.name);
     return sourceBytes / source.rowBytes * columns * sizeof(float);
   }
+  case Conversion::MuseTable3:
+    if (sourceBytes != muse_table::raw || source.type != ggml::kBF16)
+      throw GgufError("unexpected Muse BF16 token table size");
+    return muse_table::capacity;
   case Conversion::None: break;
   }
   return sourceBytes;

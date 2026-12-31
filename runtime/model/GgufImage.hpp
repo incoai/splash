@@ -119,6 +119,7 @@ struct Fill {
 // offset + factor / (1 + exp(-x)). TransposeToFloat32 takes every row in one step.
 enum class Conversion : uint8_t {
   None,
+  MuseTable3,
   NarrowToBfloat16,
   WidenToFloat32,
   Decay,
