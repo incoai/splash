@@ -2203,25 +2203,136 @@ void streamedAlternates(MetalBackend &backend) {
   };
   std::mt19937 rng(281);
   const Model m = makeModel(backend, kShape, 0, false, rng);
-  const MoePlan plan = MoE::plan(kShape, SPLASH_DRAFT_QUERY_ROWS, {.chainedPasses = kShape.gated()});
   Buffers b;
   b.moe.input = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-input");
-  allocate(backend, b, plan);
-  for (const bool whole : {false, true}) {
-    const Stream stream(whole);
-    BlockMoeWeights weights = m.weights;
-    weights.stream = &stream;
-    weights.loadSlotTable = weights.slotTable;
+  for (const bool chained : kShape.gated() ? std::vector<bool>{false, true} : std::vector<bool>{false}) {
+    const MoePlan plan = MoE::plan(kShape, SPLASH_DRAFT_QUERY_ROWS, {.chainedPasses = chained});
+    allocate(backend, b, plan);
+    for (const bool whole : {false, true}) {
+      const Stream stream(whole);
+      BlockMoeWeights weights = m.weights;
+      weights.stream = &stream;
+      weights.loadSlotTable = weights.slotTable;
+      CommandGraph graph;
+      graph.prepareAlternates();
+      MoE::addExpertOutputs(graph, b.moe, weights, plan);
+      const auto has = [&](std::string_view pass, uint64_t offset) {
+        return std::ranges::any_of(graph.dispatches(), [&](const ComputeDispatch &d) {
+          return std::string_view(d.pipelineName).find(pass) != std::string_view::npos &&
+                 d.indirectThreadgroups.offsetBytes == offset;
+        });
+      };
+      const std::string kind = whole ? "a whole" : "a loading";
+      if (chained) {
+        require(has("_chained", offsetof(MoeTileCount, chained_grid)) &&
+                    has("_chained", offsetof(MoeTileCount, streamed.chained.loaded)),
+                kind + " store does not prepare chained passes for both whole and loaded tiles");
+      } else {
+        require(has("_up", offsetof(MoeTileCount, gate_up_grid)) &&
+                    has("_up", offsetof(MoeTileCount, streamed.separate.loaded_gate_up)) &&
+                    has("_down", offsetof(MoeTileCount, down_grid)) &&
+                    has("_down", offsetof(MoeTileCount, streamed.separate.loaded_down)),
+                kind + " store does not prepare separate passes for both whole and loaded tiles");
+      }
+    }
+  }
+}
+
+// Streamed chained passes over resident and loaded tile ranges match split streamed passes and unstreamed execution
+// bit for bit, on both staged and matrix tiles and at empty-range boundaries.
+void streamedChained(MetalBackend &backend) {
+  if (!kShape.gated()) return;
+  struct Stream final : splash::ops::MoeExpertStream {
+    void addLoad(CommandGraph &, std::span<const splash::ops::MoeLoadPart>, uint32_t,
+                 std::span<const std::function<void()>>) const override {}
+    bool whole() const override { return false; }
+  };
+  std::mt19937 rng(283);
+  const Model m = makeModel(backend, kShape, 0, false, rng);
+  Buffers b = randomRows(backend, kMaximumRows, rng);
+  const Stream stream;
+  std::vector<uint32_t> halfResident(kExperts), allAbsent(kExperts, MOE_SLOT_ABSENT), allResident(kExperts);
+  for (uint32_t e = 0; e < kExperts; ++e) {
+    halfResident[e] = e % 2 == 0 ? e : MOE_SLOT_ABSENT;
+    allResident[e] = e;
+  }
+  const std::array<std::pair<const char *, MetalBuffer>, 3> residencies{
+      std::pair{"half-resident", upload(backend, halfResident.data(), halfResident.size() * 4, "stream-half-slots")},
+      std::pair{"all-absent", upload(backend, allAbsent.data(), allAbsent.size() * 4, "stream-absent-slots")},
+      std::pair{"all-resident", upload(backend, allResident.data(), allResident.size() * 4, "stream-all-slots")},
+  };
+  std::vector<std::pair<uint32_t, MoeConfig>> cases{
+      {1u, MoeConfig{MoeExpertTile::M8}},
+      {7u, MoeConfig{MoeExpertTile::M8}},
+      {32u, MoeConfig{MoeExpertTile::M8}},
+      {33u, MoeConfig{MoeExpertTile::M32}},
+  };
+  if (matrixTile(backend))
+    for (const uint32_t rows : {1u, 7u, 17u, 33u})
+      cases.emplace_back(rows, MoeConfig{.expertTile = MoeExpertTile::M32, .matrixTile = true});
+  const auto runStreamed = [&](const BlockMoeWeights &weights, const MoePlan &plan, uint32_t polls) {
+    allocate(backend, b, plan);
+    std::memset(b.moe.scratch.expertIntermediate.contents(), 0xff, b.moe.scratch.expertIntermediate.sizeBytes());
+    std::memset(b.moe.scratch.expertOutput.contents(), 0xff, b.moe.scratch.expertOutput.sizeBytes());
+    std::memset(b.moe.scratch.tileCount.contents(), 0xff, b.moe.scratch.tileCount.sizeBytes());
+    std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
     CommandGraph graph;
-    graph.prepareAlternates();
-    MoE::addExpertOutputs(graph, b.moe, weights, plan);
-    for (const std::string_view pass : {kShape.gated() ? "_chained" : "_up", "_up", "_down"})
-      require(std::ranges::any_of(graph.dispatches(),
-                                  [&](const ComputeDispatch &d) {
-                                    return std::string_view(d.pipelineName).find(pass) != std::string_view::npos;
-                                  }),
-              std::string(whole ? "a whole" : "a loading") + " store does not prepare its block's " +
-                  std::string(pass) + " pass");
+    MoE::addRouting(graph, b.moe, weights, plan);
+    MoE::addResident(graph, b.moe, weights, plan);
+    MoE::addRouted(graph, b.moe, weights, plan);
+    std::vector<ComputeDispatch> step(graph.dispatches().begin(), graph.dispatches().end());
+    std::array<MoeGgufChainedParams, 2> params{};
+    uint32_t chainedCount = 0;
+    bool sawResident = false, sawLoaded = false;
+    for (ComputeDispatch &dispatch : step) {
+      if (!chainedPass(dispatch.pipelineName)) continue;
+      require(chainedCount < params.size(), "streamed chained step emitted more than two chained dispatches");
+      std::memcpy(&params[chainedCount], dispatch.bytes[0].data, sizeof(MoeGgufChainedParams));
+      params[chainedCount].polls = polls;
+      dispatch.bytes[0].data = &params[chainedCount];
+      sawResident |= dispatch.indirectThreadgroups.offsetBytes == offsetof(MoeTileCount, streamed.chained.resident);
+      sawLoaded |= dispatch.indirectThreadgroups.offsetBytes == offsetof(MoeTileCount, streamed.chained.loaded);
+      ++chainedCount;
+    }
+    if (plan.configuration().chainedPasses)
+      require(chainedCount == 2 && sawResident && sawLoaded,
+              "streamed chained step did not dispatch resident and loaded chained grids");
+    else
+      require(chainedCount == 0, "non-chained streamed step dispatched a chained pass");
+    static_cast<void>(backend.submitCommandAsync(step).wait());
+    const auto *bytes = static_cast<const uint8_t *>(b.moe.output.contents());
+    return std::vector<uint8_t>(bytes, bytes + uint64_t{plan.rows()} * kHidden * 2);
+  };
+  for (const auto &[rows, baseConfig] : cases) {
+    const MoePlan apartPlan = MoE::plan(kShape, rows, baseConfig);
+    MoeConfig chainedConfig = baseConfig;
+    chainedConfig.chainedPasses = true;
+    const MoePlan chainedPlan = MoE::plan(kShape, rows, chainedConfig);
+    const std::vector<uint16_t> unstreamed = stepOutput(backend, b, m.weights, apartPlan);
+    for (const auto &[label, slots] : residencies) {
+      BlockMoeWeights weights = m.weights;
+      weights.stream = &stream;
+      weights.slotTable = slots;
+      weights.loadSlotTable = m.weights.slotTable;
+      const std::vector<uint8_t> apartOut = runStreamed(weights, apartPlan, MOE_CHAINED_POLLS);
+      const MoeScratch apartScratch = b.moe.scratch;
+      for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
+        const std::vector<uint8_t> chainedOut = runStreamed(weights, chainedPlan, polls);
+        const auto *count = static_cast<const MoeTileCount *>(b.moe.scratch.tileCount.contents());
+        const uint32_t loadedTiles = count->tiles - count->resident;
+        if (std::string_view(label) == "half-resident" && rows >= 7)
+          require(count->resident > 0 && loadedTiles > 0, "half-resident fixture did not cover both ranges");
+        if (std::string_view(label) == "all-resident")
+          require(loadedTiles == 0 && count->streamed.chained.loaded[0] == 0,
+                  "all-resident fixture did not zero loaded chained grid");
+        const std::string diff = chainedExpertDifference(apartScratch, b.moe.scratch, rows);
+        require(diff.empty() && chainedOut == apartOut &&
+                    !std::memcmp(chainedOut.data(), unstreamed.data(), chainedOut.size()),
+                std::string("streamed chained (") + label + ", rows=" + std::to_string(rows) +
+                    (baseConfig.matrixTile ? ", matrix" : ", staged") + ", polls=" + std::to_string(polls) +
+                    ") differed: " + (diff.empty() ? "output" : diff));
+      }
+    }
   }
 }
 
@@ -2253,6 +2364,7 @@ int main(int argc, const char *argv[]) {
       }
       bufferExtents(backend);
       streamedAlternates(backend);
+      streamedChained(backend);
       sharedOutputScatter(backend);
       // The float projections and routers do not depend on the routing.
       const bool floats = !kShape.selectionBias;

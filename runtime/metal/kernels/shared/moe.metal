@@ -280,12 +280,16 @@ inline void moe_group_routes_phase(
   }
   const uint live = resident + total.y, apart = params.shared_apart ? Shared * shared_tiles : 0;
   if (thread_index == 0) {
-    *tile_count = MoeTileCount{live, resident,
-                               {params.gate_up_columns, live, 1}, {params.down_columns, live - apart, 1},
-                               {params.gate_up_columns, resident, 1}, {params.down_columns, resident - apart, 1},
-                               {params.gate_up_columns, total.y, 1},
-                               {params.down_columns, total.y, 1},
-                               {live * (params.gate_up_columns + params.down_columns), 1, 1}};
+    const uint chained_columns = params.gate_up_columns + params.down_columns;
+    MoeTileCount count = {live, resident,
+                          {params.gate_up_columns, live, 1}, {params.down_columns, live - apart, 1},
+                          {}, {live * chained_columns, 1, 1}};
+    if (params.chained)
+      count.streamed.chained = {{resident * chained_columns, 1, 1}, {total.y * chained_columns, 1, 1}};
+    else
+      count.streamed.separate = {{params.gate_up_columns, resident, 1}, {params.down_columns, resident - apart, 1},
+                                 {params.gate_up_columns, total.y, 1}, {params.down_columns, total.y, 1}};
+    *tile_count = count;
   }
   if (params.chained) {
     device uint *counters = reinterpret_cast<device uint *>(tile_count + 1);
