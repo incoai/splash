@@ -1784,10 +1784,9 @@ void rejectsInvalid(MetalBackend &backend) {
   {
     const auto checkDispatch = [&](uint32_t cap, uint32_t path, bool expectWide, const char *label) {
       CommandGraph splitGraph;
-      GdnDecodeBuffers buffers = fixture.decodeBuffers(0);
-      const std::array<uint32_t, 1> paths{path};
-      buffers.laneCap = cap;
-      buffers.pendingPaths = paths;
+      const std::array blocks{GdnDecodeBlock{0, cap, path}};
+      StepBlocks step(backend, blocks);
+      GdnDecodeBuffers buffers = step.into(fixture.decodeBuffers(0));
       (void)GDN::addDecode(splitGraph, buffers, shape, 0, fixture.cell.strides(), GdnHeadOrder::Grouped,
                            LinearInput::Plain, GdnDecodeSimdgroups(8U, 16U));
       const auto &d = splitGraph.dispatches().front();

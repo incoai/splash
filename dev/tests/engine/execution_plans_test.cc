@@ -720,7 +720,7 @@ void quadsKernelsRefuseOtherLanes() {
           "a row of quads does not plan INT8 queries");
 }
 
-// Two-wave wide GDN decode (_r16, 25.25 KiB TG SRAM = 1 TG/core) takes 16 simdgroups on Apple10/11
+// Two-wave wide GDN decode (_r16, 26,048-byte / 25.4375 KiB TG SRAM = 1 TG/core) takes 16 simdgroups on Apple10/11
 // when cores < valueHeads * lanes <= 2 * cores, while narrow _r8 (<= 8 rows) and deeper multi-wave grids keep 8.
 void gdnTwoWaveWideSimdgroups() {
   const GdnShape vh32{16, 32, 128, 8192, 12544};
