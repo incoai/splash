@@ -7,6 +7,7 @@ import math
 import os
 import resource
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,13 @@ class _RusageInfo(ctypes.Structure):
 _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
 _libproc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
 _libproc.proc_pid_rusage.restype = ctypes.c_int
+
+_libproc._dyld_get_image_header.argtypes = [ctypes.c_uint32]
+_libproc._dyld_get_image_header.restype = ctypes.c_void_p
+# mach_header_64, and the load commands that name a library: LC_LOAD_DYLIB,
+# LC_LOAD_WEAK_DYLIB and LC_REEXPORT_DYLIB.
+_MACH_HEADER = struct.Struct("<8I")
+_LOAD_LIBRARY = frozenset({0xC, 0x80000018, 0x8000001F})
 
 
 def _memory_bytes(pid):
@@ -203,10 +211,41 @@ def _links(path):
     return links
 
 
+def _libraries():
+    """The libraries this process's images link by absolute path, but for the system's:
+    a Python that pyenv built links Homebrew's, and does not start without them."""
+    libraries = set()
+    for index in range(_libproc._dyld_image_count()):
+        header = _libproc._dyld_get_image_header(index)
+        if not header:
+            continue
+        *_, count, size, _, _ = _MACH_HEADER.unpack(
+            ctypes.string_at(header, _MACH_HEADER.size)
+        )
+        commands = ctypes.string_at(header + _MACH_HEADER.size, size)
+        start = 0
+        for _ in range(count):
+            command, length, name = struct.unpack_from("<3I", commands, start)
+            if command in _LOAD_LIBRARY:
+                path = commands[start + name : start + length].rstrip(b"\0")
+                if path.startswith(b"/") and not path.startswith(
+                    (b"/usr/lib/", b"/System/")
+                ):
+                    libraries.add(os.fsdecode(path))
+            start += length
+    return sorted(libraries)
+
+
 def _sandbox():
     """The sandbox-exec command that runs the interpreter under PROFILE."""
     prefixes = (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
-    links = [link for path in (sys.executable, *prefixes) for link in _links(path)]
+    # By the names they are linked by, which an upgrade repoints.
+    libraries = _libraries()
+    links = [
+        link
+        for path in (sys.executable, *prefixes, *libraries)
+        for link in _links(path)
+    ]
     app = Path(sys.base_prefix, "Resources/Python.app/Contents/MacOS/Python")
     # The kernel checks real paths, and each symbolic link on the way as a read of it.
     # A framework build's interpreter is a launcher that starts its Python.app.
@@ -237,6 +276,7 @@ def _sandbox():
         PROFILE
         + allow("process-exec", "literal", "PYTHON", interpreters)
         + allow("file-read*", "subpath", "PREFIX", map(os.path.realpath, prefixes))
+        + allow("file-read*", "literal", "LIBRARY", map(os.path.realpath, libraries))
         + allow("file-read-metadata", "literal", "LINK", map(str, links))
         + allow("file-read-metadata", "literal", "FOLDER", sorted(folders))
     )
