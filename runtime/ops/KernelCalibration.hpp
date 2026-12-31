@@ -173,8 +173,12 @@ struct MoeCalibration final {
 };
 
 struct GdnKernelCalibration final {
-  // Simdgroups of a decode threadgroup that has a GPU core of its own; those that share cores take eight.
+  // Simdgroups of a decode threadgroup that has a GPU core of its own; wide _r16 kernels
+  // (past SPLASH_GDN_NARROW_ROWS, whose 26,048-byte / 25.4375 KiB TG SRAM caps residency at 1 TG/core)
+  // also take twoWaveWideSimdgroups when cores < valueHeads * lanes <= 2 * cores; narrow _r8
+  // kernels (12,768 bytes / 12.46875 KiB, 2 TGs/core at 8 simdgroups) and deeper multi-wave grids take eight.
   uint32_t ownCoreSimdgroups;
+  uint32_t twoWaveWideSimdgroups;
 };
 
 // The rows here are gated rows a core: a call's rows times its gates.
@@ -369,10 +373,12 @@ inline constexpr uint32_t kDraftTopThreadgroupsPerFourCores = 6;
 
 // ---- GDN ----------------------------------------------------------------------
 
-// A threadgroup's chain of state rows sets the time while each has a core; where they share cores the memory does,
-// and more simdgroups take longer.
-inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16};
-inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8};
+// A threadgroup's chain of state rows sets the time while each has a core; on wide _r16 kernels
+// (26,048-byte / 25.4375 KiB TG SRAM = 1 TG/core fixed residency), 16 simdgroups also wins up to two waves on Apple10
+// (and is used as the Apple11 calibration policy), while narrow _r8 kernels (12,768 bytes / 12.46875 KiB, 2 TGs/core
+// at 8 simdgroups) and deeper grids stay at eight.
+inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16, .twoWaveWideSimdgroups = 16};
+inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8, .twoWaveWideSimdgroups = 8};
 
 // ---- Hyper-connection mix norm ------------------------------------------------
 

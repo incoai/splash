@@ -70,8 +70,8 @@ public:
     return std::max(draftBlockRows(longest, 1), lanes * SPLASH_DRAFT_QUERY_ROWS);
   }
   [[nodiscard]] uint32_t draftSelectorShards(uint32_t lanes, uint32_t positions) const;
-  // Per threadgroup.
-  [[nodiscard]] uint32_t gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const;
+  // Narrow (_r8) and wide (_r16) simdgroups per threadgroup.
+  [[nodiscard]] GdnDecodeSimdgroups gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const;
   [[nodiscard]] GdnPrefillPlan gdnPrefill(const GdnShape &shape) const;
   [[nodiscard]] uint32_t hyperNormGroupRows(uint32_t rows) const;
   // A hyper-connected target's streams, in every step, round to bf16 where a prompt's activations may to int8.

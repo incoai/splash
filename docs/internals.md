@@ -463,6 +463,15 @@ every step, decode included. Apart from these, a decode step rounds nothing
 here, whatever its rows, so that no request's answer is rounded because others
 share its step. A draft's own layers stay in bf16.
 
+#### GDN
+
+A prompt's scan runs in blocks ([the GDN scan](#the-gdn-scan)) once a run has at
+least 32 rows and a row for each GPU core (`ExecutionPlans::gdnPrefill`). A
+decode step's threadgroup, one for each value head of a lane, takes eight
+simdgroups, or sixteen on Apple10 and Apple11 where the threadgroups do not
+outnumber the cores, and up to two waves of the cores on wide `_r16` kernels
+(`ops::selectGdnDecodeSimdgroups`).
+
 #### Attention
 
 Dense attention runs a sequence's rows in tiles or, on Apple10 and Apple11, a
