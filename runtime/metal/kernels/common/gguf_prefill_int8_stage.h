@@ -40,6 +40,7 @@ inline void int8_stage_weights(threadgroup Int8WeightStage<kInt8StageScales<F>> 
       QuantCoef k;
       if constexpr (F::ScaleInChunk) k = F::coef(m, F::chunk(w, 0));
       else k = F::coef(m, j);
+      if constexpr (F::Kind == QuantFP4) k.s *= (1.0f / 32768.0f);
       scales[h * Scales * kInt8FragN + lane] = k.s.x;
       if constexpr (Scales == 2) scales[(h * Scales + 1) * kInt8FragN + lane] = k.s.y;
     }

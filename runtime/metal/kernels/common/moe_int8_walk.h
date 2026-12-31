@@ -50,7 +50,7 @@ template <class F> inline uint2 moe_int8_codes(device uchar *p0, device uchar *p
     const uint fifths = p1[chunk];
     return (uint2(q.x, q.x >> 4) & 0x0F0F0F0Fu) |
            (uint2((fifths & 0x33u) * 0x00880110u, (fifths & 0xCCu) * 0x00220044u) & 0x10101010u);
-  } else if constexpr (F::Kind == QuantCodebook) {
+  } else if constexpr (F::Kind == QuantCodebook || F::Kind == QuantFP4) {
     const uchar4 p = as_type<uchar4>(F::indices(q));
     constant const uint *pairs = kMoeInt8Pairs<F>.words;
     return uint2(pairs[p.x] | pairs[p.z] << 8, pairs[p.y] | pairs[p.w] << 8);
@@ -153,7 +153,7 @@ inline void moe_int8_walk(MoeInt8Rows x, MoeGgufSegment s, uint column0, threadg
         if constexpr (F::MetaGroups == 1) m = F::loadMeta(metas + (at + lane) * F::MetaBytes);
         if constexpr (F::ScaleInChunk)
           stage[i * kInt8FragN + lane] = F::coef(m, F::loadChunk(own0 + at * F::P0, own1 + at * F::P1, 0)).s.x;
-        else stage[i * kInt8FragN + lane] = F::coef(m, ushort(i)).s.x;
+        else stage[i * kInt8FragN + lane] = F::coef(m, ushort(i)).s.x * (F::Kind == QuantFP4 ? (1.0f / 32768.0f) : 1.0f);
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }

@@ -103,6 +103,11 @@ inline void ane_ffn_gguf_values(thread float (&value)[4], device uchar *plane0, 
     const uchar4 bytes = as_type<uchar4>(F::indices(q));
     const uint a = h ? bytes.z : bytes.x, b = h ? bytes.w : bytes.y;
     v = float4(F::value(a & 15), F::value(a >> 4), F::value(b & 15), F::value(b >> 4)) * s;
+  } else if constexpr (F::Kind == QuantFP4) {
+    const uint idx = F::indices(q) >> (16 * h);
+    const half2 p0 = quant_fp4_pair(idx), p1 = quant_fp4_pair(idx >> 4),
+                p2 = quant_fp4_pair(idx >> 8), p3 = quant_fp4_pair(idx >> 12);
+    v = float4(p0.x, p1.x, p2.x, p3.x) * s;
   } else if constexpr (F::Kind == QuantInt8) {
     const uint2 codes = F::values(q);
     v = float4(as_type<char4>(h ? codes.y : codes.x)) * s;
