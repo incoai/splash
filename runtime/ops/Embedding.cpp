@@ -1,3 +1,4 @@
+#include "MuseTable.hpp"
 #include "ops/Embedding.hpp"
 
 #include "metal/abi/Embedding.h"
@@ -26,6 +27,16 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
   requireBytes(output, uint64_t{rows} * table.inputSize * elementBytes(element), "embedding output");
   const std::string f32 = element == FloatOutput::Float32 ? "_f32" : "";
   const StoredRows &stored = table.rows();
+  if (table.musePacked) {
+    if (table.inputSize != muse_table::width || table.outputSize != muse_table::rows ||
+        stored.formatId != GGUF_FMT_BF16 || table.rotation)
+      throw std::invalid_argument("inconsistent Muse BF16 token table");
+    requireBytes(stored.rows, muse_table::capacity, "packed Muse token table");
+    const GgufEmbedParams params{rows, table.outputSize, table.inputSize};
+    graph.add("muse_embed_bf16" + f32, {std::move(tokens), stored.rows, std::move(output)}, params,
+              {uint64_t{rows} * muse_table::tilesPerRow, 1, 1}, {32, 1, 1});
+    return;
+  }
   const QuantFormat &format = stored.format();
   const uint64_t rowBytes = quant_stored_row_bytes(stored.formatId, table.inputSize);
   if (!rowBytes) throw std::invalid_argument("token rows take whole blocks of their format");

@@ -1,3 +1,4 @@
+#include "MuseTable.hpp"
 #include "WeightStore.hpp"
 
 #include "Checked.hpp"
@@ -238,6 +239,16 @@ ops::EmbeddingWeights readBlockEmbedding(WeightFile &file, uint32_t outputSize, 
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
     if (d.outputSize != outputSize || d.inputSize != inputSize)
         throw WeightStoreError("GGUF embedding does not match the layout: " + std::string(label));
+    if (d.type == muse_table::descriptor) {
+        if (d.inputSize != muse_table::width || d.outputSize != muse_table::rows ||
+            d.plane0Bytes != muse_table::capacity || d.p0 || d.p1 || d.plane1Bytes ||
+            d.metaBytes || d.metaGroups || d.metaTotalBytes)
+            throw WeightStoreError("invalid packed Muse token table");
+        auto buffer = file.section(muse_table::capacity, "muse-bf16-table");
+        ops::EmbeddingWeights table{outputSize, inputSize, ops::StoredRows(std::move(buffer), GGUF_FMT_BF16)};
+        table.musePacked = true;
+        return table;
+    }
     const uint32_t format = gguf_format_of(d.type);
     const uint64_t rowBytes = quant_stored_row_bytes(format, d.inputSize);
     if (!rowBytes)

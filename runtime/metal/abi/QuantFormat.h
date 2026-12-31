@@ -10,8 +10,8 @@
 // e0 = 16 (p >> 1) + 4c + 2 (p & 1) and e1 = e0 + 1. Element e is at slot quant_slot(e) = 8c + 2p + (e & 1).
 //   4-bit linear codes (Q4_K, Q4_0, Q4_1, the low bits of Q5_K, Q5_0, Q5_1 and Q6_K)
 //                     word c holds slots 8c..8c+7, pair p's e0 at bits 4p and e1 at bits 16 + 4p
-//   IQ3_S             a byte per grid index, a chunk's two side by side, then the signs, slot i's at bit i; plane1 the
-//                     ninth index bits in the bytes' order, then a byte of the group's scale
+//   IQ3_S             grid bytes and signs in plane0, interleaved ninth bits in plane1;
+//                     meta holds half d and eight packed scale nibbles.
 //   IQ3_XXS, IQ2_XXS  the index bytes as IQ3_S's, then the word of the signs and scale
 //   IQ2_XS, IQ2_S, IQ1  the group's native bytes, whose grid entries span several chunks
 //   any other field   a little-endian bit string of the 32 slots
@@ -139,7 +139,7 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {14, 256, 210, 16, 8, 20, 8, "q6k"},  // plane1: high 2 bits; meta: 16 int8 scales, d, 0, 0
     {11, 256, 110, 8, 4, 16, 8, "q3k"},   // plane1: hmask bits; meta: d, 0, 0, 12 scale bytes
     {8, 32, 34, 32, 0, 2, 1, "q80"},      // meta: d
-    {21, 256, 110, 12, 2, 2, 8, "iq3s"},  // plane0: qs by chunk, then signs; plane1: qh, then the scale; meta: d
+    {21, 256, 110, 12, 1, 6, 8, "iq3s"},  // 110 bytes per block including scales
     {10, 256, 84, 8, 0, 20, 8, "q2k"},    // meta: d, dmin, the 16 scale bytes
     {18, 256, 98, 12, 0, 2, 8, "iq3xxs"}, // plane0: qs by chunk, then the signs and scale; meta: d
     {16, 256, 66, 8, 0, 2, 8, "iq2xxs"},  // plane0: qs by chunk, then the signs and scale; meta: d

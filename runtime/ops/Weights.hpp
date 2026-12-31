@@ -314,6 +314,7 @@ public:
 
   uint32_t outputSize = 0;
   uint32_t inputSize = 0;
+  bool musePacked = false;
   // Set if the rows are stored rotated, to be gathered as D (H r).
   InputRotation rotation;
 

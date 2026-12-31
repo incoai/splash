@@ -1,3 +1,4 @@
+#include "MuseTable.hpp"
 #include "model/GgufPreparation.hpp"
 
 #include "Bfloat16.hpp"
@@ -610,8 +611,46 @@ uint64_t copyBytes(const gguf::Copy &copy) {
 
 // The tasks that write a copy, each of the whole rows kLoadStepBytes hold, at least one. A transposed copy writes into
 // every row, so it is one task.
+// Disjoint ranges of the fixed part can be filled by independent I/O workers.
+// Only the outlier tail needs an atomic reservation. Never allocate the raw
+// 2.5 GiB table next to its packed form, including on an idle weight restore.
+void addMuseTableTasks(uint8_t *table, const gguf::Copy &copy, std::vector<std::function<void()>> &tasks) {
+  namespace mt = muse_table;
+  if (copy.source.type != ggml::kBF16 || copy.source.rows != mt::rows ||
+      copy.source.rowBytes != mt::width * 2 || copy.source.windows != 1)
+    throw GgufError("unexpected Muse BF16 embedding layout");
+  std::memcpy(table, mt::palette.data(), mt::palette.size());
+  auto next = std::make_shared<std::atomic<uint64_t>>(mt::exceptions);
+  constexpr uint32_t batch = 128;
+  for (uint32_t first = 0; first < mt::rows; first += batch) {
+    const uint32_t count = std::min(batch, mt::rows - first);
+    tasks.push_back([table, &copy, next, first, count] {
+      const uint32_t tiles = count * mt::tilesPerRow, begin = first * mt::tilesPerRow;
+      std::vector<uint8_t> input(tiles * 512), extra(tiles * 256);
+      std::vector<uint32_t> offsets(tiles);
+      readRows(copy.source, first, count, input.data());
+      uint32_t used = 0;
+      for (uint32_t t = 0; t < tiles; ++t) {
+        offsets[t] = used;
+        auto *dst = table + 16 + 4 * mt::tiles + (begin + t) * mt::tileBytes;
+        used += mt::encode(input.data() + t * 512, dst, extra.data() + used);
+      }
+      const uint64_t start = next->fetch_add(used, std::memory_order_relaxed);
+      if (start + used > mt::capacity)
+        throw GgufError("Muse BF16 embedding exceeds its lossless arena. Unset SPLASH_MUSE_BF16_TABLE");
+      std::memcpy(table + start, extra.data(), used);
+      for (auto &offset : offsets) offset += static_cast<uint32_t>(start);
+      std::memcpy(table + 16 + begin * 4, offsets.data(), tiles * 4);
+    });
+  }
+}
+
 void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::function<void()>> &tasks) {
   const gguf::TensorRows &rows = copy.source;
+  if (copy.conversion == gguf::Conversion::MuseTable3) {
+    addMuseTableTasks(image + copy.destination, copy, tasks);
+    return;
+  }
   if (copy.conversion == gguf::Conversion::TransposeToFloat32) {
     const uint64_t bytes = rows.rows * rows.imageRowBytes(), valueBytes = floatBytes(rows.type);
     if (rows.imageRowBytes() % valueBytes) throw GgufError("a transposed copy is not whole values: " + rows.name);
@@ -645,6 +684,7 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
         return logistic(staging.data(), values, rows.type, copy.offset, copy.factor, to);
       case gguf::Conversion::Decay: return gdnDecay(staging.data(), values, rows.type, to);
       case gguf::Conversion::DequantizeToFloat32: // decoded on the GPU (addDecodedChunks)
+      case gguf::Conversion::MuseTable3:          // scheduled separately above
       case gguf::Conversion::TransposeToFloat32:  // one task of its own (above)
       case gguf::Conversion::None: return;
       }
