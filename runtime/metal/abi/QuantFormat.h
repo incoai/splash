@@ -91,7 +91,12 @@
 #define GGUF_FMT_ZP8G32 52u
 #define GGUF_FMT_ZP8G64 53u
 #define GGUF_FMT_ZP8G128 54u
-#define GGUF_FMT_COUNT 55u
+#define GGUF_STANDARD_FMT_COUNT 55u
+// AgentionAI's Gyro trellis formats (128 weights per block, 32 steps of 4 weights, circular 15-bit state).
+#define GGUF_FMT_TQ2T 55u
+#define GGUF_FMT_TQK6 56u
+#define GGUF_FMT_TQK7 57u
+#define GGUF_FMT_COUNT 58u
 // Q4_K's planes of blocks whose eight subgroups share a scale s and a min s o; meta: s and o in fp16.
 #define GGUF_FMT_Q4K_UNIFORM 0x100u
 #define QUANT_UNIFORM_META_BYTES 4u
@@ -193,6 +198,10 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {QUANT_ZERO_POINT_TYPE(8, 32), 32, 36, 32, 0, 4, 1, "zp8g32"},
     {QUANT_ZERO_POINT_TYPE(8, 64), 64, 68, 32, 0, 4, 2, "zp8g64"},
     {QUANT_ZERO_POINT_TYPE(8, 128), 128, 132, 32, 0, 4, 4, "zp8g128"},
+    // AgentionAI Gyro trellis blocks: {fp16 d; qs}, 128 weights in 4 groups of 32; meta: d.
+    {144, 128, 34, 8, 0, 2, 4, "tq2t"},
+    {145, 128, 26, 6, 0, 2, 4, "tqk6"},
+    {146, 128, 30, 7, 0, 2, 4, "tqk7"},
 };
 
 inline constexpr uint32_t gguf_format_of(uint32_t ggml_type) {
@@ -251,9 +260,13 @@ inline constexpr uint32_t quant_float16_form(uint32_t format, uint64_t columns) 
   if (columns % kQuantFormats[format].block_elements == 0) return format;
   return format == GGUF_FMT_BF16 ? GGUF_FMT_BF1664 : GGUF_FMT_F1664;
 }
+// Whether a format is one of AgentionAI's Gyro trellis expert formats.
+inline constexpr bool quant_gyro_format(uint32_t format) {
+  return format == GGUF_FMT_TQ2T || format == GGUF_FMT_TQK6 || format == GGUF_FMT_TQK7;
+}
 // Whether a format's values enter a bf16 matrix multiply exactly; F16's 11-bit significands do not.
 inline constexpr bool quant_register_format(uint32_t format) {
-  return format < GGUF_FMT_COUNT && format != GGUF_FMT_F16 && format != GGUF_FMT_F1664;
+  return format < GGUF_STANDARD_FMT_COUNT && format != GGUF_FMT_F16 && format != GGUF_FMT_F1664;
 }
 // PQ2_0's two-bit codes q stand for q - 1, exact in int8, with one scale per 128-input block.
 inline constexpr bool quant_decode_int8_format(uint32_t format) { return format == GGUF_FMT_PQ20; }

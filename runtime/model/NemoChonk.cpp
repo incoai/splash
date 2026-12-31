@@ -3,6 +3,8 @@
 #include "model/QwenTargetLoader.hpp"
 
 #include <cstdint>
+#include <cstring>
+#include <map>
 #include <string_view>
 
 namespace splash::model {
@@ -82,6 +84,29 @@ NemoChonkLayerWeights readLayer(WeightFile &file, const BlockTargetFormat &forma
   return layer;
 }
 
+void rotateExperts(metal::MetalBackend &backend, NemoChonkWeights &weights, const GgufRotation &rotation) {
+  const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
+  std::map<uint32_t, metal::MetalBuffer> signs;
+  for (const auto &[width, values] : rotation.signs) {
+    metal::MetalBuffer buffer = backend.allocateBuffer(width, metal::BufferStorage::Shared, "gyro-rotation-signs");
+    std::memcpy(buffer.contents(), values.data(), width);
+    signs.emplace(width, std::move(buffer));
+  }
+  const auto signsOf = [&](uint32_t width) {
+    const auto found = signs.find(width);
+    if (found == signs.end()) throw WeightStoreError("the rotation has no signs of width " + std::to_string(width));
+    return found->second;
+  };
+  const metal::MetalBuffer upSigns = signsOf(weights.layout.sizes.latentSize);
+  const metal::MetalBuffer downSigns = signsOf(weights.layout.expertIntermediateSize);
+  for (NemoChonkLayerWeights &layer : weights.layers) {
+    if (!layer.mixture) continue;
+    layer.mixture->experts.upRotationSigns = upSigns;
+    layer.mixture->experts.downRotationSigns = downSigns;
+  }
+  weights.actualAllocatedBytes += metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
+}
+
 } // namespace
 
 void requireQwenLayout(const NemoChonkLayout &layout) {
@@ -89,7 +114,7 @@ void requireQwenLayout(const NemoChonkLayout &layout) {
 }
 
 NemoChonkWeights loadTargetWeights(metal::MetalBackend &backend, NemoChonkLayout layout, const QwenTargetFiles &files) {
-  return loadQwenTarget<NemoChonkWeights>(
+  NemoChonkWeights weights = loadQwenTarget<NemoChonkWeights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         NemoChonkWeights result;
         result.layout = layout;
@@ -104,6 +129,9 @@ NemoChonkWeights loadTargetWeights(metal::MetalBackend &backend, NemoChonkLayout
         });
         return result;
       });
+  if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
+    if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) rotateExperts(backend, weights, *rotation);
+  return weights;
 }
 
 } // namespace splash::model

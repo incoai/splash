@@ -191,7 +191,7 @@ void checkDense(MetalBackend &backend, const std::filesystem::path &directory, c
 // A pair of one type as its planes, of two types as F32. The expected row order comes from the geometry.
 void checkQuantizedAlphaBeta(MetalBackend &backend, const std::filesystem::path &directory) {
   std::vector<uint32_t> formats;
-  for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format)
+  for (uint32_t format = 0; format < GGUF_STANDARD_FMT_COUNT; ++format)
     if (ggufType(format)) formats.push_back(format);
   for (bool moe : {false, true})
     for (size_t index = 0; index < formats.size(); ++index) {

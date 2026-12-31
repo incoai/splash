@@ -313,7 +313,7 @@ QuantizedSegment gatheredValues(MetalBackend &backend, Fmt f, uint32_t N, uint32
 int nativeRowWeights(MetalBackend &backend, uint32_t draw) {
   std::mt19937 rng(107 + draw);
   int failures = 0;
-  for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f) {
+  for (uint32_t f = 0; f < GGUF_STANDARD_FMT_COUNT; ++f) {
     if (float16(Fmt(f)) || !testedFormat(f)) continue;
     int formatFailures = 0;
     std::string ks;

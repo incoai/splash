@@ -279,6 +279,7 @@ static_assert(sizeof(GgufEmbedParams) == 12, "GGUF embedding parameters are 12 b
 // Weights stored for rotated inputs multiply H (D x): H the normalized Walsh-Hadamard transform of each block,
 // D int8 signs of +1 or -1. An embedding row stored rotated gathers as D (H r).
 #define GGUF_ROTATION_BLOCK 1024u
+#define GGUF_GYRO_ROTATION_BLOCK 128u
 #define GGUF_ROTATION_THREADS 256u
 struct GgufRotationParams {
   uint32_t width; // a multiple of GGUF_ROTATION_BLOCK

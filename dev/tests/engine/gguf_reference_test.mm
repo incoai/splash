@@ -111,7 +111,7 @@ int main(int argc, char **argv) {
       check(ggml, std::string("load ") + oracle + (ggml ? "" : std::string(": ") + dlerror()));
     }
     const Goldens hashes = goldens(argv[1], @"gguf_dequantization");
-    for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f)
+    for (uint32_t f = 0; f < GGUF_STANDARD_FMT_COUNT; ++f)
       if (!quant_loader_format(f)) checkFormat(ggml, hashes, Fmt(f));
     checkBlockNvfp4(ggml, hashes);
     checkQ8_0Quantization(ggml, goldens(argv[1], @"gguf_quantization"));

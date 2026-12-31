@@ -51,6 +51,7 @@ $(METAL_TEST_ENV) $(BUILD_ID_PYTHON) dev/tests/engine/run_draft_preparation.py $
 $(METAL_TEST_ENV) $T/gguf-preparation $(LIB) $(WEIGHT_GOLDENS) $(MLX_QUANTIZATION_FIXTURE)
 $(METAL_TEST_ENV) $T/gguf-dequant $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-rotation $(LIB)
+$(METAL_TEST_ENV) $T/gyro-trellis $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-projection $T/production-and-test.metallib
 GGUF_PROJECTION_ONLY=unjudged $T/gguf-projection $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/trellis $(LIB)
@@ -230,6 +231,7 @@ $T/draft-preparation: dev/tests/engine/draft_preparation_test.mm
 $T/gguf-preparation: dev/tests/engine/gguf_preparation_test.mm
 $T/gguf-dequant: dev/tests/engine/gguf_dequant_test.mm $T/production-and-test.metallib
 $T/gguf-rotation: dev/tests/engine/gguf_rotation_test.mm
+$T/gyro-trellis: dev/tests/engine/gyro_trellis_test.mm
 $T/gguf-projection: dev/tests/engine/gguf_projection_test.mm $(LIB)
 $T/trellis: dev/tests/engine/trellis_test.mm $(LIB)
 $T/trellis-linear: dev/tests/engine/trellis_linear_test.mm $(LIB)

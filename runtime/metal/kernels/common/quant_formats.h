@@ -804,7 +804,7 @@ struct register_quant_format {
 #define QUANT_WIDE_ONE(F, f) +quant_wide_format(F::Id)
 #define QUANT_DENSE_ONE(F, f) +quant_dense_format(F::Id)
 #define QUANT_SPLIT_ONE(F, f) +quant_splits(F::Id)
-static_assert(0 QUANT_FORMATS(QUANT_FORMAT_ONE) == GGUF_FMT_COUNT, "QUANT_FORMATS lists every format");
+static_assert(0 QUANT_FORMATS(QUANT_FORMAT_ONE) == GGUF_STANDARD_FMT_COUNT, "QUANT_FORMATS lists every standard format");
 static_assert(0 QUANT_REGISTER_FORMATS(QUANT_REGISTER_ONE) == 0 QUANT_REGISTER_FORMATS(QUANT_FORMAT_ONE) &&
                   0 QUANT_FORMATS(QUANT_REGISTER_ONE) == 0 QUANT_REGISTER_FORMATS(QUANT_FORMAT_ONE),
               "QUANT_REGISTER_FORMATS lists the register tile's formats");

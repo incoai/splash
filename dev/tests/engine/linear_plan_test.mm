@@ -976,7 +976,7 @@ void ggufPlans() {
 // simdgroups and an up-with-gate are refused.
 void columnPlans() {
   for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 32U}, {11U, 12U}})
-    for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format)
+    for (uint32_t format = 0; format < GGUF_STANDARD_FMT_COUNT; ++format)
       for (const uint32_t k : {2048U, 4096U}) {
         if (k % quant_column_unit(kQuantFormats[format].block_elements)) continue;
         const Linear linear = gpu(family, cores);
@@ -1027,7 +1027,7 @@ void shapesBoundTheirPlans() {
                                      {10U, 80U}, {11U, 12U}}) {
     const Linear linear = gpu(family, cores, StepKind::Decode);
     for (const auto &[n, k] : {std::pair{17408U, 5120U}, {5120U, 17408U}, {5120U, 6144U}, {512U, 2048U}, {2048U, 512U}})
-      for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format) {
+      for (uint32_t format = 0; format < GGUF_STANDARD_FMT_COUNT; ++format) {
         const Projection up = blockProjection(n, k, 1, format),
                          other = blockProjection(n, k, 1, format == GGUF_FMT_Q4K ? GGUF_FMT_Q80 : GGUF_FMT_Q4K);
         for (const auto &[epilogue, gate] :
