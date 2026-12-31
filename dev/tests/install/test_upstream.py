@@ -1215,13 +1215,23 @@ class UpstreamTest(unittest.TestCase):
         fake.publish(DENSE.draft_repo, DRAFT_COMMIT, release)
         chosen = selection(self.root)
         self.prepare(chosen)
+        mask = "draft/" + upstream.DRAFT_MASK_EMBEDDING
+        self.assertEqual((chosen.link / mask).read_bytes(), b"mask")
+        installed = assembly.verify(chosen.link)
+        self.assertIn(mask, installed["files"])
+
+        # An offline rebuild sees only the files left in the snapshot.
+        Path(installed["files"][mask]["path"]).unlink()
+        fake.downloads.clear()
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(chosen)
+        self.assertNotIn(mask, assembly.verify(chosen.link)["files"])
+
+        # The next listing restores the mask even though the draft commit is unchanged.
+        self.prepare(chosen)
+        self.assertEqual((chosen.link / mask).read_bytes(), b"mask")
         self.assertEqual(
-            (chosen.link / "draft" / upstream.DRAFT_MASK_EMBEDDING).read_bytes(),
-            b"mask",
-        )
-        self.assertIn(
-            "draft/" + upstream.DRAFT_MASK_EMBEDDING,
-            assembly.verify(chosen.link)["files"],
+            fake.downloads, [f"{DENSE.draft_repo}/{upstream.DRAFT_MASK_EMBEDDING}"]
         )
 
     def test_mlx_vision_links_only_the_shards_holding_the_tower(self):

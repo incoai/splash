@@ -1624,6 +1624,14 @@ def _file_records(previous, paths):
     }
 
 
+def _adds_mask(installed, draft):
+    """A snapshot used offline may have lacked the draft's separate mask embedding."""
+    return (
+        DRAFT_MASK_EMBEDDING in draft.files
+        and "draft/" + DRAFT_MASK_EMBEDDING not in installed["files"]
+    )
+
+
 def _changes(installed, family, draft):
     """What a start changes in a verified assembly of the installed commit: its draft,
     its GGUF metadata, or the options its record lacks."""
@@ -1637,6 +1645,8 @@ def _changes(installed, family, draft):
             if draft.name == recorded["repo"]
             else f"its draft is now {_at(draft)}"
         )
+    elif _adds_mask(installed, draft):
+        changes.append("its draft gains the mask embedding")
     borrowed = installed["sources"].get("tokenizer")
     release = family.tokenizer_release
     if borrowed and release and borrowed != release.identity():
@@ -1768,12 +1778,13 @@ def _draft(target, installed, draft, following=0):
     installed one where draft cannot be fetched."""
     family = target.family
     recorded = installed and installed["sources"]["draft"]
-    if draft.identity() != recorded:
+    same = draft.identity() == recorded
+    if not same or _adds_mask(installed, draft):
         try:
             with hub.as_model_errors(f"cannot fetch the {family.name} draft"):
                 return draft, draft_files(draft, target, following)
         except models.ModelError as error:
-            if not recorded:
+            if not recorded or same:
                 raise
             models.warn(
                 f"cannot use the {family.name} draft {_at(draft)}; "
