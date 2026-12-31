@@ -209,9 +209,16 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
                                const DFlashPrefillBuffers &buffers, uint32_t rows,
                                std::span<const DFlashPrefillSpan> spans) const {
   const DFlashDraftLayout &layout = weights_.layout;
+  const ops::Linear &linear = operators_.draftLinear();
+  // Every layer projects the same hidden rows: the table one plan prepares of
+  // them serves the next, as in addContextCommit.
+  ops::PreparedInput hidden{};
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
-    operators_.draftLinear().addProjection(graph, buffers.hidden, contextKvProjections_[layer], buffers.contextKv,
-                                           rows, buffers.linearScratch);
+    const ops::Projection &projection = contextKvProjections_[layer];
+    hidden = linear.add(graph,
+                        {.input = buffers.hidden, .output = buffers.contextKv, .scratch = buffers.linearScratch,
+                         .prepared = hidden},
+                        projection, linear.plan(projection, rows));
     for (const DFlashPrefillSpan &span : spans) {
       const uint64_t kvOffset =
           uint64_t{span.compactRow} * layout.contextKvSize() * sizeof(uint16_t);
