@@ -33,11 +33,12 @@ _splash() {
     fi
     case $option in
         --model-dir|--draft-model|--mmproj|--lora|--chat-template-file|--cache-dir|--loop-adapter)
-            # compgen -f run in this shell, unlike the subshell below, has
-            # readline treat these candidates as file names: quoted, with a
-            # directory's ending in '/'. Bash 3.2 has no compopt, and complete's
-            # filenames option would treat model IDs so too, escaping their ':'.
-            compgen -f -- "$prefix" > /dev/null
+            # Readline is to treat these candidates as file names: quoted, with a
+            # directory's ending in '/'. complete's filenames option would treat
+            # model IDs so too, escaping their ':'. Bash 3.2 has no compopt, but
+            # there compgen -f run in this shell, unlike the subshell below, does
+            # it, which Bash 5.3 no longer does.
+            compopt -o filenames 2> /dev/null || compgen -f -- "$prefix" > /dev/null
             while IFS= read -r target; do
                 COMPREPLY[${#COMPREPLY[@]}]=$value_prefix$target
             done < <(compgen -f -- "$prefix")
