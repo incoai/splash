@@ -9,27 +9,51 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// The matrix tile decodes weights into registers for matmul2d on 16-row fragments, with no stage and no barrier in the
-// K loop. Includers set `#pragma clang fp reassociate(off)` first.
+// The matrix tile decodes weights into registers for matmul2d on 8-row (_m8) or 16-row fragments, with no stage and no
+// barrier in the K loop. Includers set `#pragma clang fp reassociate(off)` first.
 
 constant constexpr ushort kMatrixStep = 16;
 // The runs of four columns that a lane holds of a row's sums.
 constant constexpr ushort kMatrixRuns = GGUF_COLUMN_COLUMNS / MatmulLaneQuads::Stride;
+// The short tile's rows (_m8 pipelines): quads 0 and 2 hold rows y < 8; quads 1 and 3 hold padding rows y + 8.
+constant constexpr ushort kMatrixShortRows = 8;
+
+static_assert(MatmulLaneQuads::Run == 4 && kMatrixRuns == 2, "a lane holds two runs of four columns a row");
+static_assert(MatmulLaneQuads::elements(1, kMatrixRuns) == 16 && MatmulLaneQuads::elements(2, kMatrixRuns) == 16,
+              "an 8-row and a 16-row destination both hold 16 elements a lane");
+static_assert(MatmulLaneQuads::offset(0, kMatrixRuns).y < kMatrixShortRows &&
+                  MatmulLaneQuads::offset(8, kMatrixRuns).y < kMatrixShortRows &&
+                  MatmulLaneQuads::offset(4, kMatrixRuns).y >= kMatrixShortRows &&
+                  MatmulLaneQuads::offset(12, kMatrixRuns).y >= kMatrixShortRows,
+              "quads 0 and 2 hold rows below 8; quads 1 and 3 hold an 8-row destination's padding");
+
+template <ushort Rows, class Sums, class Write>
+inline void matrix_quads(thread Sums &sums, ushort f, ushort2 coord, Write write) {
+  static_assert(Rows == kMatrixShortRows || Rows % GGUF_FRAGMENT_ROWS == 0);
+#pragma unroll
+  for (ushort q = 0; q < 4; ++q) {
+    const uint2 offset = MatmulLaneQuads::offset(q * 4, kMatrixRuns);
+    if (Rows == kMatrixShortRows && (q & 1)) continue;  // the padded half of an eight-row tile
+    const ushort base = f * 16 + q * 4;
+    write(uint(coord.y + offset.y), uint(coord.x + offset.x),
+          float4(float(sums[base]), float(sums[base + 1]), float(sums[base + 2]), float(sums[base + 3])));
+  }
+}
 
 // Lanes hold operands and sums where matmul2d puts them on Apple10 and Apple11 (MatmulLaneQuads). On Apple9 the sums
 // would be wrong without an error, so its plans must refuse this tile.
 
 // Sums groups g_begin, g_begin + stride, ... of K for the 32 columns from `column0`. For each fragment f it calls
-// fold(f, elements), and elements(write) hands write(row, column, sum) the lane's sums, row within the fragment.
+// fold(f, elements), and elements(write) hands write(row, column, float4_sums) the lane's 4-column quad sums.
 template <class F, ushort Rows, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
-  // One Q4_K accumulator holds both fragments of a 32-row tile, in the same order of steps. 48 rows take a whole group
-  // at once.
+  // Each 32-input group runs one depth-32 matmul2d with a single right-input cooperative tensor. Q4_K holds both
+  // fragments of a 32-row tile in one accumulator.
   static_assert(Rows == 8 || Rows == 16 || Rows == 32 || Rows == 48);
   constexpr bool split = Rows == 32 && F::Id != GGUF_FMT_Q4K;
-  constexpr ushort height = split ? GGUF_FRAGMENT_ROWS : Rows, depth = Rows == 48 ? 32 : kMatrixStep;
+  constexpr ushort height = split ? GGUF_FRAGMENT_ROWS : Rows, depth = 32;
   constexpr ushort batch = (height + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS;
   constexpr auto descriptor = matmul2d_descriptor(height, GGUF_COLUMN_COLUMNS, depth, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -41,7 +65,6 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
     return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size, extents<int, depth, height>(), strides);
   };
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto slice = step(0, 0);
   // Two variables because cooperative tensors cannot be array elements.
   auto s0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
@@ -54,7 +77,7 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
 #pragma unroll
     for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
   });
-  // Right operand element 4 j + i is column y + 8 j, input x + i of the step.
+  // Right operand element 4 j + i is column y + 8 j, input x + i of the first 16 inputs; 16 + 4 j + i of the next 16.
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const ushort chunk = coord.x / 4;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
@@ -74,30 +97,18 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
 #pragma unroll
       for (ushort i = 0; i < 4; ++i) {
         first[4 * j + i] = lo[i];
-        if constexpr (depth == 32) first[16 + 4 * j + i] = hi[i];
-        else second[4 * j + i] = hi[i];
+        first[16 + 4 * j + i] = hi[i];
       }
     }
     each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
       auto a = step(g * 32, fi);
       op.run(a, first, sums);
-      if constexpr (depth == kMatrixStep) {
-        auto b = step(g * 32 + kMatrixStep, fi);
-        op.run(b, second, sums);
-      }
     });
   }
   each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
 #pragma unroll
     for (ushort f = 0; f < batch; ++f) {
-      fold(fi + f, [&](auto write) __attribute__((always_inline)) {
-#pragma unroll
-        for (ushort e = 0; e < 16; ++e) {
-          const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
-          if (offset.y >= height) continue;  // the padded half of an eight-row tile
-          write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[f * 16 + e]));
-        }
-      });
+      fold(fi + f, [&](auto write) __attribute__((always_inline)) { matrix_quads<height>(sums, f, coord, write); });
     }
   });
 }
