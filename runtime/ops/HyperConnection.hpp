@@ -89,6 +89,10 @@ struct HyperConnection final {
   [[nodiscard]] static bool takesCodes(const Linear &prefill, uint32_t rows) noexcept;
   [[nodiscard]] static bool takesCodes(const Linear &prefill, const Projection &down, const Projection &up,
                                        uint32_t rows) noexcept;
+  // Whether the down projection's kernel writes the up projection's Table16 tile of silu(low / streams) itself: a
+  // narrow Q8_0 rows down plan and an unsplit Q6_K unit up plan at rows <= GGUF_TABLE16_ROWS.
+  [[nodiscard]] static bool takesLowTableInDown(const LinearPlan &downPlan, const Projection &down,
+                                                const LinearPlan &upPlan, const Projection &up, uint32_t rows) noexcept;
   static void addCodedMix(metal::CommandGraph &graph, const Linear &prefill, const HyperCodedMix &mix, HyperShape shape,
                           uint32_t rows, const HyperBranches &branches);
   // Adds the block's output to every stream, scaled by the stream's injection weight.

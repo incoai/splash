@@ -333,6 +333,9 @@ struct LinearBuffers final {
   LinearScratch scratch{};
   // A plan that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
+  // Request the low Table16 tile and sums (silu(low / streams)) from a Q8_0 register projection.
+  // An empty result means the fast path was unavailable and the caller must still run the low step.
+  uint32_t hyperStreams = 0;
 };
 
 // A selection among each row's `most` greatest logits of a head's first `tokens`.
@@ -438,9 +441,9 @@ private:
   // Returns the activations it leaves in the scratch table.
   LinearInput addGgufInt8(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                           const LinearPlan &plan, const Projection *gate) const;
-  void addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,
-                       const Projection &projection, const LinearPlan &plan,
-                       const Projection *gate) const;
+  PreparedInput addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,
+                                const Projection &projection, const LinearPlan &plan,
+                                const Projection *gate) const;
   void addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
   // `buffers.input` holds the rotated rows and their block sums.

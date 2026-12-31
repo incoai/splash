@@ -1,6 +1,7 @@
 #include "ops/HyperConnection.hpp"
 
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/Gguf.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
 
@@ -167,6 +168,22 @@ bool HyperConnection::takesCodes(const Linear &prefill, const Projection &down, 
            p.destination == FloatOutput::BFloat16;
   };
   return takesCodes(prefill, rows) && takes(down) && takes(up);
+}
+
+bool HyperConnection::takesLowTableInDown(const LinearPlan &downPlan, const Projection &down,
+                                          const LinearPlan &upPlan, const Projection &up, uint32_t rows) noexcept {
+  const std::vector<QuantizedSegment> &downSegments = down.blocks().segments;
+  const std::vector<QuantizedSegment> &upSegments = up.blocks().segments;
+  return upPlan.input() == LinearInput::Table16 && downPlan.configuration().tile == LinearTile::GgufRegister &&
+         downPlan.workload().epilogue == LinearEpilogue::None && down.destination == FloatOutput::BFloat16 &&
+         !down.lora && down.takesPlaneViews() && !down.planeInputs() && downSegments.size() == 1 &&
+         downSegments.front().kernelFormat() == GGUF_FMT_Q80 && !downSegments.front().columnOffset &&
+         downSegments.front().outputSize / GGUF_TILE_COLUMNS <= downPlan.configuration().splits &&
+         upPlan.configuration().tile == LinearTile::GgufRegister && up.destination == FloatOutput::BFloat16 &&
+         !up.lora && up.takesPlaneViews() && !up.planeInputs() && upSegments.size() == 1 &&
+         upSegments.front().kernelFormat() == GGUF_FMT_Q6K &&
+         upSegments.front().inputSize == quant_register_unit(GGUF_FMT_Q6K) && !upSegments.front().columnOffset &&
+         downSegments.front().outputSize == upSegments.front().inputSize && rows && rows <= GGUF_TABLE16_ROWS;
 }
 
 void HyperConnection::addCodedMix(metal::CommandGraph &graph, const Linear &prefill, const HyperCodedMix &mix,

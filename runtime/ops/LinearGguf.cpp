@@ -430,7 +430,7 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
     return part.prepared;
   }
   switch (plan.configuration().tile) {
-  case LinearTile::GgufRegister: addGgufRegister(graph, b, p, plan, gate); break;
+  case LinearTile::GgufRegister: return addGgufRegister(graph, b, p, plan, gate);
   case LinearTile::GgufStaged: addGgufStaged(graph, b, p, plan, gate); break;
   case LinearTile::GgufPrefill: addGgufPrefill(graph, b, p, plan, gate); break;
   case LinearTile::GgufMatrixInt8:
@@ -667,9 +667,9 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
   return held;
 }
 
-void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
-                             const Projection &p, const LinearPlan &plan,
-                             const Projection *gate) const {
+PreparedInput Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
+                                      const Projection &p, const LinearPlan &plan,
+                                      const Projection *gate) const {
   const LinearWorkload w = plan.workload();
   const LinearConfig config = plan.configuration();
   const auto [n, k] = w.matrix;
@@ -686,11 +686,45 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
                                       std::to_string(config.splits) + " splits of " + s.name() + " weights of " +
                                       std::to_string(s.inputSize) + " inputs");
       }
+  const auto [partials, counters] = splitScratch(b, config.splits);
+  const bool plain = lanes == 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16;
+  const auto *single = plain && p.takesPlaneViews() && !segments.front().columnOffset ? &segments.front() : nullptr;
+  // Q8_0 needs neither sums nor seeds. With few column tiles the rows are cheaper to read directly
+  // than to transpose once. The table still protects an input overwritten by the projection.
+  if (single && single->kernelFormat() == GGUF_FMT_Q80 && b.prepared.layout == LinearInput::Plain &&
+      single->outputSize / GGUF_TILE_COLUMNS <= config.splits) {
+    const uint64_t bytes = tableBytes(k, plan.storageRows());
+    const auto size = plan.scratchSize();
+    if (!b.input.overlaps(b.output, bytes, tableBytes(n, plan.storageRows())) &&
+        !b.input.overlaps(partials, bytes, size.partials) && !b.input.overlaps(counters, bytes, size.counters)) {
+      if (b.hyperStreams) {
+        graph.add("gguf_decode_sg_q80_rows_low16",
+                  {b.input, single->plane0, single->plane1Slot(), single->meta, b.output, partials, counters,
+                   b.scratch.input, b.scratch.sums},
+                  GgufDecodeLow16Params{GgufDecodeParams{k, config.splits, n, 0}, b.hyperStreams},
+                  {single->outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+        return {b.output, LinearInput::Table16};
+      }
+      graph.add("gguf_decode_sg_q80_rows", {b.input, single->plane0, single->plane1Slot(), single->meta,
+                                            b.output, partials, counters},
+                GgufDecodeParams{k, config.splits, n, 0}, {single->outputSize / GGUF_TILE_COLUMNS, config.splits, 1},
+                {GGUF_REGISTER_THREADS, 1, 1});
+      return {};
+    }
+  }
   if (b.prepared.layout != LinearInput::Table16 || !b.prepared.source.sameView(b.input))
     graph.add("decode_linear_gguf_prepare", {b.input, b.scratch.input, b.scratch.sums}, k,
               {k / 32, lanes, 1}, {128, 1, 1});
+  // A requested low epilogue fell back to a regular projection. The table holds the original input,
+  // even when the input and output have the same view. Let addMix construct the actual low table.
+  const PreparedInput prepared = b.hyperStreams ? PreparedInput{} : PreparedInput{b.input, LinearInput::Table16};
+  if (single && single->kernelFormat() == GGUF_FMT_Q6K && k == quant_register_unit(GGUF_FMT_Q6K)) {
+    graph.add("gguf_decode_sg_q6k_unit", {b.scratch.input, b.scratch.sums, single->plane0, single->plane1Slot(),
+                                          single->meta, b.output}, n,
+              {single->outputSize / GGUF_TILE_COLUMNS, 1, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    return prepared;
+  }
   const std::string suffix = "_l" + std::to_string(lanes);
-  const auto [partials, counters] = splitScratch(b, config.splits);
   // The fused kernel writes bf16, so fp32 rows take a dispatch per tensor.
   if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
     SegmentOrder order;
@@ -701,7 +735,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
     graph.add("gguf_decode_sg_fused" + suffix, std::move(bindings), params,
               {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
     specializeFormats(graph, order);
-    return;
+    return prepared;
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
@@ -713,9 +747,10 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   };
   if (segments.size() == 1) {
     addDecodeTensor(b, w.epilogue, segments.front(), gate, tensor);
-    return;
+    return prepared;
   }
   for (const QuantizedSegment &s : segments) tensor(s, epilogueSuffix(w.epilogue), b.output, b.output);
+  return prepared;
 }
 
 // Fused segments share one dispatch where they can: a narrow segment alone is too small a grid to fill the GPU.

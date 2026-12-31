@@ -10,6 +10,7 @@
 #include "metal/abi/HyperConnection.h"
 #include "model/SparseRowStore.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
@@ -538,6 +539,84 @@ LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilog
 }
 
 // ---------------------------------------------------------------- decode
+// Reusing a projection's prepared input and overwriting its input must both give the same eight rows
+// as the first lane of a two-lane projection.
+void registerInputs(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t N = 256, K = 8192;
+  const Tensor w = tensor(backend, Q80, N, K);
+  const Projection p = projection({&w}, N);
+  const auto plan = [&](uint32_t lanes) {
+    return Linear::plan(decode({N, K}, lanes, LinearEpilogue::None),
+                        {.tile = LinearTile::GgufRegister, .splits = 16}, FloatOutput::BFloat16);
+  };
+  const auto x = activations(Inputs::Dense, 2 * kLaneRows, K);
+  const Outcome ref = run(backend, linear, plan(2), p, nullptr, storageRows(x, K, 2 * kLaneRows, 2 * kLaneRows),
+                          {}, kPoisonNaN, N, "two-lane Q8_0");
+  const auto one = plan(1);
+  const Scratch scratch(backend, one.scratchSize());
+  const Operands o(backend, one, storageRows(x, K, kLaneRows, kLaneRows), {});
+  const Guarded second(backend, o.output.bytes, 0xFF);
+  CommandGraph graph;
+  LinearBuffers b = o.bindings(one, scratch);
+  b.prepared = linear.add(graph, b, p, one);
+  b.output = second.view;
+  static_cast<void>(linear.add(graph, b, p, one));
+  b.prepared = {};
+  b.output = b.input;
+  static_cast<void>(linear.add(graph, b, p, one));
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  if (!scratch.intact() || !o.input.intact() || !o.output.intact() || !second.intact())
+    fail("register inputs: guard or split counter", true);
+  for (const Guarded *result : {&o.output, &second, &o.input})
+    if (!sameRows(ref.output, 0, result->halves(), 0, kLaneRows, N))
+      fail("register inputs: Q8_0 rows differ from the first lane");
+  section("register inputs: reuse and in-place projection");
+}
+
+// The up projection must read silu(low / streams) even when the down projection overwrites its input.
+void registerLowTable(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t K = 8192, N = 256;
+  const HyperShape shape{K / 4, 4, N};
+  const Tensor w = tensor(backend, Q80, N, K), v = tensor(backend, Q6K, K, N);
+  const Projection down = projection({&w}, N), up = projection({&v}, K);
+  const auto x = activations(Inputs::Dense, kLaneRows, K);
+  for (const uint32_t rows : {1u, 4u, 8u}) {
+    const auto plan = [&](LinearMatrix matrix, uint32_t splits) {
+      return Linear::plan({matrix, rows}, {.tile = LinearTile::GgufRegister, .splits = splits}, FloatOutput::BFloat16);
+    };
+    const LinearPlan upPlan = plan({K, N}, 1);
+    for (const uint32_t splits : {4u, 16u}) {
+      const LinearPlan downPlan = plan({N, K}, splits);
+      const auto trial = [&](bool request, bool inPlace, uint64_t offset) {
+        const Scratch scratch(backend, downPlan.scratchSize().include(upPlan.scratchSize()));
+        const Operands o(backend, downPlan, storageRows(x, K, rows, downPlan.storageRows()), {});
+        const Guarded result(backend, uint64_t{upPlan.storageRows()} * K * 2, 0xFF);
+        scratch.poison(kPoisonNaN);
+        CommandGraph graph;
+        LinearBuffers b = o.bindings(downPlan, scratch);
+        if (inPlace) b.output = offset ? backend.view(b.input, offset, o.output.bytes) : b.input;
+        if (request) b.hyperStreams = shape.streams;
+        PreparedInput held = linear.add(graph, b, down, downPlan);
+        if (!request || held.layout == LinearInput::Plain)
+          held = HyperConnection::addLow(graph, b.output, shape, rows, b.scratch, upPlan.input());
+        if (!held.source.sameView(b.output)) fail("register low: the prepared table describes the wrong rows", true);
+        static_cast<void>(linear.add(graph, {.input = b.output, .output = result.view, .scratch = b.scratch,
+                                             .prepared = held}, up, upPlan));
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        if (!scratch.intact() || !o.input.intact() || !o.output.intact() || !result.intact())
+          fail("register low: guard or split counter", true);
+        return result.halves();
+      };
+      const auto reference = trial(false, false, 0);
+      for (const auto &[inPlace, offset] : {std::pair{false, 0u}, {true, 0u}, {true, 256u}})
+        if (!sameRows(reference, 0, trial(true, inPlace, offset), 0, rows, K))
+          fail("register low: up rows differ from the separate low step at " + std::to_string(rows) +
+               " rows and " + std::to_string(splits) + " splits");
+    }
+  }
+  section("register low: separate, in-place and overlapping buffers");
+}
+
 // Within fp64 at every lane count, split and epilogue, and each lane's rows those of a one-lane projection bit for bit.
 void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, uint32_t K,
                 const std::vector<Fmt> &formats) {
@@ -2708,6 +2787,11 @@ int main(int argc, char **argv) {
       for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
         if (!wants(tile == LinearTile::GgufRegister ? "register" : "staged")) continue;
         decodeTile(backend, linear, tile, kDecodeInputs, tileFormats(tile));
+        if (tile == LinearTile::GgufRegister) {
+          if (testedFormat(Q80)) registerInputs(backend, linear);
+          if (testedFormat(Q80) && testedFormat(Q6K)) registerLowTable(backend, linear);
+          if (testedFormat(Q6K)) decodeTile(backend, linear, tile, quant_register_unit(GGUF_FMT_Q6K), {Q6K});
+        }
         fusedDecode(backend, linear, tile);
         gateUpPairs(backend, linear, tile);
       }
