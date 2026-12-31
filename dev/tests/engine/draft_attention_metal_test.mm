@@ -520,11 +520,14 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
     DraftAttention::addConvolution(graph,
         {input, dynamic, weights, residual, output}, plan, stage);
     const bool finish = stage == DraftConvolutionStage::Residual;
-    std::array<uint32_t, 2> params{};
+    std::array<uint32_t, 3> params{};
     std::memcpy(params.data(), graph.dispatches()[0].bytes[0].data, sizeof(params));
-    require(graph.dispatches()[0].threadgroups.x == (shape.rows * shape.hiddenSize + 255) / 256 &&
-                params[0] == (finish ? 1U : 0U) && params[1] == shape.hiddenSize,
-            "convolution dispatch does not cover each element once");
+    require(graph.dispatches()[0].threadgroups.x == (shape.hiddenSize + 127) / 128 &&
+                graph.dispatches()[0].threadgroups.y == lanes &&
+                graph.dispatches()[0].threadsPerThreadgroup.x == 32 &&
+                graph.dispatches()[0].threadsPerThreadgroup.y == shape.rows &&
+                params[0] == (finish ? 1U : 0U) && params[1] == shape.hiddenSize && params[2] == shape.rows,
+            "convolution dispatch does not cover each 4-channel vector and row once");
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     const auto *actual = static_cast<const uint16_t *>(output.contents());
     const uint32_t kind = finish ? 1 : 0;
@@ -1203,6 +1206,224 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
                                });
 }
 
+void edgeAlignmentPrecisionAndConvTailTests(MetalBackend &backend) {
+  // 1. Convolution partial final tiles (hiddenSize % 128 != 0: 16, 144, 240, 2064) and independent 4-byte shifted views,
+  // with guard bytes before and after output to catch any OOB write by ch4 >= hidden4 or scalar fallback.
+  for (const uint32_t hidden : {16U, 144U, 240U, 2064U}) {
+    for (const uint32_t rowsPerLane : {8U, 16U}) {
+      const DraftAttentionShape shape{hidden, draft_dynamic_width(hidden), 6144, 4096, 32, 8, 128,
+                                      false, SPLASH_RMS_EPSILON, rowsPerLane};
+      constexpr uint32_t lanes = 2;
+      const auto plan = DraftAttention::plan(shape, lanes, kSplits);
+      const auto workspace = plan.workspace();
+      const uint64_t totalRows = uint64_t{lanes} * rowsPerLane;
+      const uint64_t dynBytes = totalRows * shape.dynamicSize * 2;
+      const uint64_t weightBytes = uint64_t{4} * hidden * 2;
+      constexpr uint64_t kGuard = 32;
+      for (int shiftedWhich = -1; shiftedWhich < 4; ++shiftedWhich) {
+        const uint64_t offIn = shiftedWhich == 0 ? 4 : 0;
+        const uint64_t offW = shiftedWhich == 1 ? 4 : 0;
+        const uint64_t offRes = shiftedWhich == 2 ? 4 : 0;
+        const uint64_t offOut = shiftedWhich == 3 ? 4 : 0;
+        MetalBuffer rawIn = backend.allocateBuffer(offIn + workspace.convolutionBytes + kGuard, BufferStorage::Shared, "conv in");
+        MetalBuffer rawDyn = backend.allocateBuffer(dynBytes, BufferStorage::Shared, "conv dyn");
+        MetalBuffer rawW = backend.allocateBuffer(offW + weightBytes + kGuard, BufferStorage::Shared, "conv w");
+        MetalBuffer rawRes = backend.allocateBuffer(offRes + workspace.convolutionBytes + kGuard, BufferStorage::Shared, "conv res");
+        MetalBuffer rawOut = backend.allocateBuffer(kGuard + offOut + workspace.convolutionBytes + kGuard, BufferStorage::Shared, "conv out");
+        fillDyadic(rawIn, 7, 23);
+        fillDyadic(rawDyn, 5, 17);
+        fillDyadic(rawW, 3, 13);
+        fillDyadic(rawRes, 11, 19);
+        const MetalBuffer inView = backend.view(rawIn, offIn, workspace.convolutionBytes);
+        const MetalBuffer wView = backend.view(rawW, offW, weightBytes);
+        const MetalBuffer resView = backend.view(rawRes, offRes, workspace.convolutionBytes);
+        const MetalBuffer outView = backend.view(rawOut, kGuard + offOut, workspace.convolutionBytes);
+        const auto *in = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(rawIn.contents()) + offIn);
+        const auto *dyn = static_cast<const uint16_t *>(rawDyn.contents());
+        const auto *base = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(rawW.contents()) + offW);
+        const auto *res = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(rawRes.contents()) + offRes);
+        const uint32_t convGroups = hidden / 16U;
+        for (const auto stage : {DraftConvolutionStage::Prepare, DraftConvolutionStage::Residual}) {
+          std::memset(rawOut.contents(), 0xA5, rawOut.sizeBytes());
+          CommandGraph graph;
+          DraftAttention::addConvolution(graph, {inView, rawDyn, wView, resView, outView}, plan, stage);
+          static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+          const auto *outBytes = static_cast<const uint8_t *>(rawOut.contents());
+          for (uint64_t g = 0; g < kGuard + offOut; ++g)
+            require(outBytes[g] == 0xA5, "draft_conv corrupted leading guard bytes");
+          for (uint64_t g = kGuard + offOut + workspace.convolutionBytes; g < rawOut.sizeBytes(); ++g)
+            require(outBytes[g] == 0xA5, "draft_conv corrupted trailing guard bytes");
+          const auto *actual = reinterpret_cast<const uint16_t *>(outBytes + kGuard + offOut);
+          const uint32_t kind = stage == DraftConvolutionStage::Residual ? 1U : 0U;
+          for (uint64_t row = 0; row < totalRows; ++row) {
+            for (uint32_t ch = 0; ch < hidden; ++ch) {
+              const uint64_t idx = row * hidden + ch;
+              const uint32_t grp = ch / 16U;
+              float val = bf16ToFloat(in[idx]) *
+                          (bf16ToFloat(base[(kind * 2U) * hidden + ch]) +
+                           bf16ToFloat(dyn[row * shape.dynamicSize + (kind * 2U) * convGroups + grp]));
+              if (row % rowsPerLane != 0)
+                val += bf16ToFloat(in[idx - hidden]) *
+                       (bf16ToFloat(base[(kind * 2U + 1U) * hidden + ch]) +
+                        bf16ToFloat(dyn[row * shape.dynamicSize + (kind * 2U + 1U) * convGroups + grp]));
+              if (kind == 1U) val += bf16ToFloat(res[idx]);
+              require(actual[idx] == floatToBf16(val), "draft_conv edge/view differed from exact CPU arithmetic");
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Shifted groupedQueries (offsets 4, 8, 12) and queryValues (offsets 2, 4) views + NaN-masked keys and finite value sentinels.
+  for (const uint32_t rowsPerLane : {8U, 16U}) {
+    for (const bool causal : {false, true}) {
+      const DraftAttentionShape shape{2048, 512, 2560, 2048, 16, 2, 128, causal, SPLASH_RMS_EPSILON, rowsPerLane};
+      const uint64_t ringElements = ringElementsOf(shape);
+      const uint64_t tailElements = uint64_t{128} * kHeadDim;
+      for (const uint32_t splits : {1U, 7U, 9U, 16U}) {
+        for (const uint32_t cacheLen : {0U, 1U, 127U, 2048U}) {
+          const auto plan = DraftAttention::plan(shape, 1, splits);
+          const auto ws = plan.workspace();
+          for (const auto [qOff, qvOff] : std::array<std::pair<uint64_t, uint64_t>, 4>{{{4, 0}, {8, 0}, {12, 4}, {0, 2}}}) {
+            Random rng(0x77110000ULL + rowsPerLane * 1024ULL + splits * 32ULL + cacheLen + qOff + qvOff);
+            constexpr uint64_t kGuard = 32;
+            MetalBuffer rawQ = backend.allocateBuffer(kGuard + qOff + ws.groupedQueriesBytes + kGuard, BufferStorage::Shared, "shifted q");
+            MetalBuffer rawQk = randomBfloat(backend, ws.queryKeysBytes / 2, rng, "qk");
+            MetalBuffer rawQv = backend.allocateBuffer(kGuard + qvOff + ws.queryValuesBytes + kGuard, BufferStorage::Shared, "shifted qv");
+            std::memset(rawQ.contents(), 0x5A, rawQ.sizeBytes());
+            std::memset(rawQv.contents(), 0xA5, rawQv.sizeBytes());
+            auto *qPtr = reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(rawQ.contents()) + kGuard + qOff);
+            for (uint64_t i = 0; i < uint64_t{rowsPerLane} * shape.attentionSize; ++i) qPtr[i] = floatToBf16(rng.unit());
+            std::vector<uint16_t> qSave(qPtr, qPtr + uint64_t{rowsPerLane} * shape.attentionSize);
+            auto *qvPtr = reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(rawQv.contents()) + kGuard + qvOff);
+            for (uint64_t i = 0; i < ws.queryValuesBytes / 2; ++i) qvPtr[i] = floatToBf16(rng.unit());
+            std::vector<uint8_t> qvSnap(static_cast<const uint8_t *>(rawQv.contents()),
+                                        static_cast<const uint8_t *>(rawQv.contents()) + rawQv.sizeBytes());
+
+            std::vector<MetalBuffer> keys{randomBfloat(backend, ringElements + tailElements, rng, "k")};
+            std::vector<MetalBuffer> values{randomBfloat(backend, ringElements + tailElements, rng, "v")};
+            // Poison non-live ring key slots (and tail) with NaN to prove masked history slots never fold -INF into NaN,
+            // and fill non-live value slots (transposed [kvHeads][kHeadDim][kWindow]) with large finite sentinels so any
+            // nonzero masked probability leaks immediately without triggering IEEE 0 * NaN/Inf in hardware matmul2d.
+            const uint32_t commonStart = cacheLen >= kWindow - 1 ? cacheLen - (kWindow - 1) : 0;
+            const uint32_t oldCount = cacheLen - commonStart;
+            for (uint32_t h = 0; h < shape.kvHeads; ++h) {
+              auto *kp = static_cast<uint16_t *>(keys[0].contents()) + uint64_t{h} * kWindow * kHeadDim;
+              auto *vp = static_cast<uint16_t *>(values[0].contents()) + uint64_t{h} * kHeadDim * kWindow;
+              std::vector<bool> liveSlot(kWindow, false);
+              for (uint32_t lk = 0; lk < oldCount; ++lk) liveSlot[(commonStart + lk) % kWindow] = true;
+              for (uint32_t slot = 0; slot < kWindow; ++slot) {
+                if (!liveSlot[slot]) {
+                  std::fill_n(kp + uint64_t{slot} * kHeadDim, kHeadDim, uint16_t{0x7FC0});
+                  for (uint32_t d = 0; d < kHeadDim; ++d)
+                    vp[uint64_t{d} * kWindow + slot] = floatToBf16((d & 1U) ? -65000.0F : 65000.0F);
+                }
+              }
+            }
+            std::fill_n(static_cast<uint16_t *>(keys[0].contents()) + ringElements, tailElements, uint16_t{0x7FC0});
+            std::fill_n(static_cast<uint16_t *>(values[0].contents()) + ringElements, tailElements, floatToBf16(65000.0F));
+
+            MetalBuffer lengths = backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "len");
+            const std::array<uint32_t, 1> lens{cacheLen};
+            DraftAttention::writeLengths(lengths, lens, plan);
+            const MetalBuffer qView = backend.view(rawQ, kGuard + qOff, ws.groupedQueriesBytes);
+            const MetalBuffer qvView = backend.view(rawQv, kGuard + qvOff, ws.queryValuesBytes);
+            CommandGraph graph;
+            DraftAttention::addDecode(graph, {qView, laneTable({keys, values}), rawQk, qvView}, lengths, plan);
+            static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+            const auto *qBytes = static_cast<const uint8_t *>(rawQ.contents());
+            for (uint64_t g = 0; g < kGuard + qOff; ++g) require(qBytes[g] == 0x5A, "leading groupedQueries guard touched");
+            for (uint64_t g = kGuard + qOff + ws.groupedQueriesBytes; g < rawQ.sizeBytes(); ++g)
+              require(qBytes[g] == 0x5A, "trailing groupedQueries guard touched");
+            require(std::memcmp(rawQv.contents(), qvSnap.data(), qvSnap.size()) == 0, "queryValues modified or guards touched");
+
+            std::vector<float> ref(uint64_t{kGroupRows} * kHeadDim);
+            for (uint32_t group = 0; group < groupsOf(shape); ++group) {
+              const uint32_t head = kvHeadOf(shape, group);
+              referenceRows(qSave.data() + uint64_t{group} * kGroupRows * kHeadDim,
+                            static_cast<const uint16_t *>(keys[0].contents()) + uint64_t{head} * kWindow * kHeadDim,
+                            static_cast<const uint16_t *>(values[0].contents()) + uint64_t{head} * kWindow * kHeadDim,
+                            static_cast<const uint16_t *>(rawQk.contents()) + uint64_t{head} * rowsPerLane * kHeadDim,
+                            qvPtr + uint64_t{head} * kHeadDim * rowsPerLane, cacheLen, shape, ref);
+              for (uint64_t idx = 0; idx < ref.size(); ++idx) {
+                const float actual = bf16ToFloat(qPtr[attentionOffset(shape, group, idx / kHeadDim) + (idx % kHeadDim)]);
+                const float expected = ref[idx];
+                require(std::isfinite(actual) && std::fabs(actual - expected) <= 0.02F + 0.02F * std::fabs(expected),
+                        "shifted-view or NaN-masked draft attention diverged from reference");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Deterministic two-key cancellation test (current rows and history ring) verifying fp32 probability precision.
+  for (const uint32_t rowsPerLane : {8U, 16U}) {
+    for (const bool inHistory : {false, true}) {
+      const DraftAttentionShape shape{2048, 512, 2560, 2048, 16, 2, 128, !inHistory, SPLASH_RMS_EPSILON, rowsPerLane};
+      const auto plan = DraftAttention::plan(shape, 1, 1);
+      const auto ws = plan.workspace();
+      const uint64_t ringElements = ringElementsOf(shape);
+      const uint64_t tailElements = uint64_t{128} * kHeadDim;
+      MetalBuffer q = backend.allocateBuffer(ws.groupedQueriesBytes, BufferStorage::Shared, "cancel q");
+      MetalBuffer qk = backend.allocateBuffer(ws.queryKeysBytes, BufferStorage::Shared, "cancel qk");
+      MetalBuffer qv = backend.allocateBuffer(ws.queryValuesBytes, BufferStorage::Shared, "cancel qv");
+      std::memset(q.contents(), 0, q.sizeBytes());
+      std::memset(qk.contents(), 0, qk.sizeBytes());
+      std::memset(qv.contents(), 0, qv.sizeBytes());
+      std::vector<MetalBuffer> keys{backend.allocateBuffer((ringElements + tailElements) * 2, BufferStorage::Shared, "ck")};
+      std::vector<MetalBuffer> values{backend.allocateBuffer((ringElements + tailElements) * 2, BufferStorage::Shared, "cv")};
+      std::memset(keys[0].contents(), 0, keys[0].sizeBytes());
+      std::memset(values[0].contents(), 0, values[0].sizeBytes());
+
+      auto *qPtr = static_cast<uint16_t *>(q.contents());
+      for (uint32_t r = 0; r < kGroupRows; ++r) qPtr[uint64_t{r} * kHeadDim] = floatToBf16(1.0F);
+      std::vector<uint16_t> qSave(qPtr, qPtr + uint64_t{rowsPerLane} * shape.attentionSize);
+
+      if (!inHistory) {
+        auto *qkPtr = static_cast<uint16_t *>(qk.contents());
+        auto *qvPtr = static_cast<uint16_t *>(qv.contents());
+        for (uint32_t h = 0; h < shape.kvHeads; ++h) {
+          qkPtr[(uint64_t{h} * rowsPerLane + 0) * kHeadDim] = floatToBf16(0.0F);
+          qkPtr[(uint64_t{h} * rowsPerLane + 1) * kHeadDim] = floatToBf16(-7.625F);
+          qvPtr[(uint64_t{h} * kHeadDim + 0) * rowsPerLane + 0] = floatToBf16(-16.25F);
+          qvPtr[(uint64_t{h} * kHeadDim + 0) * rowsPerLane + 1] = floatToBf16(32.0F);
+        }
+      } else {
+        auto *kp = static_cast<uint16_t *>(keys[0].contents());
+        auto *vp = static_cast<uint16_t *>(values[0].contents());
+        for (uint32_t h = 0; h < shape.kvHeads; ++h) {
+          kp[(uint64_t{h} * kWindow + 0) * kHeadDim] = floatToBf16(0.0F);
+          kp[(uint64_t{h} * kWindow + 1) * kHeadDim] = floatToBf16(-7.625F);
+          vp[(uint64_t{h} * kWindow) * kHeadDim + 0] = floatToBf16(-16.25F);
+          vp[(uint64_t{h} * kWindow) * kHeadDim + 1] = floatToBf16(32.0F);
+          for (uint32_t k = 0; k < rowsPerLane; ++k)
+            static_cast<uint16_t *>(qk.contents())[(uint64_t{h} * rowsPerLane + k) * kHeadDim] = floatToBf16(-512.0F);
+        }
+      }
+      const uint32_t cacheLen = inHistory ? 2U : 0U;
+      MetalBuffer lengths = backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "clen");
+      const std::array<uint32_t, 1> lens{cacheLen};
+      DraftAttention::writeLengths(lengths, lens, plan);
+      CommandGraph graph;
+      DraftAttention::addDecode(graph, {q, laneTable({keys, values}), qk, qv}, lengths, plan);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+      std::vector<float> ref(uint64_t{kGroupRows} * kHeadDim);
+      referenceRows(qSave.data(), static_cast<const uint16_t *>(keys[0].contents()),
+                    static_cast<const uint16_t *>(values[0].contents()), static_cast<const uint16_t *>(qk.contents()),
+                    static_cast<const uint16_t *>(qv.contents()), cacheLen, shape, ref);
+      const uint32_t checkRow = inHistory ? 0U : 1U;
+      const float actual = bf16ToFloat(static_cast<const uint16_t *>(q.contents())[attentionOffset(shape, 0, checkRow)]);
+      const float expected = ref[uint64_t{checkRow} * kHeadDim];
+      require(std::fabs(actual - expected) <= 0.002F, "fp32 probability cancellation case diverged from reference");
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1211,6 +1432,7 @@ int main(int argc, char **argv) {
       throw std::invalid_argument("usage: draft-attention METALLIB");
     planGeometry();
     MetalBackend backend(argv[1]);
+    edgeAlignmentPrecisionAndConvTailTests(backend);
     for (const auto shape : kShapes) {
       hostLengths(backend, shape);
       bufferExtents(backend, shape);

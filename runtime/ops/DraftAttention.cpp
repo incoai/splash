@@ -21,6 +21,8 @@ constexpr uint32_t kMaximumLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kRopeRows = SPLASH_TARGET_VERIFY_ROWS;
 constexpr uint32_t kWindow = SPLASH_DRAFT_SLIDING_WINDOW;
 constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
+constexpr uint32_t kConvThreadsX = 32;
+constexpr uint32_t kConvTileChannels = kConvThreadsX * 4;
 constexpr uint32_t kWindowThreads = SPLASH_DRAFT_CONTEXT_SIMDGROUPS * 32;
 constexpr uint32_t kMostSplits = SPLASH_DRAFT_ATTENTION_MOST_SPLITS;
 constexpr uint64_t kPartialBytes = uint64_t{SPLASH_DRAFT_ATTENTION_PARTIAL_FLOATS} * sizeof(float);
@@ -161,7 +163,7 @@ void DraftAttention::addConvolution(metal::CommandGraph &graph,
   }
   const auto shape = plan.shape();
   const auto workspace = plan.workspace();
-  const uint32_t groups = phaseGroups(uint64_t{shape.rows} * shape.hiddenSize);
+  const uint32_t groups = (shape.hiddenSize + kConvTileChannels - 1u) / kConvTileChannels;
   const uint32_t lanes = plan.lanes();
   requireBytes(buffers.input, workspace.convolutionBytes, "draft convolution input");
   requireBytes(buffers.output, workspace.convolutionBytes, "draft convolution output");
@@ -175,7 +177,7 @@ void DraftAttention::addConvolution(metal::CommandGraph &graph,
             {std::move(buffers.input), std::move(buffers.dynamic),
              std::move(buffers.weights), std::move(buffers.residual),
              std::move(buffers.output)},
-            params, {groups, lanes, 1});
+            params, {groups, lanes, 1}, {kConvThreadsX, shape.rows, 1});
 }
 
 void DraftAttention::addPrepare(metal::CommandGraph &graph,
