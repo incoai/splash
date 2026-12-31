@@ -52,6 +52,44 @@ LinearInput int8TileInput(const KernelCalibration &calibration, const Projection
   return layout;
 }
 
+bool samePairedRotation(const Projection &a, const Projection &b) noexcept {
+  if (bool(a.rotation) != bool(b.rotation)) return false;
+  if (!a.rotation) return true;
+  return a.rotation.bits == b.rotation.bits && a.rotation.block == b.rotation.block &&
+         a.rotation.signs.sameView(b.rotation.signs);
+}
+
+void requirePairedGateCompat(const Projection &gate, const Projection &up) {
+  if (gate.isTrellis() || up.isTrellis())
+    throw std::invalid_argument("an oQh projection takes no gate/up pair");
+  if (!samePairedRotation(gate, up))
+    throw std::invalid_argument("a rotated gate/up pair takes one rotation");
+}
+
+// Every column an up pass reads from gateScratch must be written by the gate pass in bf16.
+void requireGateCoversUp(const Projection &gate, const Projection &up) {
+  if (gate.isTrellis() || up.isTrellis())
+    throw std::invalid_argument("an oQh projection takes no gate/up pair");
+  if (gate.outputSize != up.outputSize || gate.inputSize != up.inputSize || gate.destination != FloatOutput::BFloat16)
+    throw std::invalid_argument("gate projection does not match up projection");
+  std::vector<std::pair<uint32_t, uint32_t>> written;
+  written.reserve(gate.blocks().segments.size());
+  for (const QuantizedSegment &g : gate.blocks().segments) {
+    const uint32_t first = g.columnOffset, last = g.columnOffset + g.outputSize;
+    if (!written.empty() && written.back().second == first)
+      written.back().second = last;
+    else
+      written.emplace_back(first, last);
+  }
+  for (const QuantizedSegment &u : up.blocks().segments) {
+    const uint32_t first = u.columnOffset, last = u.columnOffset + u.outputSize;
+    const bool covered = std::ranges::any_of(written, [&](const auto &span) {
+      return span.first <= first && last <= span.second;
+    });
+    if (!covered) throw std::invalid_argument("gate projection does not cover up projection columns");
+  }
+}
+
 // For projections side by side a plan is selected as for a single one of them.
 LinearWorkload selectedWorkload(LinearWorkload w, uint32_t planOutputs) noexcept {
   if (planOutputs) w.matrix.outputSize = planOutputs;
@@ -244,14 +282,17 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
       calibration_.matmulLanes == MatmulLanes::Quads && rows > kMatrixGroupRows ? prefillStorageRows(rows) : 0;
   for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate}) {
     if ((epilogue == LinearEpilogue::GateUp && rows > kMaximumDecodeTileRows) ||
-        (epilogue == LinearEpilogue::UpWithGate && !shape.loraValues))
+        (epilogue == LinearEpilogue::UpWithGate && rows <= kMaximumDecodeTileRows && !shape.loraValues))
       continue;
     const LinearWorkload w{{shape.outputSize, shape.inputSize}, rows, epilogue};
     validate(w);
-    unit.oneFormat = epilogue == LinearEpilogue::GateUp;
     const LinearWorkload selected = selectedWorkload(w, shape.planOutputs);
-    storage = std::max(
-        storage, LinearPlan(w, selectProjection(calibration_, int8Activations_, step_, selected, unit)).storageRows());
+    for (const bool oneFormat : {false, true}) {
+      if (oneFormat && epilogue != LinearEpilogue::GateUp) continue;
+      unit.oneFormat = oneFormat;
+      storage = std::max(
+          storage, LinearPlan(w, selectProjection(calibration_, int8Activations_, step_, selected, unit)).storageRows());
+    }
   }
   return storage;
 }
@@ -268,6 +309,7 @@ LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, const Proj
 }
 LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection *gate) const {
   validate(w);
+  if (gate) requirePairedGateCompat(*gate, p);
   if (p.isTrellis())
     return LinearPlan(w, trellisProjection(calibration_, w, p.shape().formats.weightBits16), p.destination,
                       p.rotation.block);
@@ -371,6 +413,10 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
     throw std::invalid_argument("a gate/up plan takes a gate projection and no other plan does");
   if (gate && (p.blocks().segments.size() != 1 || gate->blocks().segments.size() != 1))
     throw std::invalid_argument("a gate/up pair takes single tensors, a gate and an up of one segment each");
+  if (gate) {
+    requirePairedGateCompat(*gate, p);
+    requireGateCoversUp(*gate, p);
+  }
   requireLeadingInputs(selected, p);
   if (gate) requireLeadingInputs(selected, *gate);
   const uint64_t rows = selected.storageRows();
@@ -421,7 +467,9 @@ void Linear::addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffe
 }
 // The chunk's rows decide, so that a plan of some of them computes the same values as the chunk's.
 bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  if (ffn.gate->lora || ffn.up->lora) return false;
+  if (ffn.gate->lora || ffn.up->lora || ffn.gate->isTrellis() || ffn.up->isTrellis() ||
+      !samePairedRotation(*ffn.gate, *ffn.up))
+    return false;
   if (chunkRows) rows = chunkRows;
   return rows <= kMaximumDecodeTileRows ||
          (int8PairTakes(calibration_, rows, *ffn.gate, *ffn.up) &&
@@ -448,6 +496,7 @@ uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) co
 
 void Linear::addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
                        uint32_t rows, uint32_t chunkRows, PreparedInput normalized) const {
+  requireGateCoversUp(*ffn.gate, *ffn.up);
   if (pairs(ffn, rows, chunkRows)) {
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,

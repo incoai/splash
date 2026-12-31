@@ -179,7 +179,7 @@ bool prefillTakes(const KernelCalibration &calibration, uint32_t rows, LinearMat
   const MatrixLaw &law = calibration.projection.matrixSplits;
   const uint32_t most = projectionClassRows(calibration, rows);
   const bool deep = matrix.inputSize >= law.deepInputs;
-  if (most <= std::max(kMatrixGroupRows, deep ? law.rowsPerByte * unit.segments.weightBits16 / 128 : 0)) return false;
+  if (uint64_t{most} <= std::max<uint64_t>(kMatrixGroupRows, deep ? uint64_t{law.rowsPerByte} * unit.segments.weightBits16 / 128 : 0)) return false;
   const uint32_t whole = gguf_prefill_most_whole_groups(most), groups = gguf_prefill_groups(most, whole);
   const bool light = deep && (unit.segments.lightDecode || !whole) && groups > 1;
   return uint64_t{matrix.outputSize / GGUF_TILE_COLUMNS} * groups >=
@@ -198,7 +198,7 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
     if (!p) continue;
     uint64_t weights = 0, bytes = 0;
     for (const QuantizedSegment &s : p->blocks().segments) {
-      if (s.isFloat()) continue;
+      if (s.layout != QuantizedSegment::Layout::Planes) continue;
       const uint32_t format = s.formatId;
       formats.lightDecode &= lightDecode(format);
       formats.registerTakes &= quant_register_tensor(format, s.inputSize);
@@ -224,15 +224,34 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
   return formats;
 }
 
+namespace {
+
+bool sameInputRotation(const Projection &a, const Projection &b) noexcept {
+  if (bool(a.rotation) != bool(b.rotation)) return false;
+  if (!a.rotation) return true;
+  return a.rotation.bits == b.rotation.bits && a.rotation.block == b.rotation.block &&
+         a.rotation.signs.sameView(b.rotation.signs);
+}
+
+bool sameOnePassSegments(const std::vector<QuantizedSegment> &a,
+                         const std::vector<QuantizedSegment> &b) noexcept {
+  return a.size() == 1 && b.size() == 1 && a.front().layout == QuantizedSegment::Layout::Planes &&
+         b.front().layout == QuantizedSegment::Layout::Planes &&
+         a.front().kernelFormat() == b.front().kernelFormat() &&
+         a.front().outputSize == b.front().outputSize &&
+         a.front().columnOffset == b.front().columnOffset;
+}
+
+} // namespace
+
 UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept {
   const Projection *up = projections[0], *gate = projections.size() == 2 ? projections[1] : nullptr;
   if (!up) return {};
   const std::vector<QuantizedSegment> &segments = up->blocks().segments;
-  UnitFormats unit{.segments = segmentFormats(projections), .rotated = up->rotation && (!gate || gate->rotation)};
+  const bool sameRotation = !gate || sameInputRotation(*up, *gate);
+  UnitFormats unit{.segments = segmentFormats(projections), .rotated = bool(up->rotation) && sameRotation};
   if (gate) {
-    const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
-    unit.oneFormat = segments.size() == 1 && gates.size() == 1 && !segments.front().isFloat() &&
-                     segments.front().formatId == gates.front().formatId;
+    unit.oneFormat = sameRotation && sameOnePassSegments(segments, gate->blocks().segments);
     return unit;
   }
   unit.keepDecodeMatrix = up->keepDecodeMatrix && up->destination == FloatOutput::BFloat16 && !up->planOutputs() &&
@@ -294,6 +313,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
                                                StepKind step, LinearWorkload w, const UnitFormats &unit) {
   const uint32_t cores = calibration.cores, n = w.matrix.outputSize, k = w.matrix.inputSize;
   UnitFormats named = unit;
+  named.oneFormat = false;
   named.segments.registerTiles = kRegisterTableTiles;
   named.segments.weightBits16 = kLeastWeightBits16;
   std::vector<LinearConfig> configurations{bf16Projection(calibration, step, w, named)};
@@ -401,8 +421,7 @@ bool int8PairTakes(const KernelCalibration &calibration, uint32_t rows, const Pr
                    const Projection &up) noexcept {
   constexpr uint32_t kMostRows = 512;
   const std::vector<QuantizedSegment> &g = gate.blocks().segments, &u = up.blocks().segments;
-  return calibration.projection.int8Teams && rows <= kMostRows && g.size() == 1 && u.size() == 1 &&
-         !g.front().isFloat() && g.front().kernelFormat() == u.front().kernelFormat() &&
+  return calibration.projection.int8Teams && rows <= kMostRows && sameOnePassSegments(g, u) &&
          quant_prefill_int8_team_format(u.front().kernelFormat()) && !gate.rotation && !up.rotation &&
          !gate.planeInputs() && !up.planeInputs();
 }
