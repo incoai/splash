@@ -23,8 +23,7 @@ MODULE = 'source_filename = "{0}"\n\ndefine void @{0}() {{\n  ret void\n}}\n'
 
 class KernelIdentityTests(unittest.TestCase):
     def run_main(self, baseline: dict, candidate: dict, *options: str):
-        """main on two metallibs of these functions: its exit status and
-        output."""
+        """main on two metallibs of these functions: its exit status and output."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             listings = {}
@@ -64,8 +63,7 @@ class KernelIdentityTests(unittest.TestCase):
         self.assertTrue(lines[-1].startswith("kernel identity: 4 of 4 identical"))
 
     def test_the_symbols_a_module_defines_are_compared_in_order(self):
-        # A helper and its threadgroup variable, which C++ names for the
-        # helper's template values, and an external declaration.
+        # C++ names a helper's threadgroup variable for its template values.
         module = (
             'source_filename = "verify_split"\n\n'
             "@{1} = internal addrspace(3) global [8 x float] undef\n\n"
@@ -103,7 +101,7 @@ class KernelIdentityTests(unittest.TestCase):
 
     def test_anonymous_classes_and_alias_names_are_compared_in_order(self):
         # The frontend numbers a lambda's class across the source file, and the linker
-        # again.
+        # again. An alias scope is labelled with the function it was inlined from.
         module = (
             'source_filename = "moe_expert"\n\n'
             "%class.anon{0} = type {{ float, i32 }}\n\n"
@@ -111,14 +109,23 @@ class KernelIdentityTests(unittest.TestCase):
             "  %2 = load float, float* null, !tbaa !1\n"
             "  ret void\n}}\n\n"
             '!1 = !{{!2, !3, i64 0}}\n!2 = !{{!"{1}", !3, i64 0}}\n'
-            '!3 = !{{!"{2}"}}\n'
+            '!3 = !{{!"{2}"}}\n!4 = distinct !{{!4, !"{3}: %agg.result"}}\n'
         )
-        baseline = {"moe_expert": module.format(".3.42", "_ZTS4TileILj8EE", "float")}
-        renamed = {"moe_expert": module.format(".7.43", "_ZTS4TileILj8ELj1EE", "float")}
+        scopes = ("_Z4scanILj8EEvv", "_Z4scanI3RunEvv")
+        baseline = {
+            "moe_expert": module.format(".3.42", "_ZTS4TileILj8EE", "float", scopes[0])
+        }
+        renamed = {
+            "moe_expert": module.format(
+                ".7.43", "_ZTS4TileILj8ELj1EE", "float", scopes[1]
+            )
+        }
         status, lines = self.run_main(baseline, renamed)
         self.assertEqual((status, lines[0]), (0, "identical: moe_expert"))
         # Another scalar type in the alias metadata is another function.
-        retyped = {"moe_expert": module.format(".3.42", "_ZTS4TileILj8EE", "int")}
+        retyped = {
+            "moe_expert": module.format(".3.42", "_ZTS4TileILj8EE", "int", scopes[0])
+        }
         status, lines = self.run_main(baseline, retyped)
         self.assertEqual((status, lines[0]), (1, "different: moe_expert"))
 

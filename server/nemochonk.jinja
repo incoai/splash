@@ -1,0 +1,79 @@
+{#- Mistral 5's prompt as mistral-common lays it out (its tokenizer v15). -#}
+
+{#- What messages of one role say: a blank line between the texts of two, an image as its token,
+    and a turn's only image, if it comes last, before the text. -#}
+{%- macro said(messages) -%}
+    {%- set ns = namespace(out='', gap='', text=false, images=0) -%}
+    {%- for message in messages -%}
+        {%- set ns.gap = '\n\n' -%}
+        {%- if message.reasoning_content -%}
+            {%- set ns.out = ns.out + '[THINK]' + message.reasoning_content + '[/THINK]' -%}
+            {%- set ns.text = false -%}
+        {%- endif -%}
+        {%- set content = message.content or [] -%}
+        {%- for part in ([{'type': 'text', 'text': content}] if content is string else content) -%}
+            {%- if part.type != 'text' -%}
+                {%- set ns.out = ns.out + '[IMG]' -%}
+                {%- set ns.images = ns.images + 1 -%}
+                {%- set ns.text = false -%}
+            {%- elif part.text -%}
+                {%- set ns.out = ns.out + (ns.gap if ns.text else '') + part.text -%}
+                {%- set ns.gap = '' -%}
+                {%- set ns.text = true -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endfor -%}
+    {{- '[IMG]' + ns.out[:-5] if ns.images == 1 and not ns.text else ns.out -}}
+{%- endmacro -%}
+
+{{- bos_token -}}
+{%- set ns = namespace(asked=false, role=none, run=[]) -%}
+{%- for message in messages -%}
+    {#- Past the head a system message is told as the user's: a turn that follows a system message
+        often lacks its first token, the reasoning's or a call's opening. -#}
+    {%- set role = 'user' if message.role == 'system' and ns.role not in [none, 'system'] else message.role -%}
+    {%- set ns.role = role -%}
+    {%- set ns.run = ns.run + [message] -%}
+    {%- set next = none if loop.last else 'user' if loop.nextitem.role == 'system' and role != 'system' else loop.nextitem.role -%}
+    {%- if role == 'system' or role != next -%}
+        {%- if role == 'system' -%}
+            {{- '[SYSTEM_PROMPT]' + said(ns.run) + '[/SYSTEM_PROMPT]' -}}
+        {%- elif role == 'user' -%}
+            {%- if not ns.asked -%}
+                {%- set ns.asked = true -%}
+                {%- if tools -%}
+                    {{- '[AVAILABLE_TOOLS][' -}}
+                    {%- for tool in tools -%}
+                        {%- set function = {'name': tool.function.name, 'description': tool.function.description or '', 'parameters': tool.function.parameters or {}} -%}
+                        {{- {'type': 'function', 'function': function} | tojson + ('' if loop.last else ', ') -}}
+                    {%- endfor -%}
+                    {{- '][/AVAILABLE_TOOLS]' -}}
+                {%- endif -%}
+                {%- set settings = {'reasoning_effort': reasoning_effort or 'high'} -%}
+                {%- if settings.reasoning_effort not in ['low', 'high', 'max'] -%}
+                    {{- raise_exception('reasoning_effort must be low, high or max') -}}
+                {%- endif -%}
+                {%- if response_format -%}
+                    {%- set schema = response_format.json_schema.schema if response_format.type == 'json_schema' else {'type': 'object'} -%}
+                    {%- set settings = {'json_schema': schema, 'reasoning_effort': settings.reasoning_effort} -%}
+                {%- endif -%}
+                {{- '[MODEL_SETTINGS]' + settings | tojson + '[/MODEL_SETTINGS]' -}}
+            {%- endif -%}
+            {{- '[INST]' + said(ns.run) + '[/INST]' -}}
+        {%- elif role == 'assistant' -%}
+            {{- said(ns.run) -}}
+            {%- for turn in ns.run -%}
+                {%- for call in turn.tool_calls or [] -%}
+                    {%- set arguments = call.function.arguments or {} -%}
+                    {{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' + (arguments if arguments is string else arguments | tojson) -}}
+                {%- endfor -%}
+            {%- endfor -%}
+            {{- eos_token -}}
+        {%- else -%}
+            {%- for result in ns.run -%}
+                {{- '[TOOL_RESULTS]' + said([result]) + '[/TOOL_RESULTS]' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- set ns.run = [] -%}
+    {%- endif -%}
+{%- endfor -%}

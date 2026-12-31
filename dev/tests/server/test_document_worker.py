@@ -23,11 +23,9 @@ from server import document_worker, documents
 from server.errors import APIError
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "documents"
-# A variable another process of the user's started with, as the server did
-# with SPLASH_API_KEY.
+# A variable another process of the user's started with.
 OTHERS = {"SPLASH_PROBE": "another process's secret"}
-# What an exploited PDFium could try, each attempt True when it succeeds; then
-# it starts another program, which prints nothing, or says it was refused.
+# What an exploited PDFium could try; then it starts another program.
 PROBE = r"""
 import ctypes, json, os, socket, sys
 
@@ -95,8 +93,7 @@ except OSError:
 
 
 def run(arguments, payload=b"", sandboxed=True):
-    """The exit status and output of the interpreter, run with `arguments` as
-    render runs the worker, under the sandbox or not."""
+    """The interpreter run as render runs the worker, sandboxed or not."""
     with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output:
         source.write(payload)
         source.seek(0)
@@ -245,8 +242,7 @@ class DocumentWorkerTests(unittest.TestCase):
         self.assertFalse(documents._cache)
 
     def test_a_disk_that_cannot_hold_its_files_refuses_the_pdf_for_now(self):
-        # FillingDisk takes part of a write: the rest must be written again, not left to
-        # a buffer.
+        # FillingDisk takes part of a write: the rest must be written again.
         payload = pdf_bytes()
         sources, made = [], []
 
@@ -354,15 +350,13 @@ class SandboxTests(unittest.TestCase):
             self.assertEqual(status, 0)
             lines = output.decode().splitlines()
             result = json.loads(lines[0])
-            # Outside the sandbox each attempt succeeds, so that inside it each
-            # fails for the sandbox alone.
+            # Outside the sandbox each attempt succeeds.
             self.assertEqual(
                 {name: result[name] for name in attempts},
                 dict.fromkeys(attempts, not sandboxed),
             )
             self.assertEqual(lines[1:], ["exec refused"] if sandboxed else [])
-            # No variable of the server's: Python sets LC_CTYPE itself when it
-            # can (PEP 538), and CoreFoundation __CF_USER_TEXT_ENCODING.
+            # LC_CTYPE is Python's own (PEP 538), the other CoreFoundation's.
             environment = result["environment"]
             self.assertLessEqual(
                 set(environment), {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
@@ -394,8 +388,7 @@ class SandboxTests(unittest.TestCase):
             )
 
     def test_each_start_follows_an_upgrade_of_the_interpreter(self):
-        # An upgrade repoints a link on the way to the interpreter, and the kernel
-        # checks real paths.
+        # An upgrade repoints a link on the way, and the kernel checks real paths.
         with tempfile.TemporaryDirectory() as folder:
             base = Path(os.path.realpath(folder))
             old, new = base / "3.13.1", base / "3.13.2"
@@ -418,8 +411,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual([value for value in after if str(old) in value], [])
 
     def test_worker_starts_through_a_linked_folder(self):
-        # The same interpreter, reached through a link to its prefix: a venv's
-        # own, whose interpreter is a link, or the installation's.
+        # The same interpreter, reached through a link to its prefix.
         venv = sys.prefix != sys.base_prefix
         prefix = sys.prefix if venv else os.path.realpath(sys.prefix)
         executable = sys.executable if venv else os.path.realpath(sys.executable)
@@ -436,8 +428,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(refused, (document_worker.SANDBOX_FAILED, b""))
 
     def test_a_framework_interpreter_starts_its_app(self):
-        # Homebrew's and python.org's interpreter is a launcher that starts the
-        # framework's Python.app.
+        # Homebrew's and python.org's interpreter starts the framework's Python.app.
         with tempfile.TemporaryDirectory() as folder:
             real = Path(os.path.realpath(folder), "Cellar", "Versions", "3.13")
             app = real / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"

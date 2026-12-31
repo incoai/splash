@@ -105,7 +105,8 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
                   return std::holds_alternative<QwenAttentionWeights>(layer->mixer);
                 })));
   requireSharedAttention();
-  requireDraftRows(false, false);
+  const bool nextMix = geometry_.draftReads == DraftReads::NextMix;
+  requireDraftRows(nextMix ? DraftReads::NextMix : DraftReads::LayerOutputs, false);
 }
 
 QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
@@ -339,7 +340,7 @@ bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) cons
     return false;
   const bool next = index + 1 < applications_.size();
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
-  return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
+  return !readsStreams && (geometry_.draftReads == DraftReads::NextMix || !geometry_.captureSlot(index));
 }
 
 bool Qwen4ExpTarget::defersMixer(const PrefillStep &step, uint32_t index) const {
@@ -383,7 +384,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
             addMix(step, layer.mixerHyper, b.normalized, pendingBranches(step, index), h.weights,
                    linear(step).plan(mixer.inputProjection, step.rows).input());
         // The mix just written is what the draft reads as the previous layer's output.
-        if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
+        if (geometry_.draftReads == DraftReads::NextMix && index) addDraftCapture(step, index - 1, b.normalized);
         planOutputRows(step, index);
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
           addPrefillMixer(step, mixer, input, {h.branch, {}});
@@ -477,8 +478,8 @@ void Qwen4ExpTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.ffnBranch, h.ffnWeights, hyperShape(geometry_),
                                      step.outputRows());
-  // Without draftReadsNextMix the draft reads the mean of the layer's streams.
-  if (geometry_.draftReadsNextMix) return;
+  // Drafts that do not read the next mix read the mean of the layer's streams.
+  if (geometry_.draftReads == DraftReads::NextMix) return;
   if (step.decode) {
     if (const auto slot = geometry_.captureSlot(index))
       addStreamCapture(step.graph, geometry_, *slot, h.streams, step.decode->capturedTargetHidden, 0, step.rows);
@@ -668,11 +669,6 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   ops::PagedAttention::addBlockLists(step.graph, h.qsaMask, h.maskWords, std::span(laneLists).first(lanes),
                                      {b.laneRows, step.rows}, lists);
   return blocks;
-}
-
-void Qwen4ExpTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                  metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
-  addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
 }
 
 void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,

@@ -112,7 +112,10 @@ inline void norm_rms_row(device const In *input, device const W *weight,
 NORM_RMS(norm_rms, bfloat, bfloat, bfloat)
 NORM_RMS(norm_rms_f32, bfloat, bfloat, float)
 NORM_RMS(norm_rms_e5, bfloat, bfloat, bfloat, RmsEpsilonE5)
+NORM_RMS(norm_rms_e5_f32, bfloat, bfloat, float, RmsEpsilonE5)
+NORM_RMS(norm_rms_f32_input_e5, float, bfloat, bfloat, RmsEpsilonE5)
 NORM_RMS(norm_rms_f32_input_e5_f32, float, bfloat, float, RmsEpsilonE5)
+NORM_RMS(norm_rms_f32_rows_e5, float, float, bfloat, RmsEpsilonE5)
 NORM_RMS(norm_rms_f32_rows_e5_f32, float, float, float, RmsEpsilonE5)
 #undef NORM_RMS
 
@@ -230,10 +233,10 @@ NORM_RMS_RESIDUAL_RMS_TABLE(norm_rms_residual_e8_rms_table16_decode_e5_f32, gguf
 #undef NORM_RMS_RESIDUAL_RMS_THREADS
 #undef NORM_RMS_RESIDUAL_RMS_ARGUMENTS
 
-// LayerNorm with bias of an fp32 row into bf16 or fp32 rows; the output may be the input.
-template <typename Output>
+// LayerNorm with bias of a row; the output may be the input.
+template <typename Input, typename Output>
 inline void norm_layer_row(
-    device const float *input,
+    device const Input *input,
     device const bfloat *weight,
     device const bfloat *bias,
     device Output *output,
@@ -244,12 +247,12 @@ inline void norm_layer_row(
     uint simd_group,
     threadgroup float *reductions)
 {
-    device const float *row = input + ulong(group) * params.width;
+    device const Input *row = input + ulong(group) * params.width;
     device Output *out = output + ulong(group) * params.width;
 
     float sum = 0.0f;
     for (uint column = thread_index; column < params.width; column += 256) {
-        sum += row[column];
+        sum += float(row[column]);
     }
     sum = simd_sum(sum);
     if (simd_lane == 0) reductions[simd_group] = sum;
@@ -262,7 +265,7 @@ inline void norm_layer_row(
 
     float squares = 0.0f;
     for (uint column = thread_index; column < params.width; column += 256) {
-        float centered = row[column] - mean;
+        float centered = float(row[column]) - mean;
         squares += centered * centered;
     }
     squares = simd_sum(squares);
@@ -275,15 +278,15 @@ inline void norm_layer_row(
     float inverse = rsqrt(variance + params.epsilon);
 
     for (uint column = thread_index; column < params.width; column += 256) {
-        float normalized = (row[column] - mean) * inverse;
+        float normalized = (float(row[column]) - mean) * inverse;
         out[column] = Output(normalized * float(weight[column]) +
                              float(bias[column]));
     }
 }
 
-#define NORM_LAYER(Name, Output)                                              \
+#define NORM_LAYER(Name, Input, Output)                                       \
   kernel void Name(                                                           \
-      device const float *input [[buffer(0)]],                                \
+      device const Input *input [[buffer(0)]],                                \
       device const bfloat *weight [[buffer(1)]],                              \
       device const bfloat *bias [[buffer(2)]],                                \
       device Output *output [[buffer(3)]],                                    \
@@ -296,8 +299,9 @@ inline void norm_layer_row(
     norm_layer_row(input, weight, bias, output, params, group, thread_index,  \
                    simd_lane, simd_group, reductions);                        \
   }
-NORM_LAYER(norm_layer, bfloat)
-NORM_LAYER(norm_layer_f32, float)
+NORM_LAYER(norm_layer, float, bfloat)
+NORM_LAYER(norm_layer_f32, float, float)
+NORM_LAYER(norm_layer_bf16_input, bfloat, bfloat)
 #undef NORM_LAYER
 // Loads each row once into threadgroup memory; the bits match every other norm. WV is bfloat4, or packed_float4
 // for a GGUF's F32 weights, which may be only scalar-aligned.
@@ -392,5 +396,6 @@ inline void norm_rms_table(device const In *input, device const W *weight,
 NORM_RMS_TABLE(norm_rms_table16_decode, gguf_sg::Table16, bfloat, bfloat)
 NORM_RMS_TABLE(norm_rms_table16_decode_f32, gguf_sg::Table16, bfloat, float)
 NORM_RMS_TABLE(norm_rms_table16_decode_e5, gguf_sg::Table16, bfloat, bfloat, RmsEpsilonE5)
+NORM_RMS_TABLE(norm_rms_table16_decode_e5_f32, gguf_sg::Table16, bfloat, float, RmsEpsilonE5)
 NORM_RMS_TABLE(norm_rms_table16_decode_f32_input_e5_f32, gguf_sg::Table16, float, float, RmsEpsilonE5)
 #undef NORM_RMS_TABLE
