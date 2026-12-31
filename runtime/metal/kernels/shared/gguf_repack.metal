@@ -304,11 +304,14 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
       const uint4 chunk(0, 1, 2, 3), signs = uint4(gguf_word_at(blk + 74 + 4 * j)) >> (4 * chunk) & 0x000F000Fu,
                   high = uint4(blk[66 + j]) >> chunk & 0x11, sign = ((signs | signs >> 12) & 0xFF) << (8 * chunk),
                   ninth = ((high | high >> 3) & 3) << (2 * chunk);
-      const uint scale = uint(blk[106 + j / 2]) >> (4 * (j % 2)) & 15;
       *(device packed_uint3 *)out0 = uint3(gguf_byte_turns(q.x, q.y), gguf_byte_turns(q.x >> 16, q.y >> 16),
                                            sign.x | sign.y | sign.z | sign.w);
-      *(device ushort *)out1 = ushort(ninth.x | ninth.y | ninth.z | ninth.w | scale << 8);
-      gguf_copy_d(blk, j, meta);
+      *out1 = uchar(ninth.x | ninth.y | ninth.z | ninth.w);
+      if (j == 0) {
+        meta[0] = blk[0];
+        meta[1] = blk[1];
+        for (uint c = 0; c < 4; ++c) meta[2 + c] = blk[106 + c];
+      }
       break;
     }
   }
