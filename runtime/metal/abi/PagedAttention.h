@@ -12,6 +12,12 @@
 // Every row's K/V goes to its page slot before attention reads it, a decode step's to the slot of its row in the lane's
 // block; acceptance moves the accepted path to the slots of its depths.
 
+// Heads normalized per threadgroup in attention_qkv
+// (kernels/common/attention_qkv_prepare.h, ops::PagedAttention::addProjection):
+// one simdgroup (32 lanes) per head, 128 threads per threadgroup, zero
+// threadgroup memory and zero barriers.
+#define SPLASH_ATTENTION_QKV_HEADS_PER_GROUP 4u
+
 // The parts of a dense tile of `group` query heads per KV head, each of at most 64 fused rows, and of a decode lane's
 // tile where chunks run in parts, each of a chunk part's 32.
 static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight rows");

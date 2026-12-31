@@ -645,7 +645,8 @@ from them.
 ### Target attention
 
 Attention runs once a layer for all sequences of a command: one projection for
-queries and keys, then a split and a reduce. The projection also stores each
+queries and keys (four heads per threadgroup, one barrier-free simdgroup per
+head), then a split and a reduce. Its K-head simdgroups also store each
 row's key and value in its page slot, through the sequence's page table, so
 attention reads all K/V, the command's own included, from the pages. The kernels
 are compiled for the page formats and for the geometries in
