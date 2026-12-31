@@ -58,7 +58,7 @@ inline TargetRow selected_row(device const float *logits,
                               device const GgufRankedRow *ranks = nullptr) {
   return {logits + ulong(selected_logits_row(lane_rows, lane, index)) *
                        params.vocabulary,
-          token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
+          token_mask + (ulong(lane) * (SPLASH_LONGEST_VERIFY_ROWS + 1) +
                         params.mask_row + index) *
                            params.mask_words,
           (params.flags[lane] & SPLASH_LANE_CONSTRAINED) != 0,
@@ -1112,7 +1112,7 @@ inline void tree_expand(threadgroup TreeLattice &lattice,
   }
 }
 
-// Grows a lane's tree (DraftTreeParams), its rows from row l * SPLASH_TARGET_VERIFY_ROWS, parents before children.
+// Grows a lane's tree (DraftTreeParams), its rows from row l * SPLASH_LONGEST_VERIFY_ROWS, parents before children.
 // scores holds a row's draft probability (-1 for a chain row no draft step joined) and its estimate.
 kernel void draft_select_tree(
     device const uint *candidates [[buffer(0)]],
@@ -1187,7 +1187,7 @@ kernel void draft_select_tree(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint Rows = kTreeRows;
   static_assert(Rows <= 32, "a made row a lane");
   // The first simdgroup grows the tree; lane 0 alone writes, seen by the others past the simdgroup barrier.
   if (simd_group == 0) {
@@ -1278,7 +1278,7 @@ kernel void draft_select_tree(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (thread_index < rows.made) {
-    const ulong at = ulong(lane) * Rows + thread_index;
+    const ulong at = ulong(lane) * SPLASH_LONGEST_VERIFY_ROWS + thread_index;
     tokens[at] = rows.token[thread_index];
     tree[at] = {rows.ancestors[thread_index], rows.parent[thread_index],
                 rows.depth[thread_index]};
@@ -1299,8 +1299,8 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               constant VerifyRowsParams &params [[buffer(7)]],
                               uint index [[thread_position_in_threadgroup]]) {
   constexpr uint Lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
-  constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
-  constexpr uint Candidates = Lanes * (Rows - 1);
+  constexpr uint Rows = SPLASH_LONGEST_VERIFY_ROWS;
+  constexpr uint Candidates = SPLASH_VERIFY_CANDIDATE_ROWS;
   threadgroup uint first_candidate[Lanes + 1];
   threadgroup float estimate_of[Candidates];
   threadgroup float ranked[Candidates];
@@ -1349,9 +1349,11 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Preorder: the rows before a row are its ancestors and the branches taken first below their deepest common ancestor,
   // the highest common row of the two ancestors' masks.
-  threadgroup uint placed[Lanes][Rows];
-  const uint lane = index / Rows, row = index % Rows;
-  const bool laid = row < rows[lane];
+  threadgroup uint placed[Candidates];
+  const uint block = params.block;
+  const uint lane = index / block, row = index % block;
+  const bool laid = lane < params.lanes && row < rows[lane];
+  threadgroup uint *lane_placed = placed + lane * block;
   device const SplashTreeRow *lane_tree = trees + lane * Rows;
   const uint path = laid ? lane_tree[row].ancestors : 0u;
   if (laid) {
@@ -1368,15 +1370,15 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
       const uint below = ~((2u << common) - 1u);
       place += ctz(other_path & below) < ctz(path & below);
     }
-    placed[lane][row] = place;
+    lane_placed[row] = place;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (laid) {
-    const uint first = first_row[lane], at = placed[lane][row];
+    const uint first = first_row[lane], at = lane_placed[row];
     uint ancestors = 0;
     for (uint bits = path; bits; bits &= bits - 1)
-      ancestors |= 1u << placed[lane][ctz(bits)];
-    const uint up = row ? placed[lane][lane_tree[row].parent] : uint(SPLASH_TREE_ROOT);
+      ancestors |= 1u << lane_placed[ctz(bits)];
+    const uint up = row ? lane_placed[lane_tree[row].parent] : uint(SPLASH_TREE_ROOT);
     tokens[first + at] = tree_tokens[lane * Rows + row];
     tree[first + at] = {ancestors, ushort(up), ushort(popcount(path) - 1)};
     if (!row)
@@ -1387,6 +1389,16 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
     tokens[index] = tree_tokens[0];
     tree[index] = {0u, ushort(SPLASH_TREE_ROOT), ushort(0)};
   }
+}
+
+// A lone lane's rows as those of its two verify blocks, the second's none where the first holds them all.
+kernel void draft_verify_blocks(device const SplashLaneRows *lane_rows [[buffer(0)]],
+                                device SplashLaneRows *first [[buffer(1)]],
+                                device SplashLaneRows *second [[buffer(2)]]) {
+  const SplashLaneRows lane = lane_rows[0];
+  const uint held = min(lane.rows, uint(SPLASH_TARGET_VERIFY_ROWS));
+  first[0] = {lane.first, held};
+  second[0] = {lane.first + held, lane.rows - held};
 }
 
 // The admitted token of the largest selectable logit or, Sampled, of the largest weight over its noise at or before
@@ -1527,10 +1539,10 @@ kernel void decode_sample_thinking_cutoff(
   const bool waits = params.waits[lane] != 0;
   // The lane's mask rows, as selected_row reads them.
   device const uint *masks =
-      token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
+      token_mask + (ulong(lane) * (SPLASH_LONGEST_VERIFY_ROWS + 1) +
                     params.mask_row) *
                        params.mask_words;
-  device const uint *end = cutoff_tokens + lane * SPLASH_TARGET_VERIFY_ROWS;
+  device const uint *end = cutoff_tokens + lane * SPLASH_LONGEST_VERIFY_ROWS;
   const uint start = end[0];
   for (uint at = 0; at < rows; ++at) {
     const uint path = tree[first + at].ancestors;
@@ -1572,7 +1584,7 @@ kernel void decode_accept_tree(
   device const uint *inputs = input_tokens + first;
   device const SplashTreeRow *nodes = tree + first;
   device uint *selected = tokens + first;
-  uint path[SPLASH_TARGET_VERIFY_ROWS];
+  uint path[SPLASH_LONGEST_VERIFY_ROWS];
   path[0] = 0;
   uint accepted = 0;
   for (uint row = 0;;) {

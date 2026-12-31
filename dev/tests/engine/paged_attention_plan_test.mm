@@ -409,7 +409,7 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
   const auto step = planOf(lanes, kDecode, queryHeads, layout, kBf16, stepSlots, row);
   require(step.dispatches().size() == 1 && (!sparse || step.dispatches()[0].slots == stepSlots),
           "a decode step's lanes over the longest histories do not attend in one dispatch");
-  for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
+  for (uint32_t rows = 1; rows <= SPLASH_LONGEST_VERIFY_ROWS; ++rows)
     for (const uint32_t history : {0U, 65'536U, 131'072U, SPLASH_MAXIMUM_CONTEXT_TOKENS - rows}) {
       const uint32_t tiles = kv::attentionTiles(rows);
       const uint32_t splits = planOf(sequenceOf(history, rows), queryHeads, layout).sequences()[0].splits;
@@ -431,7 +431,7 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
   rejects([&] { (void)planOf(sequences, kPrompt, queryHeads, layout, kBf16, 1); },
           "the attention workspace holds no sequence's splits", "a workspace too small for a sequence was accepted");
   for (const std::vector<kv::ChunkedPrefillParams> &caps :
-       {std::vector{sequenceOf(0, 8), sequenceOf(0, 16)}, std::vector{sequenceOf(0, SPLASH_TARGET_VERIFY_ROWS + 1)}})
+       {std::vector{sequenceOf(0, 8), sequenceOf(0, 16)}, std::vector{sequenceOf(0, SPLASH_LONGEST_VERIFY_ROWS + 1)}})
     rejects([&] { (void)planOf(caps, kDecode, queryHeads, layout, kBf16, stepSlots, row); },
             "a decode step's lanes share a lane cap", "a decode step of two caps or a prompt chunk's rows was planned");
   rejects([&] { (void)ops::PagedAttention::chunkParams(kv::kMaximumPhysicalTokens - 7, 8, 1u << 16); },
@@ -500,7 +500,7 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
     const auto on = [&](uint32_t lanes, uint32_t cores) {
       return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, test::onCores(kTileRow, cores));
     };
-    require(layout.kvHeads == 2 && on(1, 1) == 2 && on(1, 10) == 10 && on(5, 10) == 10 && on(6, 10) == 12 &&
+    require(layout.kvHeads == 2 && on(1, 1) == 4 && on(1, 10) == 10 && on(5, 10) == 10 && on(6, 10) == 12 &&
                 on(64, 10) == 128 && on(4, kCores) == 32 && on(16, kCores) == 32 && on(17, kCores) == 34 &&
                 on(64, kCores) == 128 && on(4, 40) == 40 && on(1, 80) == 80 && on(64, 80) == 128 &&
                 on(1, 256) == 128 && on(2, 256) == 256,

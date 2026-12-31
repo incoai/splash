@@ -32,7 +32,7 @@ struct DraftSelectorBuffers final {
   // Host chains: uint32 [lanes][SPLASH_TREE_CHAIN_TOKENS], and their fp32 estimates by SPLASH_TREE_AGREEMENTS.
   metal::MetalBuffer chainTokens;
   metal::MetalBuffer chainRates;
-  // Each lane's tree from row lane x SPLASH_TARGET_VERIFY_ROWS, best row first (DraftTreeParams).
+  // Each lane's tree from row lane x SPLASH_LONGEST_VERIFY_ROWS, best row first (DraftTreeParams).
   metal::MetalBuffer treeTokens;
   metal::MetalBuffer trees;
   metal::MetalBuffer treeScores;
@@ -42,6 +42,8 @@ struct DraftSelectorBuffers final {
   metal::MetalBuffer inputTokens;
   metal::MetalBuffer treeRows;
   metal::MetalBuffer laneRows;
+  // The two verify blocks' rows of a step past one, which one lane has alone.
+  std::array<metal::MetalBuffer, 2> blockRows{};
 };
 
 // logit(estimate) = slope * logit(q) + intercepts[proposal position], the last one's at the positions past it.

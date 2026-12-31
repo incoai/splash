@@ -828,7 +828,7 @@ TEST(UnmeasuredAndBounds) {
 // A lane's chances: its tree's and its lookup chain's, largest first, at most a block's rows past its anchor and its
 // tree's depth.
 TEST(LaneChancesBound) {
-  constexpr uint32_t kBlock = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint32_t kBlock = SPLASH_LONGEST_VERIFY_ROWS;
   require(VerifyBudget::laneChances(std::vector<float>{0.9F, 0.5F, 0.2F}, std::vector<float>{0.8F, 0.6F},
                                     kBlock - 1) == std::vector<float>{0.9F, 0.8F, 0.6F, 0.5F, 0.2F},
           "a lane's chances did not merge its tree's and its lookup's");
@@ -1174,10 +1174,13 @@ void measuredWidths() {
           "a start measures other widths than each up to eight, 16 and 32 below its lanes, and its lanes");
   constexpr uint32_t kWide[] = {1, 3, 9, 17, 25, 33, 49, 65, 129, 193, 257, 321, 385, 449};
   constexpr uint32_t kMost = ExecutionLimits::maximumBatchWidth;
-  const StepCosts most(kMost, kWide, ExecutionLimits::stepRows(kMost), true);
+  const auto stepRows = [](uint32_t lanes) {
+    return std::min(lanes * StepCosts::kWideCap, ExecutionLimits::maximumStepRows);
+  };
+  const StepCosts most(kMost, kWide, stepRows(kMost), true);
   for (const uint32_t lanes : {1U, 4U, 5U, 8U, 32U, 64U}) {
     const std::vector<uint32_t> measured = ExecutionLimits::measuredLanes(lanes);
-    const StepCosts costs(lanes, kWide, ExecutionLimits::stepRows(lanes), true);
+    const StepCosts costs(lanes, kWide, stepRows(lanes), true);
     costs.requireRunway(5, ExecutionLimits::runwayPages(128, lanes, 1));
     for (uint32_t width = 1; width <= lanes; ++width) {
       const std::string label = std::to_string(width) + " of " + std::to_string(lanes) + " lanes: ";
@@ -1187,7 +1190,7 @@ void measuredWidths() {
         continue;
       }
       const std::span<const StepCosts::Point> points = costs.points(width);
-      require(points.back().last == ExecutionLimits::stepRows(width), label + "a table ends short of its rows");
+      require(points.back().last == stepRows(width), label + "a table ends short of its rows");
       if (width > kMost)
         continue;
       const std::span<const StepCosts::Point> those = most.points(width);

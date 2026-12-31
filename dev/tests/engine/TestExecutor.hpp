@@ -501,8 +501,7 @@ public:
         for (const StateCapture &capture : item.stateCaptures) {
           if (!decodeStateCaptures || !capture.reservation || capture.tokens % engine::KvCache::pageTokens ||
               capture.tokens <= item.logicalPosition ||
-              capture.tokens > item.logicalPosition + std::min(model::ExecutionLimits::targetVerifyRows,
-                                                               limit - state.generated))
+              capture.tokens > item.logicalPosition + std::min(verifyRows, limit - state.generated))
             throw std::logic_error("a decode capture lies past the rows its cycle may retain");
           if (capture.tokens > stored)
             continue;
@@ -640,10 +639,12 @@ public:
             .layers = passes,
             .minimumUnitRows = splitRows ? splitRows : 1u,
             .lanes = lanes,
+            .verifyRows = verifyRows,
             .indexPageLanes = 1,
             .streamsWeights = streamedExperts};
   }
   bool capturesInDecode() const noexcept override { return decodeStateCaptures; }
+  uint32_t verifyRows = SPLASH_TARGET_VERIFY_ROWS;  // CommandLimits::verifyRows
   bool lendPrefill = false;
   struct Borrowed final : StateReservation {};
   uint64_t borrower = 0;

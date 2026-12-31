@@ -112,7 +112,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   std::ranges::copy(stopTokens_.ids, tree.stop_tokens);
   for (uint32_t lane = 0; lane < count; ++lane) {
     const DraftTreeLane &l = lanes[lane];
-    if (l.depth >= SPLASH_TARGET_VERIFY_ROWS || l.chain > SPLASH_TREE_CHAIN_TOKENS ||
+    if (l.depth >= SPLASH_TARGET_VERIFY_ROWS || l.chain >= SPLASH_TARGET_VERIFY_ROWS ||
         l.children > SPLASH_TREE_CHILDREN)
       throw std::invalid_argument("invalid draft tree lane");
     if (!std::isfinite(l.calibration.slope) ||
@@ -137,7 +137,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   }
   const DraftSelectorWorkspace workspace = DraftSelector::workspace(count * positions);
   const uint64_t codebook = uint64_t{vocabulary_} * SPLASH_DRAFT_SELECTOR_RANK * 2;
-  const uint64_t treeRows = uint64_t{count} * SPLASH_TARGET_VERIFY_ROWS;
+  const uint64_t treeRows = uint64_t{count} * SPLASH_LONGEST_VERIFY_ROWS;
   requireBytes(buffers.logits, logitFloats * sizeof(float), "draft logits");
   requireBytes(buffers.partialIds, workspace.partialIdsBytes, "draft selector partial id");
   requireBytes(buffers.partialValues, workspace.partialValuesBytes, "draft selector partial value");
@@ -177,8 +177,13 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelecto
   requireStepRows(step);
   if (!(floor >= 0.0F && std::isfinite(floor)))
     throw std::invalid_argument("invalid verify rows floor");
-  const VerifyRowsParams params{.lanes = step.lanes, .rows = step.rows, .lane_cap = step.laneCap, .floor = floor};
-  const uint64_t treeRows = uint64_t{step.lanes} * SPLASH_TARGET_VERIFY_ROWS;
+  // Only trees of a step past a block's rows are larger than a block.
+  const uint32_t block = std::max(step.laneCap, SPLASH_TARGET_VERIFY_ROWS);
+  if (step.lanes * block > SPLASH_VERIFY_CANDIDATE_ROWS)
+    throw std::invalid_argument("a step's trees hold more rows than are chosen from");
+  const VerifyRowsParams params{
+      .lanes = step.lanes, .rows = step.rows, .lane_cap = step.laneCap, .floor = floor, .block = block};
+  const uint64_t treeRows = uint64_t{step.lanes} * SPLASH_LONGEST_VERIFY_ROWS;
   requireBytes(buffers.treeTokens, treeRows * sizeof(uint32_t), "draft tree token");
   requireBytes(buffers.trees, treeRows * sizeof(TreeRow), "draft tree row");
   requireBytes(buffers.treeScores, treeRows * 2 * sizeof(float), "draft tree score");
@@ -189,7 +194,11 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelecto
   graph.add("draft_verify_rows",
             {buffers.treeTokens, buffers.trees, buffers.treeScores, buffers.treeSizes, buffers.inputTokens,
              buffers.treeRows, buffers.laneRows},
-            params, {1, 1, 1}, {treeRows, 1, 1});
+            params, {1, 1, 1}, {uint64_t{step.lanes} * block, 1, 1});
+  if (step.laneCap <= SPLASH_TARGET_VERIFY_ROWS)
+    return;
+  for (const metal::MetalBuffer &rows : buffers.blockRows) requireBytes(rows, sizeof(LaneRows), "verify block rows");
+  graph.add("draft_verify_blocks", {buffers.laneRows, buffers.blockRows[0], buffers.blockRows[1]}, {1, 1, 1}, {1, 1, 1});
 }
 
 } // namespace splash::ops

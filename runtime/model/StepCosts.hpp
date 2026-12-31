@@ -21,7 +21,7 @@ namespace splash::model {
 
 class StepCosts final {
 public:
-  // The narrow lane cap, eight rows, and the wide one, a verify block.
+  // The narrow lane cap, eight rows, and the wide one, a block. No drafted step holds more rows a lane.
   static constexpr uint32_t kNarrowCap = ops::kNarrowLaneRows;
   static constexpr uint32_t kWideCap = SPLASH_TARGET_VERIFY_ROWS;
   static constexpr uint32_t kReplays = 3;

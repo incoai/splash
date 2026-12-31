@@ -39,6 +39,7 @@ struct CommandLimits final {
   // The fewest rows the command's faster path takes; commands below it are priced apart.
   uint32_t minimumUnitRows = 1;
   uint32_t lanes = SPLASH_DEFAULT_LANES;  // the most requests the runtime runs at once
+  uint32_t verifyRows = SPLASH_TARGET_VERIFY_ROWS;  // the most a lane alone verifies
   // Lanes whose history may hold pages of only an index while the command runs; 0 for K/V that does not spill.
   uint32_t indexPageLanes = 0;
   bool streamsWeights = false;   // commands then run in layer passes, each reading only its layers' weights

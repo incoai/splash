@@ -249,8 +249,8 @@ public:
   // Bytes a lane's activation allocates because the idle pool lacks them.
   [[nodiscard]] uint64_t startBytes() const noexcept;
 
-  // These copy no buffer. swapParity ends a prefill step. swapDecodeParity ends a decode step, whose accepted rows,
-  // `path`, still wait on the tape.
+  // swapParity ends a prefill step. swapDecodeParity ends a decode step, whose accepted rows, `path`, still wait on
+  // the tape; past a block they are a chain, and it copies the auxiliary state to the cell that the last block wrote.
   void updateLengths(uint32_t lane, QwenLogicalLengths lengths);
   void swapParity(uint32_t lane);
   void swapDecodeParity(uint32_t lane, uint32_t path);

@@ -33,7 +33,7 @@ void requireVocabulary(std::span<const uint32_t> tokens, size_t vocabulary) {
 
 struct ThinkingCutoffs final {
   ThinkingCutoffParams params{};
-  std::array<uint32_t, kMaximumLanes * SPLASH_TARGET_VERIFY_ROWS> tokens{};
+  std::array<uint32_t, kMaximumLanes * SPLASH_LONGEST_VERIFY_ROWS> tokens{};
   bool cuts = false;
 };
 
@@ -60,7 +60,7 @@ ThinkingCutoffs thinkingCutoffs(std::span<const SamplingPolicy> policies, uint32
       params.waits[lane] = 1;
     }
     params.count[lane] = static_cast<uint32_t>(std::min<size_t>(cutoff->end.size(), laneCap - cutoff->row));
-    std::copy_n(cutoff->end.begin(), params.count[lane], &cutoffs.tokens[lane * SPLASH_TARGET_VERIFY_ROWS]);
+    std::copy_n(cutoff->end.begin(), params.count[lane], &cutoffs.tokens[lane * SPLASH_LONGEST_VERIFY_ROWS]);
     params.close[lane] = cutoff->end.back();
     params.also_ends[lane] = cutoff->alsoEnds;
     cutoffs.cuts = true;
@@ -253,7 +253,7 @@ TargetSamplingParams Sampling::selection(std::span<const SamplingPolicy> policie
     }
     if (policy.constrained) {
       params.flags[lane] |= SPLASH_LANE_CONSTRAINED;
-      const uint64_t maskRows = uint64_t{lane} * (SPLASH_TARGET_VERIFY_ROWS + 1) + rows.maskRow + rows.laneCap;
+      const uint64_t maskRows = uint64_t{lane} * (SPLASH_LONGEST_VERIFY_ROWS + 1) + rows.maskRow + rows.laneCap;
       maskEnd = maskRows * maskWords_;
     }
     if (policy.excludesStopTokens)
@@ -317,7 +317,7 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
     requireBytes(buffers.inputTokens, rows.end * sizeof(uint32_t), "verify input token");
     requireBytes(buffers.treeRows, rows.end * sizeof(TreeRow), "verify tree row");
   }
-  const uint64_t endBytes = uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS * sizeof(uint32_t);
+  const uint64_t endBytes = uint64_t{lanes} * SPLASH_LONGEST_VERIFY_ROWS * sizeof(uint32_t);
   requireBytes(buffers.cutoffTokens, endBytes, "thinking cutoff token");
   void *ends = buffers.cutoffTokens.contents();
   if (!ends)

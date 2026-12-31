@@ -40,7 +40,7 @@ using splash::test::rowsEnd;
 
 constexpr uint32_t kRows = 8;
 // The verify block's positions, of which the draft's rows take the first.
-constexpr uint32_t kRopeRows = SPLASH_TARGET_VERIFY_ROWS;
+constexpr uint32_t kRopeRows = SPLASH_LONGEST_VERIFY_ROWS;
 
 MetalBuffer laneRowsBuffer(MetalBackend &backend, std::span<const LaneRows> lanes) {
   MetalBuffer buffer =

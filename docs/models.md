@@ -389,7 +389,8 @@ reaches the Hub, or **Update** in the app, moves to the new one.
 A step checks a tree of the draft's proposals, up to eight rows for each request,
 or sixteen for one that runs alone or proposes well. It also proposes text copied
 from earlier in the conversation, which makes edits fast, and what a grammar
-leaves as the only choice.
+leaves as the only choice. Qwen4 with streamed experts checks up to 32 rows of a
+long copy for a request that runs alone.
 
 With `--verify-rows auto`, the default, Splash checks as many rows as pay off, by
 what a step costs on your Mac and how many proposals were accepted lately. It

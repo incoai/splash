@@ -6,8 +6,10 @@
 #define SPLASH_DRAFT_LONG_QUERY_ROWS 16u
 #define SPLASH_DRAFT_PROPOSAL_TOKENS 7u
 #define SPLASH_DRAFT_MOST_PROPOSAL_TOKENS (SPLASH_DRAFT_LONG_QUERY_ROWS - 1u)
-// The most rows of a lane's verify block: its anchor and the chain or tree proposed after it.
+// The most rows of a lane in one dispatch of a recurrent layer, and of a tree the draft grows.
 #define SPLASH_TARGET_VERIFY_ROWS 16u
+// The most rows a lane alone verifies: a host chain so sure that no draft runs takes two blocks.
+#define SPLASH_LONGEST_VERIFY_ROWS 32u
 // Rows held by the narrow GDN decode kernels (kernels/decode/gdn.metal, those without _r16).
 #define SPLASH_GDN_NARROW_ROWS 8u
 // Four times the targets' native window, the most YaRN serves.
@@ -17,8 +19,8 @@
   (SPLASH_TARGET_VERIFY_ROWS - 1u)
 #define SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS                                  \
   (SPLASH_MAXIMUM_CONTEXT_TOKENS + SPLASH_SPECULATIVE_SCRATCH_TOKENS)
-// draft_verify_rows takes a thread a verify row (64 x 16 = 1,024, the most),
-// and DraftTreeParams must fit in 4 KB inline.
+// draft_verify_rows takes a thread a verify row (64 lanes x 16 or 32 x 32 = 1,024,
+// the most), and DraftTreeParams must fit in 4 KB inline.
 #define SPLASH_MAXIMUM_BATCH_WIDTH 64u
 #define SPLASH_MAXIMUM_STEP_ROWS 512u
 #define SPLASH_DEFAULT_LANES 4u

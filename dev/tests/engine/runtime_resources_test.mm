@@ -2746,6 +2746,8 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
                                                            .layers = layers,
                                                            .lanes =
                                                                resources->memoryPlan().breakdown().maximumBatchWidth,
+                                                           .verifyRows = streamsExperts
+                                                               ? SPLASH_LONGEST_VERIFY_ROWS : SPLASH_TARGET_VERIFY_ROWS,
                                                            .indexPageLanes = 1,
                                                            .streamsWeights = streamsExperts,
                                                            .expertLoads = streamsExperts

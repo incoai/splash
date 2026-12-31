@@ -245,6 +245,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::RetainedRows, sizeof(uint32_t));
   put(DecodeTensor::AcceptedCount, sizeof(uint32_t));
   put(DecodeTensor::LaneLayout, sizeof(ops::LaneRows));
+  put(DecodeTensor::BlockLayout, 2 * sizeof(ops::LaneRows));
   // The draft's own rows.
   const uint64_t d = block;
   put(DecodeTensor::DraftInputTokens, bytesFor<uint32_t>(d));
@@ -274,7 +275,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::TopPartialValues, selectorWorkspace.partialValuesBytes);
   put(DecodeTensor::TreeRows, bytesFor<ops::TreeRow>(r));
   // A lane's tree has as many rows as its verify block.
-  const uint64_t v = ExecutionLimits::targetVerifyRows;
+  const uint64_t v = ExecutionLimits::longestVerifyRows;
   put(DecodeTensor::DraftTreeTokens, bytesFor<uint32_t>(v));
   put(DecodeTensor::DraftTrees, bytesFor<ops::TreeRow>(v));
   put(DecodeTensor::DraftTreeScores, bytesFor<float>(2 * v));

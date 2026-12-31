@@ -509,10 +509,16 @@ void QwenStateStorage::swapParity(uint32_t index) {
 void QwenStateStorage::swapDecodeParity(uint32_t index, uint32_t path) {
   Lane &current = lane(index);
   requireAssigned(current);
-  if (!(path & 1) || path >> ExecutionLimits::targetVerifyRows)
+  const uint32_t second = path >> ExecutionLimits::targetVerifyRows;
+  if (!(path & 1) || (second && path & (path + 1)))
     throw std::invalid_argument("a decode step accepts a path of its rows from its anchor's");
-  current.metadata.activeParity ^= 1;
-  current.metadata.pendingPath = path;
+  // Rows of a second block wait on the tape that the first consumed, beside the state after the first.
+  if (second)
+    copyExact(current.cells.gdn[current.metadata.activeParity]->buffers().auxiliary,
+              current.cells.gdn[current.metadata.activeParity ^ 1]->buffers().auxiliary, "auxiliary state");
+  else
+    current.metadata.activeParity ^= 1;
+  current.metadata.pendingPath = second ? second : path;
 }
 
 std::shared_ptr<const QwenCompositeState>

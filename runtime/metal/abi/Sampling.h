@@ -22,7 +22,7 @@
 #define SPLASH_LANE_CONSTRAINED 2u
 #define SPLASH_LANE_EXCLUDES_STOP 4u
 
-// Row i of lane l reads its logits at first + i and its mask at l * (SPLASH_TARGET_VERIFY_ROWS + 1) + mask_row + i.
+// Row i of lane l reads its logits at first + i and its mask at l * (SPLASH_LONGEST_VERIFY_ROWS + 1) + mask_row + i.
 struct TargetSamplingParams {
   uint32_t vocabulary;
   uint32_t mask_words;
@@ -150,8 +150,8 @@ struct SelectorBatchParams {
 static_assert(sizeof(SelectorBatchParams) == 20 + 20 * SPLASH_DRAFT_TOKEN_RUNS + 5 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
-// The rows of a verify block after its anchor.
-#define SPLASH_TREE_CHAIN_TOKENS (SPLASH_TARGET_VERIFY_ROWS - 1u)
+// The verify rows of a lane after its anchor.
+#define SPLASH_TREE_CHAIN_TOKENS (SPLASH_LONGEST_VERIFY_ROWS - 1u)
 // A chain token agrees with the draft's top candidate, another one or none, or lies past its positions.
 #define SPLASH_TREE_AGREEMENTS 4u
 // The most children of a draft row.
@@ -178,15 +178,18 @@ static_assert(sizeof(DraftTreeParams) ==
                   12 + 4 * SPLASH_STOP_TOKENS + (32 + 4 * SPLASH_DRAFT_PROPOSAL_TOKENS) * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft tree parameters are the same size on both sides");
 
-// Rows go to the anchors, then to the largest estimates of all trees.
+// The most rows of all trees that a step's rows are chosen from, a thread each.
+#define SPLASH_VERIFY_CANDIDATE_ROWS (SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
+// Rows go to the anchors, then to the largest estimates of all trees, each of at most `block` rows.
 struct VerifyRowsParams {
   uint32_t lanes;
   uint32_t rows;
   uint32_t lane_cap;
   float floor;
+  uint32_t block;
 };
 
-static_assert(sizeof(VerifyRowsParams) == 16, "Verify rows parameters are 16 bytes on both sides");
+static_assert(sizeof(VerifyRowsParams) == 20, "Verify rows parameters are 20 bytes on both sides");
 
 // A lane retains at most remaining[l] selections, none past a stop token.
 struct AcceptBatchParams {

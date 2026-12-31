@@ -51,6 +51,7 @@ constexpr uint32_t kCandidates = SPLASH_DRAFT_CANDIDATES;
 constexpr uint32_t kRank = SPLASH_DRAFT_SELECTOR_RANK;
 constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kBlock = SPLASH_TARGET_VERIFY_ROWS;
+constexpr uint32_t kStride = SPLASH_LONGEST_VERIFY_ROWS;  // the rows between two lanes' trees
 constexpr uint32_t kChain = SPLASH_TREE_CHAIN_TOKENS;
 constexpr uint32_t kAgreements = SPLASH_TREE_AGREEMENTS;
 constexpr uint32_t kChildren = SPLASH_TREE_CHILDREN;
@@ -147,7 +148,7 @@ std::vector<uint32_t> referenceTop16(const float *row, uint32_t vocabulary) {
   return order;
 }
 
-// Each lane's tree lies at lane x kBlock.
+// Each lane's tree lies at lane x kStride.
 struct Fixture final {
   uint32_t vocabulary = 0;
   uint32_t lanes = 0;
@@ -219,13 +220,13 @@ Fixture makeFixture(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, 
                randomBfloat(backend, uint64_t{rows} * kRank, random, edgeScale),
                allocate(backend, uint64_t{lanes} * kChain * sizeof(uint32_t)),
                allocate(backend, uint64_t{lanes} * kChain * kAgreements * sizeof(float)),
-               allocate(backend, uint64_t{lanes} * kBlock * sizeof(uint32_t)),
-               allocate(backend, uint64_t{lanes} * kBlock * sizeof(TreeRow)),
-               allocate(backend, uint64_t{lanes} * kBlock * 2 * sizeof(float)),
+               allocate(backend, uint64_t{lanes} * kStride * sizeof(uint32_t)),
+               allocate(backend, uint64_t{lanes} * kStride * sizeof(TreeRow)),
+               allocate(backend, uint64_t{lanes} * kStride * 2 * sizeof(float)),
                allocate(backend, uint64_t{lanes} * sizeof(uint32_t)),
-               allocate(backend, uint64_t{lanes} * kBlock * sizeof(float)),
-               allocate(backend, uint64_t{lanes} * kBlock * sizeof(uint32_t)),
-               allocate(backend, uint64_t{lanes} * kBlock * sizeof(TreeRow)),
+               allocate(backend, uint64_t{lanes} * kStride * sizeof(float)),
+               allocate(backend, uint64_t{lanes} * kStride * sizeof(uint32_t)),
+               allocate(backend, uint64_t{lanes} * kStride * sizeof(TreeRow)),
                allocate(backend, uint64_t{lanes} * sizeof(LaneRows))};
   f.codebooks = {randomBfloat(backend, uint64_t{vocabulary} * kRank, random, edgeScale),
                  randomBfloat(backend, uint64_t{vocabulary} * kRank, random, edgeScale)};
@@ -408,7 +409,7 @@ std::optional<std::vector<Node>> referenceTree(const Lattice &l, const DraftTree
 
 // The target selects one token after a row, so its children's estimates sum to at most its own.
 void requireChildrenWithinParents(const Fixture &f, uint32_t lane, const std::string &label) {
-  const uint32_t first = lane * kBlock, rows = f.rowCount(lane);
+  const uint32_t first = lane * kStride, rows = f.rowCount(lane);
   std::vector<double> children(rows, 0.0);
   for (uint32_t row = 1; row < rows; ++row)
     children[f.tree()[first + row].parent] += f.scores()[2 * (first + row) + 1];
@@ -422,7 +423,7 @@ void requireChildrenWithinParents(const Fixture &f, uint32_t lane, const std::st
 
 void requireTree(const Fixture &f, uint32_t lane, uint32_t anchor, const std::vector<Node> &rows,
                  const std::string &label) {
-  const uint32_t first = lane * kBlock;
+  const uint32_t first = lane * kStride;
   require(f.rowCount(lane) == rows.size(), label + ": the tree holds " + std::to_string(f.rowCount(lane)) +
                                                " rows, not " + std::to_string(rows.size()));
   std::vector<uint32_t> ancestors(rows.size());
@@ -471,7 +472,7 @@ void chainCase(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, uint3
   const auto *successors = static_cast<const uint16_t *>(f.codebooks.successor.contents());
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     uint32_t predecessorToken = trees[lane].anchor, predecessor = 0;
-    const uint32_t first = lane * kBlock;
+    const uint32_t first = lane * kStride;
     require(f.rowCount(lane) == std::min(kBlock, kPositions + 1), "a chain does not hold every position");
     for (uint32_t position = 0; position < kPositions; ++position) {
       const float *row = f.logitRow(lane, position);
@@ -542,7 +543,7 @@ void treesMatchTheReference(MetalBackend &backend, float softcap) {
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       const uint32_t children = childrenOf(trial + lane);
       const uint32_t depth = (trial + lane) % 4 == 3 ? 2 + (trial + lane) % 3 : kBlock - 1;
-      const uint32_t chain = (trial + lane) % 3 == 0 ? 0 : 1 + random.next() % kChain;
+      const uint32_t chain = (trial + lane) % 3 == 0 ? 0 : 1 + random.next() % (kBlock - 1);
       const float temperature = std::array{0.0F, 0.7F, 1.0F}[(trial / 2 + lane) % 3];
       trees.push_back({random.next() % vocabulary, depth, chain, children,
                        (trial + lane) % 2 ? calibrated : DraftCalibration{}, temperature,
@@ -623,7 +624,7 @@ void stopTokensEndTrees(MetalBackend &backend) {
       continue;
     run(backend, DraftSelector(vocabulary, stops), f, trees);
     for (uint32_t lane = 0; lane < lanes; ++lane) {
-      const uint32_t first = lane * kBlock;
+      const uint32_t first = lane * kStride;
       for (uint32_t row = 1; row < f.rowCount(lane); ++row)
         require(!stops.contains(f.tokens()[first + row]), "a tree held a stop token's row");
       const auto reference = referenceTree(latticeOf(f, lane, 0.0F, trees[lane]), trees[lane], chains[lane], stops);
@@ -676,7 +677,7 @@ void lowTemperatureDraws(MetalBackend &backend) {
   for (uint32_t lane = 0; lane < kLanes; ++lane) {
     require(f.rowCount(lane) > 1, "a sampled lane at temperature 0.01 took no child");
     for (uint32_t row = 1; row < f.rowCount(lane); ++row)
-      require(f.scores()[2 * (lane * kBlock + row)] > 0.0F && f.scores()[2 * (lane * kBlock + row)] <= 1.0F,
+      require(f.scores()[2 * (lane * kStride + row)] > 0.0F && f.scores()[2 * (lane * kStride + row)] <= 1.0F,
               "a row at temperature 0.01 has no probability");
     if (const auto reference = referenceTree(latticeOf(f, lane, 0.0F, trees[lane]), trees[lane], {}))
       requireTree(f, lane, 7, *reference, "temperature 0.01 lane " + std::to_string(lane));
@@ -750,8 +751,8 @@ void chainRowsTheDraftJoins(MetalBackend &backend) {
       requireTree(f, lane, trees[lane].anchor, *references[lane],
                   "joined chain trial " + std::to_string(trial) + " lane " + std::to_string(lane));
     for (uint32_t lane = 0; lane < 2; ++lane) {
-      const float joined = f.scores()[2 * (lane * kBlock + 1)];
-      require(f.tokens()[lane * kBlock + 1] == chains[lane].tokens[0] && joined > 0.0F && joined <= 1.0F,
+      const float joined = f.scores()[2 * (lane * kStride + 1)];
+      require(f.tokens()[lane * kStride + 1] == chains[lane].tokens[0] && joined > 0.0F && joined <= 1.0F,
               "a chain's row the draft joined did not take its draft probability");
     }
   }
@@ -814,7 +815,7 @@ void chainCountsAgainstItsSiblings(MetalBackend &backend) {
   const double left = 1.0 - double(kRate);
   for (uint32_t lane = 0; lane < 2; ++lane) {
     const std::string label = "chain beside its siblings, lane " + std::to_string(lane);
-    const uint32_t first = lane * kBlock;
+    const uint32_t first = lane * kStride;
     const auto estimate = [&](uint32_t row) { return double(f.scores()[2 * (first + row) + 1]); };
     require(f.rowCount(lane) == 4, label + ": the tree holds " + std::to_string(f.rowCount(lane)) + " rows, not 4");
     require(f.tokens()[first + 1] == chain[lane] && std::fabs(estimate(1) - kRate) <= 1e-6 &&
@@ -897,20 +898,21 @@ std::vector<uint32_t> ruleAssignment(const std::vector<DrawnTree> &trees, uint32
 // The buffers draft_verify_rows reads and writes, for a step of `rows` rows.
 DraftSelectorBuffers verifyBuffers(MetalBackend &backend, uint32_t lanes, uint32_t rows) {
   DraftSelectorBuffers b{};
-  b.treeTokens = allocate(backend, uint64_t{lanes} * kBlock * 4);
-  b.trees = allocate(backend, uint64_t{lanes} * kBlock * sizeof(TreeRow));
-  b.treeScores = allocate(backend, uint64_t{lanes} * kBlock * 8);
+  b.treeTokens = allocate(backend, uint64_t{lanes} * kStride * 4);
+  b.trees = allocate(backend, uint64_t{lanes} * kStride * sizeof(TreeRow));
+  b.treeScores = allocate(backend, uint64_t{lanes} * kStride * 8);
   b.treeSizes = allocate(backend, uint64_t{lanes} * 4);
   b.inputTokens = allocate(backend, uint64_t{rows} * 4);
   b.treeRows = allocate(backend, uint64_t{rows} * sizeof(TreeRow));
   b.laneRows = allocate(backend, uint64_t{lanes} * sizeof(LaneRows));
+  b.blockRows = {allocate(backend, sizeof(LaneRows)), allocate(backend, sizeof(LaneRows))};
   return b;
 }
 
 // Row `row` of a lane's tree as the selector leaves it.
 void writeTreeRow(const DraftSelectorBuffers &b, uint32_t lane, uint32_t row, uint32_t token, TreeRow place,
                   float estimate) {
-  const uint32_t at = lane * kBlock + row;
+  const uint32_t at = lane * kStride + row;
   static_cast<uint32_t *>(b.treeTokens.contents())[at] = token;
   static_cast<TreeRow *>(b.trees.contents())[at] = place;
   static_cast<float *>(b.treeScores.contents())[2 * at] = float(row) * 0.01F;
@@ -1086,6 +1088,25 @@ void verifyRowsAcrossLanes(MetalBackend &backend) {
           "the step's rows did not go to the likeliest rows across lanes, packed in lane order");
 }
 
+// A lone lane's step past a block also lays its rows out as two blocks, the second empty where the first holds them all.
+void verifyRowsOfTwoBlocks(MetalBackend &backend) {
+  for (const uint32_t size : {5U, kBlock, kBlock + 1, kStride}) {
+    const DraftSelectorBuffers b = verifyBuffers(backend, 1, kStride);
+    *static_cast<uint32_t *>(b.treeSizes.contents()) = size;
+    for (uint32_t row = 0; row < size; ++row) writeTreeRow(b, 0, row, 100 + row, chainRow(row), 1.0F);
+    const LaneRows *lane = layOut(backend, b, {1, kStride, kStride});
+    const auto *first = static_cast<const LaneRows *>(b.blockRows[0].contents());
+    const auto *second = static_cast<const LaneRows *>(b.blockRows[1].contents());
+    const uint32_t held = std::min(size, kBlock);
+    require(lane->first == 0 && lane->rows == size && first->first == 0 && first->rows == held &&
+                second->first == held && second->rows == size - held,
+            "a chain of " + std::to_string(size) + " rows was not split into its two blocks");
+    for (uint32_t row = 0; row < size; ++row)
+      require(static_cast<const uint32_t *>(b.inputTokens.contents())[row] == 100 + row,
+              "a chain of two blocks is out of order");
+  }
+}
+
 // Lanes of a narrower subset, the subset and the whole vocabulary compute what each does alone; ties between blocks go
 // to the lower token.
 void lanesOfTheirOwnVocabularies(MetalBackend &backend) {
@@ -1165,7 +1186,7 @@ void lanesOfTheirOwnVocabularies(MetalBackend &backend) {
         require(!std::memcmp(f.edges(lane, 1, 0), alone.edges(0, 1, 0),
                              uint64_t{kPositions - 1} * kCandidates * kCandidates * sizeof(float)),
                 label + "its edges are not those it takes alone");
-        const uint32_t at = lane * kBlock, size = f.rowCount(lane);
+        const uint32_t at = lane * kStride, size = f.rowCount(lane);
         require(size == alone.rowCount(0) && std::equal(f.tokens() + at, f.tokens() + at + size, alone.tokens()) &&
                     !std::memcmp(f.scores() + 2 * at, alone.scores(), 2 * size * sizeof(float)),
                 label + "its tree is not the one it grows alone");
@@ -1184,7 +1205,7 @@ void bufferExtents(MetalBackend &backend) {
                          DraftTreeLane{3, kBlock - 1, 0, 4}};
   const DraftLogits whole = DraftLogits::of({}, vocabulary, vocabulary, lanes);
   const uint64_t candidates = uint64_t{lanes} * kPositions * kCandidates;
-  const uint64_t rows = uint64_t{lanes} * kBlock;
+  const uint64_t rows = uint64_t{lanes} * kStride;
   for (const auto &[member, bytes, element, what] :
        std::initializer_list<std::tuple<MetalBuffer DraftSelectorBuffers::*, uint64_t, uint64_t, const char *>>{
            {&DraftSelectorBuffers::logits, uint64_t{lanes} * kPositions * vocabulary * 4, 4, "draft logits"},
@@ -1316,7 +1337,7 @@ void invalidRequests(MetalBackend &backend) {
             "a draft selector's rows take a power of two of shards, 2 to its most",
             "an impossible shard count was accepted");
   // A tree deeper than its rows, a chain past them and more children than the kernel ranks.
-  for (const DraftTreeLane &bad : {DraftTreeLane{1, kBlock, 0, 1}, DraftTreeLane{1, 3, kChain + 1, 1},
+  for (const DraftTreeLane &bad : {DraftTreeLane{1, kBlock, 0, 1}, DraftTreeLane{1, 3, kBlock, 1},
                                    DraftTreeLane{1, 3, 0, SPLASH_TREE_CHILDREN + 1}})
     rejects([&] { add(std::array{bad}); }, "invalid draft tree lane", "an impossible tree lane was accepted");
   DraftCalibration slope, intercept;
@@ -1326,7 +1347,7 @@ void invalidRequests(MetalBackend &backend) {
     rejects([&] { add(std::array{DraftTreeLane{1, 3, 0, 1}, DraftTreeLane{1, 3, 0, 1, bad}}); },
             "invalid draft tree calibration", "an invalid calibration was accepted");
   // No lane, or past a batch; no cap, or past a block; fewer rows than anchors, or more than the caps hold.
-  for (const StepRows &bad : {StepRows{0, 1, 1}, StepRows{kLanes + 1, kLanes + 1, 1}, StepRows{2, 4, 0}, StepRows{2, 4, kBlock + 1},
+  for (const StepRows &bad : {StepRows{0, 1, 1}, StepRows{kLanes + 1, kLanes + 1, 1}, StepRows{2, 4, 0}, StepRows{2, 4, kStride + 1},
                               StepRows{2, 1, 2}, StepRows{2, 5, 2}})
     rejects([&] { DraftSelector::addVerifyRows(graph, f.buffers, bad); }, "invalid decode step rows",
             "impossible step rows were encoded");
@@ -1382,6 +1403,7 @@ int main(int argc, char **argv) {
     verifyRowsLayout(backend);
     verifyRowsFloor(backend);
     verifyRowsAcrossLanes(backend);
+    verifyRowsOfTwoBlocks(backend);
     std::cout << "draft_selector_metal_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

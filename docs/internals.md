@@ -323,7 +323,8 @@ measured cost of steps and each lane's chances ([the rows of a
 step](#the-rows-of-a-step)). Which rows these are, and how many each lane gets,
 only the draft's selector knows, on the GPU. It writes a layout, a
 `SplashLaneRows` for each lane, and every operator that works by lane reads that.
-On the host a lane has only a cap, 8 or 16 rows, which sizes grids and scratch.
+On the host a lane has only a cap, 8 or 16 rows, or 32 for [a long
+copy](#the-rows-of-a-step), which sizes grids and scratch.
 Rows that belong to no lane are computed by the projections but never selected,
 attended, routed or retained.
 
@@ -1461,6 +1462,14 @@ The host adds what it knows without the draft: the tokens that a grammar forces
 next, or those that followed the latest earlier occurrence of the lane's last
 tokens (`LookupIndex`). Where such copies fill the rows at a chance of 0.9 or
 more, the cycle runs no draft.
+
+A copy that sure may go on past 16 rows, to 32, in one step. It does so where the
+target allows it (`QwenTarget::verifyRows`, today Qwen4's), experts stream, the
+lane decodes alone, and its pages already hold all 32 rows without spilled K/V.
+The GDN's kernels hold 16 rows, so its layers run twice: the second dispatch
+starts from the state and the tape that the first wrote, and writes to the cell
+the first read. The indexer scores the rows as two tiles, and every other
+operator takes them at once.
 
 Under `--verify-rows auto` the host chooses the number of rows before the cycle
 runs:

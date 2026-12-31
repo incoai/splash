@@ -150,15 +150,15 @@ struct GDNDecodeBatchParams {
 static_assert(sizeof(GDNDecodeBatchParams) == 32 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "GDN decode parameters are the same size on both sides");
 
-// Folds the first `rows` rows of a lane's accepted path. codes_layer_bytes separates the cached cell's recurrent
-// layers, which start at convolution_state_bytes.
+// Folds the `rows` rows of a lane's accepted path from row `first_row` on. codes_layer_bytes separates the cached
+// cell's recurrent layers, which start at convolution_state_bytes.
 struct GDNFoldParams {
   uint64_t conv_layer_bytes;
   uint64_t recurrent_layer_bytes;
   uint64_t convolution_state_bytes;
   uint64_t codes_layer_bytes;
   uint32_t rows;
-  uint32_t padding;
+  uint32_t first_row;
 };
 
 static_assert(sizeof(GDNFoldParams) == 40,

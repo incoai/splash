@@ -26,7 +26,8 @@ uint32_t headFlags(GdnShape shape, GdnHeadOrder order) noexcept {
 static_assert(offsetof(GDNDecodeBatchParams, conv_layer_bytes) == 8);
 
 // The decode kernels hold SPLASH_GDN_NARROW_ROWS rows of a lane, and the _r16 ones every row of a verify block.
-static_assert(SPLASH_TARGET_VERIFY_ROWS == 16 && SPLASH_GDN_NARROW_ROWS < SPLASH_TARGET_VERIFY_ROWS,
+static_assert(SPLASH_TARGET_VERIFY_ROWS == 16 && SPLASH_GDN_NARROW_ROWS < SPLASH_TARGET_VERIFY_ROWS &&
+                  SPLASH_LONGEST_VERIFY_ROWS == 2 * SPLASH_TARGET_VERIFY_ROWS,
               "the _r16 kernels hold every row of a block");
 
 // A GDN shape the Metal kernels are compiled for. The scans and the fold read no packed rows, so shapes of one head
@@ -259,7 +260,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   const uint32_t lanes = static_cast<uint32_t>(buffers.pendingPaths.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
-      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes ||
+      buffers.laneCap > (lanes == 1 ? SPLASH_LONGEST_VERIFY_ROWS : SPLASH_TARGET_VERIFY_ROWS) || buffers.rows < lanes ||
       (simdgroups != SPLASH_GDN_DECODE_SIMDGROUPS && simdgroups != 16))
     throw std::invalid_argument("invalid GDN decode geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
@@ -276,7 +277,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   requireBytes(buffers.tree, uint64_t{rows} * sizeof(SplashTreeRow), "GDN tree rows");
   requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "GDN lane rows");
   // The kernel must hold every row of a lane's block and of its pending path.
-  uint32_t most = buffers.laneCap;
+  uint32_t most = std::min(buffers.laneCap, SPLASH_TARGET_VERIFY_ROWS);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     const uint32_t path = buffers.pendingPaths[lane];
     // A pending path starts with a step's anchor.
@@ -293,19 +294,37 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
                     {cellBytes, "GDN next state"},
                     {tapeBytes, "GDN pending tape"},
                     {tapeBytes, "GDN step tape"}});
+  const bool second = buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS;
+  if (second)
+    for (const metal::MetalBuffer &block : buffers.blockRows)
+      requireBytes(block, sizeof(SplashLaneRows), "GDN block rows");
   metal::BufferList bindings{buffers.packed, buffers.convolutionWeights, buffers.decayWeights, buffers.timeBias,
-                             buffers.mixerNorm.buffer, buffers.hidden, buffers.tree, buffers.laneRows};
+                             buffers.mixerNorm.buffer, buffers.hidden, buffers.tree,
+                             second ? buffers.blockRows[0] : buffers.laneRows};
   const bool prepare = input != LinearInput::Plain;
   if (prepare) {
     requireTableScratch(buffers.linearScratch, input, shape.valueHeads * shape.headDimension, rows);
     bindings.insert(bindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
   }
   const std::string name = std::string("verify_gdn_fused") + tableSuffix(input) + std::string(kernel.suffix);
-  graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension) + (simdgroups == 16 ? "_sg16" : ""),
-                        state.format) +
-                (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
-            std::move(bindings), params, {shape.valueHeads, lanes, 1}, {32 * simdgroups, 1, 1});
+  const std::string pipeline =
+      stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension) + (simdgroups == 16 ? "_sg16" : ""),
+                  state.format) +
+      (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : "");
+  graph.add(pipeline, second ? bindings : std::move(bindings), params, {shape.valueHeads, lanes, 1},
+            {32 * simdgroups, 1, 1});
   graph.addresses(buffers.states, true);
+  if (second) {
+    // The first block has folded the current cell and its pending rows into the next one, so the second writes there.
+    auto states = std::make_shared<std::vector<metal::MetalBuffer>>(*buffers.states);
+    std::swap((*states)[0], (*states)[1]);
+    std::swap((*states)[2], (*states)[3]);
+    // Its rows are a chain, whose ancestors' low bits are the block's own.
+    bindings[7] = std::move(buffers.blockRows[1]);
+    params.pending_path[0] = (1U << SPLASH_TARGET_VERIFY_ROWS) - 1U;
+    graph.add(pipeline, std::move(bindings), params, {shape.valueHeads, lanes, 1}, {32 * simdgroups, 1, 1});
+    graph.addresses(std::move(states), true);
+  }
   if (!prepare) return {};
   return {buffers.hidden, input};
 }
@@ -321,7 +340,7 @@ void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape s
   const uint64_t codes = codesFolded
                              ? state_codec_layer_bytes(shape.valueHeads * shape.headDimension, shape.headDimension)
                              : state.recurrentLayerBytes;
-  if (!layers || !rows || rows > SPLASH_TARGET_VERIFY_ROWS || !state.valid() || codesLayerBytes < codes)
+  if (!layers || !rows || rows > SPLASH_LONGEST_VERIFY_ROWS || !state.valid() || codesLayerBytes < codes)
     throw std::invalid_argument("invalid GDN fold geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
   requireBytes(buffers.tape, uint64_t{layers} * gdnTapeLayerBytes(shape), "GDN tape");
@@ -332,8 +351,9 @@ void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape s
                std::max(uint64_t{layers - 1} * state.convolutionLayerBytes + carriedBytes(shape),
                         state.convolutionStateBytes + uint64_t{layers - 1} * codesLayerBytes + codes),
                "GDN folded state");
+  const uint32_t first = rows > SPLASH_TARGET_VERIFY_ROWS ? SPLASH_TARGET_VERIFY_ROWS : 0;
   const GDNFoldParams params{state.convolutionLayerBytes, state.recurrentLayerBytes,
-                             state.convolutionStateBytes, codesLayerBytes, rows, 0};
+                             state.convolutionStateBytes, codesLayerBytes, rows - first, first};
   graph.add(stateKernel(std::string(codesFolded ? "verify_gdn_fold" : "verify_gdn_fold_exact") +
                             std::string(kernel.scanSuffix),
                         state.format),

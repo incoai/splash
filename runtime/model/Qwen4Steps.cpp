@@ -30,7 +30,7 @@ constexpr uint32_t blockCount(uint64_t position, uint32_t rows) noexcept {
 constexpr uint64_t chunkBlockBytes(const QwenTargetGeometry &g) noexcept {
   return (kChunkRows / BLOCK_INDEXER_BLOCK + g.lanes) * sizeof(BlockIndexerBlock);
 }
-constexpr uint32_t kBlockRows = ExecutionLimits::targetVerifyRows;
+constexpr uint32_t kBlockRows = ExecutionLimits::longestVerifyRows;
 constexpr uint64_t kLaneBlockBytes =
     (kBlockRows + BLOCK_INDEXER_BLOCK - 1) / BLOCK_INDEXER_BLOCK * sizeof(BlockIndexerBlock);
 
