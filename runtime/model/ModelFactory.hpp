@@ -150,6 +150,11 @@ struct RuntimeContext final {
 [[nodiscard]] VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
                                                    const VisionLoader *loader, bool deferred = false);
 
+// Decodes a Q6_K embedding row whose fp16 superblock scale `d` underflowed to +-0.0 despite nonzero sub-block scales
+// (e.g. an unused low-norm DFlash2 mask token). Returns nullopt if no block has an underflowed scale.
+[[nodiscard]] std::optional<std::vector<uint16_t>> recoverUnderflowedQ6kRow(std::span<const uint8_t> raw,
+                                                                            uint32_t width);
+
 [[nodiscard]] LoadedModel
 loadModel(metal::MetalBackend &backend,
                  const std::filesystem::path &root,

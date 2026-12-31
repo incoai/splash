@@ -2249,6 +2249,51 @@ void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem
     require(refused, "a PLE table scaled by 2 was not refused by its weight_scale");
 }
 
+void testRecoverUnderflowedQ6kRow() {
+    constexpr uint32_t kWidth = 512, kBlockBytes = 210;
+    const auto bf16ToFloat = [](uint16_t bits) {
+        const uint32_t f = uint32_t{bits} << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &f, sizeof(v));
+        return v;
+    };
+    // 1. All-zero row (d=0, scales=0): genuinely zero, not recovered.
+    std::vector<uint8_t> row(2 * kBlockBytes, 0);
+    require(!splash::model::recoverUnderflowedQ6kRow(row, kWidth).has_value(),
+            "all-zero Q6_K row must not trigger underflow recovery");
+
+    // 2. Normal nonzero fp16 d (1.0 = 0x3C00): must not trigger recovery.
+    row[192] = 10;
+    row[208] = 0x00; row[209] = 0x3C;
+    row[kBlockBytes + 192] = 10;
+    row[kBlockBytes + 208] = 0x00; row[kBlockBytes + 209] = 0x3C;
+    require(!splash::model::recoverUnderflowedQ6kRow(row, kWidth).has_value(),
+            "normal-scale Q6_K row must not trigger underflow recovery");
+
+    // 3. Underflowed row: block 0 has d = +0.0 (0x0000), block 1 has d = -0.0 (0x8000),
+    // with nonzero sub-block scales and 6-bit codes -> preserves sign bit and relative magnitudes.
+    std::fill(row.begin(), row.end(), 0);
+    // Block 0: element 0 has lo=7, hi=2 => q = 7 | 32 = 39 => (q - 32) = +7, sc = 12, d = +0.7 * 2^-25.
+    row[0] = 7;
+    row[128] = 2;
+    row[192] = 12;
+    row[208] = 0x00; row[209] = 0x00;
+    // Block 1: element 0 has lo=7, hi=2 => (q - 32) = +7, sc = 12, d = -0.7 * 2^-25 (negative zero sign bit!).
+    row[kBlockBytes + 0] = 7;
+    row[kBlockBytes + 128] = 2;
+    row[kBlockBytes + 192] = 12;
+    row[kBlockBytes + 208] = 0x00; row[kBlockBytes + 209] = 0x80;
+
+    const auto recovered = splash::model::recoverUnderflowedQ6kRow(row, kWidth);
+    require(recovered.has_value() && recovered->size() == kWidth,
+            "underflowed Q6_K row was not recovered");
+    const float expected = std::ldexp(0.7f, -25) * 12.0f * 7.0f;
+    const float v0 = bf16ToFloat((*recovered)[0]);
+    const float v1 = bf16ToFloat((*recovered)[256]);
+    require(std::fabs(v0 - expected) <= expected * 0.01f && std::fabs(v1 + expected) <= expected * 0.01f,
+            "recovered Q6_K values do not match expected sign and magnitude");
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 3) {
         std::cerr << "usage: model_loading_test <test.metallib> <splash.metallib>\n";
@@ -2256,6 +2301,7 @@ int main(int argc, const char *argv[]) {
     }
     try {
         testStartupCapabilities();
+        testRecoverUnderflowedQ6kRow();
         MetalBackend backend(argv[1]);
         TempDirectory temporary;
         testWeightImages(backend, temporary.path());

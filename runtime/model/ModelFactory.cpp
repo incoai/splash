@@ -14,10 +14,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <functional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
+
+#include "metal/abi/QuantFormat.h"
 
 namespace splash::model {
 
@@ -118,6 +122,54 @@ QwenTargetGeometry targetGeometry(const LoadedModel &model) {
       model.target);
 }
 
+std::optional<std::vector<uint16_t>> recoverUnderflowedQ6kRow(std::span<const uint8_t> raw, uint32_t width) {
+  constexpr uint32_t kQ6kBlockElems = 256, kQ6kBlockBytes = 210;
+  if (!width || width % kQ6kBlockElems != 0) return std::nullopt;
+  const uint32_t blocks = width / kQ6kBlockElems;
+  if (raw.size() != uint64_t{blocks} * kQ6kBlockBytes) return std::nullopt;
+
+  bool underflowed = false;
+  for (uint32_t b = 0; b < blocks && !underflowed; ++b) {
+    const uint8_t *blk = raw.data() + uint64_t{b} * kQ6kBlockBytes;
+    const uint16_t dBits = static_cast<uint16_t>(blk[208]) | (static_cast<uint16_t>(blk[209]) << 8);
+    if ((dBits & 0x7FFFu) != 0) continue;
+    for (uint32_t s = 0; s < 16; ++s) {
+      if (blk[192 + s] != 0) {
+        underflowed = true;
+        break;
+      }
+    }
+  }
+  if (!underflowed) return std::nullopt;
+
+  // fp16 rounds |d| < 2^-25 (~2.98e-8) to +-0.0; 0.7 * 2^-25 sits in the middle of the underflow band.
+  const float kUnderflowScale = std::ldexp(0.7f, -25);
+  std::vector<uint16_t> recovered(width);
+  for (uint32_t b = 0; b < blocks; ++b) {
+    const uint8_t *blk = raw.data() + uint64_t{b} * kQ6kBlockBytes;
+    const uint16_t dBits = static_cast<uint16_t>(blk[208]) | (static_cast<uint16_t>(blk[209]) << 8);
+    float d = 0.0f;
+    if ((dBits & 0x7FFFu) == 0) {
+      d = (dBits & 0x8000u) ? -kUnderflowScale : kUnderflowScale;
+    } else {
+      _Float16 h;
+      std::memcpy(&h, &dBits, sizeof(h));
+      d = static_cast<float>(h);
+    }
+    for (uint32_t l = 0; l < kQ6kBlockElems; ++l) {
+      const uint32_t n = l / 128, r = l % 128, quarter = r / 32, pos = r % 32;
+      const uint32_t lo = (blk[n * 64 + (quarter & 1) * 32 + pos] >> ((quarter >> 1) * 4)) & 15u;
+      const uint32_t hi = (blk[128 + n * 32 + pos] >> (2 * quarter)) & 3u;
+      const auto sc = static_cast<int8_t>(blk[192 + n * 8 + 2 * quarter + pos / 16]);
+      const float v = d * static_cast<float>(sc) * static_cast<float>(static_cast<int>(lo | (hi << 4)) - 32);
+      uint32_t bits = 0;
+      std::memcpy(&bits, &v, sizeof(bits));
+      recovered[b * kQ6kBlockElems + l] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+    }
+  }
+  return recovered;
+}
+
 static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
                                     const std::filesystem::path &root,
                                     const ModelDescriptor &descriptor,
@@ -138,6 +190,43 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   if (experts)
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (!result.draft.maskEmbedding) {
+    // Low-norm unused mask tokens (e.g. NemoChonk token 999, max ~1e-4) underflow Q6_K's fp16 superblock scale `d`
+    // (|d| < 2^-25) to +-0.0 while keeping their sign bit, int8 sub-block scales, and 6-bit codes intact. Without a
+    // shipped mask_embedding.safetensors, decoding the row with d=+-0 collapses the draft mask input to zero.
+    const uint32_t maskToken = std::visit([](const auto &l) { return l.maskToken; }, result.descriptor.target);
+    const ops::EmbeddingWeights &table =
+        std::visit([](const auto &w) -> const ops::EmbeddingWeights & { return w.tokenEmbedding; }, result.target);
+    const uint32_t width = result.draft.layout.hiddenSize;
+    constexpr uint32_t kQ6kBlockElems = 256, kQ6kBlockBytes = 210;
+    if (table.rows().formatId == GGUF_FMT_Q6K && maskToken < table.outputSize && table.inputSize == width &&
+        width % kQ6kBlockElems == 0) {
+      const uint64_t rowBytes = uint64_t{width / kQ6kBlockElems} * kQ6kBlockBytes;
+      std::vector<uint8_t> raw;
+      if (SparseRowStore *stream = result.streamedTable()) {
+        if (stream->table().rowBytes == rowBytes) {
+          raw.resize(rowBytes);
+          uint32_t slot = 0;
+          stream->stage(std::span(&maskToken, 1), raw, std::span(&slot, 1), SparseRowUse::Decode);
+        }
+      } else if (const auto *base = static_cast<const uint8_t *>(table.rows().rows.contents())) {
+        if (uint64_t{maskToken + 1} * rowBytes <= table.rows().rows.sizeBytes()) {
+          raw.assign(base + uint64_t{maskToken} * rowBytes, base + uint64_t{maskToken + 1} * rowBytes);
+        }
+      }
+      if (const auto recovered = recoverUnderflowedQ6kRow(raw, width)) {
+        const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
+        result.draft.maskEmbedding =
+            backend.allocateBuffer(uint64_t{width} * kBFloat16Bytes, metal::BufferStorage::Shared,
+                                   "recovered-mask-embedding");
+        std::memcpy(result.draft.maskEmbedding.contents(), recovered->data(), uint64_t{width} * kBFloat16Bytes);
+        result.draft.actualAllocatedBytes +=
+            metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
+        logLine("Draft mask token ", maskToken,
+                " has underflowed Q6_K scales; recovered mask embedding from its quantized codes.");
+      }
+    }
+  }
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
