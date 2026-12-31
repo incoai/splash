@@ -1,11 +1,13 @@
 #include "Linear.hpp"
 
+#include "metal/abi/Exl3.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/Trellis.h"
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
+#include "ops/Trellis.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,15 +34,16 @@ std::string prefillKernel(const std::string &format, char epilogue) {
 }
 
 // Columns past the last segment are padding no kernel writes.
-void requireSegments(const Projection &p, LinearMatrix matrix, bool trellis = false) {
+void requireSegments(const Projection &p, LinearMatrix matrix, bool trellis = false, bool exl3 = false) {
   if (p.outputSize != matrix.outputSize || p.inputSize != matrix.inputSize)
     throw std::invalid_argument("block projection does not match plan");
   for (const QuantizedSegment &s : p.blocks().segments) {
     if (s.outputSize % (s.isFloat() ? 8u : GGUF_TILE_COLUMNS))
       throw std::invalid_argument("block segments do not fill whole column tiles");
     if (s.isFloat()) continue;
-    if (trellis != s.isTrellis()) throw std::invalid_argument("projection layout does not match plan");
-    if (!trellis) requireSegmentPlanes(s, "projection", p.planeInputs());
+    if (trellis != s.isTrellis() || exl3 != s.isExl3())
+      throw std::invalid_argument("projection layout does not match plan");
+    if (!trellis && !exl3) requireSegmentPlanes(s, "projection", p.planeInputs());
   }
 }
 
@@ -229,6 +232,16 @@ void LinearPlan::requireConfiguration() const {
         "only a column or int8 staged block gate/up of up to 16 rows runs gate and up in one pass");
   if (c.decodeInt8 && (c.tile != LinearTile::GgufStaged || !decodeInt8TakesSplits(k, c.splits)))
     throw std::invalid_argument("only a staged block plan of whole PQ2_0 blocks per split runs int8 activations");
+  if (exl3_) {
+    const bool decode = c.tile == LinearTile::GgufColumn;
+    if ((!decode && c.tile != LinearTile::GgufPrefill) || !c.validSplits() || k % EXL3_HAD_DIM || c.oneGateUpPass ||
+        (workload_.epilogue != LinearEpilogue::None && workload_.epilogue != LinearEpilogue::Residual &&
+         workload_.epilogue != LinearEpilogue::ClampedSquare && workload_.epilogue != LinearEpilogue::UpWithGate &&
+         workload_.epilogue != LinearEpilogue::GateUp) ||
+        (decode ? workload_.rows > 8 || k / EXL3_TILE < c.splits : c.splits != 1))
+      throw std::invalid_argument("an EXL3 plan runs decode up to 8 rows or prefill unsplit");
+    return;
+  }
   if (trellis_) {
     // The matrix tile gives each simdgroup of a partition whole 64-input units; the prefill tile never splits.
     const bool matrix = c.tile == LinearTile::GgufMatrix;
@@ -278,6 +291,7 @@ void LinearPlan::requireConfiguration() const {
 }
 
 uint32_t LinearPlan::storageRows() const noexcept {
+  if (exl3_) return workload_.rows;
   if (trellis_) return trellisStorageRows(workload_.rows, config_.tile == LinearTile::GgufPrefill);
   if (config_.tile == LinearTile::GgufColumn) return workload_.rows;
   if (config_.tile == LinearTile::GgufMatrix || config_.tile == LinearTile::GgufMatrixInt8)
@@ -299,6 +313,11 @@ uint32_t LinearPlan::stagedColumns() const noexcept {
 
 LinearScratchSize LinearPlan::scratchSize() const noexcept {
   const auto [n, k] = workload_.matrix;
+  if (exl3_) {
+    const bool split = config_.splits > 1;
+    return {.partials = split ? uint64_t{config_.splits} * workload_.rows * n * sizeof(float) : 0,
+            .rotated = uint64_t{workload_.rows} * k * sizeof(uint16_t)};
+  }
   if (trellis_) {
     const bool split = config_.splits > 1;
     return {.partials = split ? uint64_t{config_.splits} * workload_.rows * n * sizeof(float) : 0,
@@ -351,9 +370,11 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
   const LinearWorkload w = plan.workload();
   const uint32_t k = w.matrix.inputSize;
   const bool trellis = p.isTrellis();
+  const bool exl3 = p.isExl3();
   if (trellis && !plan.trellis_) throw std::invalid_argument("an oQh projection runs an oQh plan");
-  requireSegments(p, w.matrix, trellis);
-  if (gate) requireSegments(*gate, w.matrix);
+  if (exl3 && !plan.exl3_) throw std::invalid_argument("an EXL3 projection runs an EXL3 plan");
+  requireSegments(p, w.matrix, trellis, exl3);
+  if (gate) requireSegments(*gate, w.matrix, false, exl3);
   if (plan.configuration().decodeInt8 &&
       !unitFormats(std::array<const Projection *, 2>{&p, gate}).decodeInt8Takes())
     throw std::invalid_argument("only a rotated PQ2_0 projection takes int8 activations");
@@ -367,6 +388,10 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
     if (!quantized.blocks().segments.empty())
       graph.beside([&] { prepared = addGguf(graph, b, quantized, plan, gate); });
     return prepared;
+  }
+  if (exl3) {
+    addExl3(graph, b, p, plan, gate);
+    return {};
   }
   if (trellis) {
     // Rotate each block into the scratch once, with each block's sum; the tiles read it as their input.
@@ -822,6 +847,54 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
               {trellis_tile_threads(staged), 1, 1});
   }
   specializeFormats(graph, codes);
+}
+
+void Linear::addExl3(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
+                     const LinearPlan &plan, const Projection *gate) const {
+  const LinearWorkload w = plan.workload();
+  if (w.epilogue == LinearEpilogue::GateUp) {
+    const LinearPlan gatePlan = Linear::plan({w.matrix, w.rows, LinearEpilogue::None}, plan.configuration(), *gate);
+    const LinearPlan upPlan = Linear::plan({w.matrix, w.rows, LinearEpilogue::UpWithGate}, plan.configuration(), p);
+    addExl3(graph, {.input = b.input, .output = b.gateScratch, .scratch = b.scratch}, *gate, gatePlan, nullptr);
+    addExl3(graph, b, p, upPlan, nullptr);
+    return;
+  }
+  const auto [n, k] = w.matrix;
+  const bool prefill = plan.configuration().tile == LinearTile::GgufPrefill;
+  const uint32_t epilogue = plan.destination() == FloatOutput::Float32 ? Exl3EpilogueFloat32
+                            : w.epilogue == LinearEpilogue::Residual   ? Exl3EpilogueResidual
+                            : w.epilogue == LinearEpilogue::ClampedSquare ? Exl3EpilogueClampedSquare
+                            : w.epilogue == LinearEpilogue::UpWithGate ? Exl3EpilogueUpWithGate
+                                                                       : Exl3EpilogueNone;
+  const metal::MetalBuffer &aux = epilogueInput(b, w.epilogue);
+  for (const QuantizedSegment &s : p.blocks().segments) {
+    requireExl3(s, 1, "EXL3 projection");
+    // Each EXL3 segment carries its own suh input sign vector.
+    graph.add("exl3_rotate_in", {b.input, s.plane1, b.scratch.rotated}, Exl3RotateParams{k, w.rows},
+              {k / EXL3_HAD_DIM, w.rows, 1}, {EXL3_HAD_DIM, 1, 1});
+    const std::string cb = s.exl3Codebook == Exl3Mcg ? "mcg" : "mul1";
+    if (prefill) {
+      const Exl3LinearParams params{w.rows, k, s.outputSize, n, s.columnOffset, s.trellisCode, 1, epilogue};
+      graph.add("exl3_linear_prefill_" + cb, {b.scratch.rotated, s.plane0, s.meta, b.output, aux}, params,
+                {s.outputSize / EXL3_OUTPUT_BLOCK, (w.rows + EXL3_PREFILL_ROWS - 1) / EXL3_PREFILL_ROWS, 1},
+                {EXL3_LINEAR_THREADS, 1, 1});
+      continue;
+    }
+    uint32_t splits = exl3Splits(calibration_, s.outputSize, k);
+    const uint64_t rowBytes = uint64_t{w.rows} * s.outputSize * sizeof(float);
+    const uint64_t maxSplits = rowBytes ? b.scratch.partials.sizeBytes() / rowBytes : 1;
+    while (splits > 1 && splits > maxSplits) splits /= 2;
+    const Exl3LinearParams params{w.rows, k, s.outputSize, n, s.columnOffset, s.trellisCode, splits, epilogue};
+    if (splits == 1) {
+      graph.add("exl3_linear_decode_" + cb, {b.scratch.rotated, s.plane0, s.meta, b.output, aux}, params,
+                {s.outputSize / EXL3_OUTPUT_BLOCK, 1, 1}, {EXL3_LINEAR_THREADS, 1, 1});
+    } else {
+      graph.add("exl3_linear_split_" + cb, {b.scratch.rotated, s.plane0, b.scratch.partials}, params,
+                {s.outputSize / EXL3_OUTPUT_BLOCK, splits, 1}, {EXL3_LINEAR_THREADS, 1, 1});
+      graph.add("exl3_linear_finish", {b.scratch.partials, s.meta, b.output, aux}, params,
+                {s.outputSize / EXL3_OUTPUT_BLOCK, w.rows, 1}, {EXL3_OUTPUT_BLOCK, 1, 1});
+    }
+  }
 }
 
 void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,

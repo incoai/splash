@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
+#include "metal/abi/Exl3.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/MoE.h"
 #include "metal/abi/Trellis.h"
@@ -84,6 +85,7 @@ struct MoeShape final {
   uint32_t upSoftcap = 0;
   // In at least one layer.
   bool trellisExperts = false;
+  bool exl3Experts = false;
   // Zero for hiddenSize.
   uint32_t routerInputSize = 0;
   ExpertActivation activation = ExpertActivation::SwiGlu;
@@ -172,13 +174,16 @@ private:
   friend struct MoE;
   struct Routed final {
     uint32_t formatId = 0;
+    QuantizedSegment::Layout layout = QuantizedSegment::Layout::Rows;
     uint32_t outputSize = 0;
     uint32_t inputSize = 0;
     uint32_t trellisCode = 0, rotIn = 0, rotOut = 0;
+    uint32_t exl3Codebook = 0;
     bool operator==(const Routed &) const = default;
   };
   [[nodiscard]] static Routed routedOf(const QuantizedSegment &segment) noexcept {
-    return {segment.formatId, segment.outputSize, segment.inputSize, segment.trellisCode, segment.rotIn, segment.rotOut};
+    return {segment.formatId, segment.layout, segment.outputSize, segment.inputSize,
+            segment.trellisCode, segment.rotIn, segment.rotOut, segment.exl3Codebook};
   }
 
   // Shared by every copy; planes[k - 1] holds the first k chunks' views.
@@ -386,7 +391,8 @@ public:
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
   // The gated GGUF staged passes read a step of at most MOE_NARROW_ROWS rows in place.
   [[nodiscard]] bool narrow() const noexcept {
-    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !shape_.trellisExperts && shape_.gated();
+    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !shape_.trellisExperts && !shape_.exl3Experts &&
+           shape_.gated();
   }
   // The gate/up pass reads the rows through the grouped routes, and no gather runs.
   [[nodiscard]] bool readsInPlace() const noexcept { return narrow() || config_.matrixTile; }

@@ -85,7 +85,7 @@ ops::EmbeddingWeights NemoChonkTarget::tokenTable(metal::CommandGraph &graph, me
   if (written) stage();
   else graph.host(stage, {}, decode ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle);
   tokens = staged.slots;
-  return {rows, table.inputSize, ops::StoredRows(staged.rows, table.rows().formatId)};
+  return {rows, table.inputSize, table.rows().withRows(staged.rows)};
 }
 
 std::vector<metal::MetalBuffer> NemoChonkTarget::addPrefill(metal::CommandGraph &graph,

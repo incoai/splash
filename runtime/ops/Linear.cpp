@@ -75,8 +75,8 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   for (const Projection *p : projections) {
     const QuantizedSegment &tensor = p->blocks().segments.front();
     if (p->outputSize != first.outputSize || p->inputSize != first.inputSize || tensor.outputSize != p->outputSize ||
-        tensor.kernelFormat() != lead.kernelFormat() || tensor.layout != lead.layout || p->destination != first.destination ||
-        p->rotation || p->planeInputs_ || p->planOutputs_)
+        tensor.kernelFormat() != lead.kernelFormat() || tensor.layout != lead.layout || lead.isExl3() ||
+        p->destination != first.destination || p->rotation || p->planeInputs_ || p->planOutputs_)
       return std::nullopt;
     QuantizedSegment segment = tensor;
     segment.columnOffset = columns;
@@ -110,7 +110,8 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   if (weights_.segments.size() != 1 || planeInputs_)
     throw std::invalid_argument("a view of rows takes a projection of one tensor, not a view of its inputs");
   const QuantizedSegment &tensor = weights_.segments.front();
-  if (tensor.isTrellis()) throw std::invalid_argument("trellis rotations require complete projections");
+  if (tensor.isTrellis() || tensor.isExl3())
+    throw std::invalid_argument("trellis rotations require complete projections");
   // The rows `range` of a plane of `rowBytes` bytes a row.
   const auto view = [&](const metal::MetalBuffer &plane, uint64_t rowBytes, RowRange range) {
     return rowBytes ? backend.view(plane, range.first * rowBytes, range.count * rowBytes) : metal::MetalBuffer{};
@@ -209,9 +210,9 @@ uint64_t LinearPlan::gateScratchBytes() const noexcept {
   return needed ? uint64_t{storageRows()} * workload_.matrix.outputSize * 2 : 0;
 }
 
-LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destination, uint32_t block)
-    : workload_(w), config_(config), destination_(destination), rotated_(block != 0), trellis_(block != 0),
-      block_(block) {
+LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destination, uint32_t block, bool exl3)
+    : workload_(w), config_(config), destination_(destination), rotated_(block != 0 || exl3), trellis_(block != 0),
+      exl3_(exl3), block_(block) {
   validate(w);
   // The fp32 kernels exist only for plain projections.
   if (destination == FloatOutput::Float32 && w.epilogue != LinearEpilogue::None)
@@ -221,7 +222,7 @@ LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destin
 
 LinearPlan LinearPlan::sums() const {
   const LinearWorkload w{workload_.matrix, workload_.rows, LinearEpilogue::None};
-  LinearPlan plan(w, config_, FloatOutput::Float32);
+  LinearPlan plan(w, config_, FloatOutput::Float32, block_, exl3_);
   plan.rotated_ = rotated_;
   return plan;
 }
@@ -232,6 +233,7 @@ Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations
       taken_(std::move(taken)) {}
 
 uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
+  if (shape.exl3) return rows;
   if (shape.trellis)
     return trellisStorageRows(rows, trellisProjection(calibration_, {{shape.outputSize, shape.inputSize}, rows,
                                                                       LinearEpilogue::None},
@@ -264,10 +266,11 @@ LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, FloatOutpu
   return LinearPlan(workload, config, destination);
 }
 LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, const Projection &p) {
-  return LinearPlan(workload, config, p.destination, p.isTrellis() ? p.rotation.block : 0);
+  return LinearPlan(workload, config, p.destination, p.isTrellis() ? p.rotation.block : 0, p.isExl3());
 }
 LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection *gate) const {
   validate(w);
+  if (p.isExl3()) return LinearPlan(w, exl3Projection(calibration_, w), p.destination, 0, true);
   if (p.isTrellis())
     return LinearPlan(w, trellisProjection(calibration_, w, p.shape().formats.weightBits16), p.destination,
                       p.rotation.block);
@@ -297,7 +300,7 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
   if (!chunkRows || chunkRows == rows) return plan(w, p, gate);
   if (rows > chunkRows) throw std::invalid_argument("a plan of a chunk's rows takes rows of its chunk");
   const LinearPlan chunk = plan({w.matrix, chunkRows, epilogue}, p, gate);
-  LinearPlan part(w, chunk.configuration(), chunk.destination(), chunk.block_);
+  LinearPlan part(w, chunk.configuration(), chunk.destination(), chunk.block_, chunk.exl3_);
   part.rotated_ = chunk.rotated_;
   part.int8Input_ = chunk.int8Input_;
   return part;
@@ -305,6 +308,18 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
 
 LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) const {
   if (!rows || rows > SPLASH_PREFILL_TOKEN_BUDGET) throw std::invalid_argument("invalid linear scratch rows");
+  if (shape.exl3) {
+    const FloatOutput destination = shape.float32Output ? FloatOutput::Float32 : FloatOutput::BFloat16;
+    const LinearMatrix matrix{shape.outputSize, shape.inputSize};
+    LinearScratchSize bound;
+    bound.rotated = uint64_t{rows} * shape.inputSize * sizeof(uint16_t);
+    for (uint32_t count = 1; count <= std::min(rows, 8u); ++count)
+      bound.include(LinearPlan({matrix, count, LinearEpilogue::None},
+                               exl3Projection(calibration_, {matrix, count, LinearEpilogue::None}), destination, 0,
+                               true)
+                        .scratchSize());
+    return bound;
+  }
   if (shape.trellis) {
     // The matrix tile's splits vary with the row count, so include every count; rotated rows only grow.
     const FloatOutput destination = shape.float32Output ? FloatOutput::Float32 : FloatOutput::BFloat16;
@@ -374,8 +389,8 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   requireLeadingInputs(selected, p);
   if (gate) requireLeadingInputs(selected, *gate);
   const uint64_t rows = selected.storageRows();
-  // A trellis plan reads only its live rows; its rotation writes the padded rows into the scratch.
-  requireBytes(b.input, (selected.trellis_ ? w.rows : rows) * k * 2, "projection input");
+  // A trellis or EXL3 plan reads only its live rows; its rotation writes into scratch.
+  requireBytes(b.input, (selected.trellis_ || selected.exl3_ ? w.rows : rows) * k * 2, "projection input");
   if (w.epilogue == LinearEpilogue::HyperMix) {
     requireBytes(b.output, uint64_t{w.rows} * (n / HYPER_CONNECTION_MAXIMUM_STREAMS) * 2, "projection output");
     requireBytes(b.residual, uint64_t{w.rows} * n * 2, "projection normalized");
@@ -390,7 +405,9 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   requireBytes(b.scratch.partials, scratch.partials, "projection partials");
   requireBytes(b.scratch.counters, scratch.counters, "projection counters");
   // A trellis plan's rotated rows have another size, which is checked where they are written.
-  if (p.rotation && !selected.trellis_) requireBytes(b.scratch.rotated, rotatedBytes(k, rows), "projection rotated input");
+  if (selected.exl3_) requireBytes(b.scratch.rotated, scratch.rotated, "EXL3 rotated input");
+  else if (p.rotation && !selected.trellis_)
+    requireBytes(b.scratch.rotated, rotatedBytes(k, rows), "projection rotated input");
   return addGguf(graph, b, p, selected, gate);
 }
 
@@ -421,7 +438,7 @@ void Linear::addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffe
 }
 // The chunk's rows decide, so that a plan of some of them computes the same values as the chunk's.
 bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  if (ffn.gate->lora || ffn.up->lora) return false;
+  if (ffn.gate->lora || ffn.up->lora || ffn.gate->isExl3() || ffn.up->isExl3()) return false;
   if (chunkRows) rows = chunkRows;
   return rows <= kMaximumDecodeTileRows ||
          (int8PairTakes(calibration_, rows, *ffn.gate, *ffn.up) &&

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/Exl3.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
 
@@ -84,6 +85,8 @@ struct ProjectionShape final {
   // oQh segments, whose input rotation covers blocks of rotationBlock inputs.
   bool trellis = false;
   uint32_t rotationBlock = 0;
+  // EXL3 trellis segments (two-sided block-128 Hadamard, per-segment suh/svh).
+  bool exl3 = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -107,12 +110,16 @@ enum class FloatOutput : uint8_t { BFloat16, Float32 };
 struct QuantizedSegment final {
   // The formatId of F32 rows; no GGUF_FMT_* has this value.
   static constexpr uint32_t kFloat32 = 0xffffffff;
-  enum class Layout : uint8_t { Planes, Rows, Trellis };
+  enum class Layout : uint8_t { Planes, Rows, Trellis, Exl3 };
 
   // Each matrix has its own signs and scales; expert matrices are concatenated by plane.
   [[nodiscard]] static QuantizedSegment trellis(uint32_t code, uint32_t rotIn, uint32_t rotOut,
                                                 uint32_t outputSize, uint32_t inputSize, metal::MetalBuffer words,
                                                 metal::MetalBuffer signs, metal::MetalBuffer scales);
+  // EXL3 matrix (or stacked expert matrices): plane0=trellis [K/16,N/16,n], plane1=suh [K] fp16, meta=svh [N] fp16.
+  [[nodiscard]] static QuantizedSegment exl3(uint32_t codebook, uint32_t halfwords, uint32_t outputSize,
+                                             uint32_t inputSize, metal::MetalBuffer trellis, metal::MetalBuffer suh,
+                                             metal::MetalBuffer svh);
 
   [[nodiscard]] static QuantizedSegment planes(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                                metal::MetalBuffer plane0, metal::MetalBuffer plane1,
@@ -135,6 +142,7 @@ struct QuantizedSegment final {
   uint32_t formatId = kFloat32;
   Layout layout = Layout::Rows;
   uint32_t trellisCode = 0, rotIn = 0, rotOut = 0;
+  uint32_t exl3Codebook = Exl3Mul1;
   // Uniform: one coefficient pair a Q4_K block; plans and reductions stay Q4_K's. Split: a head's split planes, or
   // (Leading) the first of them read alone.
   enum class Codes : uint32_t {
@@ -146,6 +154,7 @@ struct QuantizedSegment final {
   [[nodiscard]] uint32_t kernelFormat() const noexcept { return formatId + uint32_t(codes); }
 
   [[nodiscard]] bool isTrellis() const noexcept { return layout == Layout::Trellis; }
+  [[nodiscard]] bool isExl3() const noexcept { return layout == Layout::Exl3; }
 
   [[nodiscard]] bool isFloat() const noexcept { return layout == Layout::Rows; }
   // Rows of a quantized format, which the float projection decodes.
@@ -190,11 +199,15 @@ public:
       : outputSize(output), inputSize(input), weights_(std::move(weights)) {
     if (weights_.segments.empty()) throw std::invalid_argument("block projection has no segments");
     uint32_t covered = 0;
+    std::optional<QuantizedSegment::Layout> quantLayout;
     for (const QuantizedSegment &s : weights_.segments) {
       if (s.inputSize != input || s.columnOffset != covered || !s.outputSize || s.outputSize > output - covered)
         throw std::invalid_argument("block segments do not tile the projection");
-      if (!s.isFloat() && s.isTrellis() != weights_.segments.front().isTrellis())
-        throw std::invalid_argument("a projection cannot mix trellis and GGUF planes");
+      if (!s.isFloat()) {
+        if (!quantLayout) quantLayout = s.layout;
+        else if (*quantLayout != s.layout)
+          throw std::invalid_argument("a projection cannot mix quantized layouts");
+      }
       covered += s.outputSize;
     }
     if (!isTrellis()) return;
@@ -215,6 +228,9 @@ public:
   [[nodiscard]] bool isTrellis() const noexcept {
     return !weights_.segments.empty() && weights_.segments.front().isTrellis();
   }
+  [[nodiscard]] bool isExl3() const noexcept {
+    return std::ranges::any_of(weights_.segments, &QuantizedSegment::isExl3);
+  }
   [[nodiscard]] ProjectionShape shape() const noexcept {
     if (isTrellis()) {
       // Bits per weight in sixteenths: a code's words per 256-weight tile, times two.
@@ -224,6 +240,15 @@ public:
               .formats = {.registerTakes = false, .weightBits16 = bits16}, .planOutputs = planOutputs_,
               .float32Output = destination == FloatOutput::Float32, .trellis = true,
               .rotationBlock = rotation.block};
+    }
+    if (isExl3()) {
+      // Rate n halfwords per 256-weight tile = n/16 bpw -> n sixteenths of a bit per weight.
+      uint32_t bits16 = 0;
+      for (const QuantizedSegment &s : weights_.segments)
+        if (s.isExl3()) bits16 = std::max(bits16, s.trellisCode);
+      return {.outputSize = outputSize, .inputSize = inputSize, .rotated = true,
+              .formats = {.registerTakes = false, .weightBits16 = bits16}, .planOutputs = planOutputs_,
+              .float32Output = destination == FloatOutput::Float32, .exl3 = true};
     }
     const Projection *self = this;
     return {.outputSize = outputSize, .inputSize = inputSize, .rotated = static_cast<bool>(rotation),
@@ -295,11 +320,21 @@ private:
 
 // A token table's rows as stored: gathered, never multiplied.
 struct StoredRows final {
+  struct Exl3Embed final {
+    metal::MetalBuffer signs; // fp16 [groups][256]
+    uint32_t kBits = 0;       // 1..8 (0 when not EXL3)
+    uint32_t rowWords = 0;    // uint16 words per row = groups * (1 + 16 * kBits)
+  };
   StoredRows() = default;
   // Throws if formatId is no GGUF_FMT_*.
   StoredRows(metal::MetalBuffer rows, uint32_t formatId);
+  [[nodiscard]] static StoredRows exl3(metal::MetalBuffer rows, metal::MetalBuffer signs, uint32_t kBits,
+                                       uint32_t rowWords);
+  [[nodiscard]] StoredRows withRows(metal::MetalBuffer newRows) const;
   metal::MetalBuffer rows;
   uint32_t formatId = 0;
+  Exl3Embed exl3Embed{};
+  [[nodiscard]] bool isExl3() const noexcept { return exl3Embed.kBits != 0; }
   [[nodiscard]] const QuantFormat &format() const noexcept;
 };
 
