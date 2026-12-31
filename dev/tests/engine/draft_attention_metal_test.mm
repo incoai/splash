@@ -1275,7 +1275,7 @@ void edgeAlignmentPrecisionAndConvTailTests(MetalBackend &backend) {
     }
   }
 
-  // 2. Shifted groupedQueries (offsets 4, 8, 12) and queryValues (offsets 2, 4, 6) views + NaN/+Inf masked history slots.
+  // 2. Shifted groupedQueries (offsets 4, 8, 12) and queryValues (offsets 2, 4) views + NaN-masked keys and finite value sentinels.
   for (const uint32_t rowsPerLane : {8U, 16U}) {
     for (const bool causal : {false, true}) {
       const DraftAttentionShape shape{2048, 512, 2560, 2048, 16, 2, 128, causal, SPLASH_RMS_EPSILON, rowsPerLane};
