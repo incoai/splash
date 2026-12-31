@@ -5,6 +5,7 @@
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/lane_table.h"
 #include "metal/kernels/common/matmul_lanes.h"
+#include "metal/kernels/common/radix_select.h"
 #include "metal/kernels/common/rms_inverse.h"
 #include "metal/kernels/common/target_rope.h"
 #include "metal/kernels/common/verify_tree.h"
@@ -671,228 +672,7 @@ INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree, kScoreRows)
 INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree16, SPLASH_TARGET_VERIFY_ROWS)
 #undef INDEXER_SCORE_TREE_KERNEL
 
-// A radix select finds the top_blocks-th highest score; of equal scores the earliest blocks win. It reads only the bits
-// below the sign, so that a -0 or a NaN stays inside the histogram.
-constant constexpr uint kSelectBits = 12;
 constant constexpr uint kSelectThreads = BLOCK_INDEXER_SELECT_THREADS;
-// The largest multiple of 128 that keeps the scratch within a threadgroup's 32 KiB of memory.
-constant constexpr uint kCandidates = 1920;
-
-// The exclusive prefix sum of the simdgroups' counts.
-template <uint Threads>
-inline uint indexer_offset(threadgroup const uint *counts, uint lane, uint sg) {
-  static_assert(Threads <= 1024 && Threads % 32 == 0);
-  const uint n = lane < Threads / 32 ? counts[lane] : 0u;
-  return simd_shuffle(simd_prefix_exclusive_sum(n), ushort(sg));
-}
-
-// The bin that holds a pass's threshold. The sharded select also keeps one in each row's scratch.
-struct IndexerThreshold {
-  uint bin;
-  uint wanted; // how many of the bin's values are wanted
-  uint all;    // whether those are all of them
-  uint count;  // how many values the bin holds
-};
-
-// `candidates` are uint2(score, block) of the first pass's threshold bin.
-struct IndexerSelectScratch {
-  atomic_uint histogram[1u << kSelectBits];
-  uint2 candidates[kCandidates];
-  atomic_uint candidate_count;
-  uint simd_counts[kSelectThreads / 32];
-  IndexerThreshold threshold;
-};
-static_assert(sizeof(IndexerSelectScratch) <= 32768, "a select's scratch fits a threadgroup's threadgroup memory");
-
-// Leaves the threshold apart from the histogram, which the next pass clears.
-template <uint Threads, uint Bits = kSelectBits>
-inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, uint wanted, uint tid, uint lane,
-                              uint sg) {
-  constexpr uint kRun = (1u << Bits) < Threads ? 1u : (1u << Bits) / Threads;
-  static_assert(kRun == 1 || (1u << Bits) % Threads == 0, "the threads share the bins out evenly");
-  uint local = 0;
-  for (uint j = 0; j < kRun; ++j) {
-    const uint below = tid * kRun + j;
-    if (below < bins) local += atomic_load_explicit(&x.histogram[bins - 1 - below], memory_order_relaxed);
-  }
-  const uint inclusive = simd_prefix_inclusive_sum(local);
-  if (lane == 31) x.simd_counts[sg] = inclusive;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint above = inclusive - local + indexer_offset<Threads>(x.simd_counts, lane, sg);
-  if (above < wanted && above + local >= wanted)
-    for (uint j = 0; j < kRun; ++j) {
-      const uint below = tid * kRun + j;
-      const uint cnt = below < bins ? atomic_load_explicit(&x.histogram[bins - 1 - below], memory_order_relaxed) : 0u;
-      if (above + cnt >= wanted) {
-        x.threshold = {bins - 1 - below, wanted - above, cnt == wanted - above, cnt};
-        break;
-      }
-      above += cnt;
-    }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-// A key is a score's bits or, with Ties, 0x7fffffff less the block, so that the earliest of equal scores wins.
-template <uint Threads, bool Ties, typename Candidates>
-__attribute__((always_inline)) inline void indexer_candidate_passes(
-    Candidates candidates, uint count, int high, uint equal, uint equal_mask, thread uint &prefix,
-    thread uint &prefix_mask, thread uint &wanted, thread bool &all, threadgroup IndexerSelectScratch &x, uint tid,
-    uint lane, uint sg) {
-  constexpr uint kBits = Threads >= 1024u ? 10u : 8u;
-  static_assert((1u << kBits) <= Threads, "a bin a thread");
-  for (; high >= 0 && !all; high -= int(kBits)) {
-    const uint width = min(kBits, uint(high) + 1), shift = uint(high) + 1 - width;
-    const uint bins = 1u << width;
-    if (tid < bins) atomic_store_explicit(&x.histogram[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < count; i += Threads) {
-      const uint2 candidate = candidates[i];
-      const uint key = Ties ? 0x7fffffffu - candidate.y : candidate.x;
-      if ((candidate.x & equal_mask) == equal && (key & prefix_mask) == prefix)
-        atomic_fetch_add_explicit(&x.histogram[(key >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    indexer_threshold<Threads, kBits>(x, bins, wanted, tid, lane, sg);
-    prefix |= x.threshold.bin << shift;
-    prefix_mask |= (bins - 1) << shift;
-    wanted = x.threshold.wanted;
-    all = x.threshold.all != 0;
-  }
-}
-
-// The row's other bits must have been written.
-template <uint Threads, typename Candidates>
-inline void indexer_select_candidates(Candidates candidates, uint count, int high, uint prefix, uint prefix_mask,
-                                      uint wanted, device uint *bits, threadgroup IndexerSelectScratch &x, uint tid,
-                                      uint lane, uint sg) {
-  bool all = false;
-  indexer_candidate_passes<Threads, false>(candidates, count, high, 0u, 0u, prefix, prefix_mask, wanted, all, x, tid,
-                                           lane, sg);
-  uint earliest = 0, earliest_mask = 0;
-  if (!all)
-    indexer_candidate_passes<Threads, true>(candidates, count, 30, prefix, prefix_mask, earliest, earliest_mask,
-                                            wanted, all, x, tid, lane, sg);
-  // After the bitmap's words, which the threadgroup may have written.
-  threadgroup_barrier(mem_flags::mem_device);
-  device atomic_uint *atomic_bits = reinterpret_cast<device atomic_uint *>(bits);
-  for (uint i = tid; i < count; i += Threads) {
-    const uint2 candidate = candidates[i];
-    const uint v = candidate.x & prefix_mask;
-    if (v > prefix || (v == prefix && ((0x7fffffffu - candidate.y) & earliest_mask) >= earliest))
-      atomic_fetch_or_explicit(&atomic_bits[candidate.y / 32], 1u << (candidate.y % 32), memory_order_relaxed);
-  }
-}
-
-inline uint indexer_bits(device const float *scores, uint b) { return as_type<uint>(scores[b]); }
-template <class Score> inline uint indexer_bits(Score score, uint b) { return score(b); }
-
-// The bits of mask word `w` that name one of the first `blocks` blocks.
-inline uint indexer_word_bits(uint blocks, uint w) {
-  const uint first = w * 32;
-  return first >= blocks ? 0u : (blocks - first >= 32 ? ~0u : (1u << (blocks - first)) - 1u);
-}
-
-// `s` holds the scores of the row's `complete` blocks, or gives the bits of each.
-template <uint Threads, class Scores>
-inline void indexer_select_row(Scores s, uint complete, uint words, device uint *bits, uint top_blocks,
-                               threadgroup IndexerSelectScratch &x, uint tid, uint lane, uint sg) {
-  constexpr uint kBins = 1u << kSelectBits;
-  constexpr uint kSimdgroups = Threads / 32;
-  if (complete <= top_blocks) {
-    // Blocks 0..complete, the tail included; later bits stay clear.
-    for (uint w = tid; w < words; w += Threads) bits[w] = indexer_word_bits(complete + 1, w);
-    return;
-  }
-  for (uint i = tid; i < kBins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Zero candidate_count after the entry barrier so callers that read it before entering (e.g.
-  // block_indexer_select_codes) cannot race with tid == 0, while still needing no extra barrier after threshold.
-  if (tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
-  constexpr uint kShift0 = 31 - kSelectBits;
-  for (uint b = tid; b < complete; b += Threads)
-    atomic_fetch_add_explicit(&x.histogram[(indexer_bits(s, b) >> kShift0) & (kBins - 1)], 1u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  indexer_threshold<Threads>(x, kBins, top_blocks, tid, lane, sg);
-  const IndexerThreshold threshold = x.threshold;
-  const uint bin0 = threshold.bin;
-  uint prefix = bin0 << kShift0;
-  uint prefix_mask = (kBins - 1) << kShift0;
-  uint wanted = threshold.wanted;
-  bool all = threshold.all != 0;
-  // The first bin fits: write the bitmap in one read, and gather that bin's scores for the later passes.
-  if (all || threshold.count <= kCandidates) {
-    const uint per = (words + kSimdgroups - 1) / kSimdgroups;
-    const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
-    for (uint w = w0; w < w1; ++w) {
-      const uint b = w * 32 + lane;
-      const uint v = b < complete ? indexer_bits(s, b) : 0u;
-      const uint top = (v >> kShift0) & (kBins - 1);
-      const bool take = b < complete && (all ? top >= bin0 : top > bin0);
-      uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
-      if (w == complete / 32) word |= 1u << (complete % 32);
-      if (lane == 0) bits[w] = word;
-      if (!all) {
-        const bool eq = b < complete && top == bin0;
-        const uint eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(eq)));
-        if (eq_mask) {
-          uint base = 0;
-          if (lane == 0) base = atomic_fetch_add_explicit(&x.candidate_count, popcount(eq_mask), memory_order_relaxed);
-          base = simd_broadcast_first(base);
-          if (eq) x.candidates[base + popcount(eq_mask & ((1u << lane) - 1u))] = uint2(v, b);
-        }
-      }
-    }
-    if (all) return;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    indexer_select_candidates<Threads>(x.candidates, atomic_load_explicit(&x.candidate_count, memory_order_relaxed),
-                                       30 - int(kSelectBits), prefix, prefix_mask, wanted, bits, x, tid, lane, sg);
-    return;
-  }
-  for (int high = 30 - int(kSelectBits); high >= 0 && !all; high -= int(kSelectBits)) {
-    const uint width = min(kSelectBits, uint(high) + 1), shift = uint(high) + 1 - width;
-    const uint bins = 1u << width;
-    for (uint i = tid; i < bins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint b = tid; b < complete; b += Threads) {
-      const uint v = indexer_bits(s, b);
-      if ((v & prefix_mask) == prefix)
-        atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    indexer_threshold<Threads>(x, bins, wanted, tid, lane, sg);
-    prefix |= x.threshold.bin << shift;
-    prefix_mask |= (bins - 1) << shift;
-    wanted = x.threshold.wanted;
-    all = x.threshold.all != 0;
-  }
-  // Unless every score equal to the threshold is taken, count them first, so that the earliest are.
-  const uint per = (words + kSimdgroups - 1) / kSimdgroups;
-  const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
-  uint before = 0;
-  if (!all) {
-    uint equal = 0;
-    for (uint w = w0; w < w1; ++w) {
-      const uint b = w * 32 + lane;
-      equal += b < complete && (indexer_bits(s, b) & prefix_mask) == prefix ? 1u : 0u;
-    }
-    equal = simd_sum(equal);
-    if (lane == 0) x.simd_counts[sg] = equal;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    before = indexer_offset<Threads>(x.simd_counts, lane, sg);
-  }
-  for (uint w = w0; w < w1; ++w) {
-    const uint b = w * 32 + lane;
-    const uint v = b < complete ? indexer_bits(s, b) & prefix_mask : 0u;
-    const bool equal = b < complete && v == prefix;
-    const uint equals = uint(static_cast<simd_vote::vote_t>(simd_ballot(equal)));
-    const bool take =
-        (b < complete && v > prefix) || (equal && (all || before + popcount(equals & ((1u << lane) - 1u)) < wanted));
-    uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
-    if (w == complete / 32) word |= 1u << (complete % 32);
-    if (lane == 0) bits[w] = word;
-    before += popcount(equals);
-  }
-}
 
 kernel void block_indexer_select(device const float *scores [[buffer(0)]],
                                  device uint *mask [[buffer(1)]],
@@ -901,13 +681,13 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
                                  uint tid [[thread_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup IndexerSelectScratch scratch;
+  threadgroup RadixSelectScratch scratch;
   if (row >= p.rows) return;
   const uint complete = (p.first_position + p.row_offset + row + 1) / kBlock;
-  indexer_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete,
-                                     min(p.mask_words, (complete + BLOCK_INDEXER_TILE_SLACK) / 32 + 1),
-                                     mask + (ulong(p.row_offset) + row) * p.mask_words, p.top_blocks, scratch, tid,
-                                     lane, sg);
+  radix_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete,
+                                   min(p.mask_words, (complete + BLOCK_INDEXER_TILE_SLACK) / 32 + 1),
+                                   mask + (ulong(p.row_offset) + row) * p.mask_words, p.top_blocks, scratch, tid, lane,
+                                   sg);
 }
 
 // Ranks blocks by the codes' scores and, where four deviations of their error reach the threshold, by bf16 ones.
@@ -919,7 +699,7 @@ kernel void block_indexer_select_codes(
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   constexpr uint Threads = BLOCK_INDEXER_SELECT_CODES_THREADS, Simdgroups = Threads / 32;
   constexpr uint Bits = 11, Bins = 1u << Bits, Shift = 15 - Bits, NearBits = 24;
-  threadgroup IndexerSelectScratch x;
+  threadgroup RadixSelectScratch x;
   threadgroup atomic_uint certain;
   if (row >= p.rows) return;
   const uint at = p.row_offset + row, complete = (p.first_position + at + 1) / kBlock;
@@ -931,7 +711,7 @@ kernel void block_indexer_select_codes(
     return reinterpret_cast<device const bfloat4 *>(indexer_block_key(index_table, p.index_offset, b));
   };
   if (complete <= p.top_blocks)
-    return indexer_select_row<Threads>([](uint) { return 0u; }, complete, words, bits, p.top_blocks, x, tid, lane, sg);
+    return radix_select_row<Threads>([](uint) { return 0u; }, complete, words, bits, p.top_blocks, x, tid, lane, sg);
   for (uint i = tid; i < Bins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
   if (tid == 0) {
     atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
@@ -945,7 +725,7 @@ kernel void block_indexer_select_codes(
       if (b + i < complete) atomic_fetch_add_explicit(&x.histogram[bin[i]], 1u, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  indexer_threshold<Threads, Bits>(x, Bins, p.top_blocks, tid, lane, sg);
+  radix_threshold<Threads, Bits>(x, Bins, p.top_blocks, tid, lane, sg);
   float length = 0.0f;
 #pragma unroll
   for (uint h = 0; h < kHeads; ++h) {
@@ -969,12 +749,12 @@ kernel void block_indexer_select_codes(
     if (lane == 0) bits[w] = word;
     if (b >= complete || v < least || v > most) continue;
     const uint to = atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed);
-    if (to < kCandidates) x.candidates[to].y = b;
+    if (to < kRadixCandidates) x.candidates[to].y = b;
   }
   if (lane == 0) atomic_fetch_add_explicit(&certain, above, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint count = atomic_load_explicit(&x.candidate_count, memory_order_relaxed);
-  if (count > kCandidates) {
+  if (count > kRadixCandidates) {
     const auto score = [&](uint b) {
       const float v = float(s[b]);
       if (v > most || v < least) return v > most ? as_type<uint>(FLT_MAX) : 0u;
@@ -983,7 +763,7 @@ kernel void block_indexer_select_codes(
         dots[i / (kDimension / 4)] += dot(float4(heads[i]), float4(key(b)[i % (kDimension / 4)]));
       return as_type<uint>(dot(max(dots, 0.0f), 1.0f));
     };
-    return indexer_select_row<Threads>(score, complete, words, bits, p.top_blocks, x, tid, lane, sg);
+    return radix_select_row<Threads>(score, complete, words, bits, p.top_blocks, x, tid, lane, sg);
   }
   // The product takes the heads of two rows, of which this row is the last but in the first row's.
   constexpr ushort M = 2 * kHeads, N = 16, Slice = 32;
@@ -1021,9 +801,9 @@ kernel void block_indexer_select_codes(
       if (to.y == before * kHeads && first + to.x + i < count) x.candidates[first + to.x + i].x = place[i];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  indexer_select_candidates<Threads>(x.candidates, count, NearBits - 1, 0u, 0u,
-                                     p.top_blocks - atomic_load_explicit(&certain, memory_order_relaxed), bits, x, tid,
-                                     lane, sg);
+  radix_select_candidates<Threads>(x.candidates, count, NearBits - 1, 0u, 0u,
+                                   p.top_blocks - atomic_load_explicit(&certain, memory_order_relaxed), bits, x, tid,
+                                   lane, sg);
 }
 
 constant constexpr uint kShardThreads = BLOCK_INDEXER_SELECT_SHARD_THREADS;
@@ -1127,13 +907,13 @@ kernel void block_indexer_select_thresh_tree(device const SplashTreeRow *tree [[
   const uint inclusive = simd_prefix_inclusive_sum(local);
   if (lane == 31) simd_counts[sg] = inclusive;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint above = inclusive - local + indexer_offset<kShardThreads>(simd_counts, lane, sg);
+  uint above = inclusive - local + radix_offset<kShardThreads>(simd_counts, lane, sg);
   if (above < p.top_blocks && above + local >= p.top_blocks) {
     for (uint j = 0; j < kRun; ++j) {
       const uint cnt = merged[kShardBins - 1 - (tid * kRun + j)];
       if (above + cnt >= p.top_blocks) {
         const uint wanted = p.top_blocks - above;
-        *reinterpret_cast<device IndexerThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET) =
+        *reinterpret_cast<device RadixThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET) =
             {kShardBins - 1 - (tid * kRun + j), wanted, cnt == wanted, cnt};
         break;
       }
@@ -1172,12 +952,12 @@ kernel void block_indexer_select_gather_tree(device const float *scores [[buffer
   const uint w0 = min(shard * w_per, words), w1 = min(w0 + w_per, words);
   device uint *bits = mask + ulong(row) * p.mask_words;
   if (complete <= p.top_blocks) {
-    for (uint w = w0 + tid; w < w1; w += kShardThreads) bits[w] = indexer_word_bits(complete + 1, w);
+    for (uint w = w0 + tid; w < w1; w += kShardThreads) bits[w] = radix_word_bits(complete + 1, w);
     return;
   }
   device uchar *row_scratch = indexer_select_row_scratch(scratch, row);
-  const IndexerThreshold threshold =
-      *reinterpret_cast<device const IndexerThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
+  const RadixThreshold threshold =
+      *reinterpret_cast<device const RadixThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
   const uint tbin = threshold.bin;
   const bool all = threshold.all != 0;
   if (!all && threshold.count > kShardMaxCands) return;
@@ -1222,7 +1002,7 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup IndexerSelectScratch scratch;
+  threadgroup RadixSelectScratch scratch;
   const uint batch = group.y;
   if (!indexer_lane(batch, p.lanes)) return;
   const SplashLaneRows rows = lane_rows[batch];
@@ -1237,14 +1017,14 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
     bool done = complete <= p.top_blocks;
     if (!done) {
       device uchar *row_scratch = indexer_select_row_scratch(select_scratch, row);
-      const IndexerThreshold threshold =
-          *reinterpret_cast<device const IndexerThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
+      const RadixThreshold threshold =
+          *reinterpret_cast<device const RadixThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
       if (threshold.all) {
         done = true;
       } else if (threshold.count <= kShardMaxCands) {
         device atomic_uint *count =
             reinterpret_cast<device atomic_uint *>(row_scratch + BLOCK_INDEXER_SELECT_COUNT_OFFSET);
-        indexer_select_candidates<kShardThreads>(
+        radix_select_candidates<kShardThreads>(
             reinterpret_cast<device const uint2 *>(row_scratch + BLOCK_INDEXER_SELECT_CANDS_OFFSET),
             atomic_load_explicit(count, memory_order_relaxed), int(kShardShift) - 1, threshold.bin << kShardShift,
             (kShardBins - 1) << kShardShift, threshold.wanted, bits, scratch, tid, lane, sg);
@@ -1252,11 +1032,11 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
       }
     }
     if (!done)
-      indexer_select_row<kShardThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
-                                        scratch, tid, lane, sg);
+      radix_select_row<kShardThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
+                                      scratch, tid, lane, sg);
   } else {
-    indexer_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
-                                       scratch, tid, lane, sg);
+    radix_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
+                                     scratch, tid, lane, sg);
   }
   threadgroup_barrier(mem_flags::mem_device);
   if (tid) return;

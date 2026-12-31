@@ -5,8 +5,7 @@ import Testing
 
 @testable import Splash
 
-/// End-to-end tests with a real runtime: `SPLASH_RUNTIME`, `SPLASH_APP_MODELS` (two to switch between), and
-/// optionally `SPLASH_APP_PORT`, `SPLASH_APP_DOWNLOAD` (a model) and `SPLASH_APP_SNAPSHOTS` (a folder).
+/// End-to-end tests with a real runtime: `SPLASH_RUNTIME`, `SPLASH_APP_MODELS` (two) and, optionally, the other `SPLASH_APP_*`.
 enum AppFlow {
     static let environment = ProcessInfo.processInfo.environment
     static let models = environment["SPLASH_APP_MODELS"]

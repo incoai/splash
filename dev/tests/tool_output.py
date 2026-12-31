@@ -6,9 +6,7 @@ from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, QWEN_XML
 
 
 def argument_grammar(schema, syntax=QWEN_XML):
-    """The argument grammar of a strict tool whose parameters are `schema`,
-    framed within a request's budget as ToolPolicy frames it, in `syntax`'s
-    tags (Qwen's unless a test passes another)."""
+    """The argument grammar of a strict tool of `schema`, in `syntax`'s tags."""
     policy = tool_schema.ToolPolicy(
         schemas={"tool": schema},
         required=False,
@@ -20,8 +18,7 @@ def argument_grammar(schema, syntax=QWEN_XML):
 
 
 def tool_policy(schemas):
-    """The policy of a request that offers each tool named in `schemas` with
-    its parameter schema."""
+    """The policy of a request that offers the tools of `schemas`."""
     tools = [
         {"type": "function", "function": {"name": name, "parameters": schema}}
         for name, schema in schemas.items()
@@ -30,9 +27,7 @@ def tool_policy(schemas):
 
 
 class Reader(output.OutputReader):
-    """Reads an output whose calls are in `syntax`'s layout, or in `chat_format`, as a request
-    that offers `policy`'s tools does. An answer of messages starts in the first one's text,
-    unless `begun` is false."""
+    """Reads as a request of `policy`; `begun` in its first answer's text."""
 
     def __init__(
         self,
@@ -51,8 +46,10 @@ class Reader(output.OutputReader):
             if each.call_syntax is syntax
         )
         super().__init__(
-            chat_format, policy, request_id, thinking, begun, structured, streaming
+            chat_format, policy, request_id, thinking, structured, streaming
         )
+        if begun and chat_format.text_frames and not thinking:
+            self.pending = chat_format.text_frames[0]
         self.events = []
 
     def put(self, text):
@@ -90,8 +87,7 @@ def reasoning_tokens(
 
 
 def put(reader, text, size=None):
-    """The events of putting `text` into `reader`, whole or in chunks of
-    `size` characters."""
+    """The events of putting `text`, whole or in chunks of `size` characters."""
     size = size or len(text) or 1
     events = []
     for offset in range(0, len(text), size):
@@ -102,9 +98,7 @@ def put(reader, text, size=None):
 def read_output(
     text, policy, request_id="test", incomplete=False, size=None, syntax=QWEN_XML
 ):
-    """Read `text` as a request does, whole or in chunks of `size` characters, with its
-    calls in `syntax`'s layout (Qwen's unless a test passes another), to its end. Returns
-    the content, the calls and the events, those the end still owed last."""
+    """The content, the calls and the events of `text`, the end's last."""
     reader = Reader(policy, request_id, syntax=syntax)
     events = put(reader, text, size)
     content, calls, owed = reader.finish(incomplete)
