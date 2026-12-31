@@ -55,11 +55,11 @@ class ComponentTest(unittest.TestCase):
         self.repo = self.hub.remote / REPO / COMMIT
         self.snapshot = self.hub.snapshot(REPO, COMMIT).resolve()
 
-    def command(self, kind, repo=REPO, status=0):
+    def command(self, kind, repo=REPO, status=0, *, stderr=None):
         output = io.StringIO()
         with (
             contextlib.redirect_stdout(output),
-            contextlib.redirect_stderr(io.StringIO()),
+            contextlib.redirect_stderr(stderr or io.StringIO()),
         ):
             self.assertEqual(
                 models.main(
@@ -316,11 +316,17 @@ class ComponentTest(unittest.TestCase):
         weights.write_bytes(b"bad")
         root = hub.folder(REPO)
         stale = root / f".splash-repair-{blob.name}-dead"
+        locked = root / f".splash-repair-{blob.name}-locked"
         other = root / f".splash-repair-{'a' * 40}-active"
-        for folder in (stale, other):
+        for folder in (stale, locked, other):
             folder.mkdir()
             (folder / "file.incomplete").write_bytes(b"partial")
-        self.command("lora")
+        locked.chmod(0o555)
+        self.addCleanup(locked.chmod, 0o755)
+        warnings = io.StringIO()
+        self.command("lora", stderr=warnings)
+        self.assertIn(str(locked / "file.incomplete"), warnings.getvalue())
+        self.assertEqual(weights.read_bytes(), (self.repo / weights.name).read_bytes())
         self.assertFalse(stale.exists())
         self.assertEqual((other / "file.incomplete").read_bytes(), b"partial")
 
