@@ -301,6 +301,7 @@ Every file Unsloth had published of Qwen3.8-27B and Qwen3.6-35B-A3B in September
 
 **Experts.** Splash also serves a GGUF that keeps fewer experts than its family,
 such as `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` with 256 of 512.
+Mistral 5 Nano (NemoChonk) requires all 512 routed experts.
 Experts in BF16 or F16 whose values MXFP8 holds exactly load as MXFP8, at half the
 memory without loss; where they [stream](server.md#streamed-experts), the SSD still
 reads the 16-bit values.
