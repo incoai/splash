@@ -77,6 +77,8 @@ public:
   };
   // In load order, valid until the next load(); an image's bytes are empty while released.
   [[nodiscard]] std::vector<Contents> contents() const;
+  // Of the images that hold memory now, sampled with about kResidencySamplePages page queries in all.
+  [[nodiscard]] metal::PageResidency residency() const noexcept;
 
 private:
   struct Image final {

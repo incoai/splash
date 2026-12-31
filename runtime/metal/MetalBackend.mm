@@ -13,6 +13,8 @@
 
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 
 #include <algorithm>
 #include <array>
@@ -2352,6 +2354,29 @@ DeviceCapabilities probeDeviceCapabilities() {
         readDeviceCapabilities(device, capabilities);
         return capabilities;
     }
+}
+
+PageResidency sampleResidency(std::span<const uint8_t> range, uint64_t sampleBytes) noexcept {
+    const uint64_t bytes = range.size();
+    if (!bytes) return {};
+    const uint64_t pageBytes = vm_page_size;
+    const uint64_t samples = std::clamp<uint64_t>(bytes * kResidencySamplePages / std::max(sampleBytes, bytes), 1,
+                                                  (bytes + pageBytes - 1) / pageBytes);
+    const uint64_t base = reinterpret_cast<uintptr_t>(range.data());
+    uint64_t residentBytes = 0;
+    // Each sample queries the page under the middle of its share.
+    for (uint64_t index = 0; index < samples; ++index) {
+        const uint64_t start = bytes * index / samples;
+        const uint64_t end = bytes * (index + 1) / samples;
+        const uint64_t address = base + start + (end - start) / 2;
+        integer_t disposition = 0;
+        integer_t references = 0;
+        if (mach_vm_page_query(mach_task_self(), address - address % pageBytes, &disposition, &references) ==
+                KERN_SUCCESS &&
+            (disposition & VM_PAGE_QUERY_PAGE_PRESENT))
+            residentBytes += end - start;
+    }
+    return {bytes, residentBytes};
 }
 
 void MetalBackend::checkOperation(uint64_t bytes) const {

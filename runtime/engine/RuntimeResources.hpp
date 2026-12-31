@@ -243,6 +243,8 @@ public:
   [[nodiscard]] AneFfnSnapshot aneFfnSnapshot() const;
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
   [[nodiscard]] std::optional<model::ExpertStoreStats> streamedExpertStats() const;
+  // Queries about 256 pages on each call.
+  [[nodiscard]] metal::PageResidency weightResidency() const noexcept { return model_.images->residency(); }
   [[nodiscard]] EngineSpillConfig spillConfig() const noexcept;
   // Engine thread only. None for a target that keeps its KV in memory.
   [[nodiscard]] std::optional<KvSpillSnapshot> kvSpillSnapshot() const;

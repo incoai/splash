@@ -249,6 +249,12 @@ order:
 - Any other failure, such as a source that changed, stops the engine, and the
   server starts it again.
 
+Weights that are not released can still leave physical memory once their
+[residency](#residency-and-kv-extents) ends. A status therefore samples the
+pages of the images that hold memory (`WeightImages::residency`): about 256 page
+queries whatever the model's size, which touch no page. No rule acts on the
+result.
+
 ### Explicit weights release
 
 `POST /v1/memory/release` runs the same release at once, whatever

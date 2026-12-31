@@ -189,6 +189,7 @@ std::string ServingRuntime::statusJson() {
                       .loopMaxTickMilliseconds = loopMaxTick_(),
                       .streamedTable = resources_->streamedTableStats(),
                       .streamedExperts = resources_->streamedExpertStats()};
+  sample.weights.memory = resources_->weightResidency();
   sample.cacheDamage = model::slotFileDamage();
   if (std::optional<KvSpillSnapshot> spill = resources_->kvSpillSnapshot())
     sample.kvSpill = StatusSample::KvSpill{.cache = std::move(*spill),

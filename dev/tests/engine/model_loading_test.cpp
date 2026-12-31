@@ -340,7 +340,8 @@ void testReservedImages(MetalBackend &backend, const std::filesystem::path &root
     (void)last.read(kDescriptorBytes, "descriptor");
     const MetalBuffer deferred = last.section(sizeof(expected), "payload");
     const auto waits = [&] {
-        return !images.released() && images.deferredBytes() == fileBytes && !deferred.contents();
+        return !images.released() && images.deferredBytes() == fileBytes && !deferred.contents() &&
+               images.residency().bytes == fileBytes;
     };
     require(waits(), "a deferred image took memory, or counts as released");
     rejects([&] { (void)images.loadDeferred(splash::test::admitAll); }, "the file is unreadable",
@@ -350,7 +351,12 @@ void testReservedImages(MetalBackend &backend, const std::filesystem::path &root
     require(images.loadDeferred(splash::test::admitAll) && !images.deferredBytes() && deferred.contents() &&
                 std::memcmp(deferred.contents(), expected.data(), sizeof(expected)) == 0,
             "a deferred image was not written");
+    const splash::metal::PageResidency held = images.residency();
+    require(held.bytes == 2 * fileBytes && held.residentBytes == held.bytes,
+            "the images just written did not read as resident");
     images.release();
+    const splash::metal::PageResidency released = images.residency();
+    require(!released.bytes && !released.residentBytes, "released images were sampled");
     require(backend.memoryStats().allocatedBytes == baseline, "a released deferred image kept its memory");
     splash::test::restoreWeights(images);
     require(waits() && payload.contents(), "a restore wrote the deferred image or left another out");
