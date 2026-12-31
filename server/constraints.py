@@ -3,7 +3,7 @@
 import threading
 from concurrent.futures import Future, wait
 
-from llguidance import LLMatcher, LLTokenizer
+from llguidance import LLMatcher, LLParserLimits, LLTokenizer
 from llguidance.numpy import allocate_token_bitmask, fill_next_token_bitmask
 
 from .errors import APIError, ConstraintError
@@ -18,6 +18,10 @@ def guidance_tokenizer(tokenizer, **options):
     from llguidance.hf import from_tokenizer
 
     return from_tokenizer(tokenizer, **options)
+
+
+# As many optional properties as a parser row holds: past it a mask allows stop tokens alone.
+PARSER_LIMITS = LLParserLimits(step_max_items=150_000)
 
 
 class TokenConstraint:
@@ -143,6 +147,8 @@ def validate_tokenizer(tokenizer, chat_format):
         chat_format.think_close: (chat_format.think_end_id,),
         chat_format.call_syntax.call_tag: (chat_format.call_open_id,),
     }
+    if (name_close_id := chat_format.call_syntax.name_close_id) is not None:
+        expected[chat_format.call_syntax.name_close] = (name_close_id,)
     if chat_format.budget_start_ids:
         expected[chat_format.think_open] = chat_format.budget_start_ids
     for text, token_ids in expected.items():
@@ -207,7 +213,11 @@ def check_capabilities(tokenizer, chat_format, ready):
                 "the native model serves images, but its chat template has no "
                 "image placeholder"
             )
-        images = (chat_format.image_open, chat_format.image_close)
+        images = (
+            chat_format.image_open,
+            chat_format.image_close,
+            chat_format.image_break,
+        )
         video = (
             chat_format.video_pad,
             chat_format.video_open,
@@ -277,7 +287,9 @@ class ConstraintFactory:
                 self.hits += 1
             return matcher
         try:
-            matcher = LLMatcher(self.tokenizer, grammar, log_level=0)
+            matcher = LLMatcher(
+                self.tokenizer, grammar, log_level=0, limits=PARSER_LIMITS
+            )
             if matcher.is_error():
                 raise _grammar_error(matcher.get_error())
             for tokens, message in prefixes() if prefixes else ():

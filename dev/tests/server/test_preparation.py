@@ -1,5 +1,4 @@
 import base64
-import json
 import threading
 import time
 import unittest
@@ -25,8 +24,7 @@ from server.output import Counts
 
 
 class BlockingTokenizer(FakeTokenizer):
-    """Holds each render until released, once armed after its chat template
-    was probed."""
+    """Holds each render until released, once armed."""
 
     def __init__(self):
         super().__init__()
@@ -76,10 +74,8 @@ class PreparationTests(HarnessTestCase):
         app = make_frontend(
             ImagePadTokenizer(),
             SimpleNamespace(status=lambda: {}, thinking_counts=Counts()),
-            "test-model",
-            65536,
-            10,
-            1,
+            max_context=65536,
+            capacity=1,
             vision=True,
         )
         idle = {"preparation_capacity": 1, "active": 0, "waiting": 0}
@@ -134,10 +130,8 @@ class PreparationTests(HarnessTestCase):
         app = make_frontend(
             tokenizer,
             SimpleNamespace(status=lambda: {}, thinking_counts=Counts()),
-            "test-model",
-            32768,
-            2.0,
-            2,
+            max_context=32768,
+            request_timeout=2.0,
             vision=True,
         )
         tokenizer.armed = True
@@ -175,9 +169,7 @@ class PreparationTests(HarnessTestCase):
         self.assertEqual(tokenizer.maximum_active, 2)
 
     def test_preparation_consumes_original_deadline_and_releases_slots(self):
-        app = make_frontend(
-            FakeTokenizer(), None, "test-model", 128, 10, 1, vision=True
-        )
+        app = make_frontend(FakeTokenizer(), max_context=128, capacity=1, vision=True)
         for elapsed in (0.25, 5):
             clock = [100.0]
 
@@ -211,9 +203,7 @@ class PreparationTests(HarnessTestCase):
                 app.preparation_slots.release()
 
     def test_preparation_queue_respects_request_timeout(self):
-        app = make_frontend(
-            FakeTokenizer(), None, "test-model", 128, 10, 1, vision=True
-        )
+        app = make_frontend(FakeTokenizer(), max_context=128, capacity=1, vision=True)
         app.tokenizer.templates.clear()
         app.preparation_slots.acquire()
         try:
@@ -229,9 +219,7 @@ class PreparationTests(HarnessTestCase):
             app.preparation_slots.release()
 
     def test_expired_preparation_skips_later_stages(self):
-        app = make_frontend(
-            FakeTokenizer(), None, "test-model", 128, 10, 1, vision=True
-        )
+        app = make_frontend(FakeTokenizer(), max_context=128, capacity=1, vision=True)
         for stage in ("grammar", "images"):
             clock = [100.0]
 
@@ -287,10 +275,9 @@ class PreparationTests(HarnessTestCase):
                 self.subTest(path=path),
                 mock.patch.object(api.FrontendHandler, "_read_json_body", read_body),
             ):
-                status, _, payload = harness.request("POST", path, body)
-                self.assertEqual(status, 504, payload)
+                payload = harness.post(path, body, status=504)
                 self.assertEqual(
-                    json.loads(payload)["error"]["type"],
+                    payload["error"]["type"],
                     "timeout_error"
                     if path.startswith("/v1/messages")
                     else "server_error",

@@ -183,6 +183,13 @@ public:
       : TargetHarness(backend, model, kLanes, kPromptRows, format, int8),
         hidden_(std::visit([](const auto &layout) { return layout.hiddenSize; }, model.descriptor.target)) {}
 
+  // The first of a start's prefill warmups, with a split given before it.
+  void warm(ops::AneFfn &split) {
+    model::RuntimeContext context = this->context();
+    context.aneFfn = &split;
+    static_cast<void>(model::Runtime(context).warmupPrefill(kCommandRows, model::PrefillWarmup::RunFirstLayers));
+  }
+
   // `passes` a command (BatchPlan::passes); a stop token does not end the request, so every decode cycle runs.
   Run run(std::span<const uint32_t> ids, std::span<const uint32_t> commands, uint32_t passes, uint32_t cycles = 0,
           ops::AneFfn *split = nullptr, uint32_t maxNewTokens = 2,
@@ -467,6 +474,7 @@ int runBitwise(Loaded &loaded) {
     ops::AneFfn ane(loaded.backend, operators.linear(), model::aneFfnLayers(model), {1, 1},
                     {ops::AneFfn::kMinimumRows, ops::AneFfn::kTwoStepRows}, nullptr, std::nullopt,
                     ops::AneFfn::End::PostNorm);
+    if (!failing) wide.warm(ane);
     const Run run = wide.run(ids, whole, 1, 1, &ane);
     require(ane.retired() == (failing != 0), "the split stopped without a fault, or not at one");
     return run;

@@ -411,7 +411,7 @@ inline void packXxsWord(uint32_t native, uint8_t *dst) {
   for (int l = 0; l < 4; ++l) {
     uint32_t bit = (native >> (28 + l)) & 1, at = l;
     word |= bit << at;
-    for (const int k : {2, 4, 6, 1, 3, 5, 7}) word |= (bit ^= (signs7((native >> 7 * l) & 127) >> k) & 1) << (at += 4);
+    for (const int k : {4, 2, 6, 1, 5, 3, 7}) word |= (bit ^= (signs7((native >> 7 * l) & 127) >> k) & 1) << (at += 4);
   }
   memcpy(dst, &word, 4);
 }
@@ -541,15 +541,17 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
           vals[8 * l + 4 + k] = db * g2[k] * ((signs[l] & (1 << (4 + k))) ? -1.f : 1.f);
         }
       }
-      // word c: grid indices of elements 4c.. and 16+4c.. (qs[c], qs[4 + c]), chunk c's signs, their ninth bits,
-      // the scale
+      // The grid indices of elements 4c.. and 16+4c.. (qs[c], qs[4 + c]) side by side, then the signs; in plane1 the
+      // indices' ninth bits in that order, then the scale.
       for (int k = 0; k < 32; ++k) hi[quant_slot(k)] = (signs[k / 8] >> (k % 8)) & 1;
-      uint8_t sign[4]; packBits(hi, 1, sign);
+      packBits(hi, 1, p0 + 8);
+      p1[0] = 0;
       for (int c = 0; c < 4; ++c) {
-        const uint32_t v = qs[c] | uint32_t(qs[4 + c]) << 8 | uint32_t(sign[c]) << 16 | ((qh[j] >> c) & 1u) << 24 |
-                           ((qh[j] >> (4 + c)) & 1u) << 25 | sc << 26;
-        memcpy(p0 + 4 * c, &v, 4);
+        p0[2 * c] = qs[c];
+        p0[2 * c + 1] = qs[4 + c];
+        p1[0] |= uint8_t((((qh[j] >> c) & 1) | ((qh[j] >> (4 + c)) & 1) << 1) << (2 * c));
       }
+      p1[1] = uint8_t(sc);
       return;
     }
     case Q2K: {

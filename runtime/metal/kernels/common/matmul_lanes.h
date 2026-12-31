@@ -34,6 +34,14 @@ struct MatmulLanePairs {
   static constexpr ushort elements(ushort rows, ushort runs) { return rows * 2 * runs; }
 };
 
+// The bytes of `word` as operands `base` to `base` + 3 of an int8 product, two at a time: a word at a time macOS 26's
+// compiler takes 40% longer over the experts' tiles, one at a time macOS 27's 4 to 8%.
+template <class T> __attribute__((always_inline)) inline void int8_put(thread T &tensor, int base, uint word) {
+  const char4 bytes = as_type<char4>(word);
+  *reinterpret_cast<thread char2 *>(&tensor[base]) = bytes.xy;
+  *reinterpret_cast<thread char2 *>(&tensor[base + 2]) = bytes.zw;
+}
+
 // Over the four lanes that hold a row's elements, which differ in bits 0 and 3 in either layout.
 template <class Value> inline Value matmul_row_sum(Value value) {
   value += simd_shuffle_xor(value, 1);
