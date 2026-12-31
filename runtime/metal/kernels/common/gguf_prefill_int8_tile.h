@@ -183,7 +183,7 @@ struct Int8Team {
   uint member;
   threadgroup float *sums;  // the others', each [32 rows][32 columns] in the lanes' order
 
-  template <int Fragments> void join(thread float (&own)[Fragments][kInt8Elements], ushort lane) const {
+  template <class Out, int Fragments> void join(thread float (&own)[Fragments][kInt8Elements], ushort lane) const {
     const auto at = [&](uint other, int f, int e) { return ((other * 32 + f * kInt8Elements) + e) * 32 + lane; };
     if (member)
 #pragma unroll
@@ -198,7 +198,12 @@ struct Int8Team {
 #pragma unroll
         for (int e = 0; e < kInt8Elements; ++e) {
           const float theirs = sums[at(other, f, e)];
-          own[f][e] = kInt8Pair ? float(bfloat(own[f][e])) * splash_silu(float(bfloat(theirs))) : own[f][e] + theirs;
+          if (kInt8Pair) {
+            if constexpr (!is_same_v<Out, float>)
+              own[f][e] = float(bfloat(own[f][e])) * splash_silu(float(bfloat(theirs)));
+          } else {
+            own[f][e] += theirs;
+          }
         }
   }
 };
@@ -218,7 +223,7 @@ inline void prefill_int8_fragments(device const char *codes, device const float2
                             Int8DeviceRows{codes, scales, p.input_size, p.storage_rows, p.rows - 1}, row_base,
                             kInt8Pair ? 0 : team.member, p.input_size / GGUF_PREFILL_INT8_GROUP, kInt8Parts, lane, cf);
   if (kInt8Team > 1) {
-    team.join(cf, lane);
+    team.join<Out>(cf, lane);
     if (team.member) return;
   }
   const ushort2 coord = MatmulLaneQuads::at(lane);
@@ -231,6 +236,13 @@ inline void prefill_int8_fragments(device const char *codes, device const float2
       const uint m = m_base + i * GGUF_FRAGMENT_ROWS + offset.y;
       if (m >= p.rows) continue;
       const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + offset.x;
+      if constexpr (is_same_v<Out, float>) {
+        if (kInt8Pair) {
+          output[o] = team.sums[(i * kInt8Elements + e) * 32 + lane];
+          output[o + p.out_stride / 2] = cf[i][e];
+          continue;
+        }
+      }
       output[o] = gguf_epilogue<Ep, Out>(cf[i][e], aux, o);
     }
 }

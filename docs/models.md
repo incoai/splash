@@ -175,7 +175,7 @@ It accepts Qwen3.8-Flash-Next's too, such as
 reported that this one loads and serves, with an earlier version of the reader.
 
 Its experts [stream from the SSD](server.md#streamed-experts) as any model's.
-Splash does not support LoRA on an oQh model, oQh v1, or tensors whose input width
+See the [LoRA guide](lora.md#adapter-compatibility) for adapter limits. Splash does not support oQh v1 or tensors whose input width
 is under 128 or not a multiple of 64. Its rounding raised perplexity by 0.15% over
 5,136 positions in our measurement.
 
@@ -713,60 +713,7 @@ results and errors across the releases of a major version. Nothing else in
 `splash serve --lora DIR` applies one PEFT adapter, `adapter_config.json` and
 `adapter_model.safetensors`, to a Hub or local model it was trained for. The
 [desktop app](package.md) can also download adapters from Hugging Face.
-
-```sh
-splash serve --model mlx-community/Qwen3.8-27B-4bit --offline \
-  --lora /models/my-adapter
-
-splash serve --model local/qwen-coder \
-  --model-dir /models/Qwen3.8-27B-4bit \
-  --lora /models/my-adapter
-```
-
-The model's weights stay as they are and the adapter is applied while it runs, so an
-adapter trained on the unquantized model works with its GGUF and MLX quantizations;
-for Qwen4-35B-A3B take a GGUF or an MLX affine one. Restart to switch; each adapter
-has a persistent cache of its own. If the adapter came with a chat template, [select
-it](#custom-chat-templates) too.
-
-What an adapter may change:
-
-| Component | Module prefix | Projection names |
-|---|---|---|
-| Attention | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj`; Muse Glimmer's `gate_proj` |
-| GDN | `linear_attn.` | `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` |
-| Dense FFN | `mlp.` | `gate_proj`, `up_proj`, `down_proj` |
-| MoE shared expert (Qwen4-35B-A3B, Qwen3.8-Flash-Next, without `--loop-adapter`) | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
-| Vocabulary head | None | `lm_head` |
-
-Not supported: Inkling 2, [oQh](#oqh-v2) models, routed experts, vision towers and
-multi-token prediction heads. The whole adapter is refused for
-
-- DoRA, a bias, `modules_to_save` or `fan_in_fan_out`;
-- a rank outside 1 to 256, or a scale that is not positive (`alpha / r`, or
-  `alpha / sqrt(r)` with rsLoRA);
-- a tensor of an unknown name, a missing or second matrix, or a shape that does not
-  fit the model;
-- PiSSA, OLoRA, CorDA or LoftQ: export those as a standard LoRA update for the
-  original model first. `gaussian`, `eva`, `orthogonal`, `mica` and `nora` load,
-  and so does an adapter of selected layers (`layers_to_transform`).
-
-`rank_pattern` and `alpha_pattern` override `r` and `lora_alpha` for the modules
-whose name ends in the key, such as `linear_attn.out_proj`; two keys that disagree
-on a module are refused. A module is named `layers.N.`, `model.layers.N.` or
-`model.language_model.layers.N.` and the names above, after an optional
-`base_model.model.`. Muse Glimmer's `self_attn.gate_proj` is its attention's output
-gate, not the FFN's `mlp.gate_proj`.
-
-What it costs:
-
-- The draft stays the original model's, so an adapter that changes the text a lot
-  makes writing slower.
-- An adapter on a dense FFN keeps prompts off the Neural Engine, and one on a
-  shared expert can make each token slower.
-- Beside an adapter on Muse Glimmer's attention, pass [`--activations
-  bf16`](server.md#activation-precision).
-- The adapter stays in memory when `--idle-release` frees the model.
+See the [LoRA guide](lora.md) for compatibility and live switching.
 
 The app keeps a downloaded adapter or draft by its commit, and it then works
 offline. Download it again if a file is missing. A failed download leaves the

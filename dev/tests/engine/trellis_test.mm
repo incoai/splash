@@ -217,6 +217,26 @@ uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool load
                     ops::BlockWeights{{ops::QuantizedSegment::trellis(w.code, rotation, 128, n, k, w.tiles, w.bits,
                                                                       w.rows)}});
   const uint32_t storage = linear.storageRows(count, p.shape());
+  // Updated projections use the fp32 sums plan even with a bf16 destination.
+  for (const auto destination : {ops::FloatOutput::BFloat16, ops::FloatOutput::Float32}) {
+    p.destination = destination;
+    const auto plain = linear.scratchSize(p.shape(), count);
+    p.lora.rank = 32;
+    p.lora.slots = 1;
+    const auto updated = linear.scratchSize(p.shape(), count);
+    const auto sums = linear.plan(p, count, ops::LinearEpilogue::None).sums();
+    require(updated.rotated >= sums.scratchSize().rotated &&
+                updated.rotated == ops::trellisRotatedBytes(storage, k, rotation, sizeof(float)),
+            "updated trellis scratch holds fp32 rotated rows");
+    require(updated.loraDown && (destination == ops::FloatOutput::Float32 ? !updated.loraRows
+                                                                          : updated.loraRows >= uint64_t{storage} * stride * sizeof(float)),
+            "updated trellis scratch holds the update and bf16 base sums");
+    require(plain.rotated == ops::trellisRotatedBytes(storage, k, rotation, ops::elementBytes(destination)) &&
+                !plain.loraDown && !plain.loraRows,
+            "base-only trellis scratch remains destination-sized");
+    p.lora = {};
+  }
+  // The residual of the plan's storage rows, as the runtime's buffers hold them.
   std::vector<uint16_t> stored(residual);
   stored.resize(uint64_t{storage} * stride);
   const auto input = upload(backend, x), aux = upload(backend, stored);

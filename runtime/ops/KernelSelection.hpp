@@ -79,6 +79,7 @@ struct Int8PrefillThreadgroup final {
 [[nodiscard]] Int8PrefillThreadgroup int8PrefillThreadgroup(const KernelCalibration &calibration, uint32_t rows,
                                                             uint32_t columns, uint32_t k, uint32_t kernelFormat,
                                                             uint32_t team) noexcept;
+inline constexpr uint32_t kMaximumInt8PairRows = 512;
 // Whether the int8 prefill tile computes this gate and up in one pass, to the bits of two.
 [[nodiscard]] bool int8PairTakes(const KernelCalibration &calibration, uint32_t rows, const Projection &gate,
                                  const Projection &up) noexcept;

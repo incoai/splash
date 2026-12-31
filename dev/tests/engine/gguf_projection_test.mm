@@ -479,7 +479,8 @@ void checkValues(const Outcome &out, const Want &want, const Want &gate, const s
 // Into fp32 rows: each value rounds to the bf16 run's bits and lies within its interval. Returns the rows' bits.
 std::vector<uint32_t> floatOutput(MetalBackend &backend, const Linear &linear, const LinearPlan &plan,
                                   const Projection &p, const std::vector<uint16_t> &x, const Outcome &bf16,
-                                  const Want &want, uint32_t covered, const std::string &label) {
+                                  const Want &want, uint32_t covered, const std::string &label,
+                                  std::span<const std::string_view> expectedDispatches = {}) {
   const uint32_t columns = plan.workload().matrix.outputSize;
   const Scratch scratch(backend, scratchSize(linear, plan, p));
   const Guarded input = bfloats(backend, x);
@@ -488,6 +489,9 @@ std::vector<uint32_t> floatOutput(MetalBackend &backend, const Linear &linear, c
   CommandGraph graph;
   static_cast<void>(linear.add(graph, {.input = input.view, .output = output.view, .scratch = scratch.bindings()},
                                p, plan));
+  if (!expectedDispatches.empty() &&
+      !std::ranges::equal(graph.dispatches(), expectedDispatches, {}, [](const auto &d) { return std::string_view(d.pipelineName); }))
+    fail(label + ": unexpected FP32 projection dispatches");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   if (!scratch.intact() || !input.intact() || !output.intact())
     fail(label + " fp32: a counter is not reset or a write past a buffer", true);
@@ -803,6 +807,16 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
                                 {}, kPoisonNaN, N + 512, label);
         rowsUnwritten(out, live, fused.outputSize, label);
         checkValues(out, within(dots, true), within(dots, true), {}, wl, live, N + 512, label);
+        if (f == Q4K) {
+          constexpr std::string_view grouped[] = {"gguf_column_fused_f32"};
+          constexpr std::string_view separate[] = {"gguf_column_a_f32", "gguf_column_a_f32", "gguf_column_a_f32"};
+          const auto sums = [&](const LinearPlan &plan, std::span<const std::string_view> dispatches) {
+            return floatOutput(backend, linear, plan, fused, rows, out, within(dots, true), N + 512, label, dispatches);
+          };
+          if (sums(Linear::plan(wl, config, FloatOutput::BFloat16).sums(), grouped) !=
+              sums(Linear::plan(wl, config, FloatOutput::Float32), separate))
+            fail(label + ": grouped LoRA sums differ from the separate FP32 projections");
+        }
         uint32_t offset = 0;
         for (const Tensor *part : parts) {
           const Projection alone = projection({part}, part->N);

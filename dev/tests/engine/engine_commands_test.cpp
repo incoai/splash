@@ -1287,6 +1287,36 @@ TEST(OptionalGrowthKeepsRecoveryThroughCancellation) {
           "optional growth evicted the last recoverable checkpoint before cancellation");
 }
 
+TEST(ActivatedAdapterCutsAtLastInvocation) {
+  test::TestKvStorage storage(512, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache cache(pool, nullptr, nullptr);
+  Executor model;
+  test::commandShape(4 * model::ExecutionLimits::prefillTokenBudget, 1, true)(model);
+  RanRows commands;
+  recordPrefills(model, commands);
+  Events events;
+  auto config = test::engineConfig({.maxContext = 102400});
+  config.defaultAdapterInvocationTokens = std::vector<uint32_t>{8, 9};
+  engine::Engine engine(config, cache, model, events);
+  guardReleases(storage, engine);
+  model.time(test::passingTarget());
+  std::vector<uint32_t> prompt(100, 7);
+  prompt[10] = prompt[70] = 8;
+  prompt[11] = prompt[71] = 9;
+  engine.submit(request(1, prompt));
+  runUntilIdle(engine);
+  uint32_t offset = 0;
+  for (const auto &command : commands)
+    for (const auto &[id, rows] : command) {
+      require(id == 1 && !(offset < 70 && offset + rows > 70),
+              "a prefill command crossed the last invocation");
+      offset += rows;
+    }
+  require(offset == 100 && events.completedCount == 1 && commands.size() > 1,
+          "activated prompt did not complete in separate commands");
+}
+
 // A capture refused at a boundary inside a lane's command cuts the command there, and the next goes on from it.
 TEST(ACaptureCutReplansWithARowCap) {
   RanRows commands;

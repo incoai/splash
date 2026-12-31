@@ -108,12 +108,14 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
   const QuantizedSegment sharedGateSegment =
       shape.sharedGate ? floatSegment(backend, sharedGate, 1, H) : QuantizedSegment{};
   const std::vector<float> scales(3 * E, 1.0f);
-  BlockMoeWeights gguf{routerSegment, sharedGateSegment,
-                       {},
-                       {planes(gateUpFormat, E, I, H), planes(sharedFormat, shape.sharedSlices, I, H)},
-                       {planes(downFormat, E, H, I), planes(sharedFormat, shape.sharedSlices, H, I)},
-                       upload(backend, scales.data(), scales.size() * sizeof(float), "moe-expert-scales"),
-                       splash::model::residentExpertSlots(backend, E), E};
+  BlockMoeWeights gguf{
+      .router = routerSegment,
+      .sharedScalarGate = sharedGateSegment,
+      .up = {planes(gateUpFormat, E, I, H), planes(sharedFormat, shape.sharedSlices, I, H)},
+      .down = {planes(downFormat, E, H, I), planes(sharedFormat, shape.sharedSlices, H, I)},
+      .expertScales = upload(backend, scales.data(), scales.size() * sizeof(float), "moe-expert-scales"),
+      .slotTable = splash::model::residentExpertSlots(backend, E),
+      .slots = E};
   if (shape.gated())
     gguf.gate = {planes(gateUpFormat, E, I, H), planes(sharedFormat, shape.sharedSlices, I, H)};
   if (shape.selectionBias) gguf.selectionBias = zeros(backend, uint64_t{E} * sizeof(float), "moe-selection-bias");

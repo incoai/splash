@@ -66,6 +66,7 @@ struct LoadedModel final {
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
+  std::string targetBaseFingerprint;
 
   [[nodiscard]] const std::string &name() const noexcept {
     return descriptor.name;

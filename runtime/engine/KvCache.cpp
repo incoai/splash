@@ -58,16 +58,29 @@ BlockIdentity blockImageIdentity(uint64_t blockBegin, uint32_t blockTokens,
 }
 
 BlockIdentity blockIdentity(uint64_t blockBegin, uint32_t blockTokens,
-                            std::span<const ImageSpan> spans, CacheSalt salt) noexcept {
+                            std::span<const ImageSpan> spans, CacheSalt salt, AdapterCacheKey adapter) noexcept {
   BlockIdentity identity = blockImageIdentity(blockBegin, blockTokens, spans);
-  if (blockBegin || salt == CacheSalt{})
+  if (blockBegin || (salt == CacheSalt{} && adapter == AdapterCacheKey{}))
     return identity;
   // The seeds must be the image chains'.
   uint64_t lo = identity.lo ? identity.lo : 0x243f6a8885a308d3ULL;
   uint64_t hi = identity.hi ? identity.hi : 0x13198a2e03707344ULL;
-  for (uint64_t value : {salt.lo, salt.hi}) {
-    lo = mix(lo, value);
-    hi = mix(hi, ~value);
+  if (salt != CacheSalt{}) {
+    for (uint64_t value : {salt.lo, salt.hi}) {
+      lo = mix(lo, value);
+      hi = mix(hi, ~value);
+    }
+  }
+  if (adapter != AdapterCacheKey{}) {
+    constexpr uint64_t kAdapterDomain = 0x53504c484c4f5241ULL; // SPLHLORA
+    for (uint64_t value : {kAdapterDomain, adapter.lo, adapter.hi}) {
+      lo = mix(lo, value);
+      hi = mix(hi, ~value);
+    }
+  }
+  if (adapter.activation) {
+    lo = mix(lo, adapter.activation);
+    hi = mix(hi, ~adapter.activation);
   }
   return {lo, hi};
 }

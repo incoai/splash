@@ -62,6 +62,9 @@ public:
     return overlaps(other, bytes, bytes);
   }
   [[nodiscard]] bool overlaps(const MetalBuffer &other, uint64_t bytes, uint64_t otherBytes) const noexcept;
+  // Bounds-checked metadata only. A worker can partition its own unpublished
+  // shared allocation without accessing the backend or its command queue.
+  [[nodiscard]] MetalBuffer view(uint64_t offsetBytes, uint64_t lengthBytes) const;
 
 private:
   struct Impl;
@@ -143,6 +146,7 @@ struct ComputeDispatch {
   DispatchSize threadsPerThreadgroup;
   IndirectGrid indirectThreadgroups = {};
   AddressTable addresses = {};
+  AddressTable extraAddresses = {};
   // Function constants at indices 0 up; there is one pipeline per name and values.
   std::vector<uint32_t> constants = {};
   // Runs beside the dispatches before it, back to the last without this mark; every other one waits for all before it.

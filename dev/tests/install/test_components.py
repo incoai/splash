@@ -84,7 +84,7 @@ class ComponentTest(unittest.TestCase):
     def test_only_the_requested_adapter_is_fetched_once(self):
         adapter(self.repo)
         adapter(self.repo / "de/peft")
-        (self.repo / "model.safetensors").write_bytes(b"unrelated base model")
+        write_safetensors(self.repo / "model.safetensors", {"other.weight": BF16})
         source = REPO + ":de/peft"
         events = self.command("lora", source)
         self.assertEqual(events[0]["event"], "download")
@@ -109,7 +109,42 @@ class ComponentTest(unittest.TestCase):
         self.assertEqual(self.command("lora", source), [events[-1]])
         self.assertEqual(self.hub.requests, [(REPO, None)])
         self.assertEqual(components.fetch("lora", REPO, self.models), self.snapshot)
-        self.assertFalse((self.snapshot / "model.safetensors").exists())
+        self.assertTrue((self.snapshot / "model.safetensors").exists())
+
+    def test_sharded_adapter_and_sidecars_are_retained(self):
+        folder = self.repo / "peft"
+        folder.mkdir()
+        (folder / "adapter_config.json").write_text(json.dumps(LORA))
+        shards = {A: "adapter-1.safetensors", B: "adapter-2.safetensors"}
+        for tensor, name in shards.items():
+            write_safetensors(folder / name, {tensor: BF16})
+        (folder / assembly.LORA_INDEX).write_text(json.dumps({"weight_map": shards}))
+        for name in ("tokenizer.json", "splash_base_binding.json", "configuration.py"):
+            (folder / name).write_text("{}")
+        result = components.fetch("lora", REPO + ":peft", self.models)
+        self.assertEqual(
+            {p.name for p in result.iterdir()},
+            {
+                "adapter_config.json",
+                assembly.LORA_INDEX,
+                *shards.values(),
+                "tokenizer.json",
+                "splash_base_binding.json",
+                "configuration.py",
+            },
+        )
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.assertEqual(
+                components.fetch("lora", REPO + ":peft", self.models), result
+            )
+
+    def test_adapter_index_rejects_missing_shard(self):
+        adapter(self.repo)
+        (self.repo / assembly.LORA_INDEX).write_text(
+            json.dumps({"weight_map": {A: "missing.safetensors"}})
+        )
+        with self.assertRaisesRegex(models.ModelError, "does not match"):
+            components.fetch("lora", REPO, self.models)
 
     def test_draft_mask_and_indexed_shards_stay_available_offline(self):
         (self.repo / "config.json").write_text(json.dumps(DRAFT))

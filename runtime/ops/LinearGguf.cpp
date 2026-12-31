@@ -488,7 +488,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   };
   if (config.oneGateUpPass) {
     const auto [g, u] = onePassTensors(p, *gate);
-    dispatch(decodeKernel(true, u.name(), tile + "_gate_up"),
+    dispatch(kernelInstance(decodeKernel(true, u.name(), tile + "_gate_up"), plan.destination()),
              {b.input, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta, b.output, partials, counters},
              GgufDecodeParams{k, splits, n, u.columnOffset}, u.outputSize);
     return;
@@ -642,8 +642,10 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
                    width = staged || teams ? groups : GGUF_PREFILL_INT8_GRID;
     const std::string kernel = kernelInstance(
         std::string("gguf_prefill_int8_") + (staged ? "shared_" : "") + d.format + "_" + epilogue, plan.destination());
+    GgufPrefillSegmentsParams params = d.params;
+    if (pair && plan.destination() == FloatOutput::Float32) params.out_stride *= 2;
     graph.add(kernel, std::move(bindings),
-              GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k,
+              GgufPrefillInt8Params{params, storage, p.planeInputs() ? p.planeInputs() : k,
                                     std::max(int8PrefillWalk(calibration_, w.rows, k, d.kernelFormat), stack), stack},
               {width, (groups + width - 1) / width, 1}, {simdgroups * 32, 1, 1});
     if (staged) {
@@ -734,19 +736,20 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   };
   if (gate) {
     const auto [g, u] = onePassTensors(p, *gate);
-    add("gguf_column_gate_up", {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta},
-        u);
+    add(kernelInstance("gguf_column_gate_up", plan.destination()),
+        {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta}, u);
     return;
   }
-  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
+  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None &&
+      (plan.destination() == FloatOutput::BFloat16 || plan.loraSums_)) {
     const SegmentOrder order = heaviestFirst(segments);
     metal::BufferList bindings{b.input};
     const GgufColumnFusedParams params = fusedSegments(
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
         plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_column_fused", std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
-              {GGUF_COLUMN_THREADS, 1, 1});
+    graph.add(kernelInstance("gguf_column_fused", plan.destination()), std::move(bindings), params,
+              {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, order);
     return;
   }
@@ -922,7 +925,7 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
 bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
   const LinearTile tile = plan.configuration().tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
+  return !p.lora && !p.replacement && (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
          plan.destination() == FloatOutput::BFloat16 &&
          std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
 }
@@ -941,7 +944,8 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
   const LinearConfig &config = plan.configuration();
   const LinearTile tile = config.tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
+  return !p.lora && !p.replacement &&
+         (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
          config.splits == 1 && plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
          segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;

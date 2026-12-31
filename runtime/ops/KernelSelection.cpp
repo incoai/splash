@@ -399,9 +399,8 @@ Int8PrefillThreadgroup int8PrefillThreadgroup(const KernelCalibration &calibrati
 
 bool int8PairTakes(const KernelCalibration &calibration, uint32_t rows, const Projection &gate,
                    const Projection &up) noexcept {
-  constexpr uint32_t kMostRows = 512;
   const std::vector<QuantizedSegment> &g = gate.blocks().segments, &u = up.blocks().segments;
-  return calibration.projection.int8Teams && rows <= kMostRows && g.size() == 1 && u.size() == 1 &&
+  return calibration.projection.int8Teams && rows <= kMaximumInt8PairRows && g.size() == 1 && u.size() == 1 &&
          !g.front().isFloat() && g.front().kernelFormat() == u.front().kernelFormat() &&
          quant_prefill_int8_team_format(u.front().kernelFormat()) && !gate.rotation && !up.rotation &&
          !gate.planeInputs() && !up.planeInputs();

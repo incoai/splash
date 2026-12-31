@@ -40,6 +40,16 @@ class OpenTurn:
     tokens: array | None
 
 
+class _TurnStore:
+    def __init__(self, budget):
+        self.kept = LRUCache(budget)
+        self.place = lambda: None
+        self.path = None
+        self.failed = False
+        self.lock = threading.Lock()
+        self.cipher = None
+
+
 class GeneratedTurns:
     """The turns generated here, each cut after every tag that may open a call, so that
     one changed call leaves the parts before it. A part is found by the text up to
@@ -52,13 +62,8 @@ class GeneratedTurns:
 
     def __init__(self, tokenizer, added, quote, chat_format=None):
         self.enabled = False
-        self.kept = LRUCache(self.BUDGET_BYTES)
-        self.place = lambda: None
-        # The file that place() named last, whose turns are in `kept` too.
-        self.path = None
-        # The last use of the file failed, so it lacks turns that it should hold.
-        self.failed = False
-        self.lock = threading.Lock()
+        self._store = _TurnStore(self.BUDGET_BYTES)
+        self.namespace = b""
         if chat_format is None:
             return
         self.backend = tokenizer.backend_tokenizer
@@ -79,11 +84,59 @@ class GeneratedTurns:
         self.value = syntax.value_open
         self.object = syntax.name_close if syntax.arguments == "object" else None
 
+    def share(self, other, namespace):
+        """Share the bounded store and file, while keeping a separate token identity."""
+        self._store = other._store
+        self.namespace = namespace
+
+    @property
+    def kept(self):
+        return self._store.kept
+
+    @property
+    def place(self):
+        return self._store.place
+
+    @place.setter
+    def place(self, value):
+        self._store.place = value
+
+    @property
+    def path(self):
+        return self._store.path
+
+    @path.setter
+    def path(self, value):
+        self._store.path = value
+
+    @property
+    def failed(self):
+        return self._store.failed
+
+    @failed.setter
+    def failed(self, value):
+        self._store.failed = value
+
+    @property
+    def lock(self):
+        return self._store.lock
+
+    @property
+    def cipher(self):
+        return self._store.cipher
+
+    @cipher.setter
+    def cipher(self, value):
+        self._store.cipher = value
+
     def digest(self, text, end, salt, known=None):
         """The digest of the salt and of `text` up to `end`, a tag's end, and `end`. It
         goes on from `known`, that of a shorter start of the text, if there is one."""
         if known is None or known[1] > end:
-            known = _digest(salt), 0
+            digest = _digest(salt)
+            if self.namespace:
+                digest.update(self.namespace)
+            known = digest, 0
         digest, begin = known[0].copy(), known[1]
         digest.update(self._before(text[begin:end]))
         return digest, end

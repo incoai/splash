@@ -9,7 +9,8 @@ port `--port` sets. Any API key works unless the server
 `model` names the served model or one of its
 [aliases](server.md#api-model-aliases), as `/v1/models` lists them; another name
 returns 404. Chat, text completion and Responses requests may leave it out or
-empty; Messages requires it.
+empty; Messages requires it. Registered [LoRA adapters](lora.md#adapter-management)
+also appear in `/v1/models`; select one by sending its name in `model`.
 
 ## Endpoints
 
@@ -22,6 +23,7 @@ empty; Messages requires it.
 | `POST /v1/messages` | Anthropic Messages |
 | `POST /v1/messages/count_tokens`, `/v1/chat/completions/count_tokens` | A request's prompt tokens, images included, as `{"input_tokens": N}`, without inference |
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases: the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`) and what [reasoning efforts](server.md#default-reasoning-effort) do |
+| `GET`, `POST /v1/adapters`; `POST /v1/adapters/unload` | List, register or unload local LoRA adapters ([LoRA guide](lora.md#adapter-management)) |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
 | `POST /v1/memory/release` | Frees the model's memory now, as `--idle-release` does; the next request loads it again. No body, or `{}`. Answers `200` with `{"released": true, "weights": …}`; `409 engine_busy` while a request runs or the weights load; `503 engine_busy` when the engine does not answer within 5 s; `503 engine_recovering` or `server_shutdown`; `500 engine_failed` once the engine has stopped for good |

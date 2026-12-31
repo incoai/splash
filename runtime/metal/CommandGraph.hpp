@@ -85,6 +85,15 @@ public:
     ComputeDispatch &dispatch = dispatches_.back();
     dispatch.addresses = {nextIndex(dispatch), std::move(buffers), writes};
   }
+  // A second independent address table, after the first.
+  void alsoAddresses(std::shared_ptr<const std::vector<MetalBuffer>> buffers, bool writes = false) {
+    if (dispatches_.empty()) throw std::logic_error("an address table needs a dispatch");
+    if (!buffers || buffers->empty()) throw std::invalid_argument("an address table needs a buffer");
+    ComputeDispatch &dispatch = dispatches_.back();
+    if (!dispatch.addresses.buffers || dispatch.extraAddresses.buffers)
+      throw std::logic_error("a second address table needs exactly one preceding table");
+    dispatch.extraAddresses = {dispatch.addresses.index + 1, std::move(buffers), writes};
+  }
 
   // Specializes the last dispatch's pipeline, further at each call; indices below the highest that are not named are 0.
   struct FunctionConstant {
@@ -239,7 +248,8 @@ private:
     return dispatches_.back();
   }
   static uint32_t nextIndex(const ComputeDispatch &dispatch) noexcept {
-    return static_cast<uint32_t>(dispatch.buffers.size() + dispatch.bytes.size());
+    return static_cast<uint32_t>(dispatch.buffers.size() + dispatch.bytes.size() +
+                                 bool(dispatch.addresses.buffers) + bool(dispatch.extraAddresses.buffers));
   }
 
   template <class Params> const void *store(const Params &params) {

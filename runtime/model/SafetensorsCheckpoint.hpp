@@ -4,6 +4,7 @@
 #include "model/WeightSource.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -39,6 +40,8 @@ public:
   // Module names omit the tensor suffix, e.g. ".tq_words".
   [[nodiscard]] const OqhProjection *oqh(std::string_view module) const noexcept;
   [[nodiscard]] std::vector<std::string> names(std::string_view prefix) const;
+  // Hashes the open shards using bounded reads; does not reopen their paths.
+  [[nodiscard]] std::string contentDigest(const std::function<void()> &checkCancelled = {}) const;
   void checkUnchanged() const;
 private:
   struct Impl;

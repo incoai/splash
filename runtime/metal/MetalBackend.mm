@@ -1096,7 +1096,7 @@ struct MetalBackend::Impl {
         __strong id<MTLComputePipelineState> pipeline = nil;
         // Among its command's tables, or kNoTable.
         static constexpr size_t kNoTable = SIZE_MAX;
-        size_t table = kNoTable;
+        std::array<size_t, 2> tables{kNoTable, kNoTable};
     };
 
     // A validated command. Dispatches that reach the same buffers share a table; the ticket takes retainedAllocations.
@@ -1495,7 +1495,6 @@ struct MetalBackend::Impl {
         }
         PreparedCommand command;
         command.dispatches.reserve(dispatches.size());
-        // A command has at most a table per dispatch.
         command.tables.reserve(dispatches.size());
         // The index may be from an earlier command, even one whose preparation failed.
         const auto retain = [&](const std::shared_ptr<MetalAllocation> &allocation) {
@@ -1553,7 +1552,11 @@ struct MetalBackend::Impl {
                 claim(binding.index);
             }
             // An address table takes its entry as bytes do; its buffers are checked and resolved once per command.
-            if (const std::vector<MetalBuffer> *source = dispatch.addresses.buffers.get()) {
+            const AddressTable *bindings[] = {&dispatch.addresses, &dispatch.extraAddresses};
+            for (size_t tableIndex = 0; tableIndex < 2; ++tableIndex) {
+                const AddressTable &binding = *bindings[tableIndex];
+                const std::vector<MetalBuffer> *source = binding.buffers.get();
+                if (!source) continue;
                 if (source->empty() || source->size() * sizeof(uint64_t) > kBytesArgumentLimit) {
                     std::ostringstream message;
                     message << "compute dispatch '" << dispatch.pipelineName << "' reaches " << source->size()
@@ -1561,7 +1564,7 @@ struct MetalBackend::Impl {
                     throw MetalBackendError(message.str());
                 }
                 const auto known = std::ranges::find(command.tables, source, &PreparedTable::source);
-                item.table = static_cast<size_t>(known - command.tables.begin());
+                item.tables[tableIndex] = static_cast<size_t>(known - command.tables.begin());
                 if (known == command.tables.end()) {
                     PreparedTable &table = command.tables.emplace_back();
                     table.source = source;
@@ -1577,8 +1580,8 @@ struct MetalBackend::Impl {
                         if (!allocation->reaches.empty()) table.reaching.push_back(buffer.impl_.get());
                     }
                 }
-                claim(dispatch.addresses.index);
-                const PreparedTable &table = command.tables[item.table];
+                claim(binding.index);
+                const PreparedTable &table = command.tables[item.tables[tableIndex]];
                 if (writes)
                     for (const MetalBuffer &written : *writes)
                         if (std::ranges::find(table.allocations, written.impl_->allocation.get()) !=
@@ -1987,12 +1990,14 @@ struct MetalBackend::Impl {
             }
             for (const BytesBinding &binding : dispatch.bytes)
                 [encoder setBytes:binding.data length:binding.sizeBytes atIndex:binding.index];
-            if (item.table != PreparedDispatch::kNoTable) {
-                encoderResidency.listed(item.table, dispatch.addresses.writes);
-                const PreparedTable &table = tables[item.table];
+            const AddressTable *bindings[] = {&dispatch.addresses, &dispatch.extraAddresses};
+            for (size_t i = 0; i < 2; ++i) {
+                if (item.tables[i] == PreparedDispatch::kNoTable) continue;
+                encoderResidency.listed(item.tables[i], bindings[i]->writes);
+                const PreparedTable &table = tables[item.tables[i]];
                 [encoder setBytes:table.addresses.data()
                            length:table.addresses.size() * sizeof(uint64_t)
-                          atIndex:dispatch.addresses.index];
+                          atIndex:bindings[i]->index];
             }
             const IndirectGrid &grid = dispatch.indirectThreadgroups;
             if (grid.buffer) {
@@ -2523,17 +2528,20 @@ MetalBuffer MetalBackend::view(const MetalBuffer &base,
     if (base.impl_->allocation->accounting.get() != impl_->accounting.get()) {
         throw MetalBackendError("Metal buffer belongs to another backend");
     }
-    if (!lengthBytes || offsetBytes > base.impl_->lengthBytes ||
-        lengthBytes > base.impl_->lengthBytes - offsetBytes) {
+    return base.view(offsetBytes, lengthBytes);
+}
+
+MetalBuffer MetalBuffer::view(uint64_t offsetBytes, uint64_t lengthBytes) const {
+    if (!impl_) throw MetalBackendError("cannot view an empty Metal buffer");
+    if (!lengthBytes || offsetBytes > impl_->lengthBytes || lengthBytes > impl_->lengthBytes - offsetBytes) {
         std::ostringstream message;
         message << "Metal buffer view is out of range: offset=" << offsetBytes
-                << " length=" << lengthBytes
-                << " base_length=" << base.impl_->lengthBytes;
+                << " length=" << lengthBytes << " base_length=" << impl_->lengthBytes;
         throw MetalBackendError(message.str());
     }
-    auto result = std::make_shared<MetalBuffer::Impl>();
-    result->allocation = base.impl_->allocation;
-    result->offsetBytes = base.impl_->offsetBytes + offsetBytes;
+    auto result = std::make_shared<Impl>();
+    result->allocation = impl_->allocation;
+    result->offsetBytes = impl_->offsetBytes + offsetBytes;
     result->lengthBytes = lengthBytes;
     return MetalBuffer(std::move(result));
 }
