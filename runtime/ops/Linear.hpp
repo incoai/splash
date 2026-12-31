@@ -333,8 +333,8 @@ struct LinearBuffers final {
   LinearScratch scratch{};
   // A plan that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
-  // With the hyper-connection's streams, a Q8_0 rows plan's rows also write the low step's Table16 tile and sums
-  // (silu(low / streams)) into the scratch for its up projection.
+  // Request the low Table16 tile and sums (silu(low / streams)) from a Q8_0 register projection.
+  // An empty result means the fast path was unavailable and the caller must still run the low step.
   uint32_t hyperStreams = 0;
 };
 

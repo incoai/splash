@@ -715,7 +715,9 @@ PreparedInput Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBu
   if (b.prepared.layout != LinearInput::Table16 || !b.prepared.source.sameView(b.input))
     graph.add("decode_linear_gguf_prepare", {b.input, b.scratch.input, b.scratch.sums}, k,
               {k / 32, lanes, 1}, {128, 1, 1});
-  const PreparedInput prepared{b.input, LinearInput::Table16};
+  // A requested low epilogue fell back to a regular projection. The table holds the original input,
+  // even when the input and output have the same view. Let addMix construct the actual low table.
+  const PreparedInput prepared = b.hyperStreams ? PreparedInput{} : PreparedInput{b.input, LinearInput::Table16};
   if (single && single->kernelFormat() == GGUF_FMT_Q6K && k == quant_register_unit(GGUF_FMT_Q6K)) {
     graph.add("gguf_decode_sg_q6k_unit", {b.scratch.input, b.scratch.sums, single->plane0, single->plane1Slot(),
                                           single->meta, b.output}, n,
