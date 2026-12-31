@@ -519,7 +519,7 @@ bool MemoryGovernor::controlPass(double nowMilliseconds) {
       nextHostPassMilliseconds_ = nowMilliseconds + kHostSettleMilliseconds;
     } else if (const uint64_t deficit =
                    hostRule(sampleHost()).deficitBytes(refused, ledger_.returning().landingBytes)) {
-      pass = hostPass(std::min(kHostMarginBytes, deficit), refused != 0);
+      pass = hostPass(std::min(kHostMarginBytes, deficit), refused != 0 || released_);
     }
   }
   if (pass)

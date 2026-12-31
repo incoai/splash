@@ -9,6 +9,7 @@
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string_view>
 #include <variant>
@@ -24,9 +25,8 @@ inline constexpr uint64_t kFlintSlidingLayers = [] {
 }();
 
 struct FlintLayout final : QwenHybridLayout {
-  // Its config.json holds the model's keys at its top level.
   static constexpr std::string_view modelType = "flint";
-  static constexpr bool flatConfig = true;
+  static constexpr std::array<std::string_view, 1> flatModelTypes{modelType};
   static constexpr std::string_view ggufArchitecture = "flint";
 
   constexpr FlintLayout()

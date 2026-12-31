@@ -112,6 +112,7 @@ const char *epilogueName(LinearEpilogue e) {
     case LinearEpilogue::UpWithGate: return "up-with-gate";
     case LinearEpilogue::HyperLow: return "hyper-low";
     case LinearEpilogue::HyperMix: return "hyper-mix";
+    case LinearEpilogue::ClampedSquare: return "clamped-square";
   }
   return "?";
 }
@@ -286,6 +287,11 @@ Interval withGate(Interval up, float gate) {
   if (std::min(std::fabs(lo), std::fabs(hi)) < kSmallestNormal) return {std::min(lo, 0.0), std::max(hi, 0.0)};
   return {lo, hi};
 }
+// relu(16 tanh(v / 16))^2 of an interval, which its fp32 arithmetic moves a few steps.
+double clampedSquare(double v) { return std::pow(16 * std::tanh(std::max(v, 0.0) / 16), 2); }
+Interval withClampedSquare(Interval p) {
+  return {clampedSquare(p.lo) * (1 - 0x1p-20), clampedSquare(p.hi) * (1 + 0x1p-20)};
+}
 // silu takes its extremes at the interval's ends and at its minimum; zero is right too where withGate allows it.
 Interval withLow(Interval p) {
   constexpr double kSmallestNormal = 0x1p-126, kLargestDivisorExponent = 126, kSiluMinimum = -1.2784645427610738;
@@ -459,6 +465,7 @@ void checkValues(const Outcome &out, const Want &want, const Want &gate, const s
           break;
         case LinearEpilogue::UpWithGate: check("the output", i, out.output[i], withGate(p, bf16ToFloat(aux[i]))); break;
         case LinearEpilogue::HyperLow: check("the output", i, out.output[i], withLow(p)); break;
+        case LinearEpilogue::ClampedSquare: check("the output", i, out.output[i], withClampedSquare(p)); break;
         case LinearEpilogue::HyperMix: break;
         case LinearEpilogue::GateUp:
           check("the gate", i, out.gate[i], gate(i));
@@ -551,7 +558,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, ui
       const std::vector<Dot> dots = products({&w}, columns, x, mostRows);
       const std::vector<Dot> gateDots = products({&g}, columns, x, mostRows);
       for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp,
-                                            LinearEpilogue::HyperLow})
+                                            LinearEpilogue::ClampedSquare, LinearEpilogue::HyperLow})
         for (const uint32_t splits : kSplits) {
           if (epilogue == LinearEpilogue::HyperLow && !matrix) break;
           if (!takesSplits(tile, w.format, K, splits) || !takesSplits(tile, g.format, K, splits)) continue;
@@ -725,7 +732,7 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
         const std::vector<Dot> gateDots = products({&g}, columns, x, GGUF_COLUMN_ROWS);
         for (uint32_t live = 1; live <= GGUF_COLUMN_ROWS; ++live)
           for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp,
-                                                LinearEpilogue::HyperLow}) {
+                                                LinearEpilogue::HyperLow, LinearEpilogue::ClampedSquare}) {
             const std::string label = std::string(fmtName(f)) + " K=" + std::to_string(K) +
                                       (inputs == Inputs::Sparse ? " sparse " : " dense ") + epilogueName(epilogue) +
                                       " live=" + std::to_string(live);
@@ -1172,7 +1179,8 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     if (!testedFormat(formats[i])) continue;
     const Tensor w = tensor(backend, formats[i], 1024, K);
     const Projection p = projection({&w}, w.N);
-    for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
+    for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate,
+                                   LinearEpilogue::ClampedSquare})
       chunks(p, {&w}, e, fmtName(w.format));
     // A gate/up pair of a decode tile's rows as one plan: a gate pass into the gate scratch, then the up pass over it.
     const Tensor g = tensor(backend, formats[(i + 3) % formats.size()], w.N, K);
@@ -1201,8 +1209,8 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
           ", plain/residual/gate-up/up-with-gate and fused segments, the prefill tile over 200-, 168- and 136-row chunks" +
           (matrixRuns(linear) ? "" : " and staged chunks of 8-192 rows (S 1 and " + std::to_string(splitChunk) +
                                          (stagedTakesSplits(K, 8) ? ", and 8 past 32 rows" : "") + ")") +
-          " within fp64, equal to the prefill tile unsplit, whose rows no row group changes; a fused chunk in one "
-          "dispatch, bitwise its segments' own; a chunk's last rows alone bitwise the chunk's");
+          " within fp64, equal to the prefill tile unsplit, whose rows no row group changes; a fused chunk bitwise its "
+          "segments' own; a chunk's last rows alone, fused segments in one dispatch, bitwise the chunk's");
 }
 
 // ---------------------------------------------------------------- int8 decode
@@ -1672,6 +1680,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     // The output of products `d` through the epilogue.
     const auto output = [&](double d, double a) {
       if (epilogue == LinearEpilogue::Residual) return d + a;
+      if (epilogue == LinearEpilogue::ClampedSquare) return clampedSquare(d);
       return epilogue == LinearEpilogue::UpWithGate ? d * silu(a) : d;
     };
     std::vector<std::pair<Outcome, double>> split;
@@ -1691,7 +1700,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
         const double rounded = roundedDots[scales[c]][i].value;
         const double got = bf16ToFloat(out.output[i]), tile = bf16ToFloat(base.output[i]), a = bf16ToFloat(aux[i]),
                      want = output(dots[i].value, a),
-                     scale = epilogue == LinearEpilogue::UpWithGate ? want : dots[i].value;
+                     scale = epilogue == LinearEpilogue::UpWithGate || epilogue == LinearEpilogue::ClampedSquare
+                                 ? want
+                                 : dots[i].value;
         if (!std::isfinite(got)) {
           ++nonfinite;
           continue;
@@ -1739,12 +1750,14 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     for (const uint32_t K : {1280u, 5120u}) {
       const Tensor t = tensor(backend, f, 1024, K);
       const Projection p = projection({&t}, t.N);
-      for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
+      for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate,
+                                     LinearEpilogue::ClampedSquare})
         for (const uint32_t rows : {224u, 168u, 136u, 65u})
           for (const bool outliers : {false, true}) chunk(p, {&t}, e, rows, outliers, fmtName(f));
       // A step's rows on the matrix tile, in one group of rows and in two.
       if (quant_prefill_int8_plane_format(f))
-        for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
+        for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate,
+                                       LinearEpilogue::ClampedSquare})
           for (const uint32_t rows : {32u, 17u, 16u, 1u}) chunk(p, {&t}, e, rows, rows % 16 != 0, fmtName(f));
       // 600 rows: 19 row tiles, whose walks of 4 (K 1280) and 8 (K 5120) take whole blocks of them down each column,
       // then one of 3; 260 rows: 9 row tiles, whose last block is one; 128: 4, a whole stack of 8-bit weights.

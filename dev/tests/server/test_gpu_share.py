@@ -1,5 +1,4 @@
-"""POST /v1/gpu-share over HTTP: a whole percent from 50 to 100, answered with the
-engine's report."""
+"""POST /v1/gpu-share over HTTP."""
 
 import json
 import unittest
@@ -80,8 +79,7 @@ class GpuShareTests(HarnessTestCase):
                 self.assertEqual((status, payload["error"]["code"]), (503, code))
 
     def test_a_share_the_engine_has_not_answered_yet_is_accepted(self):
-        # Written to an engine in a long command, which takes it once the
-        # command ends: 202, with the share it takes.
+        # To an engine in a long command, which takes it once the command ends: 202.
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         with mock.patch.object(runtime, "set_gpu_share", return_value=None):

@@ -7,6 +7,7 @@
 #include "ops/DenseAttention.hpp"
 #include "ops/InklingVision.hpp"
 #include "ops/MuseGlimmerVision.hpp"
+#include "ops/PixtralVision.hpp"
 
 #include <algorithm>
 #include <array>
@@ -90,6 +91,11 @@ void requireEncoderPatches(uint32_t maximumPatches) {
     throw std::invalid_argument("vision scratch must cover a positive multiple of four patches");
 }
 
+double blockProducts(const VisionLayout &layout, ImageGrid grid) noexcept {
+  const auto patches = static_cast<double>(grid.patches() * grid.frames), hidden = double(layout.hiddenSize);
+  return patches * hidden * (4.0 * hidden + 2.0 * layout.intermediateSize + 2.0 * patches);
+}
+
 uint64_t ScratchArena::bytes(std::span<const uint64_t> sizes) {
   constexpr std::string_view what = "vision scratch byte count";
   uint64_t total = 0;
@@ -112,6 +118,7 @@ ScratchArena::ScratchArena(metal::MetalBackend &backend, std::span<const uint64_
 
 uint64_t ImageEncoder::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
   if (layout.tower == VisionTower::MuseGlimmer) return MuseGlimmerVision::scratchBytes(layout, maximumPatches);
+  if (layout.tower == VisionTower::Pixtral) return PixtralVision::scratchBytes(layout, maximumPatches);
   return layout.tower == VisionTower::Inkling ? InklingVision::scratchBytes(layout, maximumPatches)
                                               : Vision::scratchBytes(layout, maximumPatches);
 }
@@ -122,6 +129,8 @@ std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, c
     return std::make_shared<InklingVision>(backend, model, maximumPatches);
   if (model.layout.tower == VisionTower::MuseGlimmer)
     return std::make_shared<MuseGlimmerVision>(backend, model, maximumPatches);
+  if (model.layout.tower == VisionTower::Pixtral)
+    return std::make_shared<PixtralVision>(backend, model, maximumPatches);
   return std::make_shared<Vision>(backend, model, maximumPatches);
 }
 
@@ -138,7 +147,7 @@ void ImageEncoder::preparePipelines(metal::MetalBackend &backend, const VisionWe
                              metal::BufferStorage::Private, "image embeddings");
   CommandGraph graph;
   graph.prepareAlternates();
-  encoder->encode(graph, grid, pixels, embeddings);
+  encoder->encode(graph, grid, pixels, embeddings, {0, model.layout.depth});
   backend.preparePipelines(graph.dispatches());
 }
 
@@ -163,7 +172,7 @@ Vision::Vision(metal::MetalBackend &backend, const VisionWeights &model,
 
 void Vision::encode(CommandGraph &graph, ImageGrid grid,
                     const MetalBuffer &pixels,
-                    const MetalBuffer &embeddings) const {
+                    const MetalBuffer &embeddings, EncoderBlocks blocks) const {
   const VisionLayout &layout = model_.layout;
   if (!grid.valid() || grid.patches() > maximumPatches_) {
     throw std::invalid_argument("image grid exceeds the vision encoder");
@@ -194,17 +203,20 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   const MetalBuffer &qkv = scratch(Scratch::Qkv);
   const MetalBuffer &context = scratch(Scratch::Context);
 
-  graph.add("vision_patchify", {pixels, scratch(Scratch::Patches)}, gridParams,
-            {tokens, 1, 1});
-  // The positions start the residual stream the patch embedding adds to.
-  graph.add("vision_prepare_positions",
-            {model_.positionTable, hidden, scratch(Scratch::RopeCos),
-             scratch(Scratch::RopeSin)},
-            gridParams, {tokens, 1, 1});
-  dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.patchDimension, scratch(Scratch::Patches),
-             hidden, tokens, DenseEpilogue::Residual);
+  if (!blocks.first) {
+    graph.add("vision_patchify", {pixels, scratch(Scratch::Patches)}, gridParams,
+              {tokens, 1, 1});
+    // The positions start the residual stream the patch embedding adds to.
+    graph.add("vision_prepare_positions",
+              {model_.positionTable, hidden, scratch(Scratch::RopeCos),
+               scratch(Scratch::RopeSin)},
+              gridParams, {tokens, 1, 1});
+    dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.patchDimension, scratch(Scratch::Patches),
+               hidden, tokens, DenseEpilogue::Residual);
+  }
 
-  for (const VisionBlock &block : model_.blocks) {
+  for (uint32_t index = blocks.first; index < blocks.end; ++index) {
+    const VisionBlock &block = model_.blocks[index];
     Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
     dense_.add(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens);
     // Zeroes the padded key tokens too, so that every key tile is finite under the softmax mask.
@@ -222,6 +234,8 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
                scratch(Scratch::Intermediate), hidden, tokens, DenseEpilogue::Residual);
   }
 
+  if (blocks.end < layout.depth)
+    return;
   // Four consecutive block-major patches form one merged token.
   Normalization::addLayer(graph, hidden, model_.mergerNorm, normalized, hiddenSize, tokens, epsilon);
   dense_.add(graph, model_.mergerUpProjection, layout.mergedHiddenSize, layout.mergedHiddenSize, normalized,

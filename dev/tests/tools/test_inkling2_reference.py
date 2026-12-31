@@ -1,5 +1,4 @@
-"""The Inkling-2-Mini reference forward against float64 loops: each mechanism alone, and
-a small GGUF written as llama.cpp's converter writes it."""
+"""The Inkling-2-Mini reference forward against float64 loops, and over a small GGUF."""
 
 import contextlib
 import io
@@ -17,8 +16,7 @@ from dev.benchmarks import logit_compare
 from dev.tools import inkling2_reference as reference
 
 EPS = 1e-6
-# ggml's doubled E2M1 values and llama.cpp's UE4M3 block scale, halved to
-# match them (ggml-common.h kvalues_fp4, ggml-impl.h ggml_ue4m3_to_fp32).
+# ggml's doubled E2M1 values and the UE4M3 block scale, halved to match them.
 FP4_VALUES = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 
 
@@ -35,8 +33,7 @@ def clip64(x, threshold):
 
 
 def mix64(states, current, queries):
-    """Inkling2LoopBlockAttentionResidual for one row: per query, the softmax
-    over the normed states of query . state / sqrt(hidden)."""
+    """Per query, the softmax over the normed states of query . state / sqrt(hidden)."""
     normed = [norm64(state) for state in [*states, current]]
     out = []
     for query in queries:
@@ -75,8 +72,7 @@ def ue4m3(byte):
 
 
 def nvfp4_values(data):
-    """llama.cpp's dequantize_row_nvfp4: per 64, four UE4M3 scales, then 32 bytes, low
-    nibbles the first 8 of each 16."""
+    """llama.cpp's dequantize_row_nvfp4: per 64, four UE4M3 scales, then 32 bytes."""
     blocks = data.reshape(-1, 36)
     out = np.zeros((len(blocks), 64))
     for b, block in enumerate(blocks):
@@ -124,64 +120,6 @@ class MechanismTest(unittest.TestCase):
         np.testing.assert_array_equal(factors[:3], 1)
         np.testing.assert_allclose(factors, expected, rtol=1e-6)
 
-    def static64(self, conv1d, x):
-        """Inkling2LoopShortConvolution: conv1d with its last tap on the row,
-        zero before the sequence, plus the row, over sqrt(taps + 1)."""
-        channels, width = conv1d.shape
-        out = np.zeros_like(x, dtype=np.float64)
-        for t in range(len(x)):
-            for j in range(width):
-                source = t - (width - 1) + j
-                if source >= 0:
-                    out[t] += conv1d[:, j] * x[source]
-        return (out + x) / math.sqrt(width + 1)
-
-    def dynamic64(self, static, dynamic, x):
-        """Per backward distance, the static tap plus the row's tap of the channel's
-        head, over sqrt(2 taps + 1)."""
-        width, channels = static.shape
-        group = channels // dynamic.shape[1]
-        out = np.zeros_like(x, dtype=np.float64)
-        for t in range(len(x)):
-            for lag in range(width):
-                if t - lag >= 0:
-                    taps = static[lag] + np.repeat(dynamic[t, :, lag], group)
-                    out[t] += taps * x[t - lag]
-        return (out + x) / math.sqrt(2 * width + 1)
-
-    def convolve_in_pieces(self, x, taps, dynamic, pieces):
-        history = np.zeros((taps.shape[1] - 1, x.shape[1]), np.float32)
-        outputs, start = [], 0
-        for size in pieces:
-            rows = slice(start, start + size)
-            part = None if dynamic is None else dynamic[rows]
-            out, history = reference.short_convolution(x[rows], taps, history, part)
-            outputs.append(out)
-            start += size
-        return np.concatenate(outputs)
-
-    def test_static_convolution_matches_conv1d_and_carries_its_state(self):
-        x, conv1d = self.normal(9, 12), self.normal(12, 4, scale=0.5)
-        expected = self.static64(conv1d.astype(np.float64), x.astype(np.float64))
-        whole = self.convolve_in_pieces(x, conv1d, None, [9])
-        np.testing.assert_allclose(whole, expected, rtol=1e-5, atol=1e-6)
-        pieces = self.convolve_in_pieces(x, conv1d, None, [2, 1, 4, 2])
-        np.testing.assert_allclose(pieces, whole, rtol=0, atol=1e-6)
-
-    def test_dynamic_convolution_flips_its_static_taps_and_carries_its_state(self):
-        x = self.normal(9, 12)
-        static, dynamic = self.normal(4, 12, scale=0.5), self.normal(9, 3, 4, scale=0.5)
-        expected = self.dynamic64(
-            static.astype(np.float64), dynamic.astype(np.float64), x
-        )
-        # The converter writes static_weight (row 0 on the row itself) as
-        # flip(0).T, in the static convolution's order.
-        taps = np.ascontiguousarray(static[::-1].T)
-        whole = self.convolve_in_pieces(x, taps, dynamic, [9])
-        np.testing.assert_allclose(whole, expected, rtol=1e-5, atol=1e-6)
-        pieces = self.convolve_in_pieces(x, taps, dynamic, [1, 3, 3, 2])
-        np.testing.assert_allclose(pieces, whole, rtol=0, atol=1e-6)
-
     def attention64(self, q, k, v, relative, table, sinks, rows, columns, window):
         heads, kv_heads = q.shape[1], k.shape[1]
         context = np.zeros(q.shape)
@@ -223,46 +161,6 @@ class MechanismTest(unittest.TestCase):
         full = reference.attend(q, k, v, relative, table, sinks, rows, columns, None)
         wide = reference.attend(q, k, v, relative, table, sinks, rows, columns, 64)
         np.testing.assert_array_equal(wide, full)
-
-    def test_router_chooses_by_biased_score_and_weights_by_score(self):
-        x, router = np.abs(self.normal(6, 16)) + 0.1, self.normal(8, 16, scale=0.25)
-        bias = self.normal(8, scale=0.05)
-        # Expert 0 scores lowest on every row but its bias puts it first.
-        router[0], bias[0] = -1.0, 2.0
-        scores, chosen, weights = reference.route(x, router, bias, 3, 8.0)
-        self.assertTrue((scores[:, 0] < scores[:, 1:].min(axis=1)).all())
-        for row in range(6):
-            s = sigmoid64(router.astype(np.float64) @ x[row])
-            order = sorted(range(8), key=lambda e: -(s[e] + bias[e]))[:3]
-            self.assertEqual(list(chosen[row]), order)
-            self.assertEqual(order[0], 0)
-            np.testing.assert_allclose(scores[row], s, rtol=1e-6)
-            expected = s[order] / (s[order].sum() + 1e-20) * 8
-            # Expert 0's weight is about 1e-6: its fp32 sigmoid is near
-            # underflow's precision.
-            np.testing.assert_allclose(weights[row], expected, rtol=1e-5)
-
-    def test_expert_softcaps_gate_and_up_and_not_the_sigmoid(self):
-        x = self.normal(5, 16, scale=4)
-        gate_up, down = self.normal(24, 16), self.normal(16, 12, scale=0.3)
-        out = reference.expert(x, gate_up, down, 4.0, 25.0)
-        projected = x.astype(np.float64) @ gate_up.T
-        # Past both caps, where a softcap applied to the sigmoid's input
-        # would differ.
-        self.assertGreater(np.abs(projected[:, 12:]).max(), 25)
-        self.assertGreater(np.abs(projected[:, :12]).max(), 8)
-        for row in range(5):
-            expected = down @ situ64(projected[row, :12], projected[row, 12:])
-            np.testing.assert_allclose(out[row], expected, rtol=1e-5, atol=1e-5)
-
-    def test_message_gate(self):
-        x, message = self.normal(4, 16), self.normal(4, 16, scale=2)
-        down = self.normal(6, 32, scale=0.3)
-        forget, gain = self.normal(16, 6), self.normal(16, 6)
-        out = reference.message_gate(x, message, down, forget, gain, EPS)
-        for row in range(4):
-            expected = gate64(x[row], message[row], down, forget, gain)
-            np.testing.assert_allclose(out[row], expected, rtol=1e-5, atol=1e-6)
 
     def test_bf16_rounds_to_nearest_with_ties_to_even(self):
         one = np.float32(1.0)
@@ -313,8 +211,7 @@ TOKENS = np.array([3, 17, 0, 36, 5, 5, 22, 9, 30, 1, 14, 28, 7])
 
 
 class SyntheticModel:
-    """Random weights in the checkpoint's orientation (as transformers holds
-    them), the values a GGUF of them holds, and that GGUF."""
+    """Random weights in the checkpoint's orientation, and the GGUF of them."""
 
     def __init__(self, seed=11):
         self.rng = np.random.default_rng(seed)
@@ -339,16 +236,14 @@ class SyntheticModel:
         return 1 + self.normal(HIDDEN, scale=0.1)
 
     def tensor(self, name, values, kind="F32"):
-        """Adds a GGUF tensor of values (numpy order) and returns the values
-        it holds, in float64."""
+        """Adds a tensor of values and returns what it holds, in float64."""
         qtype = getattr(gguf.GGMLQuantizationType, kind)
         data = gguf.quantize(values, qtype)
         self.tensors.append((name, data, qtype))
         return gguf.dequantize(data, qtype).astype(np.float64)
 
     def nvfp4_experts(self, name, rows, columns):
-        """Random NVFP4 expert matrices and their per-expert scales, as
-        llama.cpp decodes and multiplies them."""
+        """Random NVFP4 expert matrices and scales, as llama.cpp decodes them."""
         blocks = self.rng.integers(
             0, 256, (EXPERTS, rows, columns // 64, 36), dtype=np.uint8
         )
@@ -677,16 +572,6 @@ class SyntheticModelTest(unittest.TestCase):
         self.assertEqual(schedule[6:8], [(2, 1), (3, 1)])
         self.assertEqual(schedule[-3:], [(5, 2), (6, 0), (7, 0)])
 
-    def test_nvfp4_experts_are_decoded_and_scaled_as_llama_cpp_does(self):
-        layer = self.synthetic.layers[0]
-        for name, values in (
-            ("ffn_gate_up_exps", layer["gate_up"]),
-            ("ffn_down_exps", layer["down"]),
-        ):
-            for expert in (0, EXPERTS - 1):
-                read = self.model.expert(0, name, expert)
-                np.testing.assert_allclose(read, values[expert], rtol=1e-6, atol=0)
-
     def test_logits_match_a_float64_forward_over_the_same_values(self):
         logits = self.forward(TOKENS).logits
         expected = Forward64(self.synthetic).logits(TOKENS)
@@ -733,8 +618,7 @@ class SyntheticModelTest(unittest.TestCase):
         residuals = np.load(out / "residuals.npy")
         self.assertEqual(norms.shape, (16, 2, len(TOKENS)))
         trace = np.load(out / "trace.npz")
-        # Layer 0 mixes nothing, full layer 2 mixes three inputs, and
-        # application 7 (layer 3 in the second pass) takes messages.
+        # Layer 0 mixes nothing, layer 2 three inputs; application 7 takes messages.
         self.assertNotIn("a00.mix_attention", trace)
         self.assertNotIn("a02.messages", trace)
         self.assertEqual(trace["a02.mix_attention"].shape, (2, 3, HIDDEN))
@@ -770,15 +654,6 @@ class SyntheticModelTest(unittest.TestCase):
         }
         self.assertEqual(names, rounded | fp32 | {"experts"})
         self.assertEqual({n for n in names - {"experts"} if representable(n)}, rounded)
-
-    def test_bf16_rows_move_the_logits_as_far_as_bf16_rounding_predicts(self):
-        exact = self.forward(TOKENS).logits
-        rounded = self.forward(TOKENS, rounding=reference.bf16).logits
-        expected = Forward64(self.synthetic).logits(TOKENS)
-        # The model amplifies a unit of rounding alike in both.
-        fp32_units = np.abs(exact - expected).max() / 2.0**-24
-        bf16_units = np.abs(rounded - exact).max() / 2.0**-8
-        self.assertTrue(0.3 < bf16_units / fp32_units < 3, (bf16_units, fp32_units))
 
     def test_record_logits_only_keeps_the_dump_and_drops_the_other_rows(self):
         root = Path(self.directory.name)

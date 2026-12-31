@@ -1,4 +1,5 @@
 #include "TestChecks.hpp"
+#include "TestRegistry.hpp"
 #include "engine/CacheDirectory.hpp"
 
 #include <dlfcn.h>
@@ -17,7 +18,6 @@
 #include <fstream>
 #include <future>
 #include <initializer_list>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -132,6 +132,8 @@ extern "C" int fsync(int descriptor) {
 
 namespace {
 
+constexpr std::string_view testArea = "cache-directory";
+
 // A namespace's name, 32 lowercase hex digits, and one of 32 `digit`s.
 const std::string kNamespace = "0123456789abcdef0123456789abcdef";
 std::string cacheNamespace(char digit) {
@@ -165,7 +167,7 @@ private:
 
 void touch(const std::filesystem::path &path) { std::ofstream(path) << "cache"; }
 
-void testOneProcessAtATime() {
+TEST(OneProcessAtATime) {
   Root root;
   auto first = root.open();
   require(first && std::filesystem::is_directory(first->path()) &&
@@ -195,7 +197,7 @@ void testOneProcessAtATime() {
 
 // A signal can interrupt mkdir/open before the cache root is available.
 // Retry only that syscall; never reopen/empty the whole cache.
-void testInterruptedDirectorySyscalls() {
+TEST(InterruptedDirectorySyscalls) {
   using cache_syscall_test::Armed;
   using cache_syscall_test::Fault;
   using cache_syscall_test::Operation;
@@ -229,7 +231,7 @@ void testInterruptedDirectorySyscalls() {
 
 // A permanent error must escape once, including after an interruption. It
 // must not be mistaken for a removed directory or restart the cache operation.
-void testDirectoryErrorsKeepTheirErrno() {
+TEST(DirectoryErrorsKeepTheirErrno) {
   using cache_syscall_test::Armed;
   using cache_syscall_test::Fault;
   using cache_syscall_test::Operation;
@@ -257,7 +259,7 @@ void testDirectoryErrorsKeepTheirErrno() {
 
 // A signal storm cannot spin startup forever. ENOENT retains its original
 // root-error/namespace-race behavior, and interrupted opens still reject links.
-void testDirectoryRetryBoundAndSecurity() {
+TEST(DirectoryRetryBoundAndSecurity) {
   using cache_syscall_test::Armed;
   using cache_syscall_test::Fault;
   using cache_syscall_test::Operation;
@@ -315,7 +317,7 @@ void testDirectoryRetryBoundAndSecurity() {
   }
 }
 
-void testInterruptedLockOpen() {
+TEST(InterruptedLockOpen) {
   using cache_syscall_test::Armed;
   using cache_syscall_test::Fault;
   using cache_syscall_test::Operation;
@@ -350,7 +352,7 @@ void testInterruptedLockOpen() {
           "a lock that cannot be made in a directory that stands was asked for again");
 }
 
-void testInterruptedMarks() {
+TEST(InterruptedMarks) {
   using cache_syscall_test::Armed;
   using cache_syscall_test::Fault;
   using cache_syscall_test::Operation;
@@ -395,7 +397,7 @@ void testInterruptedMarks() {
 
 // A root whose parents are missing, as a first start's ~/Library/Caches/Splash
 // is, has them made; a parent that cannot be made fails the open, naming it.
-void testRootParentsAreMade() {
+TEST(RootParentsAreMade) {
   Root root;
   const auto nested = root.path() / "a" / "b" / "prefix-cache";
   require(CacheDirectory::open(nested, kNamespace, 0ms) && std::filesystem::is_directory(nested / kNamespace),
@@ -412,7 +414,7 @@ void testRootParentsAreMade() {
 }
 
 // Two failures in a row within probation empty the cache. A probation served out ends the run.
-void testMarksFollowTheLastEnd() {
+TEST(MarksFollowTheLastEnd) {
   Root root;
   const auto fill = [](const CacheDirectory &directory) {
     for (const auto &file : {directory.kvSlots(), directory.kvRecords(), directory.stateSlots(),
@@ -464,7 +466,7 @@ void testMarksFollowTheLastEnd() {
 }
 
 // Unless its lock is held, by this process too, or it holds something else.
-void testStaleNamespacesGo() {
+TEST(StaleNamespacesGo) {
   Root root;
   const std::string a = cacheNamespace('a'), b = cacheNamespace('b'), c = cacheNamespace('c'),
                     d = cacheNamespace('d'), e = cacheNamespace('e');
@@ -494,21 +496,57 @@ void testStaleNamespacesGo() {
       return cache.path == root.path() / cacheNamespace;
     });
   };
-  require(kept.size() == 3 && keptNamed(b) && keptNamed(e) && keptNamed(d),
-          "cleanup did not keep the idle namespaces in use within the stale period, or one with another's file");
+  require(kept.size() == 2 && keptNamed(b) && keptNamed(e),
+          "cleanup did not keep just the idle namespaces in use within the stale period");
   require(!std::filesystem::exists(root.path() / a) &&
               std::filesystem::exists(root.path() / b / "kv.slots") &&
               std::filesystem::exists(root.path() / c / "kv.slots") &&
               std::filesystem::exists(root.path() / d / "notes") &&
               !std::filesystem::exists(root.path() / d / "kv.slots") &&
+              !std::filesystem::exists(root.path() / d / "lock") &&
               std::filesystem::exists(root.path() / e / "kv.slots"),
           "stale namespaces were not removed exactly by their known files");
   require(CacheDirectory::idle(root.path() / "missing").empty(), "a missing root had caches");
 }
 
+// A cache of a release that wrote plain text lacks the mark and goes at the next cleanup, however new, unless a server
+// holds it. A folder without a cache's files is none.
+TEST(PlainCachesGoAtOnce) {
+  Root root;
+  const std::string plain = cacheNamespace('a'), held = cacheNamespace('b'), encrypted = cacheNamespace('c'),
+                    empty = cacheNamespace('d');
+  for (const std::string &name : {plain, held, encrypted, empty}) {
+    const auto directory = root.open(name);
+    if (name != empty)
+      touch(directory->kvRecords());
+  }
+  auto holder = root.open(held);
+  for (const std::string &name : {plain, held, empty})
+    require(std::filesystem::remove(root.path() / name / "encrypted"), "a cache was opened without its mark");
+  const auto clean = [&](std::chrono::hours staleAfter = std::chrono::hours(24 * 14)) {
+    return CacheDirectory::removeStale(CacheDirectory::idle(root.path()), staleAfter);
+  };
+  require(clean() > 0, "a cleanup did not say what it removed in plain text");
+  require(!std::filesystem::exists(root.path() / plain) && std::filesystem::exists(root.path() / held / "kv.records") &&
+              std::filesystem::exists(root.path() / encrypted / "kv.records") &&
+              std::filesystem::exists(root.path() / empty),
+          "a cleanup kept a plain cache, or took one in use, an encrypted one or an empty folder");
+  holder.reset();
+  using std::filesystem::perms;
+  std::filesystem::permissions(root.path() / held, perms::owner_read | perms::owner_exec);
+  const uint64_t locked = clean();
+  std::filesystem::permissions(root.path() / held, perms::owner_all);
+  require(locked == 0 && std::filesystem::exists(root.path() / held / "kv.records"),
+          "a plain cache that could not be deleted was told of as deleted");
+  require(clean() > 0 && !std::filesystem::exists(root.path() / held),
+          "a plain cache outlived the server that held it");
+  require(clean(std::chrono::hours(0)) == 0 && !std::filesystem::exists(root.path() / encrypted),
+          "a stale encrypted cache stayed or counted as plain");
+}
+
 // The replies file a server keeps beside the slots counts as one of its cache's files and goes with it: stale (a),
 // or left alone without a lock by an older version's cleanup (c). One in use keeps its cache (b).
-void testTheRepliesFileGoesWithItsCache() {
+TEST(TheRepliesFileGoesWithItsCache) {
   const std::string a = cacheNamespace('a'), b = cacheNamespace('b'), c = cacheNamespace('c');
   Root root;
   const auto aged = [&](const std::string &name, const char *file) {
@@ -535,7 +573,7 @@ void testTheRepliesFileGoesWithItsCache() {
 }
 
 // A listed one goes only while nobody holds it or has used it since.
-void testIdleNamespacesGoOldestFirst() {
+TEST(IdleNamespacesGoOldestFirst) {
   Root root;
   const std::string a = cacheNamespace('a'), b = cacheNamespace('b'), c = cacheNamespace('c'),
                     d = cacheNamespace('d');
@@ -567,7 +605,7 @@ void testIdleNamespacesGoOldestFirst() {
 }
 
 // One that another process looks at is still listed, but removed only once it stops.
-void testLookingSharesTheLock() {
+TEST(LookingSharesTheLock) {
   Root root;
   const std::string a = cacheNamespace('a'), b = cacheNamespace('b');
   static_cast<void>(root.open(a));
@@ -586,7 +624,7 @@ void testLookingSharesTheLock() {
 }
 
 // The root may be the user's own directory (--cache-dir), with directories of hex names in it.
-void testOnlyNamespacesAreCaches() {
+TEST(OnlyNamespacesAreCaches) {
   Root root;
   const std::string stale = cacheNamespace('a');
   static_cast<void>(root.open(stale));
@@ -616,8 +654,25 @@ void testOnlyNamespacesAreCaches() {
               "cleanup touched " + name + ", which is not named as a namespace");
 }
 
+// Nor one named as a namespace that holds nothing of a cache.
+TEST(AnotherProgramsFoldersStay) {
+  Root root;
+  static_cast<void>(root.open());
+  const std::filesystem::path empty = root.path() / cacheNamespace('a'), used = root.path() / cacheNamespace('b');
+  std::filesystem::create_directory(empty);
+  std::filesystem::create_directory(used);
+  touch(used / "encrypted");
+  const std::vector<CacheDirectory::Idle> idle = CacheDirectory::idle(root.path());
+  require(idle.size() == 1 && idle[0].path == root.path() / kNamespace,
+          "another program's folder was listed as a cache");
+  CacheDirectory::removeStale(idle, 0h);
+  require(std::filesystem::is_empty(empty) && std::filesystem::exists(used / "encrypted") &&
+              !std::filesystem::exists(used / "lock"),
+          "a cleanup touched another program's folder");
+}
+
 // The waiter must contend for the lock the path names now, not own the directory by the removed one.
-void testRemovedLockGivesNoOwnership() {
+TEST(RemovedLockGivesNoOwnership) {
   Root root;
   auto first = root.open();
   std::promise<void> waiting;
@@ -651,7 +706,7 @@ void testRemovedLockGivesNoOwnership() {
 }
 
 // Nobody else may write where the cache trusts its files.
-void testForeignDirectoriesAreRefused() {
+TEST(ForeignDirectoriesAreRefused) {
   Root root;
   static_cast<void>(root.open());
   require(::chmod((root.path() / kNamespace).c_str(), 0777) == 0,
@@ -663,26 +718,4 @@ void testForeignDirectoriesAreRefused() {
 
 } // namespace
 
-int main() {
-  try {
-    testInterruptedDirectorySyscalls();
-    testDirectoryErrorsKeepTheirErrno();
-    testDirectoryRetryBoundAndSecurity();
-    testInterruptedLockOpen();
-    testRootParentsAreMade();
-    testInterruptedMarks();
-    testOneProcessAtATime();
-    testMarksFollowTheLastEnd();
-    testStaleNamespacesGo();
-    testTheRepliesFileGoesWithItsCache();
-    testIdleNamespacesGoOldestFirst();
-    testLookingSharesTheLock();
-    testOnlyNamespacesAreCaches();
-    testRemovedLockGivesNoOwnership();
-    testForeignDirectoriesAreRefused();
-    std::cout << "Cache directory tests passed\n";
-  } catch (const std::exception &error) {
-    std::cerr << error.what() << '\n';
-    return 1;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("cache-directory", argc, argv); }

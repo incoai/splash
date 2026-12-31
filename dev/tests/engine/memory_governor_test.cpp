@@ -1,6 +1,7 @@
 #include "TestChecks.hpp"
 #include "TestMetalMemory.hpp"
 #include "TestModel.hpp"
+#include "TestRegistry.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/MemoryPlan.hpp"
 
@@ -8,7 +9,6 @@
 
 #include <cstdlib>
 #include <functional>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -21,6 +21,8 @@ using namespace splash;
 using namespace splash::engine;
 
 namespace {
+
+constexpr std::string_view testArea = "memory-governor";
 
 using splash::test::rejects;
 using splash::test::require;
@@ -59,7 +61,7 @@ void release(uint64_t bytes) {
 
 // Available host memory is what macOS can hand out without swapping: free, pageable file-backed and purgeable
 // pages, plus what compression frees.
-void testHostAvailabilityCountsReclaimablePages() {
+TEST(HostAvailabilityCountsReclaimablePages) {
   constexpr uint64_t pageSize = 16384;
   auto availablePages = [](const HostMemoryPages &pages) {
     return estimateHostMemory(pages, pageSize, false).available / pageSize;
@@ -171,7 +173,7 @@ uint32_t grantKvPages(MemoryGovernor &governor,
 
 // One request reaches the advertised context through the plan's governor whatever part of the reserves Metal's
 // untracked memory takes; memory beyond the reserves is charged, and the device never passes the hard budget.
-void testAdvertisedContextIsGrantable() {
+TEST(AdvertisedContextIsGrantable) {
   struct Machine {
     const char *name;
     uint64_t physicalGiB, numerator, denominator;
@@ -227,7 +229,7 @@ void testAdvertisedContextIsGrantable() {
 }
 
 // A reservation holds exactly its bytes while its allocation runs; a driver denial or a backend defect releases it.
-void testReservationsAndAdmissionClasses() {
+TEST(ReservationsAndAdmissionClasses) {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
   const uint64_t hostReserve = 64 * 1024;
@@ -263,7 +265,7 @@ void testReservationsAndAdmissionClasses() {
 
 // Host memory the engine holds outside Metal (a streamed table's row cache) is charged beside the backend's
 // buffers.
-void testHostHeldBytesAreCharged() {
+TEST(HostHeldBytesAreCharged) {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
   const uint64_t hostReserve = 64 * 1024;
@@ -278,7 +280,7 @@ void testHostHeldBytesAreCharged() {
 
 // A refusal the host and the engine's limit share is the host's; an exempted in-service claim meets only the limit,
 // except under critical pressure.
-void testHostRefusalComesBeforeTheEngineLimit() {
+TEST(HostRefusalComesBeforeTheEngineLimit) {
   test::metalStatistics() = {};
   test::metalStatistics().allocatedBytes = 14 * kGiB;
   test::metalStatistics().deviceCurrentAllocatedBytes = 14 * kGiB;
@@ -318,7 +320,7 @@ void testHostRefusalComesBeforeTheEngineLimit() {
 }
 
 // An allocation outside any claim's scope is a defect the governor refuses loudly.
-void testAnAllocationOutsideAClaimThrows() {
+TEST(AnAllocationOutsideAClaimThrows) {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
   MemoryGovernor governor(backend, 4 * kGiB, kGiB, kGiB, [] { return hostMemory(8 * kGiB); }, 0);
@@ -329,7 +331,7 @@ void testAnAllocationOutsideAClaimThrows() {
           "an allocation outside a claim ran, or one inside a claim was refused");
 }
 
-void testPooledStartUsesTheCurrentHostSample() {
+TEST(PooledStartUsesTheCurrentHostSample) {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
   std::optional<HostMemory> host = hostMemory(2 * kGiB);
@@ -355,7 +357,7 @@ void testPooledStartUsesTheCurrentHostSample() {
 }
 
 // Nested and later scopes, of the same claim too, start with none.
-void testReleasedBytesPayOnlyForTheirScope() {
+TEST(ReleasedBytesPayOnlyForTheirScope) {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
   MemoryGovernor governor(backend, 4 * kGiB, kGiB, kGiB, [] { return hostMemory(8 * kGiB); }, 0);
@@ -389,7 +391,7 @@ void testReleasedBytesPayOnlyForTheirScope() {
 }
 
 // Only memory allocated takes it back; a driver's denial leaves it.
-void testReleasedBytesPayPastTheLimitAndTheHeldRoom() {
+TEST(ReleasedBytesPayPastTheLimitAndTheHeldRoom) {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
   constexpr uint64_t limit = 4 * kGiB, room = 64 * kMiB;
@@ -436,7 +438,7 @@ void testReleasedBytesPayPastTheLimitAndTheHeldRoom() {
 }
 
 // Planned memory the charge counts already passes every rule, and neither it nor a driver's denial leaves a credit.
-void testUnheldMemoryPaysForItselfAlone() {
+TEST(UnheldMemoryPaysForItselfAlone) {
   test::metalStatistics() = {};
   metal::MetalBackend backend("unused");
   constexpr uint64_t limit = 4 * kGiB, tower = 900 * kMiB;
@@ -463,7 +465,7 @@ void testUnheldMemoryPaysForItselfAlone() {
 
 // The host telemetry reads the task's footprint and compressed bytes, not its resident size, and the host's
 // file-backed, inactive plus speculative and file cache pages, not its active ones; the snapshot carries it.
-void testHostTelemetryReadsTheTaskAndTheHost() {
+TEST(HostTelemetryReadsTheTaskAndTheHost) {
   task_vm_info_data_t task{};
   task.phys_footprint = 3 * kGiB;
   task.compressed = 256 * kMiB;
@@ -491,7 +493,7 @@ void testHostTelemetryReadsTheTaskAndTheHost() {
 }
 
 // A load writes gigabytes a second: a reading sees what was written since the last one.
-void testHostMemoryIsReadLive() {
+TEST(HostMemoryIsReadLive) {
   constexpr size_t kWrites = 48, kPages = 256, kPageBytes = 16384;
   const auto memory = std::make_unique_for_overwrite<char[]>(kWrites * kPages * kPageBytes);
   volatile char *pages = memory.get();
@@ -505,24 +507,4 @@ void testHostMemoryIsReadLive() {
 
 } // namespace
 
-int main() {
-  try {
-    testHostAvailabilityCountsReclaimablePages();
-    testAdvertisedContextIsGrantable();
-    testReservationsAndAdmissionClasses();
-    testHostHeldBytesAreCharged();
-    testHostRefusalComesBeforeTheEngineLimit();
-    testAnAllocationOutsideAClaimThrows();
-    testReleasedBytesPayOnlyForTheirScope();
-    testPooledStartUsesTheCurrentHostSample();
-    testReleasedBytesPayPastTheLimitAndTheHeldRoom();
-    testUnheldMemoryPaysForItselfAlone();
-    testHostTelemetryReadsTheTaskAndTheHost();
-    testHostMemoryIsReadLive();
-    std::cout << "memory governor tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "memory governor tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("memory-governor", argc, argv); }

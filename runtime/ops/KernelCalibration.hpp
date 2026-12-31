@@ -78,7 +78,8 @@ struct ProjectionCalibration final {
   // The matrix tile needs MatmulLanes::Quads. The oQh projections' tile splits by this law on every GPU family.
   MatrixLaw matrixSplits;
   SharedStageLaw prefillSharedStage;
-  // One bf16 prefill dispatch may hold several weight formats.
+  // One bf16 prefill dispatch of up to kWholeProjectionRows rows may hold several weight formats. More rows run one a
+  // format, as macOS 27.3 compiles the kernel of several to slower code.
   bool prefillFused;
   // Where codes lie in the planes, the int8 prefill tile walks 32 row tiles down a column, not 8, two a threadgroup.
   bool int8PairsRowTiles = false;
@@ -102,11 +103,14 @@ struct FloatTileCalibration final {
   uint32_t rowsFirstFromBytes = kNever;
 };
 
-// In half 64 x 64 output tiles a core: grids below eightBelowHalves or of one row tile run eight simdgroups a tile;
-// projections of at least wideInputs inputs run 64 x 128 tiles from wideFromHalves.
+// In half 64 x 64 output tiles a core: grids run two simdgroups a tile from pairFromHalves, else eight below
+// eightBelowHalves or for one row tile, else four.
 struct DenseTileCalibration final {
   uint32_t eightBelowHalves;
-  uint32_t wideInputs, wideFromHalves;
+  uint32_t pairFromHalves;
+  // The weights, in bytes, that the caches keep from one row tile to the next: a projection of more, from runRows rows
+  // on, runs in dispatches of as many of its columns.
+  uint32_t cachedWeights = kNever, runRows = 0;
 };
 
 // By these the GPU picks the splits of a dense decode step whose lanes run in tiles. Fitted to forced splits.
@@ -162,6 +166,8 @@ struct MoeCalibration final {
   // of at most wideDownInputs.
   uint32_t wideDownFromThreadgroups = 256;
   uint32_t wideDownInputs = 1024;
+  // The fewest rows of a step from which an ungated block's down pass is parted (MoeConfig::partedDown).
+  uint32_t partedDownFromRows = kNever;
   // The rows from which oQh experts run strips of 32 columns on 32-row tiles.
   uint32_t trellisWideRows = kNever;
 };
@@ -223,6 +229,8 @@ inline constexpr uint32_t kPrefillWholeFromThreadgroups = 6;
 
 // The int8 prefill tile pays from this many inputs and outputs, looked-up codes from this many 32 x 32 tiles a core.
 inline constexpr uint32_t kPrefillInt8Side = 512, kPrefillLookupTiles = 24;
+// Up to this many rows a projection's segments run together, as each dispatch would leave cores idle.
+inline constexpr uint32_t kWholeProjectionRows = 128;
 // Up to this many inputs its column walks stay short and its row tiles unpaired.
 inline constexpr uint32_t kShortWalkInputs = 2048;
 // It stacks a chunk's row tiles in one threadgroup from this many threadgroups a core in a row of stacks, or from this
@@ -294,8 +302,9 @@ inline constexpr FloatTileCalibration kApple9SmallFloatTile{16, 3, 4, 6, 5u << 1
 
 // ---- Dense projections ----------------------------------------------------
 
-inline constexpr DenseTileCalibration kApple10DenseTile{8, 4096, 12};
-inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
+inline constexpr DenseTileCalibration kApple10DenseTile{8, 12};
+inline constexpr DenseTileCalibration kApple11DenseTile{8, 12, 6 << 20, 256};
+inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever};
 
 // ---- Attention ----------------------------------------------------------
 
@@ -351,6 +360,8 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
 // Rows. A chained pass costs its waits and a larger kernel, which grid lookups win back only at few rows, as their
 // decode bounds them rather than memory.
 inline constexpr uint32_t kMatrixMoeChainedRows = 256, kApple10GridChainedRows = 16, kApple11GridChainedRows = 8;
+// Rows. One row's pass runs at Apple11's memory rate whole.
+inline constexpr uint32_t kApple11PartedDownFromRows = 2;
 // Rows. Apple10 keeps the narrower strips.
 inline constexpr uint32_t kApple11TrellisWideRows = 128;
 
@@ -397,6 +408,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   if (lanes == MatmulLanes::Quads) {
     moe.matrixChainedRows = kMatrixMoeChainedRows;
     moe.gridChainedRows = gpu == GpuClass::Apple11 ? kApple11GridChainedRows : kApple10GridChainedRows;
+    moe.partedDownFromRows = gpu == GpuClass::Apple11 ? kApple11PartedDownFromRows : 1;
     if (gpu == GpuClass::Apple11) moe.trellisWideRows = kApple11TrellisWideRows;
   }
   if (gpu != GpuClass::Apple9)
@@ -404,7 +416,9 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
-            kFloatTile, kApple10DenseTile, attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond};
+            kFloatTile,
+            gpu == GpuClass::Apple11 ? kApple11DenseTile : kApple10DenseTile,
+            attention, moe, kApple10Gdn, kApple10MessageGate, device.memoryBytesPerSecond};
   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kFloatTile,
           kApple9DenseTile, attention, moe, kApple9Gdn, kApple9MessageGate, device.memoryBytesPerSecond};
 }
