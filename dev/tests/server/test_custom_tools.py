@@ -143,6 +143,75 @@ class CustomToolTests(HarnessTestCase):
         offered = [tool["function"]["name"] for tool in options["tools"]]
         self.assertEqual(offered, ["tool_search", "mcp__exec_command"])
 
+    def test_a_compaction_keeps_tools_found_by_search(self):
+        search = {"type": "tool_search", "execution": "client", "description": "Find."}
+        catalog = declared(EXEC, APPLY_PATCH)[0]["tools"]
+        changed = {**EXEC, "description": "Run a command in the workspace."}
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                harness = self.harness(
+                    FakeRuntime(Plan([[4]]), Plan([[CALL_TOKEN]])),
+                    tokenizer=NamespacedPatchTokenizer(),
+                )
+                body = responses_body(tools=[search], reasoning={"effort": "none"})
+                body["input"] += [
+                    {
+                        "type": "tool_search_call",
+                        "call_id": "call_found",
+                        "arguments": {"query": "edit files"},
+                    },
+                    {
+                        "type": "tool_search_output",
+                        "call_id": "call_found",
+                        "tools": catalog,
+                    },
+                    {
+                        "type": "tool_search_call",
+                        "call_id": "call_empty",
+                        "arguments": {"query": "nothing"},
+                    },
+                    {
+                        "type": "tool_search_output",
+                        "call_id": "call_empty",
+                        "tools": [],
+                    },
+                    declared(changed)[0],
+                    {"type": "compaction_trigger"},
+                ]
+                status, _, payload = harness.request(
+                    "POST", "/v1/responses", {**body, "stream": stream}
+                )
+                self.assertEqual(status, 200, payload)
+                compacted = (
+                    response_events(payload)[-1]["response"]
+                    if stream
+                    else json.loads(payload)
+                )
+                self.assertEqual(compacted["status"], "completed")
+                self.assertEqual(
+                    [item["type"] for item in compacted["output"]], ["compaction"]
+                )
+                _, before = harness.tokenizer.templates[-1]
+                continued = harness.responses(
+                    input="Continue editing.",
+                    tools=[search],
+                    reasoning={"effort": "none"},
+                    previous_response_id=compacted["id"],
+                    tool_choice={
+                        "type": "custom",
+                        "namespace": "functions",
+                        "name": "apply_patch",
+                    },
+                )
+                messages, after = harness.tokenizer.templates[-1]
+                self.assertEqual(after["tools"], before["tools"])
+                self.assertFalse(any(m.get("role") == "tool" for m in messages))
+                [call] = continued["output"]
+                self.assertEqual(
+                    (call["type"], call["namespace"], call["name"], call["input"]),
+                    ("custom_tool_call", "functions", "apply_patch", PATCH),
+                )
+
     def test_a_streamed_call_is_a_custom_tool_call_item(self):
         harness = self.patching()
         status, _, payload = harness.request(
