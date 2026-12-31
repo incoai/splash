@@ -16,7 +16,9 @@ namespace splash::ops {
 namespace {
 
 constexpr uint32_t kLaneTiles = SPLASH_TARGET_VERIFY_ROWS / kv::kAttentionTileRows;
-static_assert(SPLASH_TARGET_VERIFY_ROWS % kv::kAttentionTileRows == 0, "a verify lane is whole tiles");
+// A lane alone may verify more.
+constexpr uint32_t kLongestLaneTiles = SPLASH_LONGEST_VERIFY_ROWS / kv::kAttentionTileRows;
+static_assert(SPLASH_LONGEST_VERIFY_ROWS % kv::kAttentionTileRows == 0, "a verify lane is whole tiles");
 
 // Threadgroups a GPU core that a dense decode step's splits may fill, twice as many for lanes in a chunk's parts.
 constexpr uint32_t kStepThreadgroupsPerCore = 8;
@@ -289,7 +291,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   requireCores(calibration);
   if (step == StepKind::Decode)
     for (const kv::ChunkedPrefillParams &chunk : sequences)
-      if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
+      if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_LONGEST_VERIFY_ROWS)
         throw std::invalid_argument("a decode step's lanes share a lane cap of at most a verify block's rows");
   const bool sparse = selectsBlocks(layout);
   // The parts are compiled for the quads layout alone.
@@ -384,7 +386,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   bool few = sparse && !inParts;
   for (const AttentionPlan::Sequence &sequence : plan.sequences()) {
     tiles += sequence.tiles();
-    few = few && sequence.tiles() <= kLaneTiles;
+    few = few && sequence.tiles() <= (step == StepKind::Decode ? kLongestLaneTiles : kLaneTiles);
   }
   if (few)
     for (AttentionPlan::Sequence &sequence : std::span(plan.sequences_).first(plan.sequenceCount_))
@@ -485,7 +487,7 @@ uint32_t PagedAttention::stepSlots(uint32_t queryHeads, kv::Layout layout, uint3
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("invalid attention sequences");
   if (selectsBlocks(layout)) {
     uint32_t most = 0;
-    for (uint32_t tiles = 1; tiles <= kLaneTiles * lanes; ++tiles)
+    for (uint32_t tiles = 1; tiles <= std::max(kLaneTiles * lanes, kLongestLaneTiles); ++tiles)
       most = std::max(most, tiles * sparseVerifySplits(calibration, layout, tiles));
     return std::min(most, lanes * kv::kAttentionMaximumSplits);
   }

@@ -202,7 +202,7 @@ std::vector<float> VerifyBudget::laneChances(std::span<const float> tree, std::s
                                              uint32_t depth) {
   std::vector<float> chances(tree.size() + chain.size());
   std::merge(tree.begin(), tree.end(), chain.begin(), chain.end(), chances.begin(), std::greater<>());
-  chances.resize(std::min<size_t>({chances.size(), depth, SPLASH_TARGET_VERIFY_ROWS - 1}));
+  chances.resize(std::min<size_t>({chances.size(), depth, SPLASH_LONGEST_VERIFY_ROWS - 1}));
   return chances;
 }
 

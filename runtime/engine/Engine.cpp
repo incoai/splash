@@ -1539,6 +1539,16 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
   }
   if (reshaped())
     return Prepared::Replan;
+  // A lane alone verifies more rows where free pages hold them; it waits for none.
+  if (!prefill && plan.items.size() == 1) {
+    const Request &active = request(plan.items.front().requestId);
+    const uint64_t id = active.request.id, held = active.exactTokens.size();
+    const uint64_t end =
+        held + std::min(model_.commandLimits().verifyRows, active.outputLimit - uint32_t(held - active.promptTokens));
+    if (const uint64_t pages = kv::pagesOf(end), has = kvCapacity(id) / KvCache::pageTokens;
+        active.kvMode == KvMode::Resident && pages > has && pages - has <= cache_.growthPages(0))
+      static_cast<void>(cache_.ensureTokens(id, end));
+  }
   // A lane's rows stop at the state a waiting request starts from.
   bool cut = false;
   for (size_t index = 0; prefill && index < plan.items.size(); ++index) {

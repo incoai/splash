@@ -36,6 +36,7 @@ using test::require;
 
 constexpr uint32_t kWidth = 2048, kVocabulary = 8192, kRank = SPLASH_DRAFT_SELECTOR_RANK;
 constexpr uint32_t kQueryRows = SPLASH_DRAFT_QUERY_ROWS, kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
+constexpr uint32_t kStride = SPLASH_LONGEST_VERIFY_ROWS;  // the rows between two lanes' trees
 constexpr uint32_t kBlock = SPLASH_TARGET_VERIFY_ROWS, kRanked = kPositions * SPLASH_DRAFT_CANDIDATES;
 constexpr DraftVocabulary kNarrow{2048, 7936}, kSubset{4096, 7936};
 // The most a score may differ between two tiles, as a share of its position's highest, and the largest share seen.
@@ -112,7 +113,7 @@ Proposals run(MetalBackend &backend, const ops::ExecutionPlans &plans, const Dra
                            .partials = zeros(backend, scratch.partials, "linear partials"),
                            .counters = zeros(backend, scratch.counters, "linear counters")};
   const auto workspace = ops::DraftSelector::workspace(count * kPositions);
-  const uint64_t treeRows = uint64_t{count} * kBlock;
+  const uint64_t treeRows = uint64_t{count} * kStride;
   Proposals result{.buffers = {buffers.logits,
                                zeros(backend, workspace.partialIdsBytes, "partial ids"),
                                zeros(backend, workspace.partialValuesBytes, "partial values"),
@@ -196,8 +197,8 @@ void requireAsAlone(MetalBackend &backend, const ops::ExecutionPlans &plans, con
     require(same(&ops::DraftSelectorBuffers::candidates, kRanked * 4) &&
                 same(&ops::DraftSelectorBuffers::unary, kRanked * 4),
             label + " does not keep the candidates it keeps alone");
-    require(same(&ops::DraftSelectorBuffers::treeSizes, 4) && same(&ops::DraftSelectorBuffers::treeTokens, kBlock * 4) &&
-                same(&ops::DraftSelectorBuffers::treeScores, kBlock * 8),
+    require(same(&ops::DraftSelectorBuffers::treeSizes, 4) && same(&ops::DraftSelectorBuffers::treeTokens, kStride * 4) &&
+                same(&ops::DraftSelectorBuffers::treeScores, kStride * 8),
             label + " does not grow the tree it grows alone");
   }
 }

@@ -591,8 +591,8 @@ kernel void block_indexer_score_codes(
   }
 }
 
-// The grid's last threadgroup scores the blocks that the rows' own paths complete; the others score the index's
-// blocks before the anchor.
+// Grid {steps, row tiles a lane, lanes}. A tile's last threadgroup scores the blocks that the rows' own paths complete;
+// the others score the index's blocks before the anchor.
 template <uint TileRows>
 inline void indexer_score_tree_body(
     device bfloat *queries, device const bfloat *block_keys, device const SplashTreeRow *tree,
@@ -601,9 +601,11 @@ inline void indexer_score_tree_body(
   const uint batch = group.z;
   if (!indexer_lane(batch, p.lanes)) return;
   const SplashLaneRows lane = lane_rows[batch];
-  if (!lane.rows) return;
-  const uint rows = min(TileRows, lane.rows), anchor = p.first_position[batch], history = anchor / kBlock;
-  if ((anchor + rows) / kBlock <= p.top_blocks) return;
+  const uint before = group.y * TileRows;
+  if (lane.rows <= before) return;
+  const uint first = lane.first + before, rows = min(TileRows, lane.rows - before);
+  const uint anchor = p.first_position[batch], history = anchor / kBlock;
+  if ((anchor + before + rows) / kBlock <= p.top_blocks) return;
   const bool own = group.x + 1 == groups.x;
   const uint2 run =
       own ? uint2(0) : indexer_step_run((history + kScoreBlocks - 1) / kScoreBlocks, group.x, groups.x - 1);
@@ -612,7 +614,7 @@ inline void indexer_score_tree_body(
     for (uint chunk = tid; chunk < kScoreBlocks * kScoreChunks; chunk += kScoreThreads) {
       const uint row = chunk / kScoreChunks;
       uint4 data = 0;
-      if (row < rows && (anchor + tree[lane.first + row].depth) % kBlock == kBlock - 1)
+      if (row < lane.rows && (anchor + tree[lane.first + row].depth) % kBlock == kBlock - 1)
         data = reinterpret_cast<device const uint4 *>(block_keys +
                                                       (ulong(lane.first) + row) * kDimension)[chunk % kScoreChunks];
       reinterpret_cast<threadgroup uint4 *>(tile.k)[chunk] = data;
@@ -624,13 +626,13 @@ inline void indexer_score_tree_body(
   const auto score = [&](auto lane_queries) {
     if (own) {
       indexer_tile_products<TileRows, true>(lane_queries, tile_k, products);
-      indexer_emit_own_scores(tree, scores, products, lane.first, rows, anchor, score_stride, tid);
+      indexer_emit_own_scores(tree, scores, products, first, rows, anchor, score_stride, tid);
     } else {
       indexer_score_steps<TileRows, 1, true>(lane_queries, tile_k, products, index_table, index_offset, scores,
-                                             lane.first, rows, score_stride, run, history, tid);
+                                             first, rows, score_stride, run, history, tid);
     }
   };
-  device bfloat *lane_queries = queries + ulong(lane.first) * kHeads * kDimension;
+  device bfloat *lane_queries = queries + ulong(first) * kHeads * kDimension;
   if (rows == TileRows) {
     score(lane_queries);
   } else {
@@ -639,7 +641,7 @@ inline void indexer_score_tree_body(
   }
 }
 
-static_assert(SPLASH_TARGET_VERIFY_ROWS <= kScoreBlocks, "the last tile holds a key for each of a lane's rows");
+static_assert(SPLASH_LONGEST_VERIFY_ROWS <= kScoreBlocks, "the last tile holds a key for each of a lane's rows");
 #define INDEXER_SCORE_TREE_KERNEL(Name, TileRows)                                                                \
   kernel void Name(device bfloat *queries [[buffer(0)]], device const bfloat *block_keys [[buffer(1)]],          \
                    device const SplashTreeRow *tree [[buffer(2)]],                                               \

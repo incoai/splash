@@ -10,7 +10,7 @@ kernel void draft_ahead(device const uint *retained [[buffer(0)]],
                         device DraftAttentionBatchParams *attention [[buffer(5)]],
                         constant DraftAheadParams &params [[buffer(6)]],
                         uint thread_index [[thread_position_in_grid]]) {
-  constexpr uint VerifyRows = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint VerifyRows = SPLASH_LONGEST_VERIFY_ROWS;
   const uint lane = thread_index / VerifyRows, row = thread_index % VerifyRows;
   if (thread_index == 0) {
     attention->value_stride = params.value_stride;

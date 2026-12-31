@@ -856,8 +856,8 @@ void testProtocolLimitsFollowTheModel() {
   model::ModelCapabilities capabilities;
   capabilities.vocabularySize = 248320;
   const protocol::ProtocolLimits limits = protocolLimitsFor(capabilities, 4096);
-  require(limits.maxMaskWords == 7760 * 17 && limits.maxSimulationTokens == 16 &&
-              limits.maxTokenBatch == 17 && limits.maxPromptTokens == 4096 &&
+  require(limits.maxMaskWords == 7760 * 33 && limits.maxSimulationTokens == 32 &&
+              limits.maxTokenBatch == 33 && limits.maxPromptTokens == 4096 &&
               limits.maxLogicalOutputTokens == 4096,
           "the protocol limits do not follow the model and the served context");
 }
@@ -874,7 +874,7 @@ void testReadyEventForTheServedModel() {
   engine.maxImagePatches = 16384;
   const protocol::ReadyEvent vision =
       readyEventFor(flint, engine, protocolLimitsFor(flint.capabilities, engine.maxContext), 8);
-  require(vision == protocol::ReadyEvent{8, 73721, true, 150144, {150001, 150003, 150005, 150018}, 17},
+  require(vision == protocol::ReadyEvent{8, 73721, true, 150144, {150001, 150003, 150005, 150018}, 33},
           "Ready did not announce what a start serving Flint with images serves");
   model::ModelDescriptor dense;
   dense.target = model::Qwen3_8Layout{};
@@ -883,7 +883,7 @@ void testReadyEventForTheServedModel() {
   engine.maxImagePatches = 0;
   const protocol::ReadyEvent text =
       readyEventFor(dense, engine, protocolLimitsFor(dense.capabilities, engine.maxContext), 4);
-  require(text == protocol::ReadyEvent{4, 262144, false, 248320, {248044, 248046}, 17},
+  require(text == protocol::ReadyEvent{4, 262144, false, 248320, {248044, 248046}, 33},
           "Ready did not announce what a start serving a model without images serves");
 }
 

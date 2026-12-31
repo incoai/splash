@@ -597,7 +597,7 @@ struct ExecutionLimits final {
   }
   static constexpr uint32_t maximumStepRows = SPLASH_MAXIMUM_STEP_ROWS;
   [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept {
-    return std::min(lanes * targetVerifyRows, maximumStepRows);
+    return std::min(std::max(lanes * targetVerifyRows, longestVerifyRows), maximumStepRows);
   }
   // The widths whose step costs a start measures; those between are priced from both neighbours.
   [[nodiscard]] static std::vector<uint32_t> measuredLanes(uint32_t lanes) {
@@ -610,11 +610,17 @@ struct ExecutionLimits final {
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
   static constexpr uint32_t targetVerifyRows = SPLASH_TARGET_VERIFY_ROWS;
+  static constexpr uint32_t longestVerifyRows = SPLASH_LONGEST_VERIFY_ROWS;
+  // The rows of a lane alone whose pages hold `tokens`: `most`, or a block's where they end sooner, since a step's
+  // kernels span its whole lane cap.
+  [[nodiscard]] static constexpr uint32_t loneLaneRows(uint64_t tokens, uint32_t position, uint32_t most) noexcept {
+    return tokens >= uint64_t{position} + most ? most : targetVerifyRows;
+  }
   static constexpr uint32_t draftContextTokens = SPLASH_DRAFT_SLIDING_WINDOW;
   static constexpr uint32_t maximumDraftTargetLayers = 8;
   static constexpr uint32_t speculativeScratchTokens = SPLASH_SPECULATIVE_SCRATCH_TOKENS;
   // The retained verify rows, and a last token that never receives a KV row.
-  static constexpr uint32_t maximumStepTokens = targetVerifyRows + 1;
+  static constexpr uint32_t maximumStepTokens = longestVerifyRows + 1;
   static constexpr uint32_t minimumScoreOptions = 2;
   static constexpr uint32_t maximumScoreOptions = 255;
 };

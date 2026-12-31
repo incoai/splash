@@ -1466,10 +1466,10 @@ void run(const std::string &metallib) {
     // a restore or a prefill would read.
     storage.updateLengths(0, {2'048, 0, 2'048, 2'048});
     const uint32_t parity = storage.metadata(0).activeParity;
-    // A path holds its anchor's row and rows of a block.
-    for (const uint32_t path : {0U, 0b110U, test::chainPath(model::ExecutionLimits::targetVerifyRows + 1)})
+    // A path holds its anchor's row, and past a block's rows it is a chain.
+    for (const uint32_t path : {0U, 0b110U, test::chainPath(model::ExecutionLimits::targetVerifyRows + 1) ^ 0b1000U})
       rejects([&] { storage.swapDecodeParity(0, path); }, "a decode step accepts a path of its rows from its anchor's",
-              "a decode step accepted no rows, a path without its anchor or rows past a block's");
+              "a decode step accepted no rows, a path without its anchor or a tree's past a block");
     storage.swapDecodeParity(0, 0b1011);
     require(storage.metadata(0).pendingPath == 0b1011 && storage.metadata(0).activeParity != parity,
             "a decode step's swap lost its accepted path");
@@ -1485,6 +1485,16 @@ void run(const std::string &metallib) {
     require(storage.metadata(0).pendingPath == test::chainPath(model::ExecutionLimits::targetVerifyRows) &&
                 storage.metadata(0).activeParity == parity,
             "the next decode step's swap did not take its own accepted path");
+    // A second block's rows wait on the tape of the cell the step read, beside the auxiliary state after the step.
+    const metal::MetalBuffer read = storage.current(0).auxiliary, wrote = storage.next(0).auxiliary;
+    if (read) {
+      std::memset(read.contents(), 0x11, read.sizeBytes());
+      std::memset(wrote.contents(), 0x22, wrote.sizeBytes());
+    }
+    storage.swapDecodeParity(0, test::chainPath(model::ExecutionLimits::targetVerifyRows + 4));
+    require(storage.metadata(0).pendingPath == test::chainPath(4) && storage.metadata(0).activeParity == parity &&
+                (!read || !std::memcmp(read.contents(), wrote.contents(), read.sizeBytes())),
+            "a step of two blocks did not leave its second block's rows pending on the cell it read");
     rejects([&] { storage.releaseLane(0, 404); }, "Qwen lane owner mismatch",
             "lane release accepted the wrong owner");
 

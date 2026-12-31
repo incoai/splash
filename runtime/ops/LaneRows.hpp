@@ -15,13 +15,13 @@ using TreeRow = SplashTreeRow;
 
 // The rows of a lane the narrow GDN decode kernels hold.
 inline constexpr uint32_t kNarrowLaneRows = SPLASH_GDN_NARROW_ROWS;
-static_assert(kNarrowLaneRows == SPLASH_DRAFT_QUERY_ROWS && kNarrowLaneRows <= SPLASH_TARGET_VERIFY_ROWS,
+static_assert(kNarrowLaneRows == SPLASH_DRAFT_QUERY_ROWS && kNarrowLaneRows <= SPLASH_LONGEST_VERIFY_ROWS,
               "the narrow cap's rows run on the narrow GDN kernels");
 
-// The least lane cap for `rows` rows over `lanes` lanes: the narrow GDN kernels' where it holds them, else a verify
-// block's most.
+// The least lane cap for `rows` rows over `lanes` lanes: the narrow GDN kernels', a block's or two blocks'.
 [[nodiscard]] constexpr uint32_t verifyLaneCap(uint32_t rows, uint32_t lanes) noexcept {
-  return rows <= uint64_t{kNarrowLaneRows} * lanes ? kNarrowLaneRows : SPLASH_TARGET_VERIFY_ROWS;
+  if (rows <= uint64_t{kNarrowLaneRows} * lanes) return kNarrowLaneRows;
+  return rows <= uint64_t{SPLASH_TARGET_VERIFY_ROWS} * lanes ? SPLASH_TARGET_VERIFY_ROWS : SPLASH_LONGEST_VERIFY_ROWS;
 }
 
 // A decode step's rows, packed in lane order, each lane 1 to `laneCap` of them; a kernel's grid spans the cap.
@@ -33,7 +33,7 @@ struct StepRows final {
 
 inline void requireStepRows(const StepRows &step) {
   if (!step.lanes || step.lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !step.laneCap ||
-      step.laneCap > SPLASH_TARGET_VERIFY_ROWS || step.rows < step.lanes ||
+      step.laneCap > SPLASH_LONGEST_VERIFY_ROWS || step.rows < step.lanes ||
       step.rows > uint64_t{step.lanes} * step.laneCap)
     throw std::invalid_argument("invalid decode step rows");
 }

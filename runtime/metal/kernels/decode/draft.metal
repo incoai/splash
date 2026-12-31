@@ -113,7 +113,7 @@ inline void draft_context_kv_commit_body(
     threadgroup bfloat *normalized) {
   constexpr uint RowWidth = 2 * KVHeads * SPLASH_DRAFT_HEAD_DIMENSION;
   constexpr uint RopeLaneStride =
-      SPLASH_TARGET_VERIFY_ROWS * SPLASH_DRAFT_ROPE_PAIRS;
+      SPLASH_LONGEST_VERIFY_ROWS * SPLASH_DRAFT_ROPE_PAIRS;
   const uint batch = group.y, row = group.x / KVHeads;
   uint path = retained_rows[batch];
   if (row >= min(uint(popcount(path)), lane_rows[batch].rows))
@@ -494,7 +494,7 @@ inline void draft_attention_qkv_body(
   constexpr ulong Attention = draft_attention_width(QHeads);
   constexpr ulong Packed = draft_qkv_width(QHeads, KVHeads);
   // A lane's RoPE rows hold its verify block's positions, of which the draft takes the first Rows.
-  constexpr ulong RopeStride = SPLASH_TARGET_VERIFY_ROWS * SPLASH_DRAFT_ROPE_PAIRS;
+  constexpr ulong RopeStride = SPLASH_LONGEST_VERIFY_ROWS * SPLASH_DRAFT_ROPE_PAIRS;
   uint batch = group.y;
   draft_qkv_prepare_phase<QHeads, KVHeads, Rows, Epsilon>(
       proposal_qkv + batch * Rows * Packed,

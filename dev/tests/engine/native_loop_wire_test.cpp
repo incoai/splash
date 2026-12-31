@@ -865,6 +865,7 @@ TEST(StepTokensFitTheWire) {
     engine::NativeRuntime &loop = fixture.loop;
     Executor &executor = fixture.executor;
     executor.decodeTokens = model::ExecutionLimits::maximumStepTokens;
+    executor.verifyRows = model::ExecutionLimits::longestVerifyRows;
 
     loop.announceReady(protocol::peer::kTestReady);
     require(loop.receive(protocol::peer::serialize(request(5, executor.decodeTokens))), "step request wire failed");

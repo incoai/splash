@@ -28,7 +28,7 @@ namespace splash::model {
 
 inline constexpr uint32_t kLaneCount = ExecutionLimits::maximumBatchWidth;
 // The most rows of one decode lane. A step packs its lanes' rows, up to QwenTargetGeometry::stepRows in all.
-inline constexpr uint32_t kDecodeRows = ExecutionLimits::targetVerifyRows;
+inline constexpr uint32_t kDecodeRows = ExecutionLimits::longestVerifyRows;
 // A lane's rows of a step no wider than a short draft block.
 inline constexpr uint32_t kDraftRows = ExecutionLimits::draftQueryRows;
 inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
@@ -570,6 +570,8 @@ enum class DecodeTensor : uint32_t {
   AcceptedCount,
   // Each lane's rows of a step (SplashLaneRows), written on the device.
   LaneLayout,
+  // The first lane's as those of its two blocks, in a step past one.
+  BlockLayout,
   DraftInputTokens,
   // Draft attention parameters, written by the host for a cycle's own draft step or by a cycle's tail for the next.
   DraftAttentionLengths,
@@ -665,7 +667,8 @@ constexpr uint32_t decodeTensorCount =
 }
 // The shares of a slice of `lanes` lanes. A row tensor's are kDecodeRows rows each and belong to no lane.
 [[nodiscard]] constexpr uint32_t decodeTensorShares(DecodeTensor tensor, uint32_t lanes) noexcept {
-  return decodeRowTensor(tensor) ? ops::mostStorageRows(ExecutionLimits::stepRows(lanes)) / kDecodeRows : lanes;
+  return decodeRowTensor(tensor) ? (ops::mostStorageRows(ExecutionLimits::stepRows(lanes)) + kDecodeRows - 1) / kDecodeRows
+                                : lanes;
 }
 // More than `lanes` where plans store whole tiles: padding rows read stale activations, and no row reads theirs.
 [[nodiscard]] uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,

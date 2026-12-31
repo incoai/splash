@@ -1679,6 +1679,52 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
             << uint64_t{kMaxLanes} * kHalf * hiddenRowBytes / 2 << " hidden values of the second off by rounding\n";
 }
 
+// A chain past a block is a 16-row step and a step of the rest, bit for bit, its last state and tape in the lane's
+// current cell. The rows are lane 0's block and lane 1's, which follows it.
+void chainOfTwoBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, uint32_t rows) {
+  const std::string what = "chain of two blocks vh" + std::to_string(shape.valueHeads) + (float32 ? " f32" : " bf16") +
+                           " norm, " + std::to_string(rows) + " rows";
+  const Cell cell(shape);
+  Fixture whole(backend, shape, 1, float32), steps(backend, shape, 1, float32);
+  // The lane's earlier step, whose first five rows wait on the tape.
+  for (Fixture *fixture : {&whole, &steps}) {
+    decodeStep(backend, *fixture, cell, std::span(fixture->blocks).first(1));
+    fixture->advance(std::vector<uint32_t>(kMaxLanes, 5));
+  }
+  for (uint32_t row = 0; row < rows; ++row) static_cast<TreeRow *>(whole.tree.contents())[row] = chainRow(row);
+  const std::array blockRows{sharedBuffer(backend, sizeof(SplashLaneRows)), sharedBuffer(backend, sizeof(SplashLaneRows))};
+  *static_cast<SplashLaneRows *>(blockRows[0].contents()) = {0, kRows};
+  *static_cast<SplashLaneRows *>(blockRows[1].contents()) = {kRows, rows - kRows};
+  CommandGraph graph;
+  for (uint32_t layer = 0; layer < kLayers; ++layer) {
+    GdnDecodeBuffers buffers = whole.decodeBuffers(layer);
+    buffers.blockRows = blockRows;
+    buffers.rows = rows;
+    buffers.laneCap = SPLASH_LONGEST_VERIFY_ROWS;
+    (void)GDN::addDecode(graph, buffers, shape, layer, cell.strides(), GdnHeadOrder::Grouped, LinearInput::Plain);
+  }
+  (void)backend.submitCommandAsync(graph.dispatches()).wait();
+  decodeStep(backend, steps, cell, std::span(steps.blocks).first(1));
+  steps.advance(std::vector<uint32_t>(kMaxLanes, kRows));
+  const GdnDecodeBlock rest{kRows, rows - kRows, chainPath(kRows)};
+  decodeStep(backend, steps, cell, std::span(&rest, 1));
+  require(!std::memcmp(whole.hidden.contents(), steps.hidden.contents(),
+                       uint64_t{rows} * shape.valueHeads * kHeadDim * 2),
+          what + ": the hidden rows are not the two steps'");
+  // After two steps the second's cell is `next`, which the first read: the chain's `current`.
+  const std::array pairs{std::pair{&whole.next[0], &steps.current[0]}, std::pair{&whole.current[0], &steps.next[0]}};
+  for (uint32_t block = 0; block < 2; ++block) {
+    const auto &[chain, step] = pairs[block];
+    require(!std::memcmp(chain->state.contents(), step->state.contents(), cell.bytes),
+            what + ": block " + std::to_string(block) + " left another state");
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+      for (uint32_t row = 0; row < (block ? rows - kRows : kRows); ++row)
+        require(tapeRow(whole, chain->tape, layer, row) == tapeRow(steps, step->tape, layer, row),
+                what + ": block " + std::to_string(block) + " left another tape");
+  }
+  std::cout << what << ": its two steps bit for bit\n";
+}
+
 // Threadgroups of sixteen simdgroups (GDN::decodeSimdgroups) leave what those of eight leave, bit for bit, over three
 // steps of random trees on even lanes and chains on odd ones.
 void sixteenSimdgroups(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format,
@@ -1782,8 +1828,9 @@ void rejectsInvalid(MetalBackend &backend) {
               GDN::decodeSimdgroups(vh32, 1, 20, 16) == 8 && GDN::decodeSimdgroups(vh32, 2, 80, 16) == 16 &&
               GDN::decodeSimdgroups(vh32, 1, 32, 8) == 8,
           "the GDN decode simdgroups law missed a step's share of the cores");
-  // A lane cap of no rows or past a verify block's, and fewer rows than lanes.
-  for (const auto &[cap, rows] : {std::pair{0U, kRows}, std::pair{kRows + 1, kRows}, std::pair{kRows, 0U}})
+  // A lane cap of no rows or past two blocks', and fewer rows than lanes.
+  for (const auto &[cap, rows] : {std::pair{0U, kRows}, std::pair{SPLASH_LONGEST_VERIFY_ROWS + 1, kRows},
+                                 std::pair{kRows, 0U}})
     rejects(
         [&] {
           GdnDecodeBuffers buffers = fixture.decodeBuffers(0);
@@ -1792,6 +1839,16 @@ void rejectsInvalid(MetalBackend &backend) {
           encode(buffers);
         },
         "invalid GDN decode geometry", "a GDN decode took a lane cap out of range or fewer rows than lanes");
+  // Two blocks belong to one lane.
+  const std::array<uint32_t, 2> twoLanes{};
+  rejects(
+      [&] {
+        GdnDecodeBuffers buffers = fixture.decodeBuffers(0);
+        buffers.pendingPaths = twoLanes;
+        buffers.laneCap = kRows + 1;
+        encode(buffers);
+      },
+      "invalid GDN decode geometry", "a GDN decode took two lanes past a block's rows");
   // A pending path past a step's rows, or without its anchor.
   for (const uint32_t path : {chainPath(kRows + 1), 0b110U})
     rejects([&] { withPaths(std::array{path}); }, "invalid GDN decode tape",
@@ -1827,7 +1884,7 @@ void rejectsInvalid(MetalBackend &backend) {
   const MetalBuffer retainedRows = sharedBuffer(backend, 4);
   const GdnFoldBuffers fold{fixture.next[0].state, fixture.next[0].tape, retainedRows, fixture.current[0].state};
   const uint64_t codes = fixture.cell.layout.cachedRecurrentLayerBytes();
-  for (const uint32_t rows : {0U, kRows + 1})
+  for (const uint32_t rows : {0U, SPLASH_LONGEST_VERIFY_ROWS + 1})
     rejects([&] { GDN::addFold(graph, fold, shape, kLayers, rows, fixture.cell.strides(), codes); },
             "invalid GDN fold geometry", "a fold of no rows or more than a step's was accepted");
   rejects(
@@ -2263,6 +2320,10 @@ int main(int argc, char **argv) {
         narrowKernelsFoldPathsPastTheirRows(backend, shape, format);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape)) chainHalves(backend, shape, float32);
+    for (const GdnShape &shape : kShapes)
+      for (bool float32 : familyNorms(shape))
+        for (const uint32_t rows : {kRows, kRows + 1, kRows + 5, SPLASH_LONGEST_VERIFY_ROWS})
+          chainOfTwoBlocks(backend, shape, float32, rows);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
         for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})

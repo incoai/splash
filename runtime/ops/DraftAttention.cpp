@@ -18,7 +18,7 @@ namespace {
 
 constexpr uint32_t kMaximumLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 // A lane's RoPE rows hold its verify block's positions, of which its draft takes its block's.
-constexpr uint32_t kRopeRows = SPLASH_TARGET_VERIFY_ROWS;
+constexpr uint32_t kRopeRows = SPLASH_LONGEST_VERIFY_ROWS;
 constexpr uint32_t kWindow = SPLASH_DRAFT_SLIDING_WINDOW;
 constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
 constexpr uint32_t kWindowThreads = SPLASH_DRAFT_CONTEXT_SIMDGROUPS * 32;
@@ -263,7 +263,7 @@ void DraftAttention::addAhead(metal::CommandGraph &graph, metal::MetalBuffer ret
   graph.add("draft_ahead",
             {std::move(retained), std::move(laneRows), std::move(outputTokens), std::move(tokens),
              std::move(positions), std::move(lengths)},
-            params, {1, 1, 1}, {uint64_t{lanes} * kRopeRows, 1, 1});
+            params, {lanes, 1, 1}, {kRopeRows, 1, 1});
 }
 
 void DraftAttention::addContextPrefill(
@@ -337,7 +337,7 @@ void DraftAttention::addWindowCommit(metal::CommandGraph &graph,
                                      metal::MetalBuffer laneRows,
                                      uint32_t contextRows, uint32_t rows,
                                      uint32_t startPosition, uint32_t width) {
-  if (!rows || rows > SPLASH_TARGET_VERIFY_ROWS || rows > contextRows)
+  if (!rows || rows > SPLASH_LONGEST_VERIFY_ROWS || rows > contextRows)
     throw std::invalid_argument("invalid draft context window commit");
   requireBytes(context, uint64_t{contextRows} * width * 2, "draft context rows");
   const metal::DispatchSize groups = windowGroups(context, window, rows, width);

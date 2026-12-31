@@ -75,7 +75,7 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
   using namespace splash;
   const bool sparse = layout.reads == kv::Reads::SelectedBlocks;
   constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH, kRows = SPLASH_TARGET_VERIFY_ROWS,
-                     kLongest = SPLASH_MAXIMUM_CONTEXT_TOKENS - kRows, kTileRows = kv::kAttentionTileRows;
+                     kLongest = SPLASH_MAXIMUM_CONTEXT_TOKENS - SPLASH_LONGEST_VERIFY_ROWS, kTileRows = kv::kAttentionTileRows;
   const auto lane = [](uint32_t history, uint32_t rows) {
     return ops::PagedAttention::chunkParams(history, rows, (history + rows + 31) / 32);
   };
@@ -106,11 +106,12 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
   for (const uint32_t selected : sparse ? std::vector{0U, 512U} : std::vector{0U})
     for (const uint32_t cores : everyCores) {
       std::array<uint32_t, kLanes + 1> taken{};
-      for (uint32_t rows = 1; rows <= kRows; ++rows)
+      for (uint32_t rows = 1; rows <= SPLASH_LONGEST_VERIFY_ROWS; ++rows)
         for (const auto [first, others] : kHistories) {
           std::vector<kv::ChunkedPrefillParams> all(kLanes, lane(others, rows));
           all.front() = lane(first, rows);
-          for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+          // Only a lane alone verifies more than a block.
+          for (uint32_t lanes = 1; lanes <= (rows > kRows ? 1 : kLanes); ++lanes) {
             const std::span<const kv::ChunkedPrefillParams> step = std::span(all).first(lanes);
             const uint32_t slots = slotsOf(lanes, cores);
             const auto fails = [&](const std::string &how) {

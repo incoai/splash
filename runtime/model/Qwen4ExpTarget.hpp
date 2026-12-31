@@ -43,6 +43,7 @@ public:
   // Also writes the blocks that the accepted path completes into the lane's index.
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
+  [[nodiscard]] uint32_t verifyRows() const noexcept override { return ExecutionLimits::longestVerifyRows; }
   // Runs the commit's dispatches over the path's first rows alone; writes no index, which is the commit's work.
   [[nodiscard]] bool foldsState() const noexcept override { return true; }
   void addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,

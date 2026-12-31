@@ -38,7 +38,7 @@ BlockIndexerSequenceParams sequenceParams(const IndexerSequence &sequence) {
 
 BlockIndexerTreeParams treeParams(const IndexerTreeRows &rows) {
   const auto lanes = static_cast<uint32_t>(rows.anchors.size());
-  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !rows.laneCap || rows.laneCap > SPLASH_TARGET_VERIFY_ROWS ||
+  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !rows.laneCap || rows.laneCap > SPLASH_LONGEST_VERIFY_ROWS ||
       rows.rows < lanes || rows.rows > uint64_t{lanes} * rows.laneCap)
     throw std::invalid_argument("invalid indexer tree rows");
   requireLaneTable(rows.index.tables, lanes, {{0, "indexer index table"}});
@@ -261,11 +261,13 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
                "indexer queries");
   requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
   requireBytes(scores, uint64_t{rows.rows} * rows.scoreStride() * sizeof(float), "indexer score");
-  // Each lane is one row tile: threadgroups for the history's steps, then one for the step's own blocks.
+  // Each lane's row tiles: threadgroups for the history's steps, then one for the step's own blocks.
+  const uint32_t tileRows = rows.laneCap <= BLOCK_INDEXER_SCORE_ROWS ? BLOCK_INDEXER_SCORE_ROWS : SPLASH_TARGET_VERIFY_ROWS;
+  const uint32_t rowTiles = (rows.laneCap + tileRows - 1) / tileRows;
   const uint32_t historyTiles = (history + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS;
-  graph.add(rows.laneCap <= BLOCK_INDEXER_SCORE_ROWS ? "block_indexer_score_tree" : "block_indexer_score_tree16",
+  graph.add(tileRows == BLOCK_INDEXER_SCORE_ROWS ? "block_indexer_score_tree" : "block_indexer_score_tree16",
             {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows, scores}, params,
-            {scoreGroups(params.lanes, historyTiles) + 1, 1, params.lanes}, {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+            {scoreGroups(params.lanes * rowTiles, historyTiles) + 1, rowTiles, params.lanes}, {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
   graph.addresses(rows.index.tables);
   addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, std::move(selectScratch));
 }

@@ -48,8 +48,8 @@ using namespace splash::ops;
 #define TARGET_SAMPLING_LANE_ROWS splash::ops::kNarrowLaneRows
 #endif
 constexpr uint32_t kRows = TARGET_SAMPLING_LANE_ROWS;
-constexpr uint32_t kMaskRows = SPLASH_TARGET_VERIFY_ROWS + 1;
-constexpr uint32_t kBlock = SPLASH_TARGET_VERIFY_ROWS;
+constexpr uint32_t kMaskRows = SPLASH_LONGEST_VERIFY_ROWS + 1;
+constexpr uint32_t kStride = SPLASH_LONGEST_VERIFY_ROWS;  // the rows between two lanes' trees
 constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr float kFloatMax = std::numeric_limits<float>::max();
@@ -214,7 +214,7 @@ Batch makeBatch(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
               allocate(backend, uint64_t{rows} * sizeof(uint32_t)),
               chainTree(backend, blocks(lanes)),
               allocate(backend, uint64_t{lanes} * sizeof(LaneRows)),
-              allocate(backend, uint64_t{lanes} * kBlock * sizeof(uint32_t))},
+              allocate(backend, uint64_t{lanes} * kStride * sizeof(uint32_t))},
           vocabulary, rows};
 }
 
@@ -2017,8 +2017,8 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
                 ThinkingCutoff{0, whole, alsoEnds, true}, ThinkingCutoff{0, whole.last(3), alsoEnds},
                 ThinkingCutoff{0, whole, alsoEnds}, ThinkingCutoff{0, whole.last(1), alsoEnds, true}},
             kLanes);
-  const std::vector<uint32_t> replaced =
-      tiled(std::array<uint32_t, 8>{0, 3, SPLASH_TREE_CHAIN_TOKENS, 0, 0, 3, SPLASH_TREE_CHAIN_TOKENS, 0}, kLanes);
+  const uint32_t all = std::min<uint32_t>(whole.size(), SPLASH_TREE_CHAIN_TOKENS);
+  const std::vector<uint32_t> replaced = tiled(std::array<uint32_t, 8>{0, 3, all, 0, 0, 3, all, 0}, kLanes);
   for (uint32_t lane = 0; lane < kLanes; ++lane)
     require(drafting[lane].replacedProposals() == replaced[lane], "an end counted the wrong replaced proposals");
 
@@ -2687,11 +2687,11 @@ void cyclesFollowTheTarget(MetalBackend &backend, const SamplingPolicy &policy, 
   trees.chainTokens = allocate(backend, uint64_t{kLanes} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t));
   trees.chainRates =
       allocate(backend, uint64_t{kLanes} * SPLASH_TREE_CHAIN_TOKENS * SPLASH_TREE_AGREEMENTS * sizeof(float));
-  trees.treeTokens = allocate(backend, uint64_t{kLanes} * kBlock * sizeof(uint32_t));
-  trees.trees = allocate(backend, uint64_t{kLanes} * kBlock * sizeof(TreeRow));
-  trees.treeScores = allocate(backend, uint64_t{kLanes} * kBlock * 2 * sizeof(float));
+  trees.treeTokens = allocate(backend, uint64_t{kLanes} * kStride * sizeof(uint32_t));
+  trees.trees = allocate(backend, uint64_t{kLanes} * kStride * sizeof(TreeRow));
+  trees.treeScores = allocate(backend, uint64_t{kLanes} * kStride * 2 * sizeof(float));
   trees.treeSizes = allocate(backend, uint64_t{kLanes} * sizeof(uint32_t));
-  trees.treeCaps = allocate(backend, uint64_t{kLanes} * kBlock * sizeof(float));
+  trees.treeCaps = allocate(backend, uint64_t{kLanes} * kStride * sizeof(float));
   trees.inputTokens = batch.buffers.inputTokens;
   trees.treeRows = batch.buffers.treeRows;
   trees.laneRows = batch.buffers.laneRows;

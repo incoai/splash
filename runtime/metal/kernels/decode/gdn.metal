@@ -1,6 +1,6 @@
 #include "metal/kernels/common/gdn_decode.h"
 
-// Folds the first `rows` rows of a lane's accepted path into the state before them, written to `fold` as the
+// Folds `rows` rows of a lane's accepted path (GDNFoldParams) into the state before them, written to `fold` as the
 // lane's cell stores it (Exact: as it runs). Nothing when the path holds fewer. Grid {value heads, layers}.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim, class State, bool Exact = false>
 inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
@@ -12,7 +12,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   constexpr uint KeyWidth = KeyHeads * HeadDim;
   constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
   constexpr uint Steps = 4, Columns = HeadDim / Steps;
-  const uint rows = params.rows, path = retained_rows[0];
+  const uint rows = params.rows, path = retained_rows[0] >> params.first_row;
   if (uint(popcount(path)) < rows)
     return;
   const uint value_head = group.x, layer = group.y;

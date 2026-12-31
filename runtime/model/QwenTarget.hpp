@@ -303,6 +303,8 @@ struct QwenTargetDecodeBuffers final {
   metal::MetalBuffer logits;
   // Empty where a selection reads every logit.
   ops::HeadRanks ranks{};
+  // As ops::GdnDecodeBuffers::blockRows.
+  std::array<metal::MetalBuffer, 2> blockRows{};
 };
 
 // With `decode` a decode step: its sequences are the lanes, whose rows the device places.
@@ -464,6 +466,8 @@ public:
   // Each lane's auxiliary state after its retained rows, before another decode step reuses the step's scratch.
   virtual void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                               const ops::StepRows &step) const;
+  // The most rows a lane verifies: a chain past a block's needs every layer to take a second one.
+  [[nodiscard]] virtual uint32_t verifyRows() const noexcept { return ExecutionLimits::targetVerifyRows; }
   // Whether addStateFold gives a lane's whole state, auxiliary state included, so that decode can capture states.
   [[nodiscard]] virtual bool foldsState() const noexcept;
   // The state as if the verify had retained exactly its first `rows` rows; it must have retained at least those.

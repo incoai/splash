@@ -728,11 +728,11 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
                                  std::vector<LaneCapture> &captures, bool supersedes) {
   if (!model_.capturesInDecode())
     return;
-  // Reserve only for a page the cycle can reach: at most a verify block's rows, and none past the output limit.
+  // Reserve only for a page the cycle can reach: at most the rows a lane verifies, and none past the output limit.
   const auto held = static_cast<uint32_t>(active.exactTokens.size());
   const uint32_t page = (held / KvCache::pageTokens + 1) * KvCache::pageTokens;
   const uint32_t output = active.outputLimit - (held - active.promptTokens);
-  if (page - held > std::min(model::ExecutionLimits::targetVerifyRows, output))
+  if (page - held > std::min(model_.commandLimits().verifyRows, output))
     return;
   // Claim once a page. A reply one page past a resident prompt state does not trade the prompt's point for its own.
   const uint32_t prompt = promptReplayBoundary(active);

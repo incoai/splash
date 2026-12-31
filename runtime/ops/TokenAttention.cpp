@@ -60,7 +60,7 @@ PreparedInput TokenAttention::add(metal::CommandGraph &graph, const TokenAttenti
   requireRows(rows, command, sequences.size());
   requirePageTables(pageTables, sequences);
   const bool decode = step == StepKind::Decode, table = buffers.input != LinearInput::Plain;
-  if (decode ? !rows.tree || command.mostRows > SPLASH_TARGET_VERIFY_ROWS : table)
+  if (decode ? !rows.tree || command.mostRows > SPLASH_LONGEST_VERIFY_ROWS : table)
     throw std::invalid_argument("invalid token attention rows");
   requireBytes(buffers.packed, uint64_t{rows.rows} * shape.packedWidth() * sizeof(uint16_t), "attention packed");
   requireBytes(buffers.hidden, uint64_t{rows.rows} * shape.outputWidth() * sizeof(uint16_t), "attention hidden");

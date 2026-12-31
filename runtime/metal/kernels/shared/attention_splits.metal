@@ -50,7 +50,7 @@ kernel void attention_step_splits(
   const auto taken = [&](uint lane, uint per) { return min(attention_step_pages(pages(lane), per), MostSplits); };
   if (thread_index < lanes) {
     const SplashLaneRows held = layout[thread_index];
-    const bool holds = held.rows <= min(step.lane_cap, uint(SPLASH_TARGET_VERIFY_ROWS)) &&
+    const bool holds = held.rows <= min(step.lane_cap, uint(SPLASH_LONGEST_VERIFY_ROWS)) &&
                        ulong(held.first) + held.rows <= step.rows;
     const uint part_rows = SPLASH_ATTENTION_TILE_ROWS / tile_parts;
     parts[thread_index] = holds ? (held.rows + part_rows - 1) / part_rows : 0;

@@ -8,6 +8,7 @@
 #include "ops/Normalization.hpp"
 #include "ops/RecurrentWorkspace.hpp"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -126,7 +127,7 @@ struct GdnDecodeBuffers final {
   metal::MetalBuffer packed;
   metal::MetalBuffer convolutionWeights;
   // Each lane's state cells, a table of four sets: the cell before the step, which it reads, the cell after it, which
-  // it writes, then the tapes of the two.
+  // it writes, then the tapes of the two. Rows past a block's go back to the cell and the tape it read.
   LaneTable states;
   // Each lane's accepted rows of the previous step, which its state does not hold yet, as a row mask; 0 for none.
   std::span<const uint32_t> pendingPaths;
@@ -142,11 +143,13 @@ struct GdnDecodeBuffers final {
   // state before the block along its own path.
   metal::MetalBuffer tree;
   LinearScratch linearScratch{};
+  // One lane's rows as those of its two blocks, where laneCap passes a block (DraftSelectorBuffers::blockRows).
+  std::array<metal::MetalBuffer, 2> blockRows{};
 };
 
 // Folds the rows that one lane retained of its step into a cached state.
 struct GdnFoldBuffers final {
-  // The cell the step wrote, which holds the state before the step's rows, and its tape, which holds the rows.
+  // The cell and the tape that the block of the last folded row wrote: the state before the block, and its rows.
   metal::MetalBuffer state;
   metal::MetalBuffer tape;
   // The row mask of the retained path.

@@ -142,6 +142,7 @@ void checkTreeTables(metal::MetalBackend &backend, const RotaryLayout &rotary) {
     }
   }
   steps.push_back(stepOf({{131071 - 15, chain(16)}, {262143 - 15, chain(16)}, {262143 - 3, branching(7)}}, kCap));
+  steps.push_back(stepOf({{131071 - 31, chain(SPLASH_LONGEST_VERIFY_ROWS)}}, SPLASH_LONGEST_VERIFY_ROWS));
 
   std::vector<float> frequencies(rotary.pairs);
   model::rotaryInverseFrequencies(rotary.theta, rotary.pairs, rotary.scaling, frequencies);

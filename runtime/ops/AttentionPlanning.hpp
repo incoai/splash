@@ -266,7 +266,7 @@ inline void addKvPathCommit(metal::CommandGraph &graph, std::string (*kernel)(kv
                             std::span<const uint32_t> committed, uint32_t laneRows, const metal::MetalBuffer &paths) {
   const uint32_t lanes = static_cast<uint32_t>(committed.size());
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !pageTables || pageTables->size() != lanes || !regions ||
-      regions > layout.pageSlots() || !extentPages || !laneRows || laneRows > SPLASH_TARGET_VERIFY_ROWS)
+      regions > layout.pageSlots() || !extentPages || !laneRows || laneRows > SPLASH_LONGEST_VERIFY_ROWS)
     throw std::invalid_argument("invalid KV path commit");
   SplashKvPathCommitParams params{.extent_pages = extentPages, .committed_tokens = {}};
   for (uint32_t lane = 0; lane < lanes; ++lane) {

@@ -53,7 +53,7 @@ inline constexpr uint32_t kAttentionPairRows = SPLASH_ATTENTION_PAIR_ROWS;
 }
 // The rows' own topBlocks blocks each, and those of the lane's own slots.
 inline constexpr uint32_t kVerifySlotBlocks =
-    (SPLASH_TARGET_VERIFY_ROWS + 2 * SPLASH_ATTENTION_BLOCK_TOKENS - 2) / SPLASH_ATTENTION_BLOCK_TOKENS;
+    (SPLASH_LONGEST_VERIFY_ROWS + 2 * SPLASH_ATTENTION_BLOCK_TOKENS - 2) / SPLASH_ATTENTION_BLOCK_TOKENS;
 [[nodiscard]] constexpr uint32_t attentionListStride(uint32_t topBlocks,
                                                      uint32_t listRows = kAttentionListRows) noexcept {
   return listRows * topBlocks + (listRows == kAttentionListRows ? std::max(listRows, kVerifySlotBlocks) : listRows);

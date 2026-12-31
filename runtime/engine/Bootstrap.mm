@@ -115,9 +115,9 @@ protocol::ProtocolLimits protocolLimitsFor(
   limits.maxLogicalOutputTokens = maxContext;
   limits.maxTokenBatch = model::ExecutionLimits::maximumStepTokens;
   // One mask row at a lane's anchor and one after each of its verify rows.
-  limits.maxSimulationTokens = model::ExecutionLimits::targetVerifyRows;
+  limits.maxSimulationTokens = model::ExecutionLimits::longestVerifyRows;
   limits.maxMaskWords = model::maskWordsPerToken(capabilities.vocabularySize) *
-                        (model::ExecutionLimits::targetVerifyRows + 1);
+                        (model::ExecutionLimits::longestVerifyRows + 1);
   limits.imagePatchPixels = capabilities.imagePatchPixels;
   limits.videoPool = capabilities.videoPool;
   limits.imageRowBreaks = capabilities.imageRowBreaks;
