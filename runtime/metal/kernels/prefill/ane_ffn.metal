@@ -214,6 +214,41 @@ template [[host_name("ane_ffn_row_scale_gguf_inputs")]] kernel AneFfnRowScaleKer
 template [[host_name("ane_ffn_row_scale_gguf_intermediate")]] kernel AneFfnRowScaleKernel
     ane_ffn_row_scale_gguf<kIntermediateUnits>;
 
+// Stages matching gate (tile.z == 0) and up (tile.z == 1) projections in one dispatch.
+kernel void ane_ffn_weights_gguf_gate_up_inputs(
+    device uchar *a_g [[buffer(0)]], device uchar *b_g [[buffer(1)]], device uchar *c_g [[buffer(2)]],
+    device const half *row_scale_g [[buffer(3)]], device char *output_g [[buffer(4)]],
+    device half *scale_g [[buffer(5)]], device uchar *a_u [[buffer(6)]], device uchar *b_u [[buffer(7)]],
+    device uchar *c_u [[buffer(8)]], device const half *row_scale_u [[buffer(9)]],
+    device char *output_u [[buffer(10)]], device half *scale_u [[buffer(11)]],
+    device const float *sign [[buffer(12)]], constant AneFfnWeightParams &params [[buffer(13)]],
+    uint3 tile [[threadgroup_position_in_grid]], uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const bool up = tile.z == 1;
+  device uchar *a = up ? a_u : a_g, *b = up ? b_u : b_g, *c = up ? c_u : c_g;
+  device const half *row_scale = up ? row_scale_u : row_scale_g;
+  device char *output = up ? output_u : output_g;
+  device half *scale = up ? scale_u : scale_g;
+  quant_format_switch(kFormat, [&](auto format) {
+    ane_ffn_weight_rows<kInputUnits, decltype(format)>(a, b, c, row_scale, output, scale, sign, params, tile.xy,
+                                                       simd_group, lane);
+  });
+}
+
+kernel void ane_ffn_row_scale_gguf_gate_up_inputs(
+    device uchar *a_g [[buffer(0)]], device uchar *b_g [[buffer(1)]], device uchar *c_g [[buffer(2)]],
+    device half *row_scale_g [[buffer(3)]], device uchar *a_u [[buffer(4)]], device uchar *b_u [[buffer(5)]],
+    device uchar *c_u [[buffer(6)]], device half *row_scale_u [[buffer(7)]], device const float *sign [[buffer(8)]],
+    constant AneFfnWeightParams &params [[buffer(9)]], uint3 tile [[threadgroup_position_in_grid]],
+    uint simd_group [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const bool up = tile.z == 1;
+  device uchar *a = up ? a_u : a_g, *b = up ? b_u : b_g, *c = up ? c_u : c_g;
+  device half *row_scale = up ? row_scale_u : row_scale_g;
+  quant_format_switch(kFormat, [&](auto format) {
+    ane_ffn_row_scales<kInputUnits, decltype(format)>(a, b, c, row_scale, sign, params, tile.x, simd_group, lane);
+  });
+}
+
 // Tests the exponent bits: fast math may fold isfinite() to true.
 inline bool ane_ffn_not_finite(half value) { return (as_type<ushort>(value) & 0x7c00) == 0x7c00; }
 

@@ -63,6 +63,17 @@ uint32_t gpuChannels(uint32_t intermediate, uint32_t aneUnits) {
   return intermediate - aneUnits * kChannelUnit;
 }
 
+bool canFuseGateUp(const auto &gate, const auto &up) noexcept {
+  return gate.format == up.format && gate.groups == up.groups;
+}
+
+uint32_t checkedScaleStride(const ane::Surface &output, const ane::Surface &scale, uint32_t rows, uint32_t width) {
+  const uint32_t scaleStride = scale.strideBytes / uint32_t{sizeof(_Float16)};
+  requireBytes(output.buffer, rowBytes(rows, output.strideBytes, width, 1), "ANE FFN weight surface");
+  requireBytes(scale.buffer, rowBytes(rows, scaleStride, 1, sizeof(_Float16)), "ANE FFN weight scale surface");
+  return scaleStride;
+}
+
 std::vector<uint32_t> segments(uint32_t channels) {
   std::vector<uint32_t> result;
   for (uint32_t begin = 0; begin < channels; begin += kSegment) result.push_back(std::min(kSegment, channels - begin));
@@ -509,6 +520,10 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
     Share &share = shares_[kind].emplace();
     share.shape = shapeOf(layers, units);
     share.rowScales = buffer(rowScaleBytes(share.shape), "ane ffn row scales");
+    share.rowScaleViews.reserve(planes_.size());
+    for (uint32_t layer = 0; layer < planes_.size(); ++layer)
+      share.rowScaleViews.push_back({rowScales(share, layer, Matrix::Gate), rowScales(share, layer, Matrix::Up),
+                                     rowScales(share, layer, Matrix::Down)});
     for (const SwiGluProjections &source : layers)
       share.layers.push_back({source.gate->rows(backend_, {{0, share.shape.gpu}}),
                               source.up->rows(backend_, {{0, share.shape.gpu}}),
@@ -545,20 +560,34 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
   for (const std::optional<Share> &share : shares_)
     for (uint32_t layer = 0; share && layer < planes_.size(); ++layer) {
       const Shape &channels = share->shape;
+      const auto &views = share->rowScaleViews[layer];
       const auto add = [&](Matrix matrix, uint32_t row, uint32_t input, uint32_t width, uint32_t rows,
                            Rotation rotation) {
-        const Planes &planes = planes_[layer][static_cast<size_t>(matrix)];
+        const auto idx = static_cast<size_t>(matrix);
+        const Planes &planes = planes_[layer][idx];
         graph.add(kernel("ane_ffn_row_scale_gguf", rotation),
-                  {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(*share, layer, matrix),
-                   memory_.signs},
+                  {planes.buffers[0], planes.buffers[1], planes.buffers[2], views[idx], memory_.signs},
                   AneFfnWeightParams{planes.groups, row, input, width, 0, 0, rows},
                   {rows / ANE_FFN_WEIGHT_ROWS, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
         graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
       };
-      add(Matrix::Gate, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
-      add(Matrix::Up, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
+      const Planes &gate = planes_[layer][static_cast<size_t>(Matrix::Gate)];
+      const Planes &up = planes_[layer][static_cast<size_t>(Matrix::Up)];
+      if (canFuseGateUp(gate, up)) {
+        graph.add("ane_ffn_row_scale_gguf_gate_up_inputs",
+                  {gate.buffers[0], gate.buffers[1], gate.buffers[2], views[static_cast<size_t>(Matrix::Gate)],
+                   up.buffers[0], up.buffers[1], up.buffers[2], views[static_cast<size_t>(Matrix::Up)], memory_.signs},
+                  AneFfnWeightParams{gate.groups, channels.gpu, 0, channels.hidden, 0, 0, channels.ane},
+                  {channels.ane / ANE_FFN_WEIGHT_ROWS, 1, 2}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+        graph.specialize({{ANE_FFN_CONSTANT_FORMAT, gate.format}});
+      } else {
+        add(Matrix::Gate, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
+        add(Matrix::Up, channels.gpu, 0, channels.hidden, channels.ane, Rotation::Inputs);
+      }
       add(Matrix::Down, 0, channels.gpu, channels.ane, channels.hidden, Rotation::Intermediate);
     }
+  jobs_.reserve(kMostInFlight);
+  committedJobs_.reserve(kMostInFlight);
   static_cast<void>(backend_.submitCommandAsync(graph.dispatches()).wait());
 }
 
@@ -600,26 +629,44 @@ void AneFfn::addWeights(metal::CommandGraph &graph, uint32_t layer, uint32_t set
   const std::array<Planes, 3> &source = planes_.at(layer);
   const Share &current = share();
   const Shape &channels = current.shape;
+  const auto &views = current.rowScaleViews[layer];
   const Weights &target = memory_.sets[set];
   const auto add = [&](Matrix matrix, const ane::Surface &output, const ane::Surface &scale, uint32_t row,
                        uint32_t input, uint32_t width, uint32_t rows, Rotation rotation) {
-    const Planes &planes = source[static_cast<size_t>(matrix)];
-    const uint32_t scaleStride = scale.strideBytes / uint32_t{sizeof(_Float16)};
-    requireBytes(output.buffer, rowBytes(rows, output.strideBytes, width, 1), "ANE FFN weight surface");
-    requireBytes(scale.buffer, rowBytes(rows, scaleStride, 1, sizeof(_Float16)), "ANE FFN weight scale surface");
+    const auto idx = static_cast<size_t>(matrix);
+    const Planes &planes = source[idx];
+    const uint32_t scaleStride = checkedScaleStride(output, scale, rows, width);
     graph.add(kernel("ane_ffn_weights_gguf", rotation),
-              {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(current, layer, matrix),
+              {planes.buffers[0], planes.buffers[1], planes.buffers[2], views[idx],
                output.buffer, scale.buffer, memory_.signs},
               AneFfnWeightParams{planes.groups, row, input, width, output.strideBytes, scaleStride, rows},
               {rows / ANE_FFN_WEIGHT_ROWS, (width + ANE_FFN_INTERMEDIATE_BLOCK - 1) / ANE_FFN_INTERMEDIATE_BLOCK, 1},
               {ANE_FFN_WEIGHT_THREADS, 1, 1});
     graph.specialize({{ANE_FFN_CONSTANT_FORMAT, planes.format}});
   };
+  const Planes &gate = source[static_cast<size_t>(Matrix::Gate)], &up = source[static_cast<size_t>(Matrix::Up)];
+  const bool fuse = canFuseGateUp(gate, up) && target.gateScale.strideBytes == target.upScale.strideBytes;
   uint32_t input = 0;
   for (size_t k = 0; k < channels.inputSegments.size(); ++k) {
     const uint32_t width = channels.inputSegments[k];
-    add(Matrix::Gate, target.gate[k], target.gateScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
-    add(Matrix::Up, target.up[k], target.upScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
+    const ane::Surface &gateOut = target.gate[k], &upOut = target.up[k];
+    if (fuse && gateOut.strideBytes == upOut.strideBytes) {
+      const uint32_t scaleStride = checkedScaleStride(gateOut, target.gateScale, channels.ane, width);
+      checkedScaleStride(upOut, target.upScale, channels.ane, width);
+      graph.add("ane_ffn_weights_gguf_gate_up_inputs",
+                {gate.buffers[0], gate.buffers[1], gate.buffers[2], views[static_cast<size_t>(Matrix::Gate)],
+                 gateOut.buffer, target.gateScale.buffer, up.buffers[0], up.buffers[1], up.buffers[2],
+                 views[static_cast<size_t>(Matrix::Up)], upOut.buffer, target.upScale.buffer, memory_.signs},
+                AneFfnWeightParams{gate.groups, channels.gpu, input, width, gateOut.strideBytes, scaleStride,
+                                   channels.ane},
+                {channels.ane / ANE_FFN_WEIGHT_ROWS,
+                 (width + ANE_FFN_INTERMEDIATE_BLOCK - 1) / ANE_FFN_INTERMEDIATE_BLOCK, 2},
+                {ANE_FFN_WEIGHT_THREADS, 1, 1});
+      graph.specialize({{ANE_FFN_CONSTANT_FORMAT, gate.format}});
+    } else {
+      add(Matrix::Gate, gateOut, target.gateScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
+      add(Matrix::Up, upOut, target.upScale, channels.gpu, input, width, channels.ane, Rotation::Inputs);
+    }
     input += width;
   }
   uint32_t end = channels.intermediate;
@@ -731,7 +778,9 @@ metal::CommandTicket AneFfn::commit(const metal::CommandGraph &graph, metal::Com
   if (jobs_.size() > kMostInFlight)
     throw std::logic_error("ANE FFN command queues " + std::to_string(jobs_.size()) +
                            " evaluations, more than the Neural Engine holds in flight");
-  const std::vector<Job> jobs = std::exchange(jobs_, {});
+  committedJobs_.clear();
+  committedJobs_.swap(jobs_);
+  const std::vector<Job> &jobs = committedJobs_;
   unfinished_ = !jobs.empty();
   committedLayers_ = jobs.empty() ? 0 : layersAdded_;
   committedEvaluations_ = static_cast<uint32_t>(jobs.size());
