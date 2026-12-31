@@ -209,6 +209,7 @@ private:
     Shape shape;
     std::vector<GpuPart> layers;
     metal::MetalBuffer rowScales;
+    std::vector<std::array<metal::MetalBuffer, 3>> rowScaleViews;
     std::vector<Evaluation> evaluations;
   };
 
@@ -251,8 +252,10 @@ private:
   // None for a kind the split takes none of.
   std::array<std::optional<Share>, 2> shares_;
   Steps steps_ = Steps::One;
-  // Of the command being encoded; `pending_` holds each step's add until join() encodes it.
+  // Of the command being encoded; commit() swaps jobs_ into committedJobs_ to keep capacity.
+  // `pending_` holds each step's add until join() encodes it.
   std::vector<Job> jobs_;
+  std::vector<Job> committedJobs_;
   uint32_t layersAdded_ = 0, layersStaged_ = 0;
   std::array<std::optional<Join>, ane::Handoff::kLanes> pending_;
   // Of the command committed last; the rows are its evaluations' function rows over a layer.

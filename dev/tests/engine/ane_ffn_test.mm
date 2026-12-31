@@ -278,6 +278,67 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
           "units; a row of zeros as codes of 0");
 }
 
+// Compare both projections to the single-matrix kernels, including all stride padding.
+void weightsGateUp(MetalBackend &backend, const MetalBuffer &signs) {
+  using namespace gguf_reference;
+  constexpr uint32_t row = 512, rows = kWeightRows - row, scaleStride = 3;
+  struct Staged {
+    MetalBuffer rowScales, output, scales;
+  };
+  for (const Fmt format : {Q4K, Q5K, Q80, Fmt(GGUF_FMT_AF4G64)}) {
+    const Source gate = ggufSource(backend, format), up = ggufSource(backend, format);
+    for (const auto &[input, width] : {std::pair{0u, 2048u}, std::pair{0u, 1920u}, std::pair{256u, 1664u}}) {
+      const uint32_t stride = width + ANE_FFN_INPUT_BLOCK;
+      const uint32_t groupsY = (width + ANE_FFN_INTERMEDIATE_BLOCK - 1) / ANE_FFN_INTERMEDIATE_BLOCK;
+      const AneFfnWeightParams scaleParams{gate.groups, row, 0, input + width, 0, 0, rows};
+      const AneFfnWeightParams params{gate.groups, row, input, width, stride, scaleStride, rows};
+      const auto staged = [&] {
+        return Staged{filled(backend, rows * sizeof(uint16_t), kUntouched),
+                      filled(backend, uint64_t{rows} * stride, kUntouched),
+                      filled(backend, uint64_t{rows} * scaleStride * sizeof(uint16_t), kUntouched)};
+      };
+      CommandGraph graph;
+      const auto specialize = [&] { graph.specialize({{ANE_FFN_CONSTANT_FORMAT, gate.format}}); };
+      const auto reference = [&](const Source &source) {
+        const auto &[a, b, c] = source.planes;
+        Staged result = staged();
+        graph.add("ane_ffn_row_scale_gguf_inputs", {a, b, c, result.rowScales, signs}, scaleParams,
+                  {rows / ANE_FFN_WEIGHT_ROWS, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+        specialize();
+        graph.add("ane_ffn_weights_gguf_inputs", {a, b, c, result.rowScales, result.output, result.scales, signs},
+                  params, {rows / ANE_FFN_WEIGHT_ROWS, groupsY, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+        specialize();
+        return result;
+      };
+      const Staged gateRef = reference(gate), upRef = reference(up), g = staged(), u = staged();
+      const auto &[ag, bg, cg] = gate.planes;
+      const auto &[au, bu, cu] = up.planes;
+      graph.add("ane_ffn_row_scale_gguf_gate_up_inputs", {ag, bg, cg, g.rowScales, au, bu, cu, u.rowScales, signs},
+                scaleParams, {rows / ANE_FFN_WEIGHT_ROWS, 1, 2}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+      specialize();
+      graph.add("ane_ffn_weights_gguf_gate_up_inputs",
+                {ag, bg, cg, g.rowScales, g.output, g.scales, au, bu, cu, u.rowScales, u.output, u.scales, signs},
+                params, {rows / ANE_FFN_WEIGHT_ROWS, groupsY, 2}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
+      specialize();
+      run(backend, graph);
+
+      const auto check = [&](const char *matrix, const Staged &got, const Staged &expected) {
+        const std::string label = gate.name + " " + matrix + " width " + std::to_string(width);
+        if (std::memcmp(got.rowScales.contents(), expected.rowScales.contents(), rows * sizeof(uint16_t)))
+          fail(label + ": row scale bits differ");
+        if (std::memcmp(got.output.contents(), expected.output.contents(), uint64_t{rows} * stride))
+          fail(label + ": int8 rows or padding differ");
+        if (std::memcmp(got.scales.contents(), expected.scales.contents(),
+                        uint64_t{rows} * scaleStride * sizeof(uint16_t)))
+          fail(label + ": scale copy or padding differs");
+      };
+      check("gate", g, gateRef);
+      check("up", u, upRef);
+    }
+  }
+  section("weights gate/up: bit-exact row scales, int8 rows and scale copies for 16, 15 and 13 input blocks");
+}
+
 constexpr uint16_t kHalfInfinity = 0x7c00, kHalfNaN = 0x7e00;
 
 // Returns the status word ane_ffn_join leaves; `partial`'s last row holds the tokens' intermediate scales.
@@ -1387,6 +1448,7 @@ int main(int argc, char **argv) {
       const MetalBuffer signs = upload(backend, sign);
       for (const uint32_t hidden : {kHidden, kMuseHidden}) inputs(backend, signs, sign, hidden);
       weights(backend, signs, sign);
+      weightsGateUp(backend, signs);
       join(backend);
     } else if (mode == "split") {
       split(backend);
