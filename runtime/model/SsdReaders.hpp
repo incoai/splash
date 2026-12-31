@@ -69,6 +69,7 @@ public:
     // count_, or the tasks taken before stop().
     std::atomic<size_t> limit_;
     std::atomic<uint64_t> retries_{0};
+    std::atomic<bool> hasFailures_{false};
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::vector<std::pair<size_t, std::exception_ptr>> failures_;
