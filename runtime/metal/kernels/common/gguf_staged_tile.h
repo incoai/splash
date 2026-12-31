@@ -176,10 +176,10 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
         auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
         operation.run(a_slice, b0, acc);
       }
-      // One weight stage: the next step writes it again only after this matmul has read it.
-      if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
-      else threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    // Even simdgroups without output rows load weights into the shared stage on the next step.
+    if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
   };
   gguf_staged_tile_walk(step_begin, step_end, step_first, run_step);
 }
