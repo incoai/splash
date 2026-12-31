@@ -17,6 +17,7 @@ from dev.tests.server_fixtures import (
 from server import protocol as native_wire
 from server.chat_format import MUSE_GLIMMER
 from server.dialects import responses as responses_dialect
+from server.errors import APIError
 from server.output import BlockSequencer
 from server.tool_schema import ResponsesTool
 
@@ -1245,6 +1246,39 @@ class ResponsesTests(HarnessTestCase):
             with self.subTest(output=output):
                 messages, _ = responses_dialect.normalize_input(None, [item])
                 self.assertEqual(messages[0]["content"], content)
+
+    def test_a_named_output_without_a_call_id_follows_a_call_of_its_own(self):
+        objective = {
+            "type": "function_call_output",
+            "name": "goal_objective",
+            "namespace": "agent",
+            "output": "make the tests pass",
+        }
+        user = {"type": "message", "role": "user", "content": "go on"}
+        harness = self.harness(FakeRuntime(Plan([[4]])))
+        harness.responses(input=[user, objective, objective, user])
+        rendered, _ = harness.tokenizer.templates[-1]
+        self.assertEqual(
+            [message["role"] for message in rendered],
+            ["user", "assistant", "tool", "assistant", "tool", "user"],
+        )
+        ids = []
+        for call, output in (rendered[1:3], rendered[3:5]):
+            (made,) = call["tool_calls"]
+            self.assertEqual(
+                made["function"], {"name": "agent__goal_objective", "arguments": {}}
+            )
+            self.assertEqual(output["tool_call_id"], made["id"])
+            self.assertEqual(output["content"], "make the tests pass")
+            ids.append(made["id"])
+        self.assertEqual(len(set(ids)), 2)
+
+    def test_an_output_needs_a_call_id_or_a_name(self):
+        for fields in ({}, {"call_id": ""}, {"call_id": "", "name": "f"}, {"name": ""}):
+            item = {"type": "function_call_output", "output": "x", **fields}
+            with self.subTest(fields=fields):
+                with self.assertRaisesRegex(APIError, "requires call_id"):
+                    responses_dialect.normalize_input(None, [item])
 
     def test_previous_response_preserves_function_call_and_output(self):
         tokenizer = FakeTokenizer()

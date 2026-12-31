@@ -348,18 +348,22 @@ def normalize_input(instructions, items):
             if not isinstance(arguments, str):
                 text = "a string" if custom else "JSON text"
                 raise APIError(400, f"{kind} {field} must be {text}")
-            namespace = item.get("namespace")
-            if namespace is not None:
-                name = _namespace_alias(namespace, name)
             # A custom tool's call as the function the model made it (_custom_function).
-            add_call(call_id, name, {CUSTOM_INPUT: arguments} if custom else arguments)
+            arguments = {CUSTOM_INPUT: arguments} if custom else arguments
+            add_call(call_id, _prompt_name(item), arguments)
         elif kind == "tool_search_call":
             call_id, arguments = item.get("call_id"), item.get("arguments")
             if not (isinstance(call_id, str) and isinstance(arguments, (dict, str))):
                 raise APIError(400, "tool_search_call requires call_id and arguments")
             add_call(call_id, TOOL_SEARCH, arguments)
         elif kind in ("function_call_output", "custom_tool_call_output"):
-            call_id, output = item.get("call_id"), item.get("output")
+            call_id, name, output = map(item.get, ("call_id", "name", "output"))
+            if call_id is None and isinstance(name, str) and name:
+                # Codex gives context, such as a goal's objective, as the named output
+                # of a call the model did not make. The prompt shows that call, as a
+                # tool's result follows one.
+                call_id = f"call_unmade_{len(messages)}"
+                add_call(call_id, _prompt_name(item), "{}")
             if not isinstance(call_id, str) or not call_id:
                 raise APIError(400, f"{kind} requires call_id")
             if isinstance(output, dict):
@@ -458,6 +462,12 @@ def _namespace_alias(namespace, name):
     ):
         raise APIError(400, "invalid namespace tool name")
     return f"{namespace}__{name}"
+
+
+def _prompt_name(item):
+    """The name in the prompt of the tool that a call or an output names."""
+    name, namespace = item.get("name"), item.get("namespace")
+    return name if namespace is None else _namespace_alias(namespace, name)
 
 
 def _response_function(tool):

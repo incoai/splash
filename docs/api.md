@@ -112,6 +112,8 @@ the [sampling](#sampling) fields, Chat's `ignore_eos`, `chat_template_kwargs` an
   from there on.
 - An `additional_tools` input item offers its `tools` from where it occurs; one
   that declares a tool again replaces it.
+- A `function_call_output` with a `name` and no `call_id`, as Codex gives a goal's
+  objective, reaches the model as the result of a call to that name.
 
 A last input item `{"type": "compaction_trigger"}` asks for a summary to go on
 from. The answer is one `compaction` item, whose `encrypted_content` holds the
