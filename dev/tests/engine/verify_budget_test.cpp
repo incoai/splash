@@ -751,9 +751,12 @@ TEST(CycleWithinItsTime) {
   const std::vector<std::vector<float>> sure(4, std::vector<float>(StepCosts::kWideCap - 1, 1.0F));
   for (const auto &[time, rows, milliseconds] : std::initializer_list<std::tuple<double, uint32_t, double>>{
            {std::numeric_limits<double>::infinity(), 64, 74.0},
+           {std::numeric_limits<double>::quiet_NaN(), 4, 18.0},
+           {-std::numeric_limits<double>::infinity(), 4, 18.0},
            {74.0, 64, 74.0},
            {73.9, 48, 58.0},
            {57.0, 32, 42.0},
+           {42.0, 32, 42.0},
            {18.0, 8, 18.0},
            {17.0, 4, 18.0}}) {
     const StepCosts::Choice choice = costs.choose(sure, {}, time);

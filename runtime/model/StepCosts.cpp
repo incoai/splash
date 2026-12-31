@@ -388,7 +388,7 @@ StepCosts::Choice StepCosts::choose(std::span<const std::vector<float>> chances,
   for (uint32_t rows = lanes + 1; rows <= bound; ++rows) {
     const uint32_t cap = capOf(rows);
     const double milliseconds = price(*basis, rows, cap) + perPass_ * pool.passes[rows - lanes];
-    if (!timed(milliseconds) || milliseconds > cycleBoundMilliseconds)
+    if (!timed(milliseconds) || !(milliseconds <= cycleBoundMilliseconds))
       continue;
     const double rate = pool.expected[rows - lanes] / milliseconds;
     if (std::isfinite(rate) && rate > bestRate) {
