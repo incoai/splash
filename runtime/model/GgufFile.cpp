@@ -313,20 +313,23 @@ std::optional<GgufRotation> GgufFile::readRotation() const {
       throw GgufError("unsupported rotation metadata: " + key);
   const auto key = [](std::string_view name) { return std::string(kRotationPrefix) + std::string(name); };
   if (metadata_.unsignedValue(key("version")) != 1) throw GgufError("unsupported prism.hadamard.version");
-  if (metadata_.unsignedValue(key("block_size")) != GGUF_ROTATION_BLOCK ||
+  const std::optional<uint64_t> block = metadata_.unsignedValue(key("block_size"));
+  if ((block != GGUF_ROTATION_BLOCK && block != GGUF_GYRO_ROTATION_BLOCK) ||
       metadata_.stringValue(key("transform")) != "normalized-sylvester-walsh-hadamard" ||
       metadata_.stringValue(key("axis")) != "input-last-dimension" ||
       metadata_.stringValue(key("sign_mode")) != "explicit")
     throw GgufError("unsupported rotation: the kernels run explicit signs and normalized Sylvester "
-                    "Walsh-Hadamard blocks of " + std::to_string(GGUF_ROTATION_BLOCK) + " inputs");
+                    "Walsh-Hadamard blocks of " + std::to_string(GGUF_GYRO_ROTATION_BLOCK) + " or " +
+                    std::to_string(GGUF_ROTATION_BLOCK) + " inputs");
   GgufRotation rotation;
   rotation.valueHeadsGrouped = metadata_.unsignedValue(key("gdn_v_grouped")).value_or(0) != 0;
+  rotation.blockSize = static_cast<uint32_t>(*block);
   const auto widths = numericArray(key("sign_widths")), values = numericArray(key("sign_values"));
   if (!widths || !values || widths->empty()) throw GgufError("rotation signs are missing");
   size_t at = 0;
   for (const double width : *widths) {
     if (!(width > 0) || width != std::floor(width) || width > std::numeric_limits<uint32_t>::max() ||
-        uint64_t(width) % GGUF_ROTATION_BLOCK || width > double(values->size() - at))
+        uint64_t(width) % rotation.blockSize || width > double(values->size() - at))
       throw GgufError("invalid rotation sign width");
     auto [signs, inserted] = rotation.signs.emplace(uint32_t(width), std::vector<int8_t>{});
     if (!inserted) throw GgufError("duplicate rotation sign width");
@@ -338,19 +341,20 @@ std::optional<GgufRotation> GgufFile::readRotation() const {
     }
   }
   if (at != values->size()) throw GgufError("rotation signs do not match their widths");
-  const auto named = [&](std::string_view name, std::set<std::string, std::less<>> &into) {
+  const auto named = [&](std::string_view name, std::set<std::string, std::less<>> &into, bool allow3d) {
     const auto found = names_.find(key(name));
     if (found == names_.end()) return;
     for (const std::string &tensorName : found->second) {
       const GgufTensor &tensor = require(tensorName);
-      if (tensor.dims.size() != 2 || tensor.columns() > std::numeric_limits<uint32_t>::max() ||
+      const bool validDims = tensor.dims.size() == 2 || (allow3d && tensor.dims.size() == 3);
+      if (!validDims || tensor.columns() > std::numeric_limits<uint32_t>::max() ||
           !rotation.signs.contains(uint32_t(tensor.columns())))
         throw GgufError("no rotation signs of the width of " + tensorName);
       if (!into.insert(tensorName).second) throw GgufError("rotation names a tensor twice: " + tensorName);
     }
   };
-  named("weight_names", rotation.weights);
-  named("inverse_weight_names", rotation.tables);
+  named("weight_names", rotation.weights, true);
+  named("inverse_weight_names", rotation.tables, false);
   if (rotation.weights.empty()) throw GgufError("the rotation names no weights");
   for (const std::string &name : rotation.tables)
     if (rotation.weights.contains(name)) throw GgufError("rotation names a tensor twice: " + name);

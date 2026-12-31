@@ -54,7 +54,8 @@ uint32_t imageFormat(const GgufTensor &tensor) {
                                                                                              : format;
 }
 
-bool quantizedType(uint32_t type) { return imageFormat(type) != GGUF_FMT_COUNT; }
+bool quantizedType(uint32_t type) { return imageFormat(type) < GGUF_STANDARD_FMT_COUNT; }
+bool routedExpertType(uint32_t type) { return imageFormat(type) < GGUF_FMT_COUNT; }
 bool floatType(uint32_t type) { return type == ggml::kF32; }
 bool float16Type(uint32_t type) { return type == ggml::kBF16 || type == ggml::kF16; }
 bool normType(uint32_t type) { return floatType(type) || float16Type(type); }
@@ -215,7 +216,7 @@ public:
   }
 
   void expertTensor(const std::string &name, uint64_t rows, uint64_t columns) {
-    const GgufTensor *tensor = find(name, quantizedType);
+    const GgufTensor *tensor = find(name, routedExpertType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
     auto [format, source] = expertRows(*tensor, rows, columns);
@@ -234,7 +235,7 @@ public:
       if (gated) expertTensor(gateName, experts * width, hidden);
       else image_.expertRepack({});
       expertTensor(upName, experts * width, hidden);
-    } else if (const GgufTensor *fused = find(fusedName, quantizedType)) {
+    } else if (const GgufTensor *fused = find(fusedName, routedExpertType)) {
       if (fused->rows() != 2 * experts * width || fused->columns() != hidden)
         throw GgufError("unexpected shape for " + fusedName);
       const auto [format, rows] = expertRows(*fused, 2 * experts * width, hidden);
@@ -446,7 +447,8 @@ private:
     const GgufTensor *tensor = file_.find(name);
     if (tensor) problems_.read(*tensor);
     if (tensor && accepted(tensor->type)) return tensor;
-    if (tensor && accepted == quantizedType && floatType(tensor->type)) problems_.float32Planes = true;
+    if (tensor && (accepted == quantizedType || accepted == routedExpertType) && floatType(tensor->type))
+      problems_.float32Planes = true;
     reject(name, tensor);
     return nullptr;
   }
@@ -613,6 +615,8 @@ void addSection(Builder &b, const QwenTargetDimensions &g, const Section &sectio
 void requireRotation(const GgufFile &file, const QwenTargetDimensions &g, const std::vector<Image> &images) {
   const GgufRotation &rotation = *file.rotation();
   if (g.ffnKind == QwenFfnKind::SparseMoe) throw GgufError("rotated weights are supported for dense targets only");
+  if (rotation.blockSize != GGUF_ROTATION_BLOCK)
+    throw GgufError("dense target rotations require block_size " + std::to_string(GGUF_ROTATION_BLOCK));
   if (!rotation.valueHeadsGrouped)
     throw GgufError("rotated GDN inputs must keep their value heads grouped (prism.hadamard.gdn_v_grouped)");
   std::set<std::string, std::less<>> repacked;
@@ -624,6 +628,29 @@ void requireRotation(const GgufFile &file, const QwenTargetDimensions &g, const 
   if (rotation.tables != std::set<std::string, std::less<>>{"token_embd.weight"} ||
       file.require("token_embd.weight").type != ggml::kPQ2_0)
     throw GgufError("the rotation's one token table must be token_embd.weight in PQ2_0");
+}
+
+// AgentionAI's Gyro expert rotation: block-128 Hadamard on every routed expert tensor of an ungated MoE target.
+void requireExpertRotation(const GgufFile &file, const QwenTargetDimensions &g, const std::vector<Image> &images) {
+  const GgufRotation &rotation = *file.rotation();
+  if (g.ffnKind != QwenFfnKind::SparseMoe || g.moeBlockShape().gated())
+    throw GgufError("rotated weights are supported for Qwen's dense targets only (or ungated Gyro MoE experts)");
+  if (rotation.blockSize != GGUF_GYRO_ROTATION_BLOCK)
+    throw GgufError("expert input rotation requires block_size " + std::to_string(GGUF_GYRO_ROTATION_BLOCK));
+  if (!rotation.tables.empty()) throw GgufError("rotated token tables are not supported on MoE targets");
+  std::set<std::string, std::less<>> experts;
+  for (const Image &image : images) {
+    if (image.experts) {
+      for (const Repack &repack : image.experts->projections)
+        for (const TensorRows &source : repack.sources) experts.insert(source.name);
+    } else {
+      for (const Repack &repack : image.repacks)
+        for (const TensorRows &source : repack.sources)
+          if (source.name.ends_with("_exps.weight")) experts.insert(source.name);
+    }
+  }
+  if (experts.empty() || rotation.weights != experts)
+    throw GgufError("expert rotation must name every routed expert tensor of the target and nothing else");
 }
 
 } // namespace
@@ -1091,19 +1118,22 @@ std::vector<Image> planImages(const GgufFile &file, std::string_view architectur
 std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimensions &geometry, uint32_t layerImages,
                                     PlanOptions options, const std::function<std::vector<Section>(uint32_t)> &layer,
                                     const std::vector<Section> &head) {
-  // None of the families that name their own sections rotates their inputs.
-  if (file.rotation()) throw GgufError("rotated weights are supported for Qwen's dense targets only");
+  if (file.rotation() && (geometry.ffnKind != QwenFfnKind::SparseMoe || geometry.moeBlockShape().gated()))
+    throw GgufError("rotated weights are supported for Qwen's dense targets only");
   const auto add = [&](Builder &b, const std::vector<Section> &sections) {
     for (const Section &section : sections) addSection(b, geometry, section);
   };
-  return targetImages(
+  std::vector<Image> images = targetImages(
       file, geometry, layerImages, options, [&](Builder &b, uint32_t index) { add(b, layer(index)); },
       [&](Builder &b) { add(b, head); });
+  if (file.rotation()) requireExpertRotation(file, geometry, images);
+  return images;
 }
 
 StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns) {
   const GgufTensor &tensor = file.require(name);
-  if (file.rotation()) throw GgufError("the tables of a rotated GGUF do not stream: " + name);
+  if (file.rotation() && file.rotation()->tables.contains(name))
+    throw GgufError("the tables of a rotated GGUF do not stream: " + name);
   // The writer rebuilds NVFP4 rows, so those of the file cannot stream.
   if (!quantizedType(tensor.type) || tensor.type == ggml::kNVFP4)
     throw GgufError("a table of type " + ggmlTypeName(tensor.type) + " does not stream: " + name);

@@ -84,6 +84,7 @@ struct MoeShape final {
   uint32_t upSoftcap = 0;
   // In at least one layer.
   bool trellisExperts = false;
+  bool gyroExperts = false;
   // Zero for hiddenSize.
   uint32_t routerInputSize = 0;
   ExpertActivation activation = ExpertActivation::SwiGlu;
@@ -222,8 +223,14 @@ struct BlockMoeWeights final {
   bool sharedLora = false;
   // Both halves of an oQh gate_up_proj share the input transform.
   bool fusedTrellisGateUp = false;
+  // AgentionAI Gyro block-128 Hadamard int8 signs (width hiddenSize for up, expertIntermediateSize for down).
+  metal::MetalBuffer upRotationSigns = {};
+  metal::MetalBuffer downRotationSigns = {};
   [[nodiscard]] bool loads() const;
 };
+[[nodiscard]] inline bool moeGyroExperts(const BlockMoeWeights &block) noexcept {
+  return quant_gyro_format(block.up.routed.formatId) || quant_gyro_format(block.down.routed.formatId);
+}
 // Whether a block's passes take int8 rows: a gated one's down pass only after its gate/up pass, an ungated one's each by
 // its own format.
 [[nodiscard]] inline bool moeInt8Projection(const BlockExpertProjection &p) noexcept {

@@ -473,7 +473,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.router = selectFloatPlan(calibration, rows, shape.experts, routerFormat, shape.routerInputs());
-  if (calibration.matmulLanes == MatmulLanes::Quads && !shape.trellisExperts) {
+  if (calibration.matmulLanes == MatmulLanes::Quads && !shape.trellisExperts && !shape.gyroExperts) {
     config.expertTile = MoeExpertTile::M32;
     config.matrixTile = true;
     config.int8Passes = shape.int8Routes && int8PrefillPaths(calibration, int8Activations, step) &&

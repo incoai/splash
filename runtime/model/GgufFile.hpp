@@ -27,7 +27,8 @@ public:
 
 // The ggml type ids production names.
 namespace ggml {
-inline constexpr uint32_t kF32 = 0, kF16 = 1, kBF16 = 30, kNVFP4 = 40, kPQ2_0 = 142;
+inline constexpr uint32_t kF32 = 0, kF16 = 1, kBF16 = 30, kNVFP4 = 40, kPQ2_0 = 142, kTQ2_T = 144, kTQK6 = 145,
+                          kTQK7 = 146;
 }
 
 struct GgmlTypeTraits {
@@ -36,8 +37,9 @@ struct GgmlTypeTraits {
   uint32_t blockBytes;
 };
 
-// (id, name, block elements, block bytes) as ggml-common.h defines them; 142 is PrismML-Eng/llama.cpp's block_pq2_0.
-inline constexpr std::array<std::pair<uint32_t, GgmlTypeTraits>, 33> kGgmlTypes{{
+// (id, name, block elements, block bytes) as ggml-common.h defines them; 142 is PrismML-Eng/llama.cpp's block_pq2_0,
+// and 144..146 are AgentionAI's Gyro trellis blocks.
+inline constexpr std::array<std::pair<uint32_t, GgmlTypeTraits>, 36> kGgmlTypes{{
     {0, {"F32", 1, 4}},         {1, {"F16", 1, 2}},         {2, {"Q4_0", 32, 18}},
     {3, {"Q4_1", 32, 20}},      {6, {"Q5_0", 32, 22}},      {7, {"Q5_1", 32, 24}},
     {8, {"Q8_0", 32, 34}},      {9, {"Q8_1", 32, 36}},      {10, {"Q2_K", 256, 84}},
@@ -49,6 +51,7 @@ inline constexpr std::array<std::pair<uint32_t, GgmlTypeTraits>, 33> kGgmlTypes{
     {26, {"I32", 1, 4}},        {27, {"I64", 1, 8}},        {28, {"F64", 1, 8}},
     {29, {"IQ1_M", 256, 56}},   {30, {"BF16", 1, 2}},       {39, {"MXFP4", 32, 17}},
     {40, {"NVFP4", 64, 36}},    {42, {"Q2_0", 64, 18}},     {142, {"PQ2_0", 128, 34}},
+    {144, {"TQ2_T", 128, 34}},  {145, {"TQK6", 128, 26}},   {146, {"TQK7", 128, 30}},
 }};
 
 [[nodiscard]] constexpr const GgmlTypeTraits *ggmlTypeTraits(uint32_t type) noexcept {
@@ -70,11 +73,13 @@ struct GgufTensor {
   [[nodiscard]] uint64_t elements() const;
 };
 
-// Prism ML's input rotation (prism.hadamard.* keys): the weights stored for rotated inputs, the token tables stored
-// rotated, and an int8 sign per input for each input width.
+// Prism ML / AgentionAI input rotation (prism.hadamard.* keys): the weights stored for rotated inputs, the token
+// tables stored rotated, the block size (1024 for Prism PQ2_0, 128 for Gyro experts), and an int8 sign per input for
+// each input width.
 struct GgufRotation {
   // The GDN value dimension is in grouped head order (prism.hadamard.gdn_v_grouped), not llama.cpp's tiled one.
   bool valueHeadsGrouped = false;
+  uint32_t blockSize = 1024;
   std::set<std::string, std::less<>> weights;
   std::set<std::string, std::less<>> tables;
   std::map<uint32_t, std::vector<int8_t>> signs;

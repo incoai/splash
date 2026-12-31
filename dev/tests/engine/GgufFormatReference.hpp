@@ -31,7 +31,7 @@ enum Fmt : int {
            PQ20 = GGUF_FMT_PQ20, NVFP4 = GGUF_FMT_NVFP4, FP8 = GGUF_FMT_FP8, Q50 = GGUF_FMT_Q50, Q51 = GGUF_FMT_Q51,
            BF16 = GGUF_FMT_BF16, F16 = GGUF_FMT_F16, Q20 = GGUF_FMT_Q20, NVFP464 = GGUF_FMT_NVFP464,
            MXFP8 = GGUF_FMT_MXFP8, BF1664 = GGUF_FMT_BF1664, F1664 = GGUF_FMT_F1664, FP8128 = GGUF_FMT_FP8128,
-           FMT_COUNT = GGUF_FMT_COUNT };
+           FMT_COUNT = GGUF_STANDARD_FMT_COUNT };
 inline constexpr Fmt Q4KU = Fmt(GGUF_FMT_Q4K_UNIFORM);
 inline const char *fmtName(uint32_t f) { return f == Q4KU ? "q4ku" : kQuantFormats[f].name; }
 // The format of kQuantFormats name `name`, FMT_COUNT for none.
@@ -773,7 +773,7 @@ constexpr std::pair<Fmt, const char *> kGgmlSymbols[] = {
     {BF16, "ggml_bf16_to_fp32_row"},  {F16, "ggml_fp16_to_fp32_row"},     {Q20, "dequantize_row_q2_0"}};
 static_assert([] {
   uint32_t formats = 0;
-  for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f) formats += !quant_loader_format(f);
+  for (uint32_t f = 0; f < GGUF_STANDARD_FMT_COUNT; ++f) formats += !quant_loader_format(f);
   return std::size(kGgmlSymbols) == formats;
 }(), "a GGML symbol per GGUF format");
 inline bool ggmlDequantize(void *ggml, Fmt f, const std::vector<uint8_t> &native, std::vector<float> &values,

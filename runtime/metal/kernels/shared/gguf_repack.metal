@@ -298,6 +298,21 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
       *(device ushort *)out1 = ushort(blk[66 + j] | uint(blk[74 + j]) << 8);
       gguf_copy_d(blk, j, meta);
       break;
+    case GGUF_FMT_TQ2T:   // {d, qs[32]}: group j holds qs[8j..8j+7]
+      *(device uint2 *)out0 = gguf_words_at(blk + 2 + 8 * j);
+      gguf_copy_d(blk, j, meta);
+      break;
+    case GGUF_FMT_TQK6: { // {d, qs[24]}: group j holds qs[6j..6j+5]
+      device const ushort *src = (device const ushort *)(blk + 2 + 6 * j);
+      device ushort *dst = (device ushort *)out0;
+      dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+      gguf_copy_d(blk, j, meta);
+      break;
+    }
+    case GGUF_FMT_TQK7:   // {d, qs[28]}: group j holds qs[7j..7j+6]
+      for (uint i = 0; i < 7; ++i) out0[i] = blk[2 + 7 * j + i];
+      gguf_copy_d(blk, j, meta);
+      break;
     case GGUF_FMT_IQ3S:
     default: {  // IQ3_S: grid entry t covers elements 4t..4t+3 (qs[t], ninth bit t of qh); sign bit e negates element e
       const uint2 q = gguf_words_at(blk + 2 + 8 * j);

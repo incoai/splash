@@ -312,7 +312,7 @@ struct FormatSet final {
 };
 std::vector<FormatSet> formatSets() {
   std::vector<FormatSet> sets;
-  for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format) sets.push_back({formatName(format), {format}});
+  for (uint32_t format = 0; format < GGUF_STANDARD_FMT_COUNT; ++format) sets.push_back({formatName(format), {format}});
   sets.push_back({"iq2_xs+iq3_xxs", {GGUF_FMT_IQ2XS, GGUF_FMT_IQ3XXS}});
   sets.push_back({"q4_k+q6_k", {GGUF_FMT_Q4K, GGUF_FMT_Q6K}});
   sets.push_back({"q2_k+iq3_xxs", {GGUF_FMT_Q2K, GGUF_FMT_IQ3XXS}});

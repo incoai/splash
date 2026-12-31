@@ -2,6 +2,7 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/GyroMoe.h"
 #include "metal/abi/MoE.h"
 #include "metal/abi/TrellisMoe.h"
 #include "ops/BufferExtent.hpp"
@@ -83,6 +84,15 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
   if (weights.chunks.empty()) throw std::invalid_argument("MoE routed experts have no chunks");
   if (!weights.chunks.checkedFor(weights.slots, weights.gate.routed, weights.up.routed, weights.down.routed))
     throw std::invalid_argument("MoE expert chunks were checked for another block");
+  if (moeGyroExperts(weights)) {
+    if (shape.gated() || shape.sharedSlices != 0 || !quant_gyro_format(weights.up.routed.formatId) ||
+        !quant_gyro_format(weights.down.routed.formatId) || hidden % GGUF_GYRO_ROTATION_BLOCK ||
+        intermediate % GGUF_GYRO_ROTATION_BLOCK)
+      throw std::invalid_argument("Gyro MoE requires ungated routed experts with block-128 widths");
+    if (weights.upRotationSigns) requireBytes(weights.upRotationSigns, hidden, "MoE Gyro up rotation signs");
+    if (weights.downRotationSigns)
+      requireBytes(weights.downRotationSigns, intermediate, "MoE Gyro down rotation signs");
+  }
 }
 
 MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, const MoeConfig &config, bool inPlace) {
@@ -168,9 +178,38 @@ PassTiles passTiles(const MoeScratch &scratch, const BlockMoeWeights &weights, u
           range == MOE_TILES_LOADED ? weights.chunks.loadPlanes() : weights.chunks.planes()};
 }
 
+// AgentionAI Gyro trellis expert passes (kernels/shared/gyro_moe.metal).
+void addGyroExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
+                    const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group,
+                    uint32_t range) {
+  const MoeScratch &scratch = buffers.scratch;
+  const MoeShape shape = plan.shape();
+  const uint32_t tiles = plan.maximumTiles();
+  const auto [gateUpGrid, downGrid, planes] = passTiles(scratch, weights, range);
+  const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
+  const uint32_t hidden = shape.hiddenSize, intermediate = shape.expertIntermediateSize;
+  const std::string tile = plan.tileRows() <= 8u ? "m8" : "m32";
+  const metal::MetalBuffer &downSigns = weights.downRotationSigns ? weights.downRotationSigns : slots;
+  graph.add("moe_gyro_" + tile + "_up_" + weights.up.routed.name(),
+            {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, scratch.expertIntermediate, slots,
+             weights.expertScales, downSigns},
+            MoeGyroUpParams{hidden, intermediate, shape.experts, weights.up.routed.formatId, floorSlots, chunkSlots,
+                            range, weights.downRotationSigns ? 1u : 0u},
+            {group.gate_up_columns, tiles, 1}, gateUpGrid, {GYRO_THREADS, 1, 1});
+  graph.addresses(planes);
+  graph.add("moe_gyro_" + tile + "_down_" + weights.down.routed.name(),
+            {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, scratch.expertOutput, slots,
+             weights.expertScales},
+            MoeGyroDownParams{intermediate, hidden, shape.experts, weights.down.routed.formatId, floorSlots,
+                              chunkSlots, range},
+            {group.down_columns, tiles, 1}, downGrid, {GYRO_THREADS, 1, 1});
+  graph.addresses(planes);
+}
+
 // The expert passes over the tiles of `range`, the routed experts in the slots `slots` gives them.
 void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                 const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group, uint32_t range) {
+  if (moeGyroExperts(weights)) return addGyroExperts(graph, buffers, weights, slots, plan, group, range);
   const MoeScratch &scratch = buffers.scratch;
   const MoeShape shape = plan.shape();
   const uint32_t tiles = plan.maximumTiles();
@@ -362,14 +401,27 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
   if (trellis) {
     group.gate_up_columns = 2 * shape.expertIntermediateSize / TRELLIS_OUTPUT_BLOCK;
     group.down_columns = shape.hiddenSize / TRELLIS_OUTPUT_BLOCK;
+  } else if (moeGyroExperts(weights)) {
+    group.gate_up_columns = (shape.expertIntermediateSize + GYRO_UP_COLUMNS - 1u) / GYRO_UP_COLUMNS;
+    group.down_columns = (shape.hiddenSize + GYRO_DOWN_COLUMNS - 1u) / GYRO_DOWN_COLUMNS;
+    group.chained = 0;
   }
   return group;
 }
 
-void addGather(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan) {
+void addGather(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
+               const MoePlan &plan) {
   if (plan.readsInPlace()) return;
   const MoeShape shape = plan.shape();
   const MoeScratch &scratch = buffers.scratch;
+  if (weights.upRotationSigns) {
+    graph.add("moe_gyro_gather_rotate_b128",
+              {buffers.input, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount,
+               weights.upRotationSigns, scratch.groupedInput},
+              MoeGyroRotateParams{shape.hiddenSize, shape.routesPerToken(), 1u},
+              {plan.maximumTiles(), shape.hiddenSize / GGUF_GYRO_ROTATION_BLOCK, 1}, {GYRO_ROTATE_THREADS, 1, 1});
+    return;
+  }
   graph.add("moe_gather_rows",
             {buffers.input, scratch.groupedRoutes, scratch.tileDescriptors,
              scratch.tileCount, scratch.groupedInput},
@@ -506,7 +558,7 @@ void MoE::addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
   if (!weights.stream) throw std::invalid_argument("a resident MoE block's experts run after its routing alone");
   if (weights.gate.routed.isTrellis())
     return addTrellisExperts(graph, buffers, weights, buffers.scratch.expertSlots, plan, MOE_TILES_RESIDENT);
-  addGather(graph, buffers, plan);
+  addGather(graph, buffers, weights, plan);
   addExperts(graph, buffers, weights, buffers.scratch.expertSlots, plan, groupParams(plan, weights, buffers),
              MOE_TILES_RESIDENT);
 }
@@ -525,7 +577,7 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
     // The passes of a store that has come to hold every expert.
     if (graph.preparesAlternates()) addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
   } else {
-    addGather(graph, buffers, plan);
+    addGather(graph, buffers, weights, plan);
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
     // The passes of a store that gives a chunk back.
     if (weights.stream && graph.preparesAlternates())

@@ -187,7 +187,7 @@ void checkDense(const std::filesystem::path &directory) {
 
   // Of every type the gathers read, copied as stored; llama.cpp's NVFP4 rows the writer converts.
   std::vector<uint32_t> tableTypes;
-  for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format)
+  for (uint32_t format = 0; format < GGUF_STANDARD_FMT_COUNT; ++format)
     if (const std::optional<uint32_t> type = ggufType(format); type && *type != model::ggml::kNVFP4)
       tableTypes.push_back(*type);
   for (const uint32_t type : tableTypes) {
@@ -250,7 +250,7 @@ void checkQuantizedAlphaBeta(const std::filesystem::path &directory) {
       }
       return tensors;
     };
-    for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format) {
+    for (uint32_t format = 0; format < GGUF_STANDARD_FMT_COUNT; ++format) {
       const std::optional<uint32_t> stored = ggufType(format);
       if (!stored || format == GGUF_FMT_BF16 || format == GGUF_FMT_F16) continue;
       const uint32_t type = *stored;
