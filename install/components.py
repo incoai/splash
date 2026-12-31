@@ -4,7 +4,6 @@ import copy
 import hashlib
 import json
 import os
-import shutil
 import tempfile
 from pathlib import Path
 
@@ -72,7 +71,7 @@ def _repair(repo, name):
         for stale in root.glob(prefix + "*"):
             if stale.is_dir() and not stale.is_symlink():
                 with models.freeing():
-                    shutil.rmtree(stale)
+                    models.remove_tree(stale)
         if not entry.is_symlink() and matches(entry):
             return
         with tempfile.TemporaryDirectory(dir=root, prefix=prefix) as cache:
