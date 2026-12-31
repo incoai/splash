@@ -131,7 +131,7 @@ std::string describe(uint32_t width, uint32_t rows, const ops::NormWeights &norm
 // The kernel a norm runs: the staged one for few narrow rows, norm_rms otherwise, or the one that writes the table.
 std::string kernelOf(uint32_t width, uint32_t rows, const ops::NormWeights &norm, bool table, bool floatInput) {
   const bool staged = !table && !floatInput && norm.epsilon == SPLASH_RMS_EPSILON && rows <= SPLASH_STAGED_NORM_ROWS &&
-                      width <= SPLASH_STAGED_NORM_WIDTH;
+                      width <= SPLASH_STAGED_NORM_WIDTH && width % 4 == 0;
   return std::string(table ? "norm_rms_table16_decode" : staged ? "norm_rms_staged" : "norm_rms") +
          (floatInput ? "_f32_input" : "") + (norm.epsilon == SPLASH_RMS_EPSILON ? "" : "_e5") +
          (norm.float32 ? "_f32" : "");
@@ -412,6 +412,223 @@ void checkEpsilons(metal::MetalBackend &backend) {
   std::cout << "norm epsilons: kernels named for 1e-6, 1e-5 and 1e-8, another refused PASS\n";
 }
 
+// Sub-vector-aligned buffer views (4/8/12-byte fp32 offsets, 4-byte bf16 offsets), non-multiple-of-4 widths, and a
+// sparse high-dynamic-range row where vector and scalar reduction orders differ by 24 in fp32 sum-of-squares.
+void checkAlignmentAndEdgeReductions(metal::MetalBackend &backend) {
+  const auto shifted = [&](uint64_t bytes, uint64_t offset) {
+    metal::MetalBuffer base = zeroed(backend, bytes + 16);
+    return backend.view(base, offset, bytes);
+  };
+  for (const uint32_t width : {2048U, 6656U, 10240U}) {
+    constexpr uint32_t rows = 2;
+    const uint64_t bf16Bytes = uint64_t{rows} * width * sizeof(uint16_t);
+    const uint64_t f32Bytes = uint64_t{rows} * width * sizeof(float);
+    const metal::MetalBuffer bf16Ref = makeRows(backend, width, rows, 3.5, width * 3 + 1);
+    const metal::MetalBuffer f32Ref = makeFloatRows(backend, width, rows, 3.5, width * 3 + 2);
+    const ops::NormWeights bf16W = makeWeights(backend, width, false, SPLASH_RMS_EPSILON, width * 5 + 1);
+    const ops::NormWeights f32WE6 = makeWeights(backend, width, true, SPLASH_RMS_EPSILON, width * 5 + 2);
+    const ops::NormWeights f32WE5 = makeWeights(backend, width, true, SPLASH_RMS_EPSILON_E5, width * 5 + 3);
+    const ops::NormWeights f32WE8 = makeWeights(backend, width, true, SPLASH_RMS_EPSILON_E8, width * 5 + 4);
+
+    // 4-byte-offset BF16 input/weight/output across staged (width=2048, rows=2, 1e-6) and norm_rms (e5 / wide).
+    for (const double eps : {SPLASH_RMS_EPSILON, SPLASH_RMS_EPSILON_E5})
+      for (const bool f32Weight : {false, true}) {
+        const ops::NormWeights baseW = makeWeights(backend, width, f32Weight, eps, width * 7 + (f32Weight ? 1 : 0));
+        metal::MetalBuffer wView = shifted(baseW.bytes(width), 4);
+        std::memcpy(wView.contents(), baseW.buffer.contents(), baseW.bytes(width));
+        const ops::NormWeights shiftedW{wView, f32Weight, eps};
+        for (const uint64_t inOff : {0ULL, 4ULL})
+          for (const uint64_t outOff : {0ULL, 4ULL}) {
+            if (inOff == 0 && outOff == 0) continue;
+            metal::MetalBuffer inView = shifted(bf16Bytes, inOff);
+            std::memcpy(inView.contents(), bf16Ref.contents(), bf16Bytes);
+            metal::MetalBuffer outView = shifted(bf16Bytes, outOff);
+            metal::CommandGraph graph;
+            ops::Normalization::addRms(graph, inView, shiftedW, outView, width, rows);
+            static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+            Errors errors;
+            for (uint32_t r = 0; r < rows; ++r) {
+              const std::vector<double> exact =
+                  test::rmsNorm(contents<uint16_t>(inView) + uint64_t{r} * width, shiftedW, width);
+              for (uint32_t c = 0; c < width; ++c)
+                errors.add(contents<uint16_t>(outView)[uint64_t{r} * width + c], exact[c]);
+            }
+            errors.check("unaligned bf16 addRms width " + std::to_string(width));
+          }
+      }
+
+    // 4-, 8-, and 12-byte-offset FP32 input/stream/output across f32_input, in-place f32_rows, residual, and fused
+    // plain + Table16.
+    for (const uint64_t f32Off : {4ULL, 8ULL, 12ULL}) {
+      // f32_input -> 4-byte-offset bf16 output
+      {
+        metal::MetalBuffer inView = shifted(f32Bytes, f32Off);
+        std::memcpy(inView.contents(), f32Ref.contents(), f32Bytes);
+        metal::MetalBuffer outView = shifted(bf16Bytes, 4);
+        metal::CommandGraph graph;
+        ops::Normalization::addRms(graph, {inView, ops::FloatOutput::Float32}, f32WE5, outView, width, rows);
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        Errors errors;
+        for (uint32_t r = 0; r < rows; ++r) {
+          const std::vector<double> exact =
+              test::rmsNorm(contents<float>(inView) + uint64_t{r} * width, f32WE5, width);
+          for (uint32_t c = 0; c < width; ++c)
+            errors.add(contents<uint16_t>(outView)[uint64_t{r} * width + c], exact[c]);
+        }
+        errors.check("unaligned f32_input addRms width " + std::to_string(width));
+      }
+      // in-place f32_rows
+      {
+        metal::MetalBuffer streamView = shifted(f32Bytes, f32Off);
+        std::memcpy(streamView.contents(), f32Ref.contents(), f32Bytes);
+        std::vector<std::vector<double>> exact;
+        for (uint32_t r = 0; r < rows; ++r)
+          exact.push_back(test::rmsNorm(contents<float>(streamView) + uint64_t{r} * width, f32WE5, width));
+        const ops::NormRows rowsOf{streamView, ops::FloatOutput::Float32};
+        metal::CommandGraph graph;
+        ops::Normalization::addRms(graph, rowsOf, f32WE5, rowsOf, width, rows);
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        FloatErrors errors;
+        for (uint32_t r = 0; r < rows; ++r)
+          for (uint32_t c = 0; c < width; ++c)
+            errors.add(contents<float>(streamView)[uint64_t{r} * width + c], exact[r][c],
+                       std::ldexp(std::fabs(exact[r][c]), -17));
+        errors.check("unaligned in-place f32_rows width " + std::to_string(width), 0.5 * (1 + 1.0 / 256));
+      }
+      // residual + fused plain/Table16 across independent operand shifts (especially output-only and rows-only shifts
+      // where post-norm and next-norm vector eligibility differ), verifying the 1-step unfused parity invariant.
+      for (const bool table : {false, true})
+        for (const auto &[rOff, pOff, sOff, nOff, oOff] :
+             std::initializer_list<std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, uint64_t>>{
+                 {0, 0, 0, 0, 4}, {4, 0, 0, 0, 0}, {0, 0, f32Off, 0, 0}, {4, 4, f32Off, 4, 4}}) {
+          metal::MetalBuffer rowsView = shifted(bf16Bytes, rOff);
+          std::memcpy(rowsView.contents(), bf16Ref.contents(), bf16Bytes);
+          metal::MetalBuffer postView = shifted(f32WE8.bytes(width), pOff);
+          std::memcpy(postView.contents(), f32WE8.buffer.contents(), f32WE8.bytes(width));
+          metal::MetalBuffer nextView = shifted(f32WE5.bytes(width), nOff);
+          std::memcpy(nextView.contents(), f32WE5.buffer.contents(), f32WE5.bytes(width));
+          const ops::NormWeights postW{postView, true, SPLASH_RMS_EPSILON_E8};
+          const ops::NormWeights nextW{nextView, true, SPLASH_RMS_EPSILON_E5};
+          metal::MetalBuffer streamView = shifted(f32Bytes, sOff);
+          std::memcpy(streamView.contents(), f32Ref.contents(), f32Bytes);
+          metal::MetalBuffer apartStream = shifted(f32Bytes, sOff);
+          std::memcpy(apartStream.contents(), f32Ref.contents(), f32Bytes);
+          const std::vector<float> before(contents<float>(streamView),
+                                          contents<float>(streamView) + uint64_t{rows} * width);
+          const uint32_t tiles = (rows + 7) / 8;
+          metal::MetalBuffer outView = shifted(uint64_t{tiles} * 8 * width * 2, oOff);
+          metal::MetalBuffer apartOut = shifted(uint64_t{tiles} * 8 * width * 2, oOff);
+          const auto makeScratch = [&] {
+            return table ? ops::LinearScratch{zeroed(backend, ops::tableBytes(width, uint64_t{tiles} * 8)),
+                                              zeroed(backend, ops::tableSumsBytes(ops::LinearInput::Table16, width, rows)),
+                                              {},
+                                              {}}
+                         : ops::LinearScratch{};
+          };
+          const ops::LinearInput layout = table ? ops::LinearInput::Table16 : ops::LinearInput::Plain;
+          metal::CommandGraph unfused;
+          ops::Normalization::addRmsResidual(unfused, rowsView, postW, apartStream, width, rows);
+          ops::Normalization::addRms(unfused, {apartStream, ops::FloatOutput::Float32}, nextW, apartOut, width, rows,
+                                     makeScratch(), layout);
+          static_cast<void>(backend.submitCommandAsync(unfused.dispatches()).wait());
+
+          metal::CommandGraph graph;
+          ops::Normalization::addRmsResidualRms(graph, rowsView, postW, streamView, nextW, outView, width, rows,
+                                                makeScratch(), layout);
+          static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+          const auto steps = [](uint32_t a, uint32_t b) { return a > b ? a - b : b - a; };
+          bool near = true;
+          for (uint64_t at = 0; at < uint64_t{rows} * width; ++at) {
+            const float fused = contents<float>(streamView)[at], two = contents<float>(apartStream)[at];
+            const uint16_t fusedRow = contents<uint16_t>(outView)[at], twoRow = contents<uint16_t>(apartOut)[at];
+            near &= fused == two || steps(std::bit_cast<uint32_t>(fused), std::bit_cast<uint32_t>(two)) <= 1;
+            near &= bf16ToFloat(fusedRow) == bf16ToFloat(twoRow) || steps(fusedRow, twoRow) <= 1;
+          }
+          require(near, "mixed-alignment fused vs unfused exceeded 1 step at width " + std::to_string(width));
+
+          FloatErrors streamErrors;
+          Errors normErrors;
+          for (uint32_t r = 0; r < rows; ++r) {
+            const std::vector<double> term =
+                test::rmsNorm(contents<uint16_t>(rowsView) + uint64_t{r} * width, postW, width);
+            for (uint32_t c = 0; c < width; ++c) {
+              const uint64_t at = uint64_t{r} * width + c;
+              streamErrors.add(contents<float>(streamView)[at], double(before[at]) + term[c],
+                               std::ldexp(std::fabs(term[c]), -17));
+            }
+            const std::vector<double> exact =
+                test::rmsNorm(contents<float>(streamView) + uint64_t{r} * width, nextW, width);
+            for (uint32_t c = 0; c < width; ++c)
+              normErrors.add(contents<uint16_t>(outView)[uint64_t{r} * width + c], exact[c]);
+          }
+          streamErrors.check("unaligned fused stream width " + std::to_string(width), 0.5 * (1 + 1.0 / 256));
+          normErrors.check("unaligned fused norm width " + std::to_string(width));
+        }
+    }
+    static_cast<void>(bf16W);
+    static_cast<void>(f32WE6);
+  }
+
+  // Non-multiple-of-4 widths exercise the scalar tail path on streaming, chunked, in-place fp32, and residual norms.
+  for (const uint32_t width : {2046U, 6658U}) {
+    checkNorm(backend, width, 2, false, SPLASH_RMS_EPSILON, false);
+    checkNorm(backend, width, 2, true, SPLASH_RMS_EPSILON_E5, false, true);
+    checkFloatRows(backend, width, 2);
+    checkResidual(backend, width, 2);
+  }
+
+  // Sparse high-dynamic-range row (width 8192, x[0] = 4096, x[256 * i] = 1 for i = 1..31) across vector (aligned),
+  // scalar (4-byte-offset), and mixed-alignment fused vs unfused (aligned rows/stream with 4-byte-offset output).
+  {
+    constexpr uint32_t kSparseWidth = 8192;
+    const ops::NormWeights weights = makeWeights(backend, kSparseWidth, true, SPLASH_RMS_EPSILON_E5, 991);
+    const ops::NormWeights postUnit =
+        test::makeNormWeights(backend, kSparseWidth, true, [](uint32_t) { return 1.0f; }, SPLASH_RMS_EPSILON_E8);
+    const ops::NormWeights nextUnit =
+        test::makeNormWeights(backend, kSparseWidth, true, [](uint32_t) { return 1.0f; }, SPLASH_RMS_EPSILON_E5);
+    for (const uint64_t off : {0ULL, 4ULL}) {
+      metal::MetalBuffer bf16In = shifted(kSparseWidth * sizeof(uint16_t), off);
+      metal::MetalBuffer bf16Out = shifted(kSparseWidth * sizeof(uint16_t), off);
+      contents<uint16_t>(bf16In)[0] = floatToBf16(4096.0f);
+      for (uint32_t i = 1; i < 32; ++i) contents<uint16_t>(bf16In)[256 * i] = floatToBf16(1.0f);
+      metal::CommandGraph graph;
+      ops::Normalization::addRms(graph, bf16In, weights, bf16Out, kSparseWidth, 1);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const std::vector<double> exact = test::rmsNorm(contents<uint16_t>(bf16In), weights, kSparseWidth);
+      Errors errors;
+      for (uint32_t c = 0; c < kSparseWidth; ++c) errors.add(contents<uint16_t>(bf16Out)[c], exact[c]);
+      errors.check("sparse high-dynamic-range row offset " + std::to_string(off));
+    }
+    // Check sparse rows with independently aligned input and output views and a zero-initialized stream.
+    for (const auto &[rOff, oOff] : {std::pair{0ULL, 4ULL}, {4ULL, 0ULL}, {0ULL, 0ULL}, {4ULL, 4ULL}}) {
+      metal::MetalBuffer sparseRows = shifted(kSparseWidth * sizeof(uint16_t), rOff);
+      contents<uint16_t>(sparseRows)[0] = floatToBf16(4096.0f);
+      for (uint32_t i = 1; i < 32; ++i) contents<uint16_t>(sparseRows)[256 * i] = floatToBf16(1.0f);
+      metal::MetalBuffer fusedStream = zeroed(backend, kSparseWidth * sizeof(float));
+      metal::MetalBuffer twoStream = zeroed(backend, kSparseWidth * sizeof(float));
+      metal::MetalBuffer fusedOut = shifted(uint64_t{8} * kSparseWidth * sizeof(uint16_t), oOff);
+      metal::MetalBuffer twoOut = shifted(uint64_t{8} * kSparseWidth * sizeof(uint16_t), oOff);
+      metal::CommandGraph unfused, fused;
+      ops::Normalization::addRmsResidual(unfused, sparseRows, postUnit, twoStream, kSparseWidth, 1);
+      ops::Normalization::addRms(unfused, {twoStream, ops::FloatOutput::Float32}, nextUnit, twoOut, kSparseWidth, 1);
+      ops::Normalization::addRmsResidualRms(fused, sparseRows, postUnit, fusedStream, nextUnit, fusedOut, kSparseWidth,
+                                            1);
+      static_cast<void>(backend.submitCommandAsync(unfused.dispatches()).wait());
+      static_cast<void>(backend.submitCommandAsync(fused.dispatches()).wait());
+      const auto steps = [](uint32_t a, uint32_t b) { return a > b ? a - b : b - a; };
+      for (uint32_t c = 0; c < kSparseWidth; ++c) {
+        const uint32_t fs = std::bit_cast<uint32_t>(contents<float>(fusedStream)[c]);
+        const uint32_t ts = std::bit_cast<uint32_t>(contents<float>(twoStream)[c]);
+        const uint16_t fo = contents<uint16_t>(fusedOut)[c], to = contents<uint16_t>(twoOut)[c];
+        require(steps(fs, ts) <= 1 && steps(fo, to) <= 1,
+                "sparse mixed-alignment fused vs unfused exceeded 1 step");
+      }
+    }
+  }
+  std::cout << "norm alignment, non-vector widths and sparse reduction: PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -419,6 +636,7 @@ int main(int argc, char **argv) {
     require(argc == 2, "usage: normalization METALLIB");
     metal::MetalBackend backend(argv[1]);
     checkEpsilons(backend);
+    checkAlignmentAndEdgeReductions(backend);
     // The widths of each path: a row a thread streams, one it holds in registers, and one of more than a chunk of them.
     constexpr std::array<std::pair<uint32_t, uint32_t>, 8> kShapes{
         {{2048, 1}, {2048, 64}, {2048, 65}, {6656, 1}, {6656, 8}, {6656, 64}, {6656, 512}, {10240, 3}}};
