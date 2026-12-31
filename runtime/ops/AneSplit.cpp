@@ -30,6 +30,19 @@ bool AneSplit::splits(uint32_t rows) const {
   return rows >= minimumRows() && rows <= mostRows() && !handoff_->retired() && !pause_.paused();
 }
 
+void AneSplit::startKeepingAwake() noexcept {
+  try {
+    awake_.emplace(backend_);
+  } catch (const std::exception &error) {
+    logWarning("The Neural Engine may sleep between prompts, which costs the next one its wake-up: ", error.what());
+  }
+}
+
+std::optional<AwakeClock::duration> AneSplit::keepAwake() noexcept {
+  if (!awake_ || released_ || handoff_->retired()) return std::nullopt;
+  return awake_->keep();
+}
+
 void AneSplit::setBreaker(ane_ffn::Breaker breaker, AwakeClock::duration pause) noexcept {
   breaker_ = std::move(breaker);
   pause_ = ane_ffn::Pause(pause);
@@ -82,6 +95,7 @@ metal::CommandTicket AneSplit::commit(const metal::CommandGraph &graph, metal::C
           job.program->enqueue(job.binding, event, wait, signal, std::move(report));
         },
         job.lane);
+  if (awake_ && !jobs.empty()) awake_->worked();
   return ticket;
 }
 

@@ -170,6 +170,12 @@ std::optional<double> NativeRuntime::millisecondsUntilNextWakeup() const {
   return std::max(0.0, *wakeup - config_.monotonicMilliseconds());
 }
 
+std::optional<double> NativeRuntime::prepareWait() {
+  const std::optional<double> due = config_.beforeWait ? config_.beforeWait() : std::nullopt,
+                              wakeup = millisecondsUntilNextWakeup();
+  return due && wakeup ? std::min(due, wakeup) : due ? due : wakeup;
+}
+
 bool NativeRuntime::handle(protocol::ClientMessage &message) {
   return std::visit(
       [&](auto &typed) -> bool {

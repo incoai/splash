@@ -245,6 +245,11 @@ public:
   [[nodiscard]] bool aneSplitPending() const noexcept { return aneSplitPending_.has_value(); }
   void finishAneSplit(double prefillMilliseconds, model::RuntimeModel &runtime);
   [[nodiscard]] AneSplitSnapshot aneSplitSnapshot() const;
+  // As the split's, in milliseconds.
+  std::optional<double> keepAneAwake() noexcept {
+    const std::optional<AwakeClock::duration> due = aneSplit_ ? aneSplit_->keepAwake() : std::nullopt;
+    return due ? std::optional(std::chrono::duration<double, std::milli>(*due).count()) : std::nullopt;
+  }
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
   [[nodiscard]] std::optional<model::ExpertStoreStats> streamedExpertStats() const;
   [[nodiscard]] EngineSpillConfig spillConfig() const noexcept;

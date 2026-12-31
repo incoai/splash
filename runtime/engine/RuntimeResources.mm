@@ -562,6 +562,7 @@ void RuntimeResources::finishAneSplit(double prefillMilliseconds, model::Runtime
   AneSplitFinished finished = finish();
   aneSplitPending_.reset();
   aneSplit_ = std::move(finished.split);
+  if (aneSplit_) aneSplit_->startKeepingAwake();
   aneSplitOutcome_ = std::move(finished.outcome);
   runtime.setAneSplit(aneSplit_.get());
 }

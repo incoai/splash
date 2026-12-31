@@ -384,6 +384,8 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
     };
   }
 
+  config.nativeLoop.beforeWait = [held = resources.get()] { return held->keepAneAwake(); };
+
   std::unique_ptr<model::RuntimeModel> modelRuntime;
   try {
     // The plan already proved that the arenas fit.

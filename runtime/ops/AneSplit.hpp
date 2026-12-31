@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ane/Awake.hpp"
 #include "ane/Handoff.hpp"
 #include "ane/Program.hpp"
 #include "metal/CommandGraph.hpp"
@@ -27,6 +28,12 @@ public:
   AneSplit(const AneSplit &) = delete;
   AneSplit &operator=(const AneSplit &) = delete;
   virtual ~AneSplit();
+
+  // For a split that serves, before keepAwake(). Compiles two tiny programs; without them the engine may sleep.
+  void startKeepingAwake() noexcept;
+  // Keeps the Neural Engine on for the next prompt, on the thread that commits the commands, and returns the time until
+  // the next call is due; none while the programs are unloaded and once the split stopped.
+  std::optional<AwakeClock::duration> keepAwake() noexcept;
 
   // The split as the kind it is, or null.
   [[nodiscard]] virtual AneFfn *ffn() noexcept { return nullptr; }
@@ -106,6 +113,7 @@ private:
   ane_ffn::Breaker breaker_;
   ane_ffn::Pause pause_;
   Served served_;
+  std::optional<ane::Awake> awake_;
   // A command committed jobs that finish() has not judged.
   bool unfinished_ = false;
   // From a release() that unloaded the programs until restore().
