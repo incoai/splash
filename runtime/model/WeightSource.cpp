@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -30,19 +31,34 @@ namespace {
 
 // The block a Blocks read takes (SourceRead).
 constexpr uint64_t kBlockBytes = 4096;
+static_assert((kBlockBytes & (kBlockBytes - 1)) == 0, "kBlockBytes must be a power of two");
 
 // The most bytes one pread reads: Darwin fails a count above INT_MAX with
 // EINVAL, and one tensor can be larger (a 2.75 GiB BF16 embedding).
 constexpr size_t kPreadBytes = size_t{1} << 30;
 
+[[nodiscard]] uint64_t hostPageBytes() noexcept {
+  static const uint64_t kPage = static_cast<uint64_t>(getpagesize());
+  return kPage;
+}
+
 // Bytes [offset, offset + size) of the file open at `fd`, of `fileBytes`
 // bytes, as the aligned blocks they lie in, into the reading thread's buffer
 // (grown to blockReadBufferBytes of the span when it is smaller), copied out;
-// false when the span is wider than kBlockReadBytes or ends past the file.
+// false when the span is empty, wider than kBlockReadBytes or ends past the
+// file: the plain read then checks its offset and reports it.
 bool readBlocks(int fd, uint64_t fileBytes, uint64_t offset, std::span<uint8_t> bytes) {
-  const uint64_t first = offset / kBlockBytes * kBlockBytes;
-  const uint64_t end = std::min((offset + bytes.size() + kBlockBytes - 1) / kBlockBytes * kBlockBytes, fileBytes);
-  if (bytes.size() > kBlockReadBytes || end < offset + bytes.size()) return false;
+  if (bytes.empty() || bytes.size() > kBlockReadBytes || offset > fileBytes || bytes.size() > fileBytes - offset)
+    return false;
+  const uint64_t endOffset = offset + bytes.size();
+  const uint64_t first = offset & ~(kBlockBytes - 1);
+  if (first == offset && (bytes.size() & (kBlockBytes - 1)) == 0 &&
+      (reinterpret_cast<uintptr_t>(bytes.data()) & (kBlockBytes - 1)) == 0) {
+    readWeightBytes(fd, offset, bytes);
+    return true;
+  }
+  const uint64_t alignedEnd = (endOffset + (kBlockBytes - 1)) & ~(kBlockBytes - 1);
+  const uint64_t end = std::min(alignedEnd, fileBytes);
   struct Buffer final {
     std::unique_ptr<uint8_t, decltype(&std::free)> memory{nullptr, &std::free};
     uint64_t bytes = 0;
@@ -164,7 +180,7 @@ std::optional<FileCacheSample> sampleFileCache() noexcept {
     return std::nullopt;
   const auto free = liveHostPages("vm.page_free_count"), fileBacked = liveHostPages("vm.page_pageable_external_count");
   if (!free || !fileBacked) return std::nullopt;
-  const uint64_t page = static_cast<uint64_t>(getpagesize());
+  const uint64_t page = hostPageBytes();
   return FileCacheSample{.normalPressure = level == 1, // DISPATCH_MEMORYPRESSURE_NORMAL
                          .fileBackedBytes = *fileBacked * page,
                          .floorBytes = floor * page,
@@ -183,7 +199,11 @@ TableFileCache tableFileCacheOf(TableFileCache asked, bool planes, uint64_t phys
 CachedSpans::CachedSpans(std::vector<Span> spans, TableFileCache mode, Sampler sampler,
                          std::chrono::nanoseconds interval)
     : spans_(std::move(spans)), mode_(mode), sampler_(std::move(sampler)), interval_(interval) {
-  for (const Span &span : spans_) bytes_ += span.bytes;
+  for (const Span &span : spans_) {
+    bytes_ = span.bytes > std::numeric_limits<uint64_t>::max() - bytes_
+                 ? std::numeric_limits<uint64_t>::max()
+                 : bytes_ + span.bytes;
+  }
 }
 
 CachedSpans::Sampler expertCacheSampler(uint64_t stagingBytes, CachedSpans::Sampler sample) {
@@ -192,8 +212,16 @@ CachedSpans::Sampler expertCacheSampler(uint64_t stagingBytes, CachedSpans::Samp
   return [stagingBytes, sample = std::move(sample), active = false, wait = 0]() mutable
              -> std::optional<FileCacheSample> {
     auto host = sample();
-    if (!host || !host->normalPressure ||
-        host->fileBackedBytes + host->freeBytes < host->floorBytes + stagingBytes) {
+    const bool hasRoom = [&]() {
+      if (!host || !host->normalPressure) return false;
+      if (stagingBytes > std::numeric_limits<uint64_t>::max() - host->floorBytes) return false;
+      const uint64_t available =
+          host->freeBytes > std::numeric_limits<uint64_t>::max() - host->fileBackedBytes
+              ? std::numeric_limits<uint64_t>::max()
+              : host->fileBackedBytes + host->freeBytes;
+      return available >= host->floorBytes + stagingBytes;
+    }();
+    if (!hasRoom) {
       wait = std::chrono::seconds(1) / CachedSpans::kInterval;
       if (!active) return std::nullopt;
       active = false;
@@ -230,25 +258,37 @@ CachedSpansStats CachedSpans::stats() const noexcept {
 }
 
 bool CachedSpans::drop() const noexcept {
-  const uint64_t page = static_cast<uint64_t>(getpagesize());
+  const uint64_t page = hostPageBytes();
   bool dropped = true;
   for (const Span &span : spans_) {
     if (!span.file || !span.bytes) continue;
     const uint64_t first = span.offset / page * page;
-    const uint64_t length = span.offset + span.bytes - first;
-    void *mapped = mmap(nullptr, length, PROT_READ, MAP_SHARED, span.file->descriptor(), static_cast<off_t>(first));
+    if (span.offset > std::numeric_limits<uint64_t>::max() - span.bytes ||
+        first > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      dropped = false;
+      continue;
+    }
+    const uint64_t length = (span.offset - first) + span.bytes;
+    if (length > std::numeric_limits<size_t>::max()) {
+      dropped = false;
+      continue;
+    }
+    void *mapped = mmap(nullptr, static_cast<size_t>(length), PROT_READ, MAP_SHARED, span.file->descriptor(),
+                        static_cast<off_t>(first));
     if (mapped == MAP_FAILED) {
       dropped = false;
       continue;
     }
-    dropped = msync(mapped, length, MS_INVALIDATE) == 0 && dropped;
-    munmap(mapped, length);
+    dropped = msync(mapped, static_cast<size_t>(length), MS_INVALIDATE) == 0 && dropped;
+    munmap(mapped, static_cast<size_t>(length));
   }
   return dropped;
 }
 
 void SourceTensor::read(uint64_t at, std::span<uint8_t> destination, SourceRead read) const {
+  if (!file) throw std::runtime_error("source tensor has no file");
   if (at > bytes || destination.size() > bytes - at) throw std::out_of_range("source tensor read is out of bounds");
+  if (offset > std::numeric_limits<uint64_t>::max() - at) throw std::overflow_error("source tensor offset overflow");
   file->readData(offset + at, destination, read);
 }
 

@@ -14,6 +14,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -22,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -381,6 +384,74 @@ void expertPagesBackOff(const std::filesystem::path &path) {
   }
 }
 
+
+void alignedBlockFastPathAndOverflowGuards(const std::filesystem::path &path) {
+  constexpr size_t kSize = 64 * 1024;
+  std::vector<uint8_t> bytes(kSize);
+  for (size_t i = 0; i < kSize; ++i) bytes[i] = static_cast<uint8_t>((i * 73 + (i >> 8)) & 0xff);
+  splash::test::writeFile(path, bytes);
+  {
+    const int fd = open(path.c_str(), O_RDONLY);
+    require(fd >= 0 && !fsync(fd), "sync aligned block fixture");
+    close(fd);
+  }
+  require(std::ranges::none_of(cachedPages(path, true), std::identity{}), "aligned fixture pages were not dropped");
+
+  const WeightSource uncached(path, WeightReads::Uncached);
+  void *raw = nullptr;
+  require(posix_memalign(&raw, 4096, 32768) == 0 && raw != nullptr, "allocate 4K-aligned buffer");
+  std::unique_ptr<uint8_t, decltype(&std::free)> aligned(static_cast<uint8_t *>(raw), &std::free);
+  for (const auto &[off, len] : std::array<std::pair<uint64_t, size_t>, 3>{{{0, 4096}, {16384, 16384}, {32768, 32768}}}) {
+    std::memset(aligned.get(), 0, len);
+    uncached.readFile(off, {aligned.get(), len}, SourceRead::Blocks);
+    require(std::memcmp(aligned.get(), bytes.data() + off, len) == 0, "aligned Blocks fast-path bytes mismatch");
+  }
+  require(std::ranges::none_of(cachedPages(path, false), std::identity{}),
+          "aligned uncached Blocks read polluted page cache");
+
+  // Offset near UINT64_MAX must fail cleanly without uint64 block-alignment wrap-around.
+  std::array<uint8_t, 8> tiny{};
+  rejects([&] { uncached.readFile(std::numeric_limits<uint64_t>::max() - 16, tiny, SourceRead::Blocks); },
+          "weight read offset overflow", "accepted wrapping offset in readBlocks");
+
+  // An empty span reads nothing, and its offset is checked alike plain or as blocks, of either source: one at the
+  // file's end is read, one that wraps refused.
+  const WeightSource cached(path, WeightReads::Cached);
+  for (const WeightSource *source : {&uncached, &cached})
+    for (const SourceRead read : {SourceRead::Plain, SourceRead::Blocks}) {
+      source->readFile(kSize, {}, read);
+      rejects([&] { source->readFile(std::numeric_limits<uint64_t>::max(), {}, read); },
+              "weight read offset overflow", "accepted an empty read at a wrapping offset");
+    }
+
+  // CachedSpans drop & constructor overflow guards.
+  const uint64_t big = std::numeric_limits<uint64_t>::max() - 1024;
+  CachedSpans overflowing({{&cached, big, 4096}, {&cached, 0, 4096}}, TableFileCache::On,
+                          [] { return std::optional<FileCacheSample>{FileCacheSample{}}; },
+                          std::chrono::nanoseconds(0));
+  require(overflowing.bytes() == 8192, "CachedSpans byte sum mismatch");
+  require(!overflowing.cached() && overflowing.stats().drops == 0, "overflowing span drop should fail cleanly");
+
+  CachedSpans saturated({{&cached, 0, std::numeric_limits<uint64_t>::max() - 10}, {&cached, 0, 100}},
+                        TableFileCache::Off, [] { return std::optional<FileCacheSample>{}; },
+                        std::chrono::nanoseconds(0));
+  require(saturated.bytes() == std::numeric_limits<uint64_t>::max(), "CachedSpans byte sum wrapped");
+
+  // expertCacheSampler stagingBytes overflow guard.
+  const FileCacheSample room{true, 65536, 16384, 65536};
+  CachedSpans overflowStaging({{&cached, 0, 16384}}, TableFileCache::On,
+                              expertCacheSampler(std::numeric_limits<uint64_t>::max() - 1024,
+                                                 [&] { return std::optional<FileCacheSample>{room}; }),
+                              std::chrono::nanoseconds(0));
+  require(!overflowStaging.cached(), "expertCacheSampler wrapped on huge stagingBytes");
+
+  // SourceTensor null file & offset+at overflow guards.
+  SourceTensor nullTensor{.file = nullptr, .bytes = 16};
+  rejects([&] { nullTensor.read(0, tiny); }, "source tensor has no file", "accepted null SourceTensor file");
+  SourceTensor wrapTensor{.file = &uncached, .offset = std::numeric_limits<uint64_t>::max() - 4, .bytes = 16};
+  rejects([&] { wrapTensor.read(8, std::span(tiny).first(4)); }, "source tensor offset overflow",
+          "accepted wrapping SourceTensor offset");
+}
 } // namespace
 
 int main() {
@@ -401,6 +472,7 @@ int main() {
     readsAsTheHostAllows(directory.path() / "spans.bin");
     expertPagesBackOff(directory.path() / "experts.bin");
     aFailingSourceIsNamed(path);
+    alignedBlockFastPathAndOverflowGuards(directory.path() / "aligned-guards.bin");
     std::cout << "weight source: reads, reads as blocks, reads through the file cache as the host allows and "
                  "auto as the table and the Mac allow, writes to the open file, replacement and naming PASS\n";
   } catch (const std::exception &error) {
