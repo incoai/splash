@@ -31,14 +31,13 @@ template <class F> struct MoeGroupWeights;
 template <> struct MoeGroupWeights<FmtIQ3S> {
   struct Load { ushort grid, signs, high; };   // as uint3 they held twice the registers
   static Load load(device uchar *p0, device uchar *p1, ushort c) {
-    return {((device ushort *)p0)[c], p0[8 + c], *((device ushort *)p1)};
+    return {((device ushort *)p0)[c], p0[8 + c], ushort(*p1)};
   }
   static uint2 codes(Load q, ushort c) {
     const uint ninth = q.high >> (2 * c);
     return moe_signed_words(kMoeIQ3SWords, uint2((q.grid & 0xFF) | (ninth & 1) << 8, q.grid >> 8 | (ninth & 2) << 7),
                             (uint2(q.signs, q.signs >> 4) & 0xF) * 0x00208041u & 0x01010101u);
   }
-  static float scale(Load q) { return float(1 + 2 * (q.high >> 8)); }
 };
 template <> struct MoeGroupWeights<FmtIQ3XXS> {
   typedef uint2 Load;
@@ -126,7 +125,17 @@ inline void moe_int8_group_sums(device const char *codes, uint input_size, MoeGg
       const Weights w = next_weights;
       const Codes a = next_codes;
       const uint2 q[4] = {W::codes(w.c0, chunk), W::codes(w.c1, chunk), W::codes(w.c2, chunk), W::codes(w.c3, chunk)};
-      const float4 scale = d * float4(W::scale(w.c0), W::scale(w.c1), W::scale(w.c2), W::scale(w.c3));
+      float4 scale;
+      if constexpr (is_same_v<F, FmtIQ3S>) {
+#pragma unroll
+        for (ushort c = 0; c < 4; ++c) {
+          device uchar *m = metas + (block * QUANT_TILE_ROWS + 8 * c) * F::MetaBytes;
+          const uint nibble = (uint(m[2 + i / 2]) >> (4 * (i & 1))) & 15;
+          scale[c] = d[c] * float(1 + 2 * nibble);
+        }
+      } else {
+        scale = d * float4(W::scale(w.c0), W::scale(w.c1), W::scale(w.c2), W::scale(w.c3));
+      }
       const uint next = min(block * BlockGroups + i + 1, groups - 1);
       next_weights = load_weights(next);
       next_codes = load_codes(next);
