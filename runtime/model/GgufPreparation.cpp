@@ -980,6 +980,11 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
     extents.emplace_back(part.signs, part.descriptor.plane1Bytes);
     extents.emplace_back(part.scales, part.descriptor.metaTotalBytes);
   }
+  for (const Exl3Section &part : plan.exl3) {
+    extents.emplace_back(part.trellisOffset, part.descriptor.plane0Bytes);
+    extents.emplace_back(part.suhOffset, part.descriptor.plane1Bytes);
+    extents.emplace_back(part.svhOffset, part.descriptor.metaTotalBytes);
+  }
   zeroUnwritten(destination, std::move(extents));
   for (const gguf::Fill &fill : plan.fills)
     std::memcpy(destination.data() + fill.offset, fill.bytes.data(), fill.bytes.size());
@@ -987,6 +992,7 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   for (const gguf::Copy &copy : plan.copies)
     if (copy.conversion != gguf::Conversion::DequantizeToFloat32) addCopyTasks(destination.data(), copy, tasks);
   for (const OqhSection &part : plan.trellis) addOqhTasks(destination.data(), part, tasks);
+  for (const Exl3Section &part : plan.exl3) addExl3Tasks(destination.data(), part, tasks);
   parallelFor(tasks.size(), [&](size_t index, unsigned) { tasks[index](); });
   if (plan.repacks.empty() && decoded.empty()) return;
   metal::MetalBuffer rowIds;

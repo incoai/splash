@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "Bfloat16.hpp"
+#include "model/Exl3Image.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/OqhImage.hpp"
@@ -154,6 +155,13 @@ struct StreamedExperts {
   std::array<Repack, 3> projections; // gate, of no rows where the experts have none, up, down
   // oQh has no GGUF repack. Gate and up are slices of one source.
   std::array<OqhSection, 3> trellis{};
+  // EXL3 has no GGUF repack; ungated experts leave slot 0 empty.
+  std::array<Exl3Section, 3> exl3{};
+};
+struct StreamedExl3Embed final {
+  const SourceTensor *signs = nullptr;
+  uint32_t kBits = 0;
+  uint32_t rowWords = 0;
 };
 // Where a table's rows are in its GGUF, for reading them from the file instead of loading the image.
 struct StreamedRows final {
@@ -162,8 +170,9 @@ struct StreamedRows final {
   uint64_t offset = 0; // of row 0, from the start of that file
   uint64_t rows = 0;
   uint32_t rowBytes = 0;
-  uint32_t format = 0; // its GGUF_FMT_*
+  uint32_t format = 0; // its GGUF_FMT_* (or GGUF_FMT_COUNT for EXL3 ngram_codec)
   uint64_t columns = 0;
+  std::optional<StreamedExl3Embed> exl3Embed{};
 };
 struct Image {
   std::string name;
@@ -175,6 +184,7 @@ struct Image {
   std::vector<Copy> copies;
   std::vector<Repack> repacks;
   std::vector<OqhSection> trellis;
+  std::vector<Exl3Section> exl3;
   std::optional<StreamedExperts> experts;
   // Its bytes with its routed experts, streamed or not, so that the persistent cache's namespace does not depend on
   // --expert-memory.
@@ -292,6 +302,8 @@ public:
   void gatheredPlanes(std::vector<TensorRows> parts, uint64_t columns);
   void trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
                bool routed = false);
+  void exl3(const std::string &name, std::shared_ptr<const Exl3Projection> source, bool routed = false);
+  void exl3Embed(const std::string &name, const Exl3EmbedSource &source, uint64_t vocab, uint64_t hidden);
   // Gate, up and down in this order, each of experts * N rows, an empty one for experts without a gate; a repack of no
   // image section when experts stream.
   [[nodiscard]] Repack expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name);

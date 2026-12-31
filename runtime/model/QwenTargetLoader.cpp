@@ -99,6 +99,9 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
     const bool trellis = ffn.gate.routed.isTrellis();
     if (trellis != ffn.up.routed.isTrellis() || trellis != ffn.down.routed.isTrellis())
       throw WeightStoreError("mixed trellis and GGUF routed experts");
+    const bool exl3 = ffn.up.routed.isExl3();
+    if (exl3 != ffn.down.routed.isExl3())
+      throw WeightStoreError("mixed EXL3 and GGUF routed experts");
     ffn.chunks = ops::residentExpertChunks(ffn);
   }
   ffn.expertScales = file.section(

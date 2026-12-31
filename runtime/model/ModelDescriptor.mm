@@ -537,6 +537,42 @@ void validateTextConfig(NSDictionary *text, const NemoChonkLayout &target, Targe
     pattern += std::string(target.isFullAttentionLayer(block) ? "*" : "M") +
                (target.mixes(block) ? "E" : target.dense(block) ? "-" : "");
   requireText(@"hybrid_layer_pattern", pattern);
+  const bool hfKeys = text[@"wide_residual_num_streams"] != nil;
+  if (hfKeys) {
+    requireNumbers(text, name, "text config",
+                   {{"intermediate_size", target.intermediateSize},
+                    {"wide_residual_num_streams", target.residualStreams},
+                    {"gdp_n_qk_heads", target.deltaProduct.heads},
+                    {"gdp_qk_head_dim", DELTA_PRODUCT_KEY},
+                    {"gdp_v_head_dim", DELTA_PRODUCT_VALUE},
+                    {"gdp_conv_kernel_size", kGdnConvolutionTaps},
+                    {"moe_num_experts", target.experts},
+                    {"moe_num_experts_per_tok", target.expertsPerToken},
+                    {"moe_expert_hidden_dim", target.expertIntermediateSize},
+                    {"moe_expert_latent_dim", target.expertInputSize},
+                    {"moe_num_shared_experts", 1},
+                    {"dsa_topk", target.indexerTopBlocks},
+                    {"dsa_n_heads", target.indexerHeads},
+                    {"dsa_head_dim", target.indexerHeadDimension}});
+    for (const ExpectedNumber &number : {ExpectedNumber{"gdp_n_v_heads", target.deltaProduct.heads},
+                                         ExpectedNumber{"gdp_num_householder", DELTA_PRODUCT_UPDATES},
+                                         ExpectedNumber{"eos_token_id", target.stopTokens.ids[0]}})
+      if (text[@(number.key)]) requireNumbers(text, name, "text config", {number});
+    requireStatedFloats(text, name, "text config",
+                        {{"rms_norm_eps", static_cast<float>(target.rmsEpsilon)},
+                         {"dsa_norm_eps", TOKEN_INDEXER_EPSILON},
+                         {"moe_routed_scale", target.expertRoutedScale},
+                         {"squared_relu_tanh_clamp_scale", 16.0F},
+                         {"wide_residual_max_forget", 0.1F}});
+    requireText(@"moe_router_bias_space", "score");
+    if (text[@"ffn_type"]) requireText(@"ffn_type", "squared_relu");
+    requireStatedBooleans(text, "text config",
+                          {{"tie_word_embeddings", false}, {"moe_shortcut_pos1", true},
+                           {"moe_expert_latent_rms_norm", true}});
+    if (stated(text, @"gdp_decay_lower_bound"))
+      throw std::invalid_argument("text config gdp_decay_lower_bound is unsupported: the decay has no limit");
+    return;
+  }
   requireNumbers(text, name, "text config",
                  {{"intermediate_size", target.intermediateSize},
                   {"num_residual_streams", target.residualStreams},
@@ -910,6 +946,16 @@ void requireFractionalQ4Quantization(NSDictionary *quantization, std::vector<ggu
     throw std::invalid_argument("quantization_config format of fractional_q4 must be packed");
 }
 
+void requireExl3Quantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &) {
+  if (stated(quantization, @"codebook")) {
+    const std::string codebook = requireString(quantization, @"codebook", "quantization_config codebook");
+    if (codebook != "mul1" && codebook != "mcg")
+      throw std::invalid_argument("quantization_config codebook is " + codebook + "; EXL3 loads mul1 or mcg");
+  }
+  if (stated(quantization, @"version"))
+    static_cast<void>(requireString(quantization, @"version", "quantization_config version"));
+}
+
 struct QuantizationMethod final {
   std::string_view name;
   void (*check)(NSDictionary *, std::vector<gguf::IntegerScheme> &);
@@ -922,6 +968,7 @@ constexpr QuantizationMethod kQuantizationMethods[]{
     {"awq", requireAwqQuantization},
     {"auto-round", requireAutoRoundQuantization},
     {"fractional_q4", requireFractionalQ4Quantization},
+    {"exl3", requireExl3Quantization},
 };
 
 // The oQh manifest covers only the converted projections; the rest use the ordinary MLX declaration.

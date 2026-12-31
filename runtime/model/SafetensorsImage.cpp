@@ -212,6 +212,12 @@ public:
   void projection(const Source &module, uint64_t rows, uint64_t columns, const gguf::RowOrder &order = {},
                   uint32_t windows = 1) {
     if (windows == 1 && trellis(module, rows, columns)) return;
+    if (windows == 1 && !module.first && order.asStored()) {
+      if (auto exl3 = findExl3Projection(checkpoint_, module.name, rows, columns)) {
+        image_.exl3(module.name, std::make_shared<Exl3Projection>(std::move(*exl3)));
+        return;
+      }
+    }
     const TensorRows source =
         sliced(projectionRows(module.name, module.rowsOf(rows), windows * columns, 1, columns), module, rows);
     Repack repack = image_.planes(gguf_format_of(source.type), windows * rows, columns, module.name);
@@ -496,6 +502,15 @@ public:
   // In its quantized format, or as stored in bf16 or F16.
   void embedding(const std::string &module) {
     const uint64_t vocabulary = geometry_.vocabularySize, hidden = geometry_.hiddenSize;
+    if (const auto exl3 = findExl3Embedding(checkpoint_, module, vocabulary, hidden)) {
+      image_.exl3Embed(module, *exl3, vocabulary, hidden);
+      if (options_.streamTable && geometry_.streamsTokenTable)
+        streamedRows_ = gguf::StreamedRows{module, 0, 0, vocabulary,
+                                           static_cast<uint32_t>(uint64_t{exl3->rowWords} * sizeof(uint16_t)),
+                                           GGUF_FMT_COUNT, hidden,
+                                           gguf::StreamedExl3Embed{exl3->signs, exl3->kBits, exl3->rowWords}};
+      return;
+    }
     const TensorRows source = [&] {
       if (const std::optional<TensorRows> codes = quantized(module, vocabulary, hidden)) return *codes;
       const SourceTensor &table = require(module + ".weight", {"BF16", "F16"}, {vocabulary, hidden});
@@ -584,6 +599,21 @@ private:
 
   // The planes of the sources' rows, one source's after another's.
   void sectionProjection(const std::vector<SectionSource> &sources, uint64_t rows, uint64_t columns) {
+    if (checkpoint_.find(sources.front().name + ".trellis")) {
+      uint64_t gathered = 0;
+      for (const SectionSource &source : sources) {
+        const uint64_t count = sources.size() == 1 ? rows : source.rows;
+        if (source.first || source.transposed || source.windows != 1 || !source.order.asStored())
+          throw WeightStoreError("EXL3 projection cannot be sliced or transposed: " + source.name);
+        auto exl3 = findExl3Projection(checkpoint_, source.name, count, columns);
+        if (!exl3) throw WeightStoreError("missing EXL3 projection in gathered group: " + source.name);
+        image_.exl3(source.name, std::make_shared<Exl3Projection>(std::move(*exl3)));
+        gathered += count;
+      }
+      if (gathered != rows)
+        throw WeightStoreError("source tensor type or shape does not match: " + sources.front().name);
+      return;
+    }
     std::vector<TensorRows> parts;
     uint64_t gathered = 0;
     for (const SectionSource &source : sources) {
@@ -601,7 +631,7 @@ private:
     const uint64_t partColumns = part.imageRowBytes() / valueBytes(part);
     if (source.transposed ? part.rows != columns || partColumns != rows : part.rows != rows || partColumns != columns)
       throw WeightStoreError("source tensor type or shape does not match: " + source.name);
-    if (!source.transposed && !(source.widened && part.type == ggml::kBF16))
+    if (!source.transposed && !(source.widened && part.type != ggml::kF32))
       return floatKernelRows(checkpoint_.require(source.name), part, rows, columns, source.name, !source.widened);
     image_.descriptor(ggml::kF32, rows, columns, {}, {rows * columns * 4, 0, 0}, source.name);
     image_.copy(part, source.transposed ? Conversion::TransposeToFloat32 : Conversion::WidenToFloat32);
@@ -669,6 +699,32 @@ private:
     const uint64_t hidden = geometry_.moeBlockShape().hiddenSize;
     std::array<gguf::ImageBuilder::ExpertScales, 3> scales;
     const size_t first = scales.size() - sources.size();
+    const auto splitExpertModule = [](const std::string &name) -> std::optional<std::pair<std::string, std::string>> {
+      const size_t pos = name.rfind(".experts.");
+      if (pos == std::string::npos) return std::nullopt;
+      const size_t split = pos + sizeof(".experts.") - 1;
+      return std::pair{name.substr(0, split), name.substr(split)};
+    };
+    if (const auto firstParts = splitExpertModule(sources.front().name);
+        firstParts && checkpoint_.find(firstParts->first + "0." + firstParts->second + ".trellis")) {
+      if (first) {
+        image_.exl3({}, nullptr, true);
+        scales.front() = std::vector<float>(experts, 1.0F);
+      }
+      for (size_t projection = first; projection < scales.size(); ++projection) {
+        const SectionSource &source = sources[projection - first];
+        const auto parts = splitExpertModule(source.name);
+        if (!parts || source.windows != 1)
+          throw WeightStoreError("invalid EXL3 routed expert source: " + source.name);
+        const uint64_t rows = projection == 2 ? hidden : width, columns = projection == 2 ? width : hidden;
+        auto exl3 = findExl3Experts(checkpoint_, parts->first, parts->second, experts, rows, columns);
+        if (!exl3) throw WeightStoreError("missing EXL3 routed experts: " + source.name);
+        image_.exl3(source.name, std::make_shared<Exl3Projection>(std::move(*exl3)), true);
+        scales[projection] = std::vector<float>(experts, 1.0F);
+      }
+      image_.expertScales(experts, scales);
+      return;
+    }
     if (first) {
       image_.expertRepack({});
       scales.front() = std::vector<float>(experts, 1.0F);
@@ -693,18 +749,20 @@ private:
     image_.expertScales(experts, scales);
   }
 
-  static uint64_t valueBytes(const TensorRows &rows) { return rows.type == ggml::kBF16 ? 2 : 4; }
+  static uint64_t valueBytes(const TensorRows &rows) {
+    return (rows.type == ggml::kBF16 || rows.type == ggml::kF16) ? 2 : 4;
+  }
 
-  // The source's rows of an F32 or BF16 tensor, taken as rows of its last dimension that is not 1.
+  // The source's rows of an F32, BF16 or F16 tensor, taken as rows of its last dimension that is not 1.
   TensorRows floatSourceRows(const SectionSource &source) const {
     const SourceTensor &tensor = checkpoint_.require(source.name);
-    const uint32_t type = tensor.dtype == "BF16" ? ggml::kBF16 : ggml::kF32;
+    const uint32_t type = tensor.dtype == "BF16" ? ggml::kBF16 : tensor.dtype == "F16" ? ggml::kF16 : ggml::kF32;
     const auto last = std::find_if(tensor.shape.rbegin(), tensor.shape.rend(), [](uint64_t size) { return size != 1; });
     const uint64_t columns = tensor.shape.empty() ? 0 : last == tensor.shape.rend() ? 1 : *last,
-                   rowBytes = columns * (type == ggml::kBF16 ? 2 : 4), all = rowBytes ? tensor.bytes / rowBytes : 0;
+                   rowBytes = columns * (type == ggml::kF32 ? 4 : 2), all = rowBytes ? tensor.bytes / rowBytes : 0;
     const uint64_t rows = source.rows ? source.rows : all - std::min(all, source.first);
-    if ((tensor.dtype != "BF16" && tensor.dtype != "F32") || !rows || source.first + rows > all ||
-        !source.windows || source.window >= source.windows || columns % source.windows)
+    if ((tensor.dtype != "BF16" && tensor.dtype != "F16" && tensor.dtype != "F32") || !rows ||
+        source.first + rows > all || !source.windows || source.window >= source.windows || columns % source.windows)
       throw WeightStoreError("source tensor type or shape does not match: " + source.name);
     TensorRows result = this->rows(source.name, tensor, type, rows, rowBytes);
     result.first = source.first;
@@ -1034,9 +1092,10 @@ std::vector<gguf::Image> targetImages(const SafetensorsCheckpoint &checkpoint, c
 } // namespace
 
 ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint) {
-  // A packed checkpoint keeps the table's codes in .weight_packed.
+  // A packed checkpoint keeps the table's codes in .weight_packed; an EXL3 checkpoint in .trellis.
   const auto holds = [&](const std::string &table) {
-    return checkpoint.find(table + ".weight") || checkpoint.find(table + ".weight_packed");
+    return checkpoint.find(table + ".weight") || checkpoint.find(table + ".weight_packed") ||
+           checkpoint.find(table + ".trellis");
   };
   if (holds("language_model.model.embed_tokens")) return ModuleNames::Mlx;
   if (holds("model.language_model.embed_tokens")) return ModuleNames::Transformers;

@@ -89,7 +89,10 @@ void readQwenTargetHead(Weights &result, const Layout &layout, Files &&files, co
     result.files.push_back(file.finish());
   }
   if (std::optional<TargetImages::StreamedTable> table = files.streamTable()) {
-    result.tokenEmbedding = {layout.vocabularySize, layout.hiddenSize, ops::StoredRows({}, table->format)};
+    ops::StoredRows rows =
+        table->exl3KBits ? ops::StoredRows::exl3({}, std::move(table->exl3Signs), table->exl3KBits, table->exl3RowWords)
+                         : ops::StoredRows({}, table->format);
+    result.tokenEmbedding = {layout.vocabularySize, layout.hiddenSize, std::move(rows)};
     result.streamedTable = std::move(table->store);
     result.files.push_back(std::move(table->record));
     return;

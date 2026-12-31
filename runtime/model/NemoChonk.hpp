@@ -73,6 +73,7 @@ inline constexpr NemoChonkSizes kNemoChonkNano{.family = "NemoChonk-Nano-95B-A7B
 
 struct NemoChonkLayout final : QwenHybridLayout {
   static constexpr std::string_view modelType = "mistral_large5";
+  static constexpr std::array<std::string_view, 1> otherModelTypes{"nemochonk_text"};
   static constexpr std::string_view ggufArchitecture = "nemochonk";
   static constexpr ops::VisionTower visionTower = ops::VisionTower::Pixtral;
   // Its layers rotate nothing by position.
