@@ -204,9 +204,16 @@ void requireQuadLanes(const KernelCalibration &calibration) {
 // One-pass kernels decode both tensors in the up's format, so the two must match.
 std::pair<const QuantizedSegment &, const QuantizedSegment &> onePassTensors(const Projection &up,
                                                                              const Projection &gate) {
-  const QuantizedSegment &g = gate.blocks().segments.front(), &u = up.blocks().segments.front();
-  if (g.kernelFormat() != u.kernelFormat())
-    throw std::invalid_argument("a one-pass block gate/up takes a gate and an up of one format");
+  const auto &gs = gate.blocks().segments, &us = up.blocks().segments;
+  if (gs.size() != 1 || us.size() != 1)
+    throw std::invalid_argument("a one-pass block gate/up takes single-segment gate and up projections");
+  const QuantizedSegment &g = gs.front(), &u = us.front();
+  if (g.isTrellis() || u.isTrellis())
+    throw std::invalid_argument("an oQh projection takes no gate/up pair");
+  if (g.layout != QuantizedSegment::Layout::Planes || u.layout != QuantizedSegment::Layout::Planes)
+    throw std::invalid_argument("float segments take no one-pass block gate/up");
+  if (g.kernelFormat() != u.kernelFormat() || g.outputSize != u.outputSize || g.columnOffset != u.columnOffset)
+    throw std::invalid_argument("a one-pass block gate/up takes a gate and an up of one format and column range");
   return {g, u};
 }
 
@@ -354,9 +361,26 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
   if (trellis && !plan.trellis_) throw std::invalid_argument("an oQh projection runs an oQh plan");
   requireSegments(p, w.matrix, trellis);
   if (gate) requireSegments(*gate, w.matrix);
-  if (plan.configuration().decodeInt8 &&
-      !unitFormats(std::array<const Projection *, 2>{&p, gate}).decodeInt8Takes())
-    throw std::invalid_argument("only a rotated PQ2_0 projection takes int8 activations");
+  if (plan.configuration().oneGateUpPass) {
+    if (!gate) throw std::invalid_argument("a one-pass gate/up plan takes a gate projection");
+    (void)onePassTensors(p, *gate);
+  } else if (gate) {
+    (void)gateTensor(*gate);
+  }
+  if (plan.configuration().decodeInt8) {
+    if (!unitFormats(std::array<const Projection *, 2>{&p, gate}).decodeInt8Takes())
+      throw std::invalid_argument("only a rotated PQ2_0 projection takes int8 activations");
+    uint32_t expectedFormat = GGUF_FMT_COUNT;
+    for (const Projection *q : {&p, gate})
+      if (q)
+        for (const QuantizedSegment &s : q->blocks().segments) {
+          if (s.layout != QuantizedSegment::Layout::Planes) continue;
+          if (expectedFormat == GGUF_FMT_COUNT) expectedFormat = s.formatId;
+          if (s.formatId != expectedFormat ||
+              (k / 32) % (plan.configuration().splits * s.format().meta_groups))
+            throw std::invalid_argument("the int8 tiles take segments of one format, whole blocks of it per split");
+        }
+  }
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   if (std::ranges::any_of(segments, &QuantizedSegment::isFloat)) {
     // The quantized segments, which precede the float ones, run the plan's tiles, beside those: each segment writes
@@ -459,12 +483,17 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
               {simdgroups * tileColumns, 1, 1});
     graph.specialize({{GGUF_CONSTANT_STAGED_SPLIT, splits > 1}, {GGUF_CONSTANT_STAGED_ROWS, height}});
   };
-  if (config.decodeInt8)
+  if (config.decodeInt8) {
+    uint32_t expectedFormat = GGUF_FMT_COUNT;
     for (const Projection *q : {&p, gate})
       if (q)
-        for (const QuantizedSegment &s : q->blocks().segments)
-          if (s.formatId != segments.front().formatId || (k / 32) % (splits * s.format().meta_groups))
+        for (const QuantizedSegment &s : q->blocks().segments) {
+          if (s.layout != QuantizedSegment::Layout::Planes) continue;
+          if (expectedFormat == GGUF_FMT_COUNT) expectedFormat = s.formatId;
+          if (s.formatId != expectedFormat || (k / 32) % (splits * s.format().meta_groups))
             throw std::invalid_argument("the int8 tiles take segments of one format, whole blocks of it per split");
+        }
+  }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
     dispatch(decodeKernel(config.decodeInt8, s.name(), tile),
@@ -584,6 +613,7 @@ LinearInput Linear::addGgufInt8(metal::CommandGraph &graph, const LinearBuffers 
   const bool pair = w.epilogue == LinearEpilogue::GateUp && plan.configuration().tile == LinearTile::GgufPrefillInt8 &&
                     int8PairTakes(calibration_, w.rows, *gate, p);
   if (w.epilogue == LinearEpilogue::GateUp && !pair) {
+    (void)gateTensor(*gate);
     LinearBuffers pass{.input = b.input, .output = b.gateScratch, .scratch = b.scratch, .prepared = b.prepared};
     const LinearInput held = addGgufInt8(graph, pass, *gate, passOf(plan, LinearEpilogue::None), nullptr);
     pass = b;

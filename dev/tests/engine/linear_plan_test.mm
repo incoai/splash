@@ -1021,7 +1021,8 @@ void columnPlans() {
   std::cout << "column plans: ok\n";
 }
 
-// The configurations a shape names (decodeConfigurations) take at least the scratch of every plan of the shape.
+// The configurations a shape names (decodeConfigurations) take at least the scratch of every plan of the shape,
+// and storageRows bounds both single-format and mixed-format gate/up fallback plans across rows 1..64.
 void shapesBoundTheirPlans() {
   for (const auto [family, cores] : {std::pair{9U, 10U}, {9U, 20U}, {9U, 40U}, {9U, 80U}, {10U, 16U}, {10U, 32U},
                                      {10U, 80U}, {11U, 12U}}) {
@@ -1030,11 +1031,25 @@ void shapesBoundTheirPlans() {
       for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format) {
         const Projection up = blockProjection(n, k, 1, format),
                          other = blockProjection(n, k, 1, format == GGUF_FMT_Q4K ? GGUF_FMT_Q80 : GGUF_FMT_Q4K);
+        QuantizedSegment uniformSeg = QuantizedSegment::planes(GGUF_FMT_Q4K, n, k, {}, {}, {});
+        uniformSeg.codes = QuantizedSegment::Codes::Uniform;
+        const Projection uniformGate(n, k, BlockWeights{{std::move(uniformSeg)}});
+        const Projection nonRegGate = blockProjection(n, k, 1, GGUF_FMT_F16);
         for (const auto &[epilogue, gate] :
              {std::pair{LinearEpilogue::None, static_cast<const Projection *>(nullptr)},
-              {LinearEpilogue::Residual, nullptr}, {LinearEpilogue::GateUp, &up}, {LinearEpilogue::GateUp, &other}})
+              {LinearEpilogue::Residual, nullptr},
+              {LinearEpilogue::GateUp, &up},
+              {LinearEpilogue::GateUp, &other},
+              {LinearEpilogue::GateUp, &uniformGate},
+              {LinearEpilogue::GateUp, &nonRegGate}})
           for (uint32_t rows = 1; rows <= kMaximumDecodeTileRows; ++rows) {
             const LinearPlan plan = linear.plan(up, rows, epilogue, gate);
+            const uint32_t upStorage = linear.storageRows(rows, up.shape());
+            const uint32_t pairStorage = std::max(upStorage, gate ? linear.storageRows(rows, gate->shape()) : 0U);
+            if (plan.storageRows() > pairStorage ||
+                ((!gate || gate->shape().formats.registerTakes >= up.shape().formats.registerTakes) &&
+                 plan.storageRows() > upStorage))
+              broke("a plan stores more rows than its shape's storageRows bound", family, cores, plan.workload());
             const LinearScratchSize need = plan.scratchSize();
             LinearScratchSize bound;
             for (const LinearConfig &each :
@@ -2085,9 +2100,322 @@ void floatSegmentGrids(metal::MetalBackend &backend) {
   }
 }
 
+
+void onePassGateUpAndOverflowGuards() {
+  using namespace splash::ops;
+  const auto planeSeg = [](uint32_t fmt, uint32_t outCols, uint32_t colOff = 0,
+                           QuantizedSegment::Codes codes = QuantizedSegment::Codes::Whole) {
+    QuantizedSegment s = QuantizedSegment::planes(fmt, outCols, 4096, {}, {}, {});
+    s.columnOffset = colOff;
+    s.codes = codes;
+    return s;
+  };
+  const LinearWorkload colPair{{256, 4096}, 1, LinearEpilogue::GateUp};
+
+  const Projection upMatch(256, 4096, BlockWeights{{planeSeg(GGUF_FMT_Q4K, 256)}});
+  const Projection gateMatch(256, 4096, BlockWeights{{planeSeg(GGUF_FMT_Q4K, 256)}});
+  const Projection upUniformMatch(
+      256, 4096, BlockWeights{{planeSeg(GGUF_FMT_Q4K, 256, 0, QuantizedSegment::Codes::Uniform)}});
+  const Projection gateUniform(256, 4096, BlockWeights{{planeSeg(GGUF_FMT_Q4K, 256, 0, QuantizedSegment::Codes::Uniform)}});
+  const Projection upQ4kRows(256, 4096, BlockWeights{{QuantizedSegment::rows(GGUF_FMT_Q4K, 256, 4096, {})}});
+  const Projection gateQ4kRows(256, 4096, BlockWeights{{QuantizedSegment::rows(GGUF_FMT_Q4K, 256, 4096, {})}});
+  QuantizedSegment uniformRowsSeg = QuantizedSegment::rows(GGUF_FMT_Q4K, 256, 4096, {});
+  uniformRowsSeg.codes = QuantizedSegment::Codes::Uniform;
+  const Projection upUniformRows(256, 4096, BlockWeights{{uniformRowsSeg}});
+  const Projection upPadded(512, 4096, BlockWeights{{planeSeg(GGUF_FMT_Q4K, 256, 0, QuantizedSegment::Codes::Uniform)}});
+  const Projection gateWide(512, 4096, BlockWeights{{planeSeg(GGUF_FMT_Q4K, 512, 0, QuantizedSegment::Codes::Uniform)}});
+  const Projection gateShifted =
+      Projection(512, 4096,
+                 BlockWeights{{planeSeg(GGUF_FMT_Q4K, 256, 0, QuantizedSegment::Codes::Uniform),
+                               planeSeg(GGUF_FMT_Q4K, 256, 256, QuantizedSegment::Codes::Uniform)}})
+          .segmentView(1, 1);
+
+  for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 16U}, {10U, 40U}, {11U, 12U}}) {
+    const Linear device = gpu(family, cores);
+    const KernelCalibration cal = device.calibration();
+    KernelCalibration teamCal = cal;
+    teamCal.projection.int8Teams = true;
+
+    // Matching single-segment planes take oneGateUpPass on the column tile (1..2 rows) and int8PairTakes on Uniform Q4_K.
+    const Projection *const matchPair[] = {&upMatch, &gateMatch};
+    require(unitFormats(matchPair).oneFormat &&
+                selectProjection(cal, Int8Activations::Off, StepKind::Decode, colPair, unitFormats(matchPair))
+                    .oneGateUpPass &&
+                int8PairTakes(cal, 128, gateUniform, upUniformMatch) == cal.projection.int8Teams &&
+                int8PairTakes(teamCal, 128, gateUniform, upUniformMatch),
+            "matching plane projections did not select one-pass gate/up");
+
+    // 1. A rows-layout (float) gate or up sharing the same formatId/codes must not take one-pass.
+    const Projection *const floatGatePair[] = {&upMatch, &gateQ4kRows};
+    const Projection *const floatUpPair[] = {&upQ4kRows, &gateMatch};
+    require(!unitFormats(floatGatePair).oneFormat && !unitFormats(floatUpPair).oneFormat &&
+                !selectProjection(cal, Int8Activations::Off, StepKind::Decode, colPair, unitFormats(floatGatePair))
+                     .oneGateUpPass &&
+                !int8PairTakes(teamCal, 128, upUniformRows, upUniformMatch) &&
+                !int8PairTakes(teamCal, 128, gateUniform, upUniformRows),
+            "rows-layout segment with matching formatId was routed to one-pass block gate/up");
+
+    // 2. Whole Q4_K vs Uniform Q4_K share formatId == 0 but differ in kernelFormat().
+    const Projection *const uniformMismatch[] = {&upMatch, &gateUniform};
+    require(!unitFormats(uniformMismatch).oneFormat &&
+                !selectProjection(cal, Int8Activations::Off, StepKind::Decode, colPair, unitFormats(uniformMismatch))
+                     .oneGateUpPass &&
+                !int8PairTakes(teamCal, 128, gateUniform, upMatch),
+            "Q4_K and Q4_K_UNIFORM mismatched kernelFormat() selected one-pass gate/up");
+
+    // 3. Mismatched outputSize or columnOffset must not share a single-offset one-pass dispatch.
+    const Projection *const sizeMismatch[] = {&upPadded, &gateWide};
+    const Projection *const offsetMismatch[] = {&upPadded, &gateShifted};
+    require(!unitFormats(sizeMismatch).oneFormat && !unitFormats(offsetMismatch).oneFormat &&
+                !int8PairTakes(teamCal, 128, gateWide, upPadded) &&
+                !int8PairTakes(teamCal, 128, gateShifted, upPadded),
+            "mismatched outputSize or columnOffset selected one-pass gate/up");
+
+    // 4. 64-bit rowsPerByte * weightBits16 product in prefillTakes does not wrap 32-bit arithmetic.
+    if (cal.matmulLanes == MatmulLanes::Quads) {
+      KernelCalibration wideLaw = cal;
+      wideLaw.projection.matrixSplits.lightFromThreadgroups = 0;
+      wideLaw.projection.matrixSplits.prefillFromThreadgroups = 0;
+      const Projection *const singleUp[] = {&upMatch};
+      UnitFormats heavyUnit = unitFormats(singleUp);
+      heavyUnit.segments.weightBits16 = 256u;
+      wideLaw.projection.matrixSplits.rowsPerByte = 16u; // 16 * 256 / 128 = 32 < 64 -> positive control takes prefill.
+      require(prefillTakes(wideLaw, 64, {4096, 4096}, heavyUnit),
+              "prefillTakes positive control failed with zeroed threadgroup floors");
+      wideLaw.projection.matrixSplits.rowsPerByte = 16'777'217u; // 16,777,217 * 256 = 4,294,967,552 (32-bit wrap: 256).
+      require(!prefillTakes(wideLaw, 64, {4096, 4096}, heavyUnit),
+              "prefillTakes wrapped 32-bit rowsPerByte * weightBits16 product");
+    }
+
+    // 5. Trellis (oQh) + GGUF plane combinations and asymmetric rotations are rejected cleanly in planning.
+    const QuantizedSegment trellisSeg{{}, {}, {}, 256, 4096, 0, GGUF_FMT_COUNT, QuantizedSegment::Layout::Trellis,
+                                      TrellisT4, 256, TRELLIS_OUTPUT_BLOCK};
+    const Projection trellisProj(256, 4096, BlockWeights{{trellisSeg}});
+    const Projection *const planeTrellisPair[] = {&upMatch, &trellisProj};
+    const Projection *const trellisPlanePair[] = {&trellisProj, &gateMatch};
+    require(!unitFormats(planeTrellisPair).oneFormat && !unitFormats(trellisPlanePair).oneFormat,
+            "trellis + plane pair was marked oneFormat");
+    rejects([&] { (void)device.plan(upMatch, 1, LinearEpilogue::GateUp, &trellisProj); },
+            "an oQh projection takes no gate/up pair", "planned plane up with trellis gate");
+    rejects([&] { (void)device.plan(trellisProj, 1, LinearEpilogue::GateUp, &gateMatch); },
+            "an oQh projection takes no gate/up pair", "planned trellis up with plane gate");
+  }
+}
+
+void onePassGateUpEncodeGuards(metal::MetalBackend &backend) {
+  using namespace splash::ops;
+  for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 40U}, {11U, 12U}}) {
+    const Linear device = gpu(family, cores);
+    const LinearBuffers bufs{.input = allocate(backend, 96ULL * 4096 * 2),
+                             .output = allocate(backend, 96ULL * 512 * 2),
+                             .gateScratch = allocate(backend, 96ULL * 512 * 2),
+                             .scratch = {.input = allocate(backend, 1024 * 1024),
+                                         .sums = allocate(backend, 256 * 1024),
+                                         .partials = allocate(backend, 8 * 1024 * 1024),
+                                         .counters = allocate(backend, 128 * 1024),
+                                         .rotated = allocate(backend, 96ULL * 4096 * 2)}};
+    const Projection upMatch(256, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 256, 4096)}});
+    const Projection gateMatch(256, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 256, 4096)}});
+    QuantizedSegment uniformSeg = segmentPlanes(backend, GGUF_FMT_Q4K, 256, 4096);
+    uniformSeg.codes = QuantizedSegment::Codes::Uniform;
+    const Projection gateUniform(256, 4096, BlockWeights{{std::move(uniformSeg)}});
+    const Projection gateRows(
+        256, 4096, BlockWeights{{QuantizedSegment::rows(GGUF_FMT_Q4K, 256, 4096, allocate(backend, 256 * 4096 * 2))}});
+    const Projection trellisGate(
+        256, 4096,
+        BlockWeights{{QuantizedSegment::trellis(TrellisT4, 256, TRELLIS_OUTPUT_BLOCK, 256, 4096,
+                                                allocate(backend, (256 / 16) * (4096 / 16) * TrellisT4 * 4),
+                                                allocate(backend, (4096 + 256) / 8), allocate(backend, 256 * 4))}});
+    const Projection upPadded(512, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 256, 4096, 0)}});
+    const Projection upWide(512, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 512, 4096, 0)}});
+    const Projection gateNarrow(512, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 256, 4096, 0)}});
+    const Projection gateWide(512, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 512, 4096, 0)}});
+    const Projection gateContigTwoSeg(512, 4096,
+                                      BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 256, 4096, 0),
+                                                    segmentPlanes(backend, GGUF_FMT_Q80, 256, 4096, 256)}});
+    const Projection gateGapped =
+        Projection(512, 4096,
+                   BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 128, 4096, 0),
+                                 segmentPlanes(backend, GGUF_FMT_Q80, 128, 4096, 128),
+                                 segmentPlanes(backend, GGUF_FMT_Q4K, 128, 4096, 256)}})
+            .segmentsThat([](const QuantizedSegment &s) { return s.formatId == GGUF_FMT_Q4K; });
+    const Projection upThreeEighths(512, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 384, 4096, 0)}});
+    const Projection gateShifted =
+        Projection(512, 4096,
+                   BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q4K, 256, 4096, 0),
+                                 segmentPlanes(backend, GGUF_FMT_Q4K, 256, 4096, 256)}})
+            .segmentView(1, 1);
+    const LinearPlan forcedOnePass = Linear::plan(
+        {{256, 4096}, 1, LinearEpilogue::GateUp},
+        {.tile = LinearTile::GgufColumn, .splits = 1, .oneGateUpPass = true}, FloatOutput::BFloat16);
+    const LinearPlan forcedWideOnePass = Linear::plan(
+        {{512, 4096}, 1, LinearEpilogue::GateUp},
+        {.tile = LinearTile::GgufColumn, .splits = 1, .oneGateUpPass = true}, FloatOutput::BFloat16);
+
+    // Forced one-pass rejects float gate, trellis gate/up, mismatched kernelFormat (Whole vs Uniform), and wider gate range,
+    // leaving CommandGraph untouched.
+    {
+      metal::CommandGraph g;
+      rejects([&] { (void)device.add(g, bufs, upMatch, forcedOnePass, &gateRows); },
+              "float segments take no one-pass block gate/up", "onePassTensors accepted a float gate segment");
+      rejects([&] { (void)device.add(g, bufs, upMatch, forcedOnePass, &trellisGate); },
+              "an oQh projection takes no gate/up pair", "accepted trellis gate in paired add");
+      rejects([&] { (void)device.add(g, bufs, trellisGate, forcedOnePass, &gateMatch); },
+              "an oQh projection takes no gate/up pair", "accepted trellis up in paired add");
+      rejects([&] { (void)device.add(g, bufs, upMatch, forcedOnePass, &gateUniform); },
+              "a one-pass block gate/up takes a gate and an up of one format and column range",
+              "onePassTensors accepted mismatched kernelFormat()");
+      rejects([&] { (void)device.add(g, bufs, upPadded, forcedWideOnePass, &gateWide); },
+              "a one-pass block gate/up takes a gate and an up of one format and column range",
+              "onePassTensors accepted mismatched outputSize");
+      require(g.dispatches().empty(), "rejected one-pass or trellis calls mutated command graph");
+    }
+
+    // Sibling decodeInt8 one-pass staged caller (addGgufStaged) and symmetric rotation checks in both directions.
+    {
+      const auto signsA = allocate(backend, 4096);
+      const auto signsB = allocate(backend, 4096);
+      Projection upPqPlain(256, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_PQ20, 256, 4096, 0)}});
+      Projection gatePqPlain(256, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_PQ20, 256, 4096, 0)}});
+      Projection upPqRot = upPqPlain;
+      Projection gatePqRot = gatePqPlain;
+      Projection gatePqOtherSigns = gatePqPlain;
+      upPqRot.rotation = {signsA, GGUF_ROTATION_BLOCK};
+      gatePqRot.rotation = {signsA, GGUF_ROTATION_BLOCK};
+      gatePqOtherSigns.rotation = {signsB, GGUF_ROTATION_BLOCK};
+
+      for (const auto &[badUp, badGate] : {std::pair{&upPqPlain, &gatePqRot},
+                                           std::pair{&upPqRot, &gatePqPlain},
+                                           std::pair{&upPqRot, &gatePqOtherSigns}}) {
+        rejects([&] { (void)device.plan(*badUp, 1, LinearEpilogue::GateUp, badGate); },
+                "a rotated gate/up pair takes one rotation", "planned asymmetric rotation gate/up pair");
+        metal::CommandGraph g;
+        rejects([&] { (void)device.add(g, bufs, *badUp, forcedOnePass, badGate); },
+                "a rotated gate/up pair takes one rotation", "encoded asymmetric rotation gate/up pair");
+        require(g.dispatches().empty(), "rejected rotation mismatch mutated command graph");
+      }
+      // Matching rotated pair succeeds on paired GateUp, and asymmetric rotation succeeds on separate-plan addGateUp.
+      {
+        metal::CommandGraph g;
+        const LinearPlan rotPairPlan = device.plan(upPqRot, 1, LinearEpilogue::GateUp, &gatePqRot);
+        (void)device.add(g, bufs, upPqRot, rotPairPlan, &gatePqRot);
+        require(!g.dispatches().empty(), "matching rotated pair encoded no dispatches");
+      }
+      {
+        metal::CommandGraph g;
+        device.addGateUp(g, {&gatePqRot, &upPqPlain, nullptr},
+                         {bufs.input, bufs.gateScratch, bufs.output, bufs.scratch}, 1);
+        require(!g.dispatches().empty(), "separate-plan asymmetric rotation addGateUp encoded no dispatches");
+      }
+
+      Projection upPqPadded(512, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_PQ20, 256, 4096, 0)}});
+      Projection gatePqWide(512, 4096, BlockWeights{{segmentPlanes(backend, GGUF_FMT_PQ20, 512, 4096, 0)}});
+      upPqPadded.rotation = {signsA, GGUF_ROTATION_BLOCK};
+      gatePqWide.rotation = {signsA, GGUF_ROTATION_BLOCK};
+      const LinearPlan forcedDecodeInt8OnePass = Linear::plan(
+          {{512, 4096}, 8, LinearEpilogue::GateUp},
+          {.tile = LinearTile::GgufStaged, .splits = 1, .oneGateUpPass = true, .decodeInt8 = true},
+          FloatOutput::BFloat16);
+      metal::CommandGraph g;
+      rejects([&] { (void)device.add(g, bufs, upPqPadded, forcedDecodeInt8OnePass, &gatePqWide); },
+              "a one-pass block gate/up takes a gate and an up of one format and column range",
+              "decodeInt8 onePassTensors accepted mismatched outputSize");
+      require(g.dispatches().empty(), "rejected decodeInt8 one-pass call mutated command graph");
+
+      // Mixed rotated PQ2_0 planes + F32/BF16 float segments (trailing as in Qwen GDN in_proj, or leading without OOB
+      // kQuantFormats[255] access) continue to select and encode decodeInt8 on Apple10, while mixed quantized formats
+      // fail closed before mutating CommandGraph.
+      if (device.calibration().projection.decodeInt8) {
+        const auto f32Leading = QuantizedSegment::floats(128, 4096, allocate(backend, uint64_t{128} * 4096 * 4));
+        auto f32Trailing = QuantizedSegment::floats(128, 4096, allocate(backend, uint64_t{128} * 4096 * 4));
+        f32Trailing.columnOffset = 256;
+        Projection mixedTrailing(384, 4096,
+                                 BlockWeights{{segmentPlanes(backend, GGUF_FMT_PQ20, 256, 4096, 0), f32Trailing}});
+        Projection mixedLeading(
+            384, 4096, BlockWeights{{f32Leading, segmentPlanes(backend, GGUF_FMT_PQ20, 256, 4096, 128)}});
+        mixedTrailing.rotation = {signsA, GGUF_ROTATION_BLOCK};
+        mixedLeading.rotation = {signsA, GGUF_ROTATION_BLOCK};
+        for (const Projection *mixed : {&mixedTrailing, &mixedLeading}) {
+          const LinearPlan mixedPlan = device.plan(*mixed, 8);
+          require(mixedPlan.configuration().decodeInt8,
+                  "mixed rotated PQ2_0 + float projection lost automatic decodeInt8 selection on Apple10");
+          metal::CommandGraph mg;
+          (void)device.add(mg, bufs, *mixed, mixedPlan);
+          uint32_t rotInt8Count = 0;
+          for (const auto &d : mg.dispatches())
+            if (d.pipelineName == "gguf_rotate_int8") ++rotInt8Count;
+          require(mg.dispatches().size() == 3 && rotInt8Count == 1,
+                  "mixed rotated PQ2_0 + float projection did not encode float + one gguf_rotate_int8 + int8 staged");
+        }
+        Projection badMixedQuant(
+            512, 4096,
+            BlockWeights{{f32Leading, segmentPlanes(backend, GGUF_FMT_PQ20, 256, 4096, 128),
+                          segmentPlanes(backend, GGUF_FMT_Q4K, 128, 4096, 384)}});
+        badMixedQuant.rotation = {signsA, GGUF_ROTATION_BLOCK};
+        const LinearPlan forcedMixedDecodeInt8 = Linear::plan(
+            {{512, 4096}, 8, LinearEpilogue::None}, {.tile = LinearTile::GgufStaged, .splits = 1, .decodeInt8 = true},
+            FloatOutput::BFloat16);
+        metal::CommandGraph badG;
+        rejects([&] { (void)device.add(badG, bufs, badMixedQuant, forcedMixedDecodeInt8); },
+                "only a rotated PQ2_0 projection takes int8 activations",
+                "accepted mixed PQ2_0 + Q4_K quantized planes on decodeInt8");
+        require(badG.dispatches().empty(), "rejected mixed quantized decodeInt8 mutated command graph");
+      }
+    }
+
+    // Shifted, narrower, and gapped gate coverage fail before dispatch on automatic, forced two-pass, and separate addGateUp.
+    for (const auto &[badGate, badUp] :
+         {std::pair{&gateShifted, &upPadded}, std::pair{&gateNarrow, &upWide}}) {
+      const LinearPlan autoPlan = device.plan(*badUp, 1, LinearEpilogue::GateUp, badGate);
+      metal::CommandGraph g;
+      rejects([&] { (void)device.add(g, bufs, *badUp, autoPlan, badGate); },
+              "gate projection does not cover up projection columns",
+              "automatic two-pass plan accepted uncovered gate columns");
+      const LinearTile twoPassTile =
+          device.calibration().matmulLanes == MatmulLanes::Quads ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
+      const LinearPlan forcedTwoPass =
+          Linear::plan({{512, 4096}, 1, LinearEpilogue::GateUp}, {.tile = twoPassTile, .splits = 1},
+                       FloatOutput::BFloat16);
+      rejects([&] { (void)device.add(g, bufs, *badUp, forcedTwoPass, badGate); },
+              "gate projection does not cover up projection columns",
+              "forced two-pass plan accepted uncovered gate columns");
+      rejects([&] {
+        device.addGateUp(g, {badGate, badUp, nullptr}, {bufs.input, bufs.gateScratch, bufs.output, bufs.scratch}, 80);
+      }, "gate projection does not cover up projection columns", "separate addGateUp accepted uncovered gate columns");
+      require(g.dispatches().empty(), "rejected uncovered gate mutated command graph");
+    }
+    {
+      metal::CommandGraph g;
+      rejects([&] {
+        device.addGateUp(g, {&gateGapped, &upThreeEighths, nullptr},
+                         {bufs.input, bufs.gateScratch, bufs.output, bufs.scratch}, 80);
+      }, "gate projection does not cover up projection columns", "separate addGateUp accepted gapped gate coverage");
+      require(g.dispatches().empty(), "rejected gapped gate mutated command graph");
+    }
+
+    // Valid two-pass and 80-row separate-plan execution succeed for wider gate, mixed Whole/Uniform format, and
+    // contiguous multi-segment gate coverage.
+    {
+      metal::CommandGraph g;
+      const LinearPlan widerPlan = device.plan(upPadded, 1, LinearEpilogue::GateUp, &gateWide);
+      require(!widerPlan.configuration().oneGateUpPass, "wider gate selected one-pass");
+      (void)device.add(g, bufs, upPadded, widerPlan, &gateWide);
+      const LinearPlan mixedFmtPlan = device.plan(upMatch, 1, LinearEpilogue::GateUp, &gateUniform);
+      require(!mixedFmtPlan.configuration().oneGateUpPass, "mixed Whole/Uniform selected one-pass");
+      (void)device.add(g, bufs, upMatch, mixedFmtPlan, &gateUniform);
+      const PrefillFfnBuffers ffnBufs{bufs.input, bufs.gateScratch, bufs.output, bufs.scratch};
+      device.addGateUp(g, {&gateUniform, &upMatch, nullptr}, ffnBufs, 80);
+      device.addGateUp(g, {&gateWide, &upPadded, nullptr}, ffnBufs, 80);
+      device.addGateUp(g, {&gateContigTwoSeg, &upWide, nullptr}, ffnBufs, 80);
+      require(!g.dispatches().empty(), "valid two-pass and 80-row separate addGateUp plans encoded no dispatches");
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: linear-plan <production.metallib|--cpu>");
+    onePassGateUpAndOverflowGuards();
     ggufPlans();
     matrixTileFamilies();
     scratchBoundsRotated();
@@ -2110,6 +2438,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     metal::MetalBackend backend(argv[1]);
+    onePassGateUpEncodeGuards(backend);
     ggufProjectionMatrix(backend);
     prefillDispatches(backend);
     int8PrefillStacks(backend);
