@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <limits>
+#include <memory>
 #include <map>
 #include <optional>
 #include <set>
@@ -51,11 +53,42 @@ inline constexpr std::array<std::pair<uint32_t, GgmlTypeTraits>, 33> kGgmlTypes{
     {40, {"NVFP4", 64, 36}},    {42, {"Q2_0", 64, 18}},     {142, {"PQ2_0", 128, 34}},
 }};
 
+namespace detail {
+inline constexpr size_t kGgmlDenseTableSize = 43;
+static_assert(kGgmlTypes.size() <= 128, "kGgmlTypeLookup holds each type's index in kGgmlTypes as an int8_t");
+[[nodiscard]] constexpr std::array<int8_t, kGgmlDenseTableSize> buildGgmlTypeLookup() noexcept {
+  std::array<int8_t, kGgmlDenseTableSize> lut{};
+  lut.fill(-1);
+  for (size_t i = 0; i < kGgmlTypes.size(); ++i)
+    if (kGgmlTypes[i].first < kGgmlDenseTableSize) lut[kGgmlTypes[i].first] = static_cast<int8_t>(i);
+  return lut;
+}
+inline constexpr std::array<int8_t, kGgmlDenseTableSize> kGgmlTypeLookup = buildGgmlTypeLookup();
+static_assert(kGgmlTypes.back().first == ggml::kPQ2_0, "kPQ2_0 must stay last in kGgmlTypes");
+
+// A header is read a chunk at a time: the first chunk of a first file and of a later split part, and the widest that
+// a chunk, four times the one before it, grows to. Named here for the tests that lay a value across a chunk's end.
+inline constexpr size_t kHeaderFirstChunkBytes = size_t{256} << 10;
+inline constexpr size_t kHeaderSplitChunkBytes = size_t{64} << 10;
+inline constexpr size_t kHeaderWidestChunkBytes = size_t{1} << 20;
+} // namespace detail
+
 [[nodiscard]] constexpr const GgmlTypeTraits *ggmlTypeTraits(uint32_t type) noexcept {
-  for (const auto &[id, traits] : kGgmlTypes)
-    if (id == type) return &traits;
+  if (type < detail::kGgmlDenseTableSize) {
+    const int8_t idx = detail::kGgmlTypeLookup[type];
+    return idx >= 0 ? &kGgmlTypes[static_cast<size_t>(idx)].second : nullptr;
+  }
+  if (type == ggml::kPQ2_0) return &kGgmlTypes.back().second;
   return nullptr;
 }
+// Every type is found at its own id: none is listed twice, and none past the dense table but kPQ2_0.
+static_assert(
+    [] {
+      for (const auto &[id, traits] : kGgmlTypes)
+        if (ggmlTypeTraits(id) != &traits) return false;
+      return true;
+    }(),
+    "ggmlTypeTraits must find every entry of kGgmlTypes at its own id");
 [[nodiscard]] std::string ggmlTypeName(uint32_t type);
 
 struct GgufTensor {
@@ -110,7 +143,17 @@ public:
   [[nodiscard]] const GgufTensor &require(std::string_view name) const;
 
 private:
-  void parse(WeightSource &source, uint32_t file, SourceContents contents);
+  struct TensorSlot {
+    uint64_t hash = 0;
+    uint32_t index = kEmptySlot;
+  };
+  static constexpr uint32_t kEmptySlot = std::numeric_limits<uint32_t>::max();
+
+  void parseFirstPart(WeightSource &source, SourceContents contents, std::unique_ptr<uint8_t[]> &scratchBuf,
+                      size_t &scratchCap);
+  void ensureIndexCapacity(size_t totalTensors);
+  [[nodiscard]] bool insertTensorIndex(std::string_view name, uint32_t tensorIdx);
+
   std::vector<WeightSource *> sources_;
   GgufMetadata metadata_;
   std::map<std::string, std::vector<double>, std::less<>> arrays_;
@@ -120,7 +163,8 @@ private:
 
   [[nodiscard]] std::optional<GgufRotation> readRotation() const;
   std::vector<GgufTensor> tensors_;
-  std::map<std::string, size_t, std::less<>> index_;
+  std::vector<TensorSlot> indexTable_;
+  size_t indexMask_ = 0;
 };
 
 // The header reads the files in place, so this neither copies nor moves.
