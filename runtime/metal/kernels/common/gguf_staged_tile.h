@@ -87,15 +87,15 @@ __attribute__((always_inline)) inline void gguf_elements(thread StagedFragments<
   });
 }
 
-// Walks steps [step_begin, step_end) from step_first, wrapping: step(s, next, more, buffer) runs step s on stage
-// `buffer` and preloads `next` when `more`.
+// Walks steps [step_begin, step_end) from step_first, wrapping: step(s, next, more) runs step s and preloads
+// `next` when `more`.
 template <class Step>
 __attribute__((always_inline)) inline void gguf_staged_walk(uint step_begin, uint step_end, uint step_first, Step step) {
   uint walked = 0;
   for (uint run = 0; run < 2; ++run) {
     const uint from = run ? step_begin : step_first, to = run ? step_first : step_end;
     for (uint s = from; s < to; ++s, ++walked)
-      step(s, s + 1 < to ? s + 1 : step_begin, walked + 1 < step_end - step_begin, walked & 1);
+      step(s, s + 1 < to ? s + 1 : step_begin, walked + 1 < step_end - step_begin);
   }
 }
 // gguf_staged_walk, with a plain loop for a walk that does not wrap.
@@ -103,7 +103,7 @@ template <class Step>
 __attribute__((always_inline)) inline void gguf_staged_tile_walk(uint step_begin, uint step_end, uint step_first,
                                                                 Step step) {
   if (step_first == step_begin) {
-    for (uint s = step_begin; s < step_end; ++s) step(s, s + 1, s + 1 < step_end, s & 1);
+    for (uint s = step_begin; s < step_end; ++s) step(s, s + 1, s + 1 < step_end);
     return;
   }
   gguf_staged_walk(step_begin, step_end, step_first, step);
@@ -127,8 +127,7 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
   device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
-  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
-  auto b0 = bt0.slice<KS, Cols>(0, 0), b1 = bt1.slice<KS, Cols>(0, 0);
+  auto b0 = bt0.slice<KS, Cols>(0, 0);
   // Per item: the payload of the step it stages next and that step's meta unit.
   typename F::Payload packed[IPT]; typename F::Meta hdr[IPT];
 #pragma unroll
@@ -139,8 +138,7 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
     if (live && step_begin < step_end) packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
     hdr[it] = F::loadMeta(tmeta + (ulong(g / F::MetaGroups) * QUANT_TILE_ROWS + col) * F::MetaBytes);
   }
-  const auto run_step = [&](uint step, uint next, bool more, uint buffer) __attribute__((always_inline)) {
-    threadgroup half *buf = kCoherentInput<Input> ? stage : stage + buffer * (KS * Cols);
+  const auto run_step = [&](uint step, uint next, bool more) __attribute__((always_inline)) {
     if constexpr (kCoherentInput<Input>) {
       static_assert(Threads == 32 && KS == 32 && Rows <= Cols, "one input tile fits the second stage");
       // Four lanes copy one row. Zero the tail without reading the next expert.
@@ -155,7 +153,7 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
     for (ushort it = 0; it < IPT; ++it) {
       const uint item = thread_index + it * Threads; if (item >= Items) break;
       const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi;
-      dequant32<F, (Rows >= 32)>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
+      dequant32<F, (Rows >= 32)>(packed[it], hdr[it], g % F::MetaGroups, tl, stage + col * KS + gi * 32);
     }
     if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
     else threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -174,12 +172,14 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
       if constexpr (kCoherentInput<Input>) {
         auto left = staged_left<Rows, Cols, KS>(stage);
         operation.run(left, b0, acc);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
       } else {
         auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
-        if (buffer) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
+        operation.run(a_slice, b0, acc);
       }
     }
+    // Even simdgroups without output rows load weights into the shared stage on the next step.
+    if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
   };
   gguf_staged_tile_walk(step_begin, step_end, step_first, run_step);
 }
