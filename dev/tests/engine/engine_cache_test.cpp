@@ -6843,6 +6843,23 @@ struct IdleConversations : Rig {
   }
 };
 
+// The first state takes the staging buffer. Finding the next should cost the same beside 8 conversations or 32.
+TEST(ResumingAStateWalkSkipsNewerConversations) {
+  const auto visits = [](uint32_t conversations) {
+    IdleConversations r(conversations, {.budget = std::make_shared<model::DiskBudget>((conversations * 4 + 16) * 100)});
+    const VictimQuery query = test::query(test::kInServiceGrowth, {.stateBuffers = 2});
+    const auto first = r.cache.peek(query, nullptr);
+    require(first && first->write && !first->later, "the first state did not take the staging buffer");
+    const uint64_t before = r.cache.reachVisits();
+    const auto second = r.cache.peek(query, &*first);
+    require(second && second->write && second->later, "the next state did not wait for the staging buffer");
+    return r.cache.reachVisits() - before;
+  };
+  const uint64_t few = visits(8), many = visits(32);
+  require(few == many, "resuming the state walk took " + std::to_string(many) + " visits instead of " +
+                           std::to_string(few));
+}
+
 // In a plain, a windowed and a spilling cache, beside states in use, unwritten states and a wanted chain.
 TEST(ReclaimCountsDoNotGrowWithTheCache) {
   for (const std::string name : {"plain", "windowed", "spilling"}) {

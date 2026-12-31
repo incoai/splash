@@ -1091,6 +1091,10 @@ void Cache::holdAfter(const Walk &walk, WalkCursor &cursor, const StateCache::Re
   const bool atState = cursor.last == Unit::State || cursor.last == Unit::UsedState;
   for (std::optional<CacheEvictionCandidate> state = inUse ? states_.inUseCandidate() : states_.ordinaryCandidate();
        state; state = inUse ? states_.inUseCandidate(state) : states_.ordinaryCandidate(state)) {
+    ++searchVisits_;
+    // On later passes a newer state can still precede the cursor by belonging to an earlier pass.
+    if (cursor.pass == Pass::NoLoss && state->lastUsed > at.lastUsed)
+      break;
     const Pass pass = lostOnLeaving(state->id) ? Pass::Lost : Pass::NoLoss;
     const bool before =
         pass < cursor.pass ||
