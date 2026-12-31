@@ -22,6 +22,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/LoraPair.h"
 #include "model/LoraAdapter.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Embedding.hpp"
@@ -86,6 +87,33 @@ QuantizedSegment tensor(MetalBackend &backend, Fmt f, uint32_t N, uint32_t K) {
       f, N, K, upload(backend, planes.w0.data(), planes.w0.size()),
       kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1.data(), planes.w1.size()) : MetalBuffer{},
       upload(backend, planes.meta.data(), planes.meta.size()));
+}
+
+QuantizedSegment uniformQ4K(MetalBackend &backend, uint32_t N, uint32_t K) {
+  std::vector<uint8_t> native = makeNative(Q4K, N, K, rng);
+  for (size_t at = 0; at < native.size(); at += kQuantFormats[Q4K].block_bytes) {
+    uint8_t *scale = native.data() + at + 4;
+    const uint32_t m = rng() % 64;
+    uint16_t d[2];
+    std::memcpy(d, native.data() + at, sizeof(d));
+    d[1] = f2h(h2f(d[0]) / 4);
+    std::memcpy(native.data() + at, d, sizeof(d));
+    std::fill_n(scale, 4, 1);
+    std::fill_n(scale + 4, 4, m | ((m >> 4) << 6));
+    std::fill_n(scale + 8, 4, 1 | ((m & 15) << 4));
+  }
+  Packed planes = repack(Q4K, native, N, K, nullptr);
+  std::vector<uint8_t> pairs(planes.meta.size() / 4);
+  for (size_t i = 0; i < planes.meta.size(); i += 16) {
+    uint16_t d[2];
+    std::memcpy(d, planes.meta.data() + i, sizeof(d));
+    const uint16_t pair[] = {d[0], f2h(-h2f(d[1]) * (planes.meta[i + 8] & 63) / h2f(d[0]))};
+    std::memcpy(pairs.data() + i / 4, pair, sizeof(pair));
+  }
+  auto segment = QuantizedSegment::planes(Q4K, N, K, upload(backend, planes.w0.data(), planes.w0.size()), {},
+                                           upload(backend, pairs.data(), pairs.size()));
+  segment.codes = QuantizedSegment::Codes::Uniform;
+  return segment;
 }
 
 Projection projection(std::vector<QuantizedSegment> segments) {
@@ -246,17 +274,22 @@ LinearScratchSize scratchSize(const Linear &linear, const LinearPlan &plan, cons
 void requireUpdates(const CommandGraph &graph, std::initializer_list<std::string_view> expected,
                     const std::string &label, bool finalProjectionUpdated = true) {
   auto next = expected.begin();
-  for (const auto &dispatch : graph.dispatches()) {
+  const auto dispatches = graph.dispatches();
+  for (const auto &dispatch : dispatches) {
     const std::string &name = dispatch.pipelineName;
-    if (name.starts_with("lora_tile_")) {
-      if (next == expected.end() || name != *next++) return fail(label + ": unexpected update " + name);
+    if (name.starts_with("lora_tile_") || name.starts_with("lora_short_")) {
+      const std::string canonical = name.starts_with("lora_short_") ? "lora_tile_" + name.substr(11) : name;
+      if (next == expected.end() || canonical != *next++) return fail(label + ": unexpected update " + name);
     } else if (name.find("_lora") != std::string::npos && !name.starts_with("gguf_float")) {
       fail(label + ": unexpected fused kernel " + name);
     }
   }
   if (next != expected.end()) return fail(label + ": missing standalone LoRA epilogue");
-  if (expected.size() && graph.dispatches().back().pipelineName.starts_with("lora_tile_") != finalProjectionUpdated)
-    fail(label + ": unexpected final projection epilogue");
+  if (expected.size()) {
+    const std::string &last = dispatches.back().pipelineName;
+    if ((last.starts_with("lora_tile_") || last.starts_with("lora_short_")) != finalProjectionUpdated)
+      fail(label + ": unexpected final projection epilogue");
+  }
 }
 
 // The rows [0, storage) `plan` writes of `x`, with `residual` under a residual plan.
@@ -625,7 +658,12 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
     const PrefillFfnBuffers buffers{normalized.view, gateScratch.view, intermediateRows.view, scratch.bindings()};
     CommandGraph graph;
     linear.addSwiGlu(graph, {&gate, &up, &down}, buffers, residualRows.view, output.view, rows);
-    if (updates == SwiGluUpdates::All)
+    const bool paired = std::ranges::any_of(graph.dispatches(), [](const auto &d) {
+      return d.pipelineName == "lora_pair_finish" || d.pipelineName == "lora_pair_tile";
+    });
+    if (paired)
+      requireUpdates(graph, {"lora_tile_r"}, label);
+    else if (updates == SwiGluUpdates::All)
       requireUpdates(graph, {"lora_tile_a", "lora_tile_g", "lora_tile_r"}, label);
     else
       requireUpdates(graph, {updates == SwiGluUpdates::GateOnly ? "lora_tile_a" : "lora_tile_g"}, label, false);
@@ -639,10 +677,12 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
                                 u0 = run(backend, linear, linear.plan(plainUp, rows), plainUp, x, {}, label);
     const Corrections dg = corrections(gate, gateUpdate, x, rows), du = corrections(up, upUpdate, x, rows);
     const auto g1 = gateScratch.halves();
-    if (gate.lora)
-      checkUpdate(g0, g1, dg, {}, rows, intermediate, label + " gate");
-    else if (!std::equal(g0.begin(), g0.begin() + uint64_t{rows} * intermediate, g1.begin()))
-      fail(label + ": the unadapted gate changed");
+    if (!paired) {
+      if (gate.lora)
+        checkUpdate(g0, g1, dg, {}, rows, intermediate, label + " gate");
+      else if (!std::equal(g0.begin(), g0.begin() + uint64_t{rows} * intermediate, g1.begin()))
+        fail(label + ": the unadapted gate changed");
+    }
     std::vector<float> intermediateValues(uint64_t{rows} * intermediate);
     for (uint64_t i = 0; i < uint64_t{rows} * intermediate; ++i) {
       const double g = bf16ToFloat(g0[i]) + dg.value[i], u = bf16ToFloat(u0[i]) + du.value[i];
@@ -846,6 +886,414 @@ void gateUpCase(MetalBackend &backend, const Linear &linear, uint32_t rows, uint
   }
   const auto zeros = runValues(backend, linear, plan, zeroUp, &zeroGate, x, {}, label + " B zero");
   if (zeros != plain) fail(label + ": an update whose B is zero changes the pass's rows");
+}
+
+// Exercise the public gate/up entry point rather than a hand-built linear plan.
+void pairedGateUp(MetalBackend &backend) {
+  constexpr uint32_t K = 1024, N = 768;
+  for (const uint32_t rows : {1u, 2u, 8u, 64u})
+    for (const bool explicitOwners : {false, true}) {
+      const bool wide = rows == 64, staged = rows == 8;
+      auto device = backend.capabilities();
+      if (staged || wide) device.appleGpuFamily = 10;
+      const Linear linear(device, wide ? Int8Activations::EveryStep : Int8Activations::On, StepKind::Decode);
+      const auto fmt = staged ? PQ20 : Q4K;
+      Projection gate = projection({wide ? uniformQ4K(backend, N, K) : tensor(backend, fmt, N, K)}),
+                 up = projection({wide ? uniformQ4K(backend, N, K) : tensor(backend, fmt, N, K)});
+      if (staged) {
+        const std::vector<int8_t> signs(K, 1);
+        gate.rotation.signs = up.rotation.signs = upload(backend, signs.data(), K);
+      }
+      const Projection bareGate = gate, bareUp = up;
+      if (wide) {
+        const auto selected = linear.plan(bareUp, rows, LinearEpilogue::GateUp, &bareGate);
+        if (selected.configuration().tile != LinearTile::GgufPrefillInt8)
+          fail("wide uniform gate/up did not select the int8 prefill tile");
+      }
+      const Update dg = attach(backend, gate, 32, {true}, 0.25f);
+      const Update du = attach(backend, up, 64, {true}, 0.25f);
+      Projection zeroGate = bareGate, zeroUp = bareUp;
+      static_cast<void>(attach(backend, zeroGate, 32, {true}, 0.0f));
+      static_cast<void>(attach(backend, zeroUp, 64, {true}, 0.0f));
+      const auto x = activations(rows, K);
+      LinearScratchSize size = linear.scratchSize(gate.shape(), rows);
+      size.include(linear.scratchSize(up.shape(), rows));
+      const uint32_t storage = std::max(linear.storageRows(rows, gate.shape()), linear.storageRows(rows, up.shape()));
+      const Guarded input = rowsOf(backend, x, K, rows, storage);
+      if (wide) {
+        const Linear normal(device, Int8Activations::On, StepKind::Decode);
+        const auto normalScratch = normal.scratchSize(up.shape(), rows);
+        if (normalScratch.loraRows != uint64_t{rows} * N * sizeof(float) ||
+            normalScratch.loraDown != std::max(lora::rowsBytes(rows, up.lora.values()),
+                                                2 * lora::rowsBytes(std::min(rows, kMaximumPairRows), up.lora.values())))
+          fail("reserved wide-pair scratch without a wide-pair kernel");
+        Projection shortK = projection({uniformQ4K(backend, N, 256)});
+        static_cast<void>(attach(backend, shortK, 64, {true}));
+        const auto shortScratch = linear.scratchSize(shortK.shape(), rows);
+        const auto shortNormal = normal.scratchSize(shortK.shape(), rows);
+        if (shortScratch.loraDown != shortNormal.loraDown || shortScratch.loraRows != shortNormal.loraRows)
+          fail("ineligible K256 reserved wide-pair scratch");
+        const auto partialScratch = linear.scratchSize(up.shape(), kMatrixGroupRows);
+        if (partialScratch.loraDown < 2 * lora::rowsBytes(kMatrixGroupRows, up.lora.values()) ||
+            partialScratch.loraRows < uint64_t{2} * kMatrixGroupRows * N * sizeof(float))
+          fail("wide-pair partial chunk scratch is too small");
+        const Linear prefill(device, Int8Activations::EveryStep, StepKind::Prefill);
+        Projection mixed = projection({tensor(backend, Q4K, N, K)});
+        static_cast<void>(attach(backend, mixed, 64, {true}));
+        auto extent = size;
+        extent.include(prefill.scratchSize(gate.shape(), rows));
+        extent.include(prefill.scratchSize(up.shape(), rows));
+        extent.include(linear.scratchSize(mixed.shape(), rows));
+        const Scratch scratch(backend, extent);
+        const Guarded gateScratch(backend, uint64_t{storage} * N * 2, 0xFF);
+        const Guarded output(backend, uint64_t{storage} * N * 2, 0xFF);
+        for (const auto &[engine, other] : {std::pair{&prefill, &up}, std::pair{&linear, &mixed}}) {
+          CommandGraph graph;
+          engine->addGateUp(graph, {&gate, other, nullptr},
+                            {input.view, gateScratch.view, output.view, scratch.bindings()}, rows);
+          if (std::ranges::any_of(graph.dispatches(),
+                                  [](const auto &d) {
+                                    return d.pipelineName == "lora_pair_finish" || d.pipelineName == "lora_pair_tile";
+                                  }))
+            fail("wide prefill or mixed-format update bypassed separate fallback");
+        }
+      }
+      const auto runPair = [&](const Projection &g, const Projection &u, bool owners, bool expectPair) {
+        auto extent = size;
+        if (expectPair)
+          extent.loraDown = uint64_t{(rows + 31) / 32 * 32} * (g.lora.values() + u.lora.values()) * 2;
+        const Scratch scratch(backend, extent);
+        const Guarded gateScratch(backend, uint64_t{storage} * N * 2, 0xFF);
+        const Guarded output(backend, uint64_t{storage} * N * 2, 0xFF);
+        const LinearLoraRows go{rows, &g.lora}, uo{rows, &u.lora};
+        const SwiGluLoraRows groups{.gate = owners ? std::span(&go, 1) : std::span<const LinearLoraRows>{},
+                                    .up = owners ? std::span(&uo, 1) : std::span<const LinearLoraRows>{}};
+        const Projection plainG = withoutUpdate(g), plainU = withoutUpdate(u);
+        CommandGraph graph;
+        if (expectPair) {
+          CommandGraph invalid;
+          test::rejects([&] {
+            linear.addGateUp(invalid, {&g, &u, nullptr},
+                             {input.view, gateScratch.view, output.view.view(0, uint64_t{rows} * N * 2 - 2),
+                              scratch.bindings()}, rows, 0, {});
+          }, "paired LoRA output", "short output accepted");
+          if (!invalid.dispatches().empty()) fail("short output recorded work");
+          const auto selected = linear.plan(u, rows, LinearEpilogue::GateUp, &g);
+          test::rejects([&] {
+            linear.addGateUp(invalid, {&g, &u, nullptr},
+                             {input.view.view(0, uint64_t{selected.storageRows()} * K * 2 - 2), gateScratch.view,
+                              output.view, scratch.bindings()}, rows);
+          }, "projection input", "short input accepted");
+          if (!invalid.dispatches().empty()) fail("short input recorded work");
+        }
+        linear.addGateUp(graph, {owners ? &plainG : &g, owners ? &plainU : &u, nullptr},
+                         {input.view, gateScratch.view, output.view, scratch.bindings()}, rows, 0, {}, groups);
+        const auto count = [&](std::string_view name) {
+          return std::ranges::count_if(graph.dispatches(), [&](const auto &d) { return d.pipelineName == name; });
+        };
+        const char *raw = wide ? "gguf_prefill_int8_q4ku_a_f32"
+                               : staged ? "gguf_decode_int8_pq20_m16_gate_up_f32" : "gguf_column_gate_up_f32";
+        if ((count(wide ? "lora_pair_tile" : "lora_pair_finish") == 1) != expectPair ||
+            (expectPair && (count(raw) != 1 || count("gguf_float_few_bf16_bf16") != 1)))
+          fail("paired gate/up dispatch selection");
+        if (wide) {
+          const char *name = expectPair ? raw : "gguf_prefill_int8_q4ku_a";
+          if (expectPair || (!g.lora && !u.lora && !owners)) {
+            const auto ds = graph.dispatches();
+            const auto it = std::ranges::find_if(ds, [&](const auto &d) { return d.pipelineName == name; });
+            if (it == ds.end() || it->constants.size() <= GGUF_CONSTANT_PREFILL_INT8_PAIR ||
+                it->constants[GGUF_CONSTANT_PREFILL_INT8_PAIR] != 1)
+              fail("wide gate/up did not dispatch the paired int8 tile");
+          }
+        }
+        if ((staged || wide) && backend.capabilities().appleGpuFamily < 10) return std::vector<uint16_t>{};
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        if (!scratch.intact() || !input.intact() || !gateScratch.intact() || !output.intact())
+          fail("paired gate/up wrote past a buffer");
+        return output.halves();
+      };
+      const auto plain = runPair(bareGate, bareUp, false, false);
+      const auto zero = runPair(zeroGate, zeroUp, explicitOwners, true);
+      const auto gateZero = runPair(zeroGate, bareUp, explicitOwners, true);
+      const auto upZero = runPair(bareGate, zeroUp, explicitOwners, true);
+      const auto actual = runPair(gate, up, explicitOwners, true);
+      const auto gateOnly = runPair(gate, bareUp, explicitOwners, true);
+      const auto upOnly = runPair(bareGate, up, explicitOwners, true);
+      const auto gateWithInertUp = runPair(gate, zeroUp, explicitOwners, true);
+      const auto upWithInertGate = runPair(zeroGate, up, explicitOwners, true);
+      if ((staged || wide) && backend.capabilities().appleGpuFamily < 10) continue;
+      for (const auto *v : {&zero, &gateZero, &upZero})
+        if (!std::equal(plain.begin(), plain.begin() + uint64_t{rows} * N, v->begin()))
+          fail("paired gate/up zero updates changed the base result");
+      if (!std::equal(gateOnly.begin(), gateOnly.begin() + uint64_t{rows} * N, gateWithInertUp.begin()) ||
+          !std::equal(upOnly.begin(), upOnly.begin() + uint64_t{rows} * N, upWithInertGate.begin()))
+        fail("paired gate/up inert opposite update changed the result");
+      const auto g0 = run(backend, linear, linear.plan(bareGate, rows), bareGate, x, {}, "paired gate base");
+      const auto u0 = run(backend, linear, linear.plan(bareUp, rows), bareUp, x, {}, "paired up base");
+      const auto gc = corrections(gate, dg, x, rows), uc = corrections(up, du, x, rows);
+      for (uint64_t i = 0; i < uint64_t{rows} * N; ++i) {
+        const double g = bf16ToFloat(g0[i]) + gc.value[i], u = bf16ToFloat(u0[i]) + uc.value[i];
+        const double gb = ulpBf16(bf16ToFloat(g0[i])) + gc.bound[i];
+        const double ub = ulpBf16(bf16ToFloat(u0[i])) + uc.bound[i];
+        const double want = u * silu(g);
+        const double bound = std::fabs(silu(g)) * ub + 1.1 * (std::fabs(u) + ub) * gb +
+                             ulpBf16(float(want)) + 1e-3 * std::fabs(want);
+        if (!(std::fabs(bf16ToFloat(actual[i]) - want) <= bound)) {
+          fail("paired gate/up correction at " + std::to_string(i));
+          break;
+        }
+      }
+      if (!staged && !wide) {
+        Projection pg(N, K, BlockWeights{{tensor(backend, Q4K, 512, K)}}),
+                   pu(N, K, BlockWeights{{tensor(backend, Q4K, 512, K)}});
+        static_cast<void>(attach(backend, pg, 32, {true}));
+        static_cast<void>(attach(backend, pu, 64, {true}));
+        const auto padded = runPair(pg, pu, explicitOwners, false);
+        for (uint32_t r = 0; r < rows; ++r)
+          if (!std::all_of(padded.begin() + r * N + 512, padded.begin() + (r + 1) * N,
+                           [](uint16_t v) { return v == kUnwritten; })) fail("padding was overwritten");
+      }
+    }
+  section("paired gate/up: column, staged and wide int8 selection, output bounds, compact rank scratch and padding");
+}
+
+// The short finish's eight lanes retain the unit term; serial accumulation loses it.
+void pairedCancellation(MetalBackend &backend) {
+  constexpr uint32_t K = 1024, N = 768, rank = 32;
+  const auto uniform = [&](float scale) {
+    std::vector<uint8_t> codes(uint64_t{N} * K / 2, 0x11);
+    std::vector<_Float16> meta(uint64_t{N} * (K / 256) * 2);
+    for (size_t i = 0; i < meta.size(); i += 2) meta[i] = scale;
+    auto segment = QuantizedSegment::planes(Q4K, N, K, upload(backend, codes.data(), codes.size()), {},
+                                            upload(backend, meta.data(), meta.size() * sizeof(meta[0])));
+    segment.codes = QuantizedSegment::Codes::Uniform;
+    return projection({std::move(segment)});
+  };
+  Projection gate = uniform(0), up = uniform(1);
+  std::vector<float> a(rank * K), b(N * rank);
+  for (uint32_t j = 0; j < rank; ++j) a[j * K] = 1;
+  for (uint32_t c = 0; c < N; ++c) {
+    b[c * rank] = 0x1p25f;
+    b[c * rank + 1] = 1;
+    b[c * rank + 2] = -0x1p25f;
+  }
+  ProjectionLora update;
+  update.rank = rank;
+  update.slots = 1;
+  update.a = QuantizedSegment::rows(GGUF_FMT_BF16, rank, K, bf16Buffer(backend, a));
+  update.segments = {{bf16Buffer(backend, b), 0}};
+  gate.lora = update;
+  static_cast<void>(attach(backend, up, rank, {true}, 0.0f));
+
+  for (const uint32_t rows : {1u, 64u}) {
+    const bool wide = rows > 16;
+    auto device = backend.capabilities();
+    if (wide) device.appleGpuFamily = 10;
+    const Linear linear(device, wide ? Int8Activations::EveryStep : Int8Activations::On, StepKind::Decode);
+    const uint32_t storage = std::max(linear.storageRows(rows, gate.shape()), linear.storageRows(rows, up.shape()));
+    std::vector<float> x(uint64_t{rows} * K);
+    for (uint32_t r = 0; r < rows; ++r) x[uint64_t{r} * K] = 1;
+    const Guarded input = rowsOf(backend, x, K, rows, storage);
+    auto size = linear.scratchSize(gate.shape(), rows);
+    size.include(linear.scratchSize(up.shape(), rows));
+    size.loraDown = std::max(size.loraDown, uint64_t{(rows + 31) / 32 * 32} * 2 * rank * 2);
+    const auto execute = [&](const Projection &u, bool paired) {
+      const Scratch scratch(backend, size);
+      const Guarded gateRows(backend, uint64_t{storage} * N * 2, 0xFF);
+      const Guarded output(backend, uint64_t{storage} * N * 2, 0xFF);
+      CommandGraph graph;
+      linear.addGateUp(graph, {&gate, &u, nullptr}, {input.view, gateRows.view, output.view, scratch.bindings()}, rows);
+      const auto has = [&](std::string_view name) {
+        return std::ranges::any_of(graph.dispatches(), [&](const auto &d) { return d.pipelineName == name; });
+      };
+      if (has(wide ? "lora_pair_tile" : "lora_pair_finish") != paired)
+        fail("cancellation: paired dispatch selection");
+      if (!paired && !has(wide ? "lora_tile_a" : "lora_short_a"))
+        fail("cancellation: separate gate finish selection");
+      if (wide && backend.capabilities().appleGpuFamily < 10) return std::vector<uint16_t>{};
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      if (!scratch.intact() || !input.intact() || !gateRows.intact() || !output.intact())
+        fail("cancellation: a write past a buffer");
+      return output.halves();
+    };
+    const auto actual = execute(up, true);
+    const auto oneSided = execute(withoutUpdate(up), true);
+    const auto independent = [&] {
+      const Scratch scratch(backend, size);
+      const Guarded gateRows(backend, uint64_t{storage} * N * 2, 0xFF);
+      const Guarded output(backend, uint64_t{storage} * N * 2, 0xFF);
+      const Projection bareUp = withoutUpdate(up);
+      CommandGraph graph;
+      linear.add(graph, {.input = input.view, .output = gateRows.view, .scratch = scratch.bindings()},
+                 gate, linear.plan(gate, rows));
+      linear.add(graph, {.input = input.view, .output = output.view, .gateScratch = gateRows.view,
+                         .scratch = scratch.bindings()},
+                 bareUp, linear.plan(bareUp, rows, LinearEpilogue::UpWithGate));
+      if (std::ranges::count_if(graph.dispatches(), [&](const auto &d) {
+            return d.pipelineName == (wide ? "lora_tile_a" : "lora_short_a");
+          }) != 1)
+        fail("cancellation: independent gate finisher selection");
+      if (wide && backend.capabilities().appleGpuFamily < 10) return std::vector<uint16_t>{};
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      if (!scratch.intact() || !input.intact() || !gateRows.intact() || !output.intact())
+        fail("cancellation: independent projections wrote past a buffer");
+      return output.halves();
+    }();
+    if (wide && backend.capabilities().appleGpuFamily < 10) continue;
+    if (!std::equal(actual.begin(), actual.begin() + uint64_t{rows} * N, oneSided.begin()))
+      fail("cancellation: paired and one-sided output bits differ at " + std::to_string(rows) + " rows");
+    if (!std::equal(actual.begin(), actual.begin() + uint64_t{rows} * N, independent.begin()))
+      fail("cancellation: paired and independent output bits differ at " + std::to_string(rows) + " rows");
+    if (!wide && !std::all_of(actual.begin(), actual.begin() + uint64_t{rows} * N,
+                              [](uint16_t v) { return v == floatToBf16(float(silu(1.0))); }))
+      fail("cancellation: expected nonzero SiLU(1) with a unit up projection");
+  }
+  section("gate/up cancellation: short and wide finish match separate updates");
+}
+
+// Exercise the paired short finisher independently of base-plan selection: a serial B sum loses the unit term.
+void pairedFinishCancellation(MetalBackend &backend) {
+  constexpr uint32_t N = 32, rank = 32;
+  std::vector<float> sums(2 * N), t(rank, 1), gateB(N * rank), upB(N * rank);
+  std::fill(sums.begin() + N, sums.end(), 1.0f);
+  for (uint32_t c = 0; c < N; ++c) {
+    gateB[c * rank] = 0x1p25f;
+    gateB[c * rank + 1] = 1;
+    gateB[c * rank + 2] = -0x1p25f;
+  }
+  const auto base = upload(backend, sums.data(), sums.size() * sizeof(float));
+  const auto down = bf16Buffer(backend, t), gb = bf16Buffer(backend, gateB), ub = bf16Buffer(backend, upB);
+  const Guarded output(backend, N * sizeof(uint16_t), 0xFF);
+  CommandGraph graph;
+  graph.add("lora_pair_finish", {base, down, gb, down, ub, output.view},
+            LoraPairParams{1, N, rank, rank, 0, rank, rank, 0}, {1, 1, 1}, {256, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto actual = output.halves();
+  const uint16_t expected = floatToBf16(float(silu(1.0)));
+  if (!output.intact() || !std::all_of(actual.begin(), actual.end(),
+                                       [expected](uint16_t v) { return v == expected; }))
+    fail("paired short finish: B reduction lost the unit contribution");
+  section("paired short finish cancellation: independent unit-sum oracle");
+}
+
+// The bare pair folds groups in order, unlike the standalone plan's two interleaved partitions.
+void wideBaseCancellation(MetalBackend &backend) {
+  constexpr uint32_t K = 16384, N = 1280, rows = 64, rank = 32;
+  std::vector<uint8_t> codes(uint64_t{N} * K / 2, 0x11);
+  std::vector<_Float16> meta(uint64_t{N} * (K / 256) * 2);
+  for (size_t i = 0; i < meta.size(); i += 2) meta[i] = 1;
+  auto segment = QuantizedSegment::planes(Q4K, N, K, upload(backend, codes.data(), codes.size()), {},
+                                           upload(backend, meta.data(), meta.size() * sizeof(meta[0])));
+  segment.codes = QuantizedSegment::Codes::Uniform;
+  const Projection bareGate = projection({segment}), bareUp = projection({segment});
+  std::vector<float> a(rank * K), b(N * rank), zeroB(N * rank);
+  a[256] = 1;
+  for (uint32_t c = 0; c < N; ++c) b[c * rank] = 1;
+  ProjectionLora update;
+  update.rank = rank;
+  update.slots = 1;
+  update.a = QuantizedSegment::rows(GGUF_FMT_BF16, rank, K, bf16Buffer(backend, a));
+  update.segments = {{bf16Buffer(backend, b), 0}};
+  Projection gate = bareGate, up = bareUp, zeroGate = bareGate, zeroUp = bareUp;
+  gate.lora = up.lora = update;
+  update.segments[0].b = bf16Buffer(backend, zeroB);
+  zeroGate.lora = zeroUp.lora = update;
+  auto device = backend.capabilities();
+  device.appleGpuFamily = 10;
+  device.gpuCoreCount = 2;
+  const Linear linear(device, Int8Activations::EveryStep, StepKind::Decode);
+  const auto standalone = linear.plan(bareUp, rows, LinearEpilogue::UpWithGate);
+  const auto paired = linear.plan(bareUp, rows, LinearEpilogue::GateUp, &bareGate);
+  if (standalone.configuration().tile != LinearTile::GgufPrefillInt8 ||
+      standalone.configuration().splits != 2 || paired.configuration().splits != 1)
+    fail("wide base cancellation: expected two-way standalone and one-way paired sums");
+  const uint32_t storage = linear.storageRows(rows, gate.shape());
+  std::vector<float> x(uint64_t{rows} * K);
+  for (uint32_t r = 0; r < rows; ++r) {
+    x[uint64_t{r} * K] = 127.0f * 0x1p19f;
+    x[uint64_t{r} * K + 64] = 1;
+    x[uint64_t{r} * K + 128] = -127.0f * 0x1p19f;
+    x[uint64_t{r} * K + 256] = 1;
+  }
+  // The large groups quantize with the exact scale 2^19; 127 * round_float(1/127) rounds to one.
+  // The serial paired sum is one, while the standalone two-way sum is two.
+  const Guarded input = rowsOf(backend, x, K, rows, storage);
+  const auto execute = [&](const Projection &g, const Projection &u, bool owners, float want) {
+    const Scratch scratch(backend, linear.scratchSize(gate.shape(), rows));
+    const Guarded gateRows(backend, uint64_t{storage} * N * 2, 0xFF);
+    const Guarded output(backend, uint64_t{storage} * N * 2, 0xFF);
+    const LinearLoraRows go{rows, &g.lora}, uo{rows, &u.lora};
+    const SwiGluLoraRows groups{.gate = owners ? std::span(&go, 1) : std::span<const LinearLoraRows>{},
+                               .up = owners ? std::span(&uo, 1) : std::span<const LinearLoraRows>{}};
+    const Projection plainG = withoutUpdate(g), plainU = withoutUpdate(u);
+    CommandGraph graph;
+    linear.addGateUp(graph, {owners ? &plainG : &g, owners ? &plainU : &u, nullptr},
+                     {input.view, gateRows.view, output.view, scratch.bindings()}, rows, 0, {}, groups);
+    const bool updated = bool(g.lora) || bool(u.lora);
+    const auto ds = graph.dispatches();
+    const auto raw = std::ranges::find_if(ds, [&](const auto &d) {
+      return d.pipelineName == (updated ? "gguf_prefill_int8_q4ku_a_f32" : "gguf_prefill_int8_q4ku_a");
+    });
+    if (raw == ds.end() || raw->constants.size() <= GGUF_CONSTANT_PREFILL_INT8_PAIR ||
+        raw->constants[GGUF_CONSTANT_PREFILL_INT8_PAIR] != 1 ||
+        raw->constants[GGUF_CONSTANT_PREFILL_INT8_PARTS] != 1 ||
+        std::ranges::count_if(ds, [](const auto &d) { return d.pipelineName == "lora_pair_tile"; }) != int(updated))
+      fail("wide base cancellation: did not use the canonical paired base");
+    if (backend.capabilities().appleGpuFamily < 10) return;
+    static_cast<void>(backend.submitCommandAsync(ds).wait());
+    if (!scratch.intact() || !input.intact() || !gateRows.intact() || !output.intact())
+      fail("wide base cancellation: a write past a buffer");
+    const auto actual = output.halves();
+    const uint16_t expected = floatToBf16(want);
+    if (!std::all_of(actual.begin(), actual.begin() + uint64_t{rows} * N,
+                     [expected](uint16_t v) { return v == expected; }))
+      fail("wide base cancellation: output differs from the serial-base oracle");
+  };
+  for (bool owners : {false, true}) {
+    execute(bareGate, bareUp, owners, float(silu(1.0)));
+    execute(zeroGate, bareUp, owners, float(silu(1.0)));
+    execute(bareGate, zeroUp, owners, float(silu(1.0)));
+    execute(zeroGate, zeroUp, owners, float(silu(1.0)));
+    execute(gate, bareUp, owners, float(silu(2.0)));
+    execute(gate, zeroUp, owners, float(silu(2.0)));
+    execute(bareGate, up, owners, float(2.0 * silu(1.0)));
+    execute(zeroGate, up, owners, float(2.0 * silu(1.0)));
+    execute(gate, up, owners, float(2.0 * silu(2.0)));
+  }
+  section("wide base cancellation: bare, one-sided and paired updates retain the serial base");
+}
+
+// The finish is selected from each owner's live rows, not the enclosing batch.
+void ownerFinishSelection(MetalBackend &backend) {
+  constexpr uint32_t K = 1024, N = 768;
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  Projection p = projection({tensor(backend, Q4K, N, K)});
+  static_cast<void>(attach(backend, p, 32, {true}));
+  const Projection bare = withoutUpdate(p);
+  for (const uint32_t rows : {16u, 17u, 33u}) {
+    const auto plan = linear.plan(bare, rows);
+    const uint32_t storage = plan.storageRows();
+    const auto x = activations(rows, K);
+    const Guarded input = rowsOf(backend, x, K, rows, storage);
+    const Guarded output(backend, uint64_t{storage} * N * 2, 0xFF);
+    const Guarded gathered(backend, uint64_t{rows} * K * 2, 0xFF);
+    const Scratch scratch(backend, scratchSize(linear, plan, p, rows));
+    const LinearLoraRows groups[] = {{16, &p.lora}, {rows == 33 ? 17u : 0u, &p.lora}};
+    const LinearLoraRows single{rows, &p.lora};
+    const auto owners = rows == 33 ? std::span<const LinearLoraRows>(groups) : std::span(&single, 1);
+    CommandGraph graph;
+    linear.add(graph, {.input = input.view, .output = output.view, .scratch = scratch.bindings(),
+                       .loraInput = gathered.view}, bare, plan, nullptr, owners);
+    const auto count = [&](std::string_view name) {
+      return std::ranges::count_if(graph.dispatches(), [&](const auto &d) { return d.pipelineName == name; });
+    };
+    if (count("lora_short_a") != (rows == 17 ? 0 : 1) || count("lora_tile_a") != (rows == 16 ? 0 : 1))
+      fail("owner finish selection at " + std::to_string(rows) + " rows");
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    if (!scratch.intact() || !input.intact() || !output.intact() || !gathered.intact())
+      fail("owner finish selection: a write past a buffer");
+  }
+  section("owner finish selection: 16, 17 and mixed 16+17 live rows");
 }
 
 void standaloneUpdates(MetalBackend &backend) {
@@ -1451,15 +1899,16 @@ void savedEmbeddingRows(MetalBackend &backend) {
   section("saved embedding owner rows");
 }
 
-// Muse's uniform Q4_K stores an fp32 scale/offset pair, not a regular
+// Muse's uniform Q4_K stores an fp16 scale/offset pair, not a regular
 // Q4_K header. An all-ones row of width 256 has norm 16.
 void uniformDoraNorm(MetalBackend &backend) {
   constexpr uint32_t n = 64, k = 256;
   const std::vector<uint8_t> codes(n * k / 2, 0x11);
-  std::vector<float> meta(2 * n), magnitudes(n, 16);
+  std::vector<_Float16> meta(2 * n);
+  const std::vector<float> magnitudes(n, 16);
   for (uint32_t i = 0; i < n; ++i) meta[2 * i] = 1;
   auto base = QuantizedSegment::planes(Q4K, n, k, upload(backend, codes.data(), codes.size()), {},
-                                        upload(backend, meta.data(), meta.size() * sizeof(float)));
+                                       upload(backend, meta.data(), meta.size() * sizeof(meta[0])));
   base.codes = QuantizedSegment::Codes::Uniform;
   auto ratios = test::sharedBuffer(backend, n * sizeof(float));
   CommandGraph graph;
@@ -1558,12 +2007,26 @@ void peftEpilogue(MetalBackend &backend, const Linear &linear) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     const bool epilogue = argc == 3 && std::string_view(argv[2]) == "peft-epilogue";
-    if (argc != 2 && !epilogue) {
-      std::cerr << "usage: lora-projection <production-and-test.metallib> [peft-epilogue]\n";
+    const bool pair = argc == 3 && std::string_view(argv[2]) == "paired-gate-up";
+    const bool cancellation = argc == 3 && std::string_view(argv[2]) == "paired-cancellation";
+    const bool owners = argc == 3 && std::string_view(argv[2]) == "owner-finish-selection";
+    if (argc != 2 && !epilogue && !pair && !cancellation && !owners) {
+      std::cerr << "usage: lora-projection <production-and-test.metallib> "
+                   "[peft-epilogue|paired-gate-up|paired-cancellation|owner-finish-selection]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
+      if (pair || cancellation || owners) {
+        if (pair) pairedGateUp(backend);
+        if (cancellation) {
+          pairedCancellation(backend);
+          pairedFinishCancellation(backend);
+          wideBaseCancellation(backend);
+        }
+        if (owners) ownerFinishSelection(backend);
+        return failures ? 1 : 0;
+      }
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
       peftEpilogue(backend, linear);
       uniformDoraNorm(backend);
@@ -1579,6 +2042,11 @@ int main(int argc, char **argv) {
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), StepKind::Decode);
       float32Head(backend);
       standaloneUpdates(backend);
+      pairedGateUp(backend);
+      pairedCancellation(backend);
+      pairedFinishCancellation(backend);
+      wideBaseCancellation(backend);
+      ownerFinishSelection(backend);
       matrixRepeats(backend);
       adapter(backend);
       for (const float odd : {0x1p-25f, 0x1.8p-25f}) wideUpdate(backend, linear, odd);

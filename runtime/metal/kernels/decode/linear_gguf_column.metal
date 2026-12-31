@@ -19,7 +19,7 @@ template <bool GateUp> struct Shared {
   float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][GGUF_COLUMN_ROWS][32];
 };
 
-template <GgufEpilogue Ep, bool GateUp, class Out>
+template <GgufEpilogue Ep, bool GateUp, class Out, bool PairSums = false>
 inline void project(device const bfloat *input, Planes planes, Planes up, device const bfloat *aux,
                     device Out *output, device coherent(device) float *partials, device atomic_uint *counters,
                     const GgufColumnParams p, uint tile, uint split, uint sg, uint lane,
@@ -81,7 +81,11 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   for (ushort r = 0; r < Rows; ++r) {
     if (r >= p.rows) break;
     const ulong at = ulong(r) * p.out_stride + destination;
-    if constexpr (GateUp)
+    if constexpr (PairSums) {
+      const ulong pairAt = ulong(r) * 2 * p.out_stride + destination;
+      output[pairAt] = Out(sums[0][r]);
+      output[pairAt + p.out_stride] = Out(sums[1][r]);
+    } else if constexpr (GateUp)
       output[at] = Out(float(bfloat(sums[1][r])) * splash_silu(float(bfloat(sums[0][r]))));
     else
       output[at] = gguf_epilogue<Ep, Out>(sums[0][r], aux, at);
@@ -162,6 +166,14 @@ kernel void gguf_column_gate_up(GGUF_COLUMN_ARGS, device bfloat *output [[buffer
   gguf_column::project<EpNone, true, bfloat>(input, {w0, w1, meta}, {up_w0, up_w1, up_meta}, input, output, partials,
                                              counters, p, group.x, group.y, sg, lane, shared);
 }
+kernel void gguf_column_gate_up_f32(GGUF_COLUMN_ARGS, device float *output [[buffer(4)]],
+                                    device uchar *up_w0 [[buffer(5)]], device uchar *up_w1 [[buffer(6)]],
+                                    device uchar *up_meta [[buffer(7)]], GGUF_COLUMN_SPLIT_ARGS(8),
+                                    constant GgufColumnParams &p [[buffer(10)]], GGUF_COLUMN_THREAD_ARGS) {
+  threadgroup gguf_column::Shared<true> shared;
+  gguf_column::project<EpNone, true, float, true>(input, {w0, w1, meta}, {up_w0, up_w1, up_meta}, input, output,
+                                                  partials, counters, p, group.x, group.y, sg, lane, shared);
+}
 kernel void gguf_column_r(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
                           device const bfloat *residual [[buffer(5)]], GGUF_COLUMN_SPLIT_ARGS(6),
                           constant GgufColumnParams &p [[buffer(8)]], GGUF_COLUMN_THREAD_ARGS) {
@@ -176,15 +188,19 @@ kernel void gguf_column_u(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
   gguf_column::project_hyper_mix(input, {w0, w1, meta}, normalized, output, p, group.x, sg, lane, shared);
 }
 // A fused projection's segments in one dispatch (kernels/common/gguf_segments.h), bit for bit as in their own.
-kernel void gguf_column_fused(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS,
-                              device bfloat *output [[buffer(10)]], GGUF_COLUMN_SPLIT_ARGS(11),
-                              constant GgufColumnFusedParams &p [[buffer(13)]], GGUF_COLUMN_THREAD_ARGS) {
-  threadgroup gguf_column::Shared<false> shared;
-  GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);
-  const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};
-  gguf_column::project<EpNone, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,
-                                              counters, segment, local, group.y, sg, lane, shared);
-}
+#define GGUF_COLUMN_FUSED(Name, Out)                                                                                 \
+  kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],       \
+                   GGUF_COLUMN_SPLIT_ARGS(11), constant GgufColumnFusedParams &p [[buffer(13)]],                     \
+                   GGUF_COLUMN_THREAD_ARGS) {                                                                       \
+    threadgroup gguf_column::Shared<false> shared;                                                                  \
+    GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);                                                          \
+    const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};             \
+    gguf_column::project<EpNone, false, Out>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,         \
+                                             counters, segment, local, group.y, sg, lane, shared);                  \
+  }
+GGUF_COLUMN_FUSED(gguf_column_fused, bfloat)
+GGUF_COLUMN_FUSED(gguf_column_fused_f32, float)
+#undef GGUF_COLUMN_FUSED
 #undef GGUF_COLUMN_PLAIN
 #undef GGUF_COLUMN_THREAD_ARGS
 #undef GGUF_COLUMN_SPLIT_ARGS

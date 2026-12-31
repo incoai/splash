@@ -306,6 +306,7 @@ private:
   LinearWorkload workload_;
   LinearConfig config_;
   FloatOutput destination_;
+  bool loraSums_ = false;
   // The plan multiplies the rotated input.
   bool rotated_ = false;
   // The projection is oQh, rotated in blocks of block_ inputs.

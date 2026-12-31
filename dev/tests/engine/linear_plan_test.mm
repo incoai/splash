@@ -346,12 +346,19 @@ void loraShapes() {
     if (updated.loraValues != 32 || updated.float32Output != (destination == FloatOutput::Float32))
       throw std::runtime_error("a LoRA update's shape does not hold its rows t and its destination");
     require(linear.plan(p, 2048).int8Input() == LinearInput::Plain, "a LoRA update reads bf16 rows beside the int8 ones");
-    // Gate and up run in turn and reuse t, on a decode tile and on the prefill tile's whole row groups.
+    // Prefill gate and up run in turn and reuse t.
     for (const uint32_t rows : {16U, 4 * GGUF_PREFILL_GROUP_ROWS}) {
       const LinearScratchSize size = linear.scratchSize(updated, rows);
       const uint64_t sums = destination == FloatOutput::Float32 ? 0 : uint64_t{rows} * p.outputSize * sizeof(float);
       require(size.loraDown == lora::rowsBytes(rows, updated.loraValues) && size.loraRows == sums,
               "a LoRA update needs one set of rows t and only a bf16 destination needs scratch for its sums");
+    }
+    if (destination == FloatOutput::BFloat16) {
+      const Linear decode = gpu(10, 20, StepKind::Decode);
+      const LinearScratchSize size = decode.scratchSize(updated, 2);
+      require(size.loraDown >= 2 * lora::rowsBytes(2, updated.loraValues) &&
+                  size.loraRows >= 4 * uint64_t{p.outputSize} * sizeof(float),
+              "short paired decode needs both LoRA down rows and both float base sums");
     }
   }
 }

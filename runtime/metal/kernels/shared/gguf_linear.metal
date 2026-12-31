@@ -32,13 +32,20 @@ inline void gguf_store_sums(thread Acc &acc, uint rows, uint splits, uint split,
       splits, rows, thread_index, [&](uint s, uint row, uint column, uint) { return partials + at(s, row, column); }, store);
   split_release(counter, thread_index);
 }
-// Stores bf16(up) * silu(bf16(gate)). Partials are [split][Rows][2 * stride], the gate's first, a `counter` a simdgroup.
-template <ushort Rows, class Acc>
+// Partials and fp32 pair sums are [row][gate columns, up columns] within each split.
+template <ushort Rows, bool PairSums, class Acc>
 inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, uint split,
                                device coherent(device) float *partials, device atomic_uint *counter, uint stride,
                                uint column0, uint lane, threadgroup void *stage, device bfloat *output) {
   const auto store = [&](uint row, uint column, float g, float u) {
-    output[ulong(row) * stride + column0 + column] = bfloat(float(bfloat(u)) * splash_silu(float(bfloat(g))));
+    if constexpr (PairSums) {
+      device float *sums = reinterpret_cast<device float *>(output);
+      const ulong at = ulong(row) * 2 * stride + column0 + column;
+      sums[at] = g;
+      sums[at + stride] = u;
+    } else {
+      output[ulong(row) * stride + column0 + column] = bfloat(float(bfloat(u)) * splash_silu(float(bfloat(g))));
+    }
   };
   // The barrier that macOS 26.5's driver needs after the matmuls.
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -616,7 +623,7 @@ kernel void gguf_decode_int8_fused(device char *input [[buffer(0)]], GGUF_SEGMEN
 }
 // Gate and up in one dispatch, for a pair of one format: grid (32-column tiles, K partitions), one simdgroup that
 // stages both tensors. Its output has the bits of the two separate passes.
-template <class F, ushort Rows>
+template <class F, ushort Rows, bool PairSums>
 kernel void gguf_decode_int8_gate_up(device char *input [[buffer(0)]], device uchar *gw0 [[buffer(1)]],
                                      device uchar *gw1 [[buffer(2)]], device uchar *gmeta [[buffer(3)]],
                                      device uchar *uw0 [[buffer(4)]], device uchar *uw1 [[buffer(5)]],
@@ -672,7 +679,7 @@ kernel void gguf_decode_int8_gate_up(device char *input [[buffer(0)]], device uc
       gguf_int8_fold(up, upSums, d[1], scales, blocks, block);
     }
   }
-  gguf_store_gate_up<Rows>(gateSums, upSums, p.splits, group.y, partials,
+  gguf_store_gate_up<Rows, PairSums>(gateSums, upSums, p.splits, group.y, partials,
                            counters + p.out_offset / GGUF_STAGED_COLUMNS + group.x, p.out_stride, column0, lane,
                            stages[0], output);
 }
@@ -694,7 +701,9 @@ using GgufDecodeInt8FusedKernel = void(device char *, device uchar *, device uch
 #define GGUF_DECODE_INT8_FORMAT(F, f)                                                                              \
   GGUF_DECODE_INT8_ROWS(F, f, 16) GGUF_DECODE_INT8_ROWS(F, f, 32)                                                  \
   template [[host_name("gguf_decode_int8_" #f "_m16_gate_up")]] kernel GgufDecodeInt8GateUpKernel                  \
-      gguf_decode_int8_gate_up<F, 16>;
+      gguf_decode_int8_gate_up<F, 16, false>;                                                                     \
+  template [[host_name("gguf_decode_int8_" #f "_m16_gate_up_f32")]] kernel GgufDecodeInt8GateUpKernel              \
+      gguf_decode_int8_gate_up<F, 16, true>;
 GGUF_DECODE_INT8_FORMAT(FmtPQ20, pq20)
 #undef GGUF_DECODE_INT8_FORMAT
 #undef GGUF_DECODE_INT8_ROWS

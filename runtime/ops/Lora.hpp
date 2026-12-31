@@ -16,6 +16,8 @@ namespace lora {
 
 // The lora_tile kernel reads the rows of whole tiles.
 inline constexpr uint32_t kTileRows = 32;
+inline constexpr uint32_t kShortFinishRows = 16;
+inline constexpr uint32_t kSmallStepRows = 128;
 [[nodiscard]] constexpr uint64_t rowsBytes(uint64_t rows, uint32_t values) noexcept {
   return (rows + kTileRows - 1) / kTileRows * kTileRows * values * sizeof(uint16_t);
 }

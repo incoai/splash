@@ -4,10 +4,8 @@
 #include "metal/abi/MoE.h"
 #include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/dense_epilogue.h"
-#include "metal/kernels/common/gguf_staged_tile.h"
+#include "metal/kernels/common/lora_math.h"
 #include "metal/kernels/common/lora_dora.h"
-
-constant constexpr ushort kLoraTileRows = 32;
 template <GgufEpilogue Ep, class Out>
 kernel void lora_tile(device const float *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
                       device const bfloat *b0 [[buffer(2)]], device const bfloat *b1 [[buffer(3)]],
@@ -26,25 +24,9 @@ kernel void lora_tile(device const float *sums [[buffer(0)]], device const bfloa
     column += p.cols[s];
   }
   const uint origin = local * GGUF_STAGED_COLUMNS, row0 = tile.y * kLoraTileRows;
-  constexpr ushort Cols = GGUF_STAGED_COLUMNS, KS = GGUF_STAGED_STEP;
-  using Matrix = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
-  constexpr auto descriptor = matmul2d_descriptor(kLoraTileRows, Cols, KS, false, true, false,
-                                                  matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<descriptor, execution_simdgroups<1>> operation;
-  auto acc = operation.template get_destination_cooperative_tensor<Matrix, Matrix, float>();
-  gguf_zero(acc);
-  if (p.lora.flags & (1u << s)) {
-    const uint rank = p.lora.rank;
-    Matrix a(const_cast<device bfloat *>(t) + ulong(row0) * p.lora.t_stride + p.lora.t_offset[s],
-             dextents<int, 2>{int(rank), kLoraTileRows}, array<int, 2>{1, int(p.lora.t_stride)});
-    Matrix b(const_cast<device bfloat *>(s == 0 ? b0 : s == 1 ? b1 : b2),
-             dextents<int, 2>{int(rank), int(p.cols[s])}, array<int, 2>{1, int(rank)});
-    for (uint step = 0; step < rank; step += KS) {
-      auto x = a.template slice<KS, kLoraTileRows>(step, 0);
-      auto w = b.template slice<KS, Cols>(step, origin);
-      operation.run(x, w, acc);
-    }
-  }
+  auto acc = lora_matrix_delta(t, s == 0 ? b0 : s == 1 ? b1 : b2, row0, p.lora.t_stride,
+                               p.lora.t_offset[s], p.lora.rank, p.cols[s], origin,
+                               bool(p.lora.flags & (1u << s)));
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
@@ -72,6 +54,52 @@ template [[host_name("lora_tile_a")]] kernel LoraTileKernel<bfloat> lora_tile<Ep
 template [[host_name("lora_tile_a_f32")]] kernel LoraTileKernel<float> lora_tile<EpNone, float>;
 template [[host_name("lora_tile_r")]] kernel LoraTileKernel<bfloat> lora_tile<EpResidual, bfloat>;
 template [[host_name("lora_tile_g")]] kernel LoraTileKernel<bfloat> lora_tile<EpUpWithGate, bfloat>;
+
+// Short decode rows do not fill a 32-row matrix tile. Eight lanes cooperate on each output column,
+// so each group covers the same 32 columns as the matrix finisher without computing padding rows.
+template <GgufEpilogue Ep, class Out>
+kernel void lora_short(device const float *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
+                       device const bfloat *b0 [[buffer(2)]], device const bfloat *b1 [[buffer(3)]],
+                       device const bfloat *b2 [[buffer(4)]], device const bfloat *aux [[buffer(5)]],
+                       device Out *y [[buffer(6)]], device const uint *indices [[buffer(7)]],
+                       device const float *bias0 [[buffer(8)]], device const float *bias1 [[buffer(9)]],
+                       device const float *bias2 [[buffer(10)]], device const float *ratio0 [[buffer(11)]],
+                       device const float *ratio1 [[buffer(12)]], device const float *ratio2 [[buffer(13)]],
+                       constant LoraTileParams &p [[buffer(14)]], uint2 tile [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+  uint s = 0, local = tile.x, column = p.column;
+  for (; s < 2; ++s) {
+    const uint tiles = (p.cols[s] + GGUF_STAGED_COLUMNS - 1) / GGUF_STAGED_COLUMNS;
+    if (local < tiles) break;
+    local -= tiles;
+    column += p.cols[s];
+  }
+  const uint c = local * GGUF_STAGED_COLUMNS + tid / 8;
+  const uint physical = lora_output_row(p, indices, tile.y);
+  if (physical >= p.physical_rows || c >= p.cols[s]) return;
+  const uint lane = tid % 8;
+  float correction = 0.0f;
+  if (p.lora.flags & (1u << s)) {
+    device const bfloat *b = (s == 0 ? b0 : s == 1 ? b1 : b2) + ulong(c) * p.lora.rank;
+    device const bfloat *row = t + ulong(tile.y) * p.lora.t_stride + p.lora.t_offset[s];
+    correction = lora_short_delta(row, b, p.lora.rank, lane);
+  }
+  if (lane != 0) return;
+  const ulong at = ulong(physical) * p.row_stride + column + c;
+  float value = sums[at] + correction;
+  if (p.ratio_flags & (1u << s)) value *= (s == 0 ? ratio0 : s == 1 ? ratio1 : ratio2)[c];
+  if (p.bias_flags & (1u << s)) value += (s == 0 ? bias0 : s == 1 ? bias1 : bias2)[c];
+  y[at] = gguf_epilogue<Ep, Out>(value, aux, at);
+}
+template <class Out>
+using LoraShortKernel = void(device const float *, device const bfloat *, device const bfloat *, device const bfloat *,
+                             device const bfloat *, device const bfloat *, device Out *, device const uint *,
+                             device const float *, device const float *, device const float *, device const float *,
+                             device const float *, device const float *, constant LoraTileParams &, uint2, uint);
+template [[host_name("lora_short_a")]] kernel LoraShortKernel<bfloat> lora_short<EpNone, bfloat>;
+template [[host_name("lora_short_a_f32")]] kernel LoraShortKernel<float> lora_short<EpNone, float>;
+template [[host_name("lora_short_r")]] kernel LoraShortKernel<bfloat> lora_short<EpResidual, bfloat>;
+template [[host_name("lora_short_g")]] kernel LoraShortKernel<bfloat> lora_short<EpUpWithGate, bfloat>;
 
 // Gather one owner's lane ranges from the draft's device-laid-out step.
 // Slots past the live total for this owner have no physical output row.

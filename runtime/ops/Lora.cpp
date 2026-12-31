@@ -22,8 +22,7 @@ void requireB(const metal::MetalBuffer &b, uint32_t columns, uint32_t rank) {
   requireBytes(b, uint64_t{columns} * rank * sizeof(uint16_t), "LoRA B");
 }
 
-// Steps of up to this many rows run the small decode kernel, which splits K across simdgroups.
-constexpr uint32_t kSmallStepRows = 128;
+// Small decode steps split K across simdgroups.
 void addDown(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffer x, uint32_t rows,
              const ProjectionLora &update, metal::MetalBuffer t, bool decode) {
   const uint32_t inputs = update.a.inputSize, values = update.values();
@@ -102,10 +101,6 @@ void addUpdates(metal::CommandGraph &graph, const Linear &linear, const LinearBu
   requireBytes(y, values * elementBytes(destination), "LoRA output");
   if (epilogue != LinearEpilogue::None)
     requireBytes(aux, values * sizeof(uint16_t), epilogue == LinearEpilogue::Residual ? "LoRA residual" : "LoRA gate");
-  const std::string kernel = kernelInstance(epilogue == LinearEpilogue::None       ? "lora_tile_a"
-                                            : epilogue == LinearEpilogue::Residual ? "lora_tile_r"
-                                                                                   : "lora_tile_g",
-                                            destination);
   uint32_t firstRow = 0;
   for (const auto &owner : owners) {
     if (!owner.count) continue;
@@ -150,6 +145,14 @@ void addUpdates(metal::CommandGraph &graph, const Linear &linear, const LinearBu
       }
     }
     // Base rows and unadapted segments take just the same epilogue.
+    // Beyond a single verification block, reuse B across rows on the matrix tile.
+    const bool shortRows = decode && owner.count <= kShortFinishRows;
+    const std::string kernel = kernelInstance(
+        shortRows ? (epilogue == LinearEpilogue::None ? "lora_short_a"
+                     : epilogue == LinearEpilogue::Residual ? "lora_short_r" : "lora_short_g")
+                  : (epilogue == LinearEpilogue::None ? "lora_tile_a"
+                     : epilogue == LinearEpilogue::Residual ? "lora_tile_r" : "lora_tile_g"),
+        destination);
     constexpr size_t kDispatchSegments = std::extent_v<decltype(LoraTileParams::cols)>;
     for (size_t first = 0; first < segments.size(); first += kDispatchSegments) {
       const size_t count = std::min(kDispatchSegments, segments.size() - first);
@@ -190,7 +193,8 @@ void addUpdates(metal::CommandGraph &graph, const Linear &linear, const LinearBu
                 {sums, update ? t : sums, b[0], b[1], b[2],
                  epilogue == LinearEpilogue::None ? sums : aux, y, indices,
                  biases[0], biases[1], biases[2], ratios[0], ratios[1], ratios[2]},
-                params, {columnTiles, (owner.count + kTileRows - 1) / kTileRows, 1}, {32, 1, 1});
+                params, {columnTiles, shortRows ? owner.count : (owner.count + kTileRows - 1) / kTileRows, 1},
+                {shortRows ? 256u : 32u, 1, 1});
     }
   }
   if (!indexed && firstRow != rows) throw std::invalid_argument("LoRA owners must cover every row");

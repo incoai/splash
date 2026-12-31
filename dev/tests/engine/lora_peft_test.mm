@@ -370,20 +370,25 @@ Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection
     // Validation loses whole tiles of this kernel at three row groups, without a LoRA too.
     if (d.pipelineName.starts_with("gguf_decode_int8_pq20_")) out.judged &= !test::shaderValidation();
   }
+  const auto finishes = [](std::string_view name, std::string_view epilogue) {
+    return (name.starts_with("lora_tile_") && name.substr(sizeof("lora_tile_") - 1) == epilogue) ||
+           (name.starts_with("lora_short_") && name.substr(sizeof("lora_short_") - 1) == epilogue);
+  };
   if (p.lora) {
-    const char *finish = kind == Kind::Head     ? "lora_tile_a_f32"
-                         : kind == Kind::Plain  ? "lora_tile_a"
-                         : kind == Kind::GateUp ? "lora_tile_g"
-                                                : "lora_tile_r";
-    if (out.pipelines.empty() || out.pipelines.back() != finish)
-      fail(std::string("expected the projection to finish with ") + finish);
+    const std::string_view ep = kind == Kind::Head ? "a_f32" : kind == Kind::Plain ? "a" : pair ? "g" : "r";
+    if (out.pipelines.empty() || !(finishes(out.pipelines.back(), ep) ||
+                                   (pair && (out.pipelines.back() == "lora_pair_finish" ||
+                                             out.pipelines.back() == "lora_pair_tile"))))
+      fail("projection did not apply the expected adapter epilogue");
   }
   if (ffn || pair) {
-    const auto has = [&](const char *name) {
-      return std::find(out.pipelines.begin(), out.pipelines.end(), name) != out.pipelines.end();
+    const bool paired = std::ranges::find(out.pipelines, "lora_pair_finish") != out.pipelines.end() ||
+                        std::ranges::find(out.pipelines, "lora_pair_tile") != out.pipelines.end();
+    const auto has = [&](std::string_view ep) {
+      return std::ranges::any_of(out.pipelines, [&](const auto &name) { return finishes(name, ep); });
     };
-    if (has("lora_tile_a") != bool(gate->lora)) fail("gate epilogue does not match its adapter");
-    if (has("lora_tile_g") != bool(up->lora)) fail("up epilogue does not match its adapter");
+    if ((paired || has("a")) != bool(gate->lora)) fail("gate epilogue does not match its adapter");
+    if ((paired || has("g")) != bool(up->lora)) fail("up epilogue does not match its adapter");
   }
   out.y.resize(uint64_t{rows} * outWidth);
   if (kind == Kind::Head) {
