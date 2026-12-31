@@ -32,6 +32,9 @@ public:
   explicit SafetensorsCheckpoint(const std::filesystem::path &directory,
                                  SourceContents contents = SourceContents::Files,
                                  const OqhManifest *manifest = nullptr);
+  explicit SafetensorsCheckpoint(std::vector<std::filesystem::path> shardFiles,
+                                 SourceContents contents = SourceContents::Files,
+                                 const OqhManifest *manifest = nullptr);
   ~SafetensorsCheckpoint();
   [[nodiscard]] bool holdsValues() const noexcept;
   [[nodiscard]] const SourceTensor *find(std::string_view name) const noexcept;
