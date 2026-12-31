@@ -1011,8 +1011,9 @@ shrinks with the share and which half of the columns shows, and the ANE's, which
 grows. The start times where they should meet and draws the second line again
 until a share is no quicker, four at most past the half. It takes the middle of
 five timings of each, which near the best share vary by up to 2.5%, and builds
-for them only the layers and the chunk they run. The outputs' surfaces go back
-first. The columns the ANE leaves begin at a tile, in any segment.
+for them only the layers and the chunk they run. A share takes the place of whole
+inputs only where it is quicker by more than the timings vary. The outputs'
+surfaces go back first. The columns the ANE leaves begin at a tile, in any segment.
 
 The split takes its surfaces and the further chunks' scratch
 whole or not at all: it runs where the plan still holds the context asked for and

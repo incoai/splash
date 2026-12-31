@@ -1954,6 +1954,17 @@ TEST(MixersShare) {
 }
 
 // What serves is checked itself: a part's error is its own programs'.
+// Whole inputs stay where another share gains less than the timings vary.
+TEST(MixersWholeInputsWithinTheirSpread) {
+  FakeMixers fake;
+  uint32_t timing = 0;
+  fake.shared = [&timing](uint32_t rows, double share) {
+    return rows / 32.0 * (share < 1.0 ? 0.795 : 0.8) * (1.0 + 0.01 * (timing++ % 3));
+  };
+  static_cast<void>(run(fake));
+  require(fake.stored && fake.stored->share == 1.0, "a share 0.6% quicker beside timings that vary by 1% serves");
+}
+
 TEST(MixersShareChecked) {
   FakeMixers fake;
   fake.partError = 0.0034;
