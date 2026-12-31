@@ -1,3 +1,4 @@
+import ctypes
 import json
 import math
 import os
@@ -449,6 +450,31 @@ class SandboxTests(unittest.TestCase):
         folders = {value for name, value in named.items() if name.startswith("FOLDER")}
         self.assertLessEqual({str(launcher.parent), str(real), "/"}, folders)
         self.assertNotIn(str(base / "bin"), folders)
+
+    def test_worker_loads_the_libraries_its_interpreter_links(self):
+        # As pyenv's Python links Homebrew's: outside its prefix, through a link.
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(os.path.realpath(folder))
+            (base / "Cellar").mkdir()
+            (base / "opt").symlink_to("Cellar")
+            source = base / "empty.c"
+            source.touch()
+
+            def build(name, *arguments):
+                path = base / "opt" / name
+                subprocess.run(
+                    ["xcrun", "clang", "-dynamiclib", str(source), "-o", str(path)]
+                    + ["-install_name", str(path), *arguments],
+                    check=True,
+                )
+                return str(path)
+
+            linked, other = build("linked.dylib"), build("other.dylib")
+            ctypes.CDLL(build("extension.dylib", linked))
+            load = "import ctypes, sys; ctypes.CDLL(sys.argv[1])"
+            self.assertEqual(run(["-c", load, linked])[0], 0)
+            self.assertNotEqual(run(["-c", load, other])[0], 0)
+            self.assertEqual(run(["-c", load, other], sandboxed=False)[0], 0)
 
     def test_a_sandbox_that_cannot_start_is_unavailable(self):
         refusing = [
