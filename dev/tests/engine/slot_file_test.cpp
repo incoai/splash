@@ -1570,8 +1570,63 @@ static void testSlotsKeepNoReaders() {
   owner.join();
 }
 
+static uint32_t referenceCrc32c(std::span<const std::byte> bytes, uint32_t crc = 0) noexcept {
+  uint32_t state = ~crc;
+  for (const std::byte b : bytes) {
+    state ^= static_cast<uint8_t>(b);
+    for (int bit = 0; bit < 8; ++bit)
+      state = (state & 1u) ? ((state >> 1) ^ 0x82F63B78u) : (state >> 1);
+  }
+  return ~state;
+}
+
+static void testCrc32cParallel3Way() {
+  // Standard CRC-32C (Castagnoli) 9-byte ASCII check value ("123456789" -> 0xE3069283).
+  const char checkStr[] = "123456789";
+  const auto checkBytes = std::as_bytes(std::span<const char>(checkStr, 9));
+  require(splash::model::crc32c(checkBytes) == 0xE3069283u, "crc32c failed standard 123456789 check value");
+  // RFC 3720 Appendix B.4 32-zero-byte CRC-32C vector (0x8A9136AA in reflected integer form).
+  const std::array<std::byte, 32> zero32{};
+  require(splash::model::crc32c(zero32) == 0x8A9136AAu, "crc32c failed RFC 3720 32-zero-byte vector");
+
+  constexpr size_t kMaxSize = 16413;
+  std::vector<std::byte> buf(kMaxSize);
+  uint32_t x = 0x9E3779B9u;
+  for (size_t i = 0; i < kMaxSize; ++i) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    buf[i] = static_cast<std::byte>(x & 0xFFu);
+  }
+
+  // Exercise scalar tail, 3x128B (384B) stripe, 3x1024B (3072B) stripe, all 0..15 alignment offsets, and non-zero seeds.
+  for (size_t alignOffset = 0; alignOffset < 16; ++alignOffset) {
+    for (const size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{15}, size_t{16}, size_t{127},
+                           size_t{128}, size_t{383}, size_t{384}, size_t{385}, size_t{768}, size_t{1024},
+                           size_t{3071}, size_t{3072}, size_t{3073}, size_t{3455}, size_t{3456}, size_t{3457},
+                           size_t{4096}, size_t{9999}, size_t{16397}}) {
+      const auto span = std::span<const std::byte>(buf).subspan(alignOffset, n);
+      for (const uint32_t seed : {0u, 0x12345678u, 0xFFFFFFFFu}) {
+        require(splash::model::crc32c(span, seed) == referenceCrc32c(span, seed),
+                "3-way PMULL crc32c diverged from Castagnoli reference");
+      }
+    }
+  }
+
+  // Incremental composition across 3072B and 384B stripe boundaries.
+  const auto full = std::span<const std::byte>(buf).first(8192);
+  const uint32_t expectedFull = referenceCrc32c(full);
+  for (const size_t split : {size_t{0}, size_t{1}, size_t{383}, size_t{384}, size_t{3071}, size_t{3072}, size_t{3456},
+                             size_t{6144}, size_t{8192}}) {
+    const uint32_t c1 = splash::model::crc32c(full.first(split));
+    const uint32_t c2 = splash::model::crc32c(full.subspan(split), c1);
+    require(c2 == expectedFull, "incremental crc32c composition failed across stripe boundary");
+  }
+}
+
 int main() {
   try {
+    testCrc32cParallel3Way();
     testFailedWriteStopsWriting();
     testScatteredSpans();
     testAlignedRunsMoveDirectly();
