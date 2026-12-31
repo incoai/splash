@@ -41,7 +41,7 @@ def _read_key(path):
 
 
 def load_thinking_key(path=None):
-    path = paths.DATA / "thinking.key" if path is None else Path(path)
+    path = paths.THINKING_KEY if path is None else Path(path)
     try:
         try:
             return _read_key(path)

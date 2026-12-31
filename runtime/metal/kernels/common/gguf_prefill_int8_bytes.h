@@ -11,11 +11,11 @@ constant constexpr int kInt8ByteSpan = 64;
 struct Int8ByteRows { uint4 t0, t1; };
 
 // Sums 32 rows by 32 columns over `groups` groups of 32 inputs. load_scales(g) gives what gguf_int8_tiles_scale has for
-// load_rows(g)'s rows; `weights` and `meta` point at the lane's first.
+// load_rows(g)'s rows; `weights` and `meta` point at the lane's first. An `idle` simdgroup only waits with the others.
 template <uint F, class LoadRows, class LoadScales, class Store>
 __attribute__((always_inline)) inline void prefill_int8_byte_sums(LoadRows load_rows, LoadScales load_scales,
                                                                   device const uint2 *weights, device const uchar *meta,
-                                                                  int groups, ushort2 coord, Store store) {
+                                                                  int groups, bool idle, ushort2 coord, Store store) {
   using namespace mpp::tensor_ops;
   constexpr bool Affine = quant_affine_format(F);
   constexpr int Fold = quant_prefill_int8_inputs(F) / 32;  // products of 32 inputs under one scale
@@ -45,7 +45,7 @@ __attribute__((always_inline)) inline void prefill_int8_byte_sums(LoadRows load_
   constexpr bool Ahead = Fold == 1;
   Weights weights_ahead = {};
   Int8ByteRows rows_ahead = {};
-  if (Ahead) weights_ahead = load_weights(0), rows_ahead = load_rows(0);
+  if (Ahead && !idle) weights_ahead = load_weights(0), rows_ahead = load_rows(0);
   const auto multiply = [&](int g, bool first) __attribute__((always_inline)) {
     const Int8ByteRows a = Ahead ? rows_ahead : load_rows(g);
     const Weights w = Ahead ? weights_ahead : load_weights(g);
@@ -67,7 +67,7 @@ __attribute__((always_inline)) inline void prefill_int8_byte_sums(LoadRows load_
   for (int from = 0; from < groups; from += kInt8ByteSpan) {
     if (from) threadgroup_barrier(mem_flags::mem_none);
 #pragma clang loop unroll(disable)
-    for (int g = from, end = min(from + kInt8ByteSpan, groups); g < end; g += Fold) {
+    for (int g = from, end = idle ? from : min(from + kInt8ByteSpan, groups); g < end; g += Fold) {
       Int8Pair<float4> s, z = {float4(0.0f), float4(0.0f)};  // of the lane's columns
       float4 own, total = float4(0.0f);                      // its rows' scale, and that times their codes' sum
       // The rows' first: after the columns' they take af8g64's tile longer.
@@ -131,10 +131,6 @@ inline void prefill_int8_byte_tile(device const char *row_codes, device const fl
                                    Int8Team, ushort lane) {
   const uint column0 = tile.x * kInt8FragN, row0 = tile.y * GGUF_PREFILL_INT8_ROWS;
   const int groups = p.input_size / 32;
-  if (row0 >= p.rows) {
-    for (int from = kInt8ByteSpan; from < groups; from += kInt8ByteSpan) threadgroup_barrier(mem_flags::mem_none);
-    return;
-  }
   const ushort2 coord = MatmulLaneQuads::at(lane);
   device const uint4 *codes =
       reinterpret_cast<device const uint4 *>(row_codes) + gguf_int8_tiles_codes(groups, row0 + coord.y, coord.x) / 16;
@@ -144,7 +140,7 @@ inline void prefill_int8_byte_tile(device const char *row_codes, device const fl
       [&](int g) __attribute__((always_inline)) { return Int8ByteRows{codes[g * 64], codes[g * 64 + 1]}; },
       [&](int g) __attribute__((always_inline)) { return scales[g * 8]; },
       prefill_int8_byte_weights(w0, column0, 0, p.plane_input_size, coord),
-      prefill_int8_byte_meta<F>(meta, column0, 0, p.plane_input_size, coord), groups, coord,
+      prefill_int8_byte_meta<F>(meta, column0, 0, p.plane_input_size, coord), groups, row0 >= p.rows, coord,
       [&](uint row, uint column, float sum) __attribute__((always_inline)) {
         if (row0 + row >= p.rows) return;
         const ulong o = ulong(row0 + row) * p.out_stride + p.out_offset + column0 + column;

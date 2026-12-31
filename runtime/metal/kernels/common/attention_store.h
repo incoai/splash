@@ -64,7 +64,8 @@ inline SplashKvPage splash_store_page(device const SplashKvPage *page_table, con
   return page_table[(sequence.committed_tokens + row) / SplashKvPageTokens];
 }
 
-template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
+template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor,
+          bool InBlocks = splash_kv_in_blocks<CacheElement, ValuesTokenMajor>()>
 __attribute__((always_inline)) inline void splash_store_kv_slot(
     SplashKvPage page, constant SplashAttentionSequence &sequence, SplashKvLayer kv, threadgroup float *maxima,
     uint head, uint row, bfloat key, bfloat value, uint dimension, uint simd_lane, uint simd_group) {
@@ -95,7 +96,6 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
     }
   } else {
     static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
-    constexpr bool InBlocks = splash_kv_in_blocks<CacheElement, ValuesTokenMajor>();
     const ulong key_index = splash_kv_key_index<HeadDim, InBlocks>(page_token, dimension);
     const ulong value_index = splash_kv_value_index<HeadDim, ValuesTokenMajor, InBlocks>(page_token, dimension);
     if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {

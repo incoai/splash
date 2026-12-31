@@ -22,20 +22,11 @@
 
 using namespace splash;
 using namespace splash::engine;
+using namespace splash::test;
 
 namespace {
 
-using splash::test::answeredStatus;
-using splash::test::Executor;
-using splash::test::hostMemory;
-using splash::test::idle;
-using splash::test::LoopFixture;
-using splash::test::rejects;
-using splash::test::releaseAnswer;
-using splash::test::request;
-using splash::test::require;
-using splash::test::runUntilIdle;
-using splash::test::Weights;
+constexpr std::string_view testArea = "weights";
 
 const ReleasableMemory::Split kNoSplit{[] { return false; }, [] {}};
 
@@ -59,7 +50,7 @@ metal::AllocationAdmission refusing(const bool &refuse) {
 
 // Releasing the weights neither cancels a pause the last command left nor leaves a timer waking the idle loop, and the
 // idle time is no part of the first command after the restore.
-void testGpuPauseEndsWithWeightsReleased(bool changeShare) {
+void gpuPauseEndsWithWeightsReleased(bool changeShare) {
   for (bool manual : {false, true}) {
     for (uint32_t share : {50u, 75u}) {
       NativeLoopConfig config;
@@ -106,10 +97,12 @@ void testGpuPauseEndsWithWeightsReleased(bool changeShare) {
     }
   }
 }
+TEST(AGpuShareChangeEndsWithWeightsReleased) { gpuPauseEndsWithWeightsReleased(true); }
+TEST(GpuPauseEndsWithWeightsReleased) { gpuPauseEndsWithWeightsReleased(false); }
 
 // The control pass releases the weights once the engine held no request for the idle release. A request waits while
 // they come back, an image per tick, and all do even when it is cancelled.
-void testIdleWeightsAreReleasedAndRestored(bool releasable) {
+void idleWeightsAreReleasedAndRestored(bool releasable) {
   constexpr double kIdleReleaseSeconds = 2.0;
   constexpr double idleRelease = 1000.0 * kIdleReleaseSeconds;
   Weights weights;
@@ -197,10 +190,12 @@ void testIdleWeightsAreReleasedAndRestored(bool releasable) {
               !loop.engineHealthy() && loop.connectionMustClose(),
           "a failed restore did not stop the engine");
 }
+TEST(IdleWeightsAndTheRestAreReleasedAndRestored) { idleWeightsAreReleasedAndRestored(true); }
+TEST(IdleWeightsAreReleasedAndRestored) { idleWeightsAreReleasedAndRestored(false); }
 
 // A store of streamed experts goes back with the images and comes back in one restore after the last of them; a release
 // during a restore gives back what came back.
-void testReleasableMemoryRestoresTheExpertsAfterTheImages() {
+TEST(ReleasableMemoryRestoresTheExpertsAfterTheImages) {
   Weights weights;
   struct Experts final : model::WeightMemory {
     bool held = true;
@@ -238,7 +233,7 @@ void testReleasableMemoryRestoresTheExpertsAfterTheImages() {
 
 // The idle release gives back the images, then the split's program, and a restore brings them back in that order. A
 // program that does not load again stops the split, never the engine.
-void testIdleReleaseRestoresTheSplitLast() {
+TEST(IdleReleaseRestoresTheSplitLast) {
   constexpr double kIdleReleaseSeconds = 2.0;
   constexpr double idleRelease = 1000.0 * kIdleReleaseSeconds;
   Weights weights;
@@ -336,7 +331,7 @@ void testIdleReleaseRestoresTheSplitLast() {
 
 // Critical pressure and wired memory refuse a restore, the host's margins do not. Refused, it keeps the parts that came
 // back and tries again until the wait limit fails every request waiting; with none waiting it gives up at once.
-void testRefusedRestoreWaitsForMemory() {
+TEST(RefusedRestoreWaitsForMemory) {
   constexpr double kIdleReleaseSeconds = 2.0;
   constexpr double kWaitLimit = 400.0;
   constexpr uint64_t kReserve = 2ULL << 30;
@@ -468,7 +463,7 @@ void testRefusedRestoreWaitsForMemory() {
 
 // With --idle-release off the control pass never releases the weights, but a release request still does, and the next
 // request restores them.
-void testIdleReleaseOffReleasesOnlyOnRequest() {
+TEST(IdleReleaseOffReleasesOnlyOnRequest) {
   Weights weights;
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -497,7 +492,7 @@ void testIdleReleaseOffReleasesOnlyOnRequest() {
 
 // A release request gives the weights back when the engine holds no request and no restore is under way, and otherwise
 // leaves them. Either way its answer reports what the engine did.
-void testReleaseRequestGivesTheWeightsBackWhenIdle() {
+TEST(ReleaseRequestGivesTheWeightsBackWhenIdle) {
   Weights weights;
   ReleasableMemory memory(&weights, nullptr, kNoSplit);
   engine::NativeLoopConfig config;
@@ -541,7 +536,7 @@ void testReleaseRequestGivesTheWeightsBackWhenIdle() {
 
 // The loop logs each release once, as the release it was: the idle release,
 // after its time without a request, or a release request.
-void testEachReleaseLogsOnce() {
+TEST(EachReleaseLogsOnce) {
   constexpr double kIdleReleaseSeconds = 2.0;
   Weights weights;
   engine::NativeLoopConfig config;
@@ -572,7 +567,7 @@ void testEachReleaseLogsOnce() {
 
 // The loop reports that it holds requests from the first it takes to the end
 // of its last, the span the process keeps the Mac from idle sleep for.
-void testHoldingRequestsSpansFirstToLastRequest() {
+TEST(HoldingRequestsSpansFirstToLastRequest) {
   std::vector<bool> reported;
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -609,7 +604,7 @@ void testHoldingRequestsSpansFirstToLastRequest() {
 
 // A request whose deadline passes while a refused restore keeps the weights released ends at its deadline, not at the
 // resource wait limit. The restore then gives back what came back and counts no failure.
-void testDeadlineEndsARequestWaitingForTheWeights() {
+TEST(DeadlineEndsARequestWaitingForTheWeights) {
   bool refuse = false;
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -644,7 +639,7 @@ void testDeadlineEndsARequestWaitingForTheWeights() {
 
 // While the weights are being restored a transfer that lands is collected at the next tick, and the copies of a replay
 // point written behind go on.
-void testTransfersLandWhileTheWeightsAreRestored() {
+TEST(TransfersLandWhileTheWeightsAreRestored) {
   test::TestKvStorage storage{72, 4096, 4};
   KvPool pool{storage, 0};
   test::TestKvTier tier(true);
@@ -698,7 +693,7 @@ void testTransfersLandWhileTheWeightsAreRestored() {
 
 // While a part of the weights is written the loop answers frames and ends requests, and the rest of each tick waits: it
 // wakes only for a deadline and the write's end.
-void testTheLoopAnswersWhileAPartIsWritten() {
+TEST(TheLoopAnswersWhileAPartIsWritten) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   LoopFixture fixture(config);
@@ -747,7 +742,7 @@ void testTheLoopAnswersWhileAPartIsWritten() {
 
 // Each request waiting for the weights waits on its own clock: one that came later fails at its own limit, not at the
 // first one's.
-void testRequestsWaitForTheWeightsEachOnItsOwnClock() {
+TEST(RequestsWaitForTheWeightsEachOnItsOwnClock) {
   constexpr double kWaitLimit = 400.0;
   bool refuse = false;
   engine::NativeLoopConfig config;
@@ -786,7 +781,7 @@ void testRequestsWaitForTheWeightsEachOnItsOwnClock() {
 
 // A request waiting for the weights fails at its limit only once the restore's attempt there is refused too: memory the
 // host freed meanwhile lets the restore go on.
-void testRestoreTriesAgainAtTheLimit() {
+TEST(RestoreTriesAgainAtTheLimit) {
   constexpr double kWaitLimit = 400.0;
   bool refuse = false;
   engine::NativeLoopConfig config;
@@ -818,7 +813,7 @@ void testRestoreTriesAgainAtTheLimit() {
 
 // A part of the weights that comes back ends the waits for memory of the requests waiting: one refused memory at its
 // start afterwards waits the whole limit from there.
-void testARestoredRequestWaitsAfreshAtItsStart() {
+TEST(ARestoredRequestWaitsAfreshAtItsStart) {
   constexpr double kWaitLimit = 400.0;
   bool refuseWeights = false, refuseStates = false;
   engine::NativeLoopConfig config;
@@ -881,7 +876,7 @@ struct StoreMemory final : model::WeightMemory {
 
 // The expert store's idle restore takes its floor back in one admission, and the request runs at once; the chunks above
 // it come back as the ledger grows the pool.
-void testIdleRestoreTakesTheFloorForTheRequest() {
+TEST(IdleRestoreTakesTheFloorForTheRequest) {
   StoreMemory store;
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -899,7 +894,7 @@ void testIdleRestoreTakesTheFloorForTheRequest() {
 
 // Under the governor's admissions the restore takes back the store's floor whatever the host spares, as a request waits
 // for it.
-void testRestoreTakesTheFloorWhateverTheHostSpares() {
+TEST(RestoreTakesTheFloorWhateverTheHostSpares) {
   constexpr uint64_t chunk = 1ULL << 30;
   constexpr uint64_t hostReserve = 2ULL << 30;
   for (const bool ample : {false, true}) {
@@ -926,28 +921,3 @@ void testRestoreTakesTheFloorWhateverTheHostSpares() {
 }
 
 } // namespace
-
-std::span<const test::TestCase> weightsTests() {
-  static constexpr test::TestCase kTests[] = {
-      {"testGpuPauseEndsWithWeightsReleased(false)", [] { testGpuPauseEndsWithWeightsReleased(false); }},
-      {"testGpuPauseEndsWithWeightsReleased(true)", [] { testGpuPauseEndsWithWeightsReleased(true); }},
-      {"testIdleWeightsAreReleasedAndRestored(false)", [] { testIdleWeightsAreReleasedAndRestored(false); }},
-      {"testIdleWeightsAreReleasedAndRestored(true)", [] { testIdleWeightsAreReleasedAndRestored(true); }},
-      {"testReleasableMemoryRestoresTheExpertsAfterTheImages", testReleasableMemoryRestoresTheExpertsAfterTheImages},
-      {"testIdleReleaseRestoresTheSplitLast", testIdleReleaseRestoresTheSplitLast},
-      {"testRefusedRestoreWaitsForMemory", testRefusedRestoreWaitsForMemory},
-      {"testIdleReleaseOffReleasesOnlyOnRequest", testIdleReleaseOffReleasesOnlyOnRequest},
-      {"testReleaseRequestGivesTheWeightsBackWhenIdle", testReleaseRequestGivesTheWeightsBackWhenIdle},
-      {"testEachReleaseLogsOnce", testEachReleaseLogsOnce},
-      {"testHoldingRequestsSpansFirstToLastRequest", testHoldingRequestsSpansFirstToLastRequest},
-      {"testDeadlineEndsARequestWaitingForTheWeights", testDeadlineEndsARequestWaitingForTheWeights},
-      {"testTransfersLandWhileTheWeightsAreRestored", testTransfersLandWhileTheWeightsAreRestored},
-      {"testTheLoopAnswersWhileAPartIsWritten", testTheLoopAnswersWhileAPartIsWritten},
-      {"testRequestsWaitForTheWeightsEachOnItsOwnClock", testRequestsWaitForTheWeightsEachOnItsOwnClock},
-      {"testRestoreTriesAgainAtTheLimit", testRestoreTriesAgainAtTheLimit},
-      {"testARestoredRequestWaitsAfreshAtItsStart", testARestoredRequestWaitsAfreshAtItsStart},
-      {"testIdleRestoreTakesTheFloorForTheRequest", testIdleRestoreTakesTheFloorForTheRequest},
-      {"testRestoreTakesTheFloorWhateverTheHostSpares", testRestoreTakesTheFloorWhateverTheHostSpares},
-  };
-  return kTests;
-}

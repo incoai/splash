@@ -1,7 +1,8 @@
 """Prepare tiny vision towers of MLX's and transformers' safetensors names and of
 a GGUF and compare them with an independently serialized vision/model.bin;
 check the exact-BF16 rule, that invalid sources fail naming what is wrong, and
-that a padded section written after another keeps its padding zero. Then the
+that a padded section written after another keeps its padding zero, and that
+a Qwen mmproj's Q8_0 matrices are kept as their planes. Then the
 same for a tiny Inkling tower: an inkling2v mmproj whose projection of whole
 64-row tiles and 64-value spans may be Q8_0, kept as a GGUF image's Q8_0
 planes, block for block, and any other Q8_0 tensor refused by name, and the
@@ -59,6 +60,28 @@ def encode(values, dtype):
         return bfloat16(values)
     code = {"F16": "e", "F32": "f", "F64": "d"}[dtype]
     return struct.pack("<" + code * len(values), *values)
+
+
+def qwen_metadata(hidden, ffn):
+    """The metadata of a tiny Qwen tower's mmproj, whose text is as wide."""
+    return {
+        "general.architecture": "clip",
+        "clip.projector_type": "qwen3vl_merger",
+        "clip.vision.projection_dim": hidden,
+        "clip.vision.patch_size": 2,
+        "clip.vision.embedding_length": hidden,
+        "clip.vision.feed_forward_length": ffn,
+        "clip.vision.block_count": 2,
+        "clip.vision.attention.head_count": 2,
+        "clip.vision.spatial_merge_size": 2,
+        "clip.use_gelu": True,
+        "clip.vision.attention.layer_norm_epsilon": 1e-6,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+        "clip.vision.is_deepstack_layers": [False] * 2,
+        # Unknown metadata must not make an otherwise supported projector fail.
+        "clip.unused": ["ignored"],
+    }
 
 
 def fixture(root, source, shift=0, case=None):
@@ -194,24 +217,7 @@ def fixture(root, source, shift=0, case=None):
         }.get(source, "model.language_model.norm.weight")
         write_safetensors(root / TEXT_SHARD, {norm: ([8], "BF16", bytes(16))})
         return
-    metadata = {
-        "general.architecture": "clip",
-        "clip.projector_type": "qwen3vl_merger",
-        "clip.vision.projection_dim": 8,
-        "clip.vision.patch_size": 2,
-        "clip.vision.embedding_length": 8,
-        "clip.vision.feed_forward_length": 10,
-        "clip.vision.block_count": 2,
-        "clip.vision.attention.head_count": 2,
-        "clip.vision.spatial_merge_size": 2,
-        "clip.use_gelu": True,
-        "clip.vision.attention.layer_norm_epsilon": 1e-6,
-        "clip.vision.image_mean": [0.5] * 3,
-        "clip.vision.image_std": [0.5] * 3,
-        "clip.vision.is_deepstack_layers": [False] * 2,
-        # Unknown metadata must not make an otherwise supported projector fail.
-        "clip.unused": ["ignored"],
-    }
+    metadata = qwen_metadata(8, 10)
     if case == "epsilon":
         metadata["clip.vision.attention.layer_norm_epsilon"] = 1e-5
     if case == "deepstack":
@@ -544,6 +550,111 @@ def inkling_checkpoint(root, source, tensors, case):
     write_safetensors(root / VISION_SHARD, out)
     norm = "model.language_model.norm.weight"
     write_safetensors(root / TEXT_SHARD, {norm: ([INKLING_HIDDEN], "BF16", bytes(64))})
+
+
+# A tiny Qwen tower whose matrices are planes: as fixture()'s, but 64 wide with an
+# MLP of 100, stored as 128, and a merged width of 256.
+QWEN_HIDDEN, QWEN_FFN, QWEN_PADDED_FFN, QWEN_MERGED = 64, 100, 128, 256
+
+
+def qwen_fixture(root, case=None):
+    """Writes the tiny tower's mmproj.gguf, its matrices in Q8_0 but for the BF16
+    MLP down, whose rows are not whole blocks, and the vision/model.bin it must
+    prepare: each matrix its source's planes, the MLP up's padding rows zero."""
+    tensors, sections = {}, []
+
+    def values_of(count):
+        # Exact in every float dtype, as fixture()'s.
+        return [((i * 7 + len(tensors) * 11) % 255 - 127) / 64 for i in range(count)]
+
+    def floats(name, rows, columns=1, stored_rows=None, stored_columns=None):
+        values = values_of(rows * columns)
+        shape = [rows] if columns == 1 else [columns, rows]
+        tensors[name] = (shape, "BF16", bfloat16(values))
+        out = []
+        for row in range(rows):
+            out += values[row * columns : (row + 1) * columns]
+            out += [0.0] * ((stored_columns or columns) - columns)
+        out += [0.0] * (((stored_rows or rows) - rows) * columns)
+        sections.append(bfloat16(out))
+
+    def matrix(name, rows, columns, stored_rows=None):
+        stored = stored_rows or rows
+        raw, _ = q8_0(rows, columns, len(tensors))
+        tensors[name + ".weight"] = ([columns, rows], "Q8_0", raw)
+        padding = bytes((stored - rows) * columns // 32 * 34)
+        sections.extend(q8_planes(raw + padding, stored, columns))
+        floats(name + ".bias", rows, stored_rows=stored)
+
+    def norm(name):
+        floats(name + ".weight", QWEN_HIDDEN)
+        floats(name + ".bias", QWEN_HIDDEN)
+
+    # One tensor a frame, [channel, pixel]; the image's rows are [channel,
+    # frame, pixel].
+    frames = []
+    for suffix in ("", ".1"):
+        frames.append(values_of(QWEN_HIDDEN * 12))
+        tensors["v.patch_embd.weight" + suffix] = (
+            [2, 2, 3, QWEN_HIDDEN],
+            "BF16",
+            bfloat16(frames[-1]),
+        )
+    sections.append(
+        bfloat16(
+            frame[row * 12 + channel * 4 + pixel]
+            for row in range(QWEN_HIDDEN)
+            for channel in range(3)
+            for frame in frames
+            for pixel in range(4)
+        )
+    )
+    floats("v.patch_embd.bias", QWEN_HIDDEN)
+    floats("v.position_embd.weight", 4, QWEN_HIDDEN)
+    if case == "position":
+        raw, _ = q8_0(4, QWEN_HIDDEN, 0)
+        tensors["v.position_embd.weight"] = ([QWEN_HIDDEN, 4], "Q8_0", raw)
+    for layer in range(2):
+        g = f"v.blk.{layer}."
+        norm(g + "ln1")
+        matrix(g + "attn_qkv", 3 * QWEN_HIDDEN, QWEN_HIDDEN)
+        matrix(g + "attn_out", QWEN_HIDDEN, QWEN_HIDDEN)
+        norm(g + "ln2")
+        matrix(g + "ffn_up", QWEN_FFN, QWEN_HIDDEN, QWEN_PADDED_FFN)
+        floats(
+            g + "ffn_down.weight",
+            QWEN_HIDDEN,
+            QWEN_FFN,
+            stored_columns=QWEN_PADDED_FFN,
+        )
+        floats(g + "ffn_down.bias", QWEN_HIDDEN)
+    norm("v.post_ln")
+    matrix("mm.0", QWEN_MERGED, QWEN_MERGED)
+    matrix("mm.2", QWEN_HIDDEN, QWEN_MERGED)
+    (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
+    metadata = qwen_metadata(QWEN_HIDDEN, QWEN_FFN)
+    gguf_tensors = [
+        (name, shape, GGML_TYPES[kind], raw)
+        for name, (shape, kind, raw) in tensors.items()
+    ]
+    write_gguf(root / "mmproj.gguf", metadata, gguf_tensors)
+
+
+def check_qwen(binary, root):
+    """A Qwen mmproj's Q8_0 matrices prepare as their planes, and a Q8_0 tensor
+    that is no matrix of the tower's is refused by name."""
+    for case in (None, "position"):
+        directory = root / f"qwen-{case}"
+        directory.mkdir()
+        qwen_fixture(directory, case)
+        command = [binary, "qwen-gguf", str(directory), str(directory / "expected.bin")]
+        result = subprocess.run(command, text=True, capture_output=True)
+        if case is None:
+            assert result.returncode == 0, ("qwen", result.stderr)
+            continue
+        assert result.returncode == 1, ("qwen", case)
+        for part in ("v.position_embd.weight", "is Q8_0", "planes"):
+            assert part in result.stderr, ("qwen", case, result.stderr)
 
 
 def prepare_inkling(binary, directory, source):
@@ -1010,6 +1121,166 @@ def check_muse(binary, root):
         )
 
 
+PIXTRAL_FFN, PIXTRAL_MERGED = 128, 256
+# transformers' module for an mmproj's, and for a block's.
+PIXTRAL_MODULES = {
+    "v.patch_embd": "vision_tower.patch_conv",
+    "v.pre_ln": "vision_tower.ln_pre",
+    "mm.input_norm": "multi_modal_projector.norm",
+    "mm.patch_merger": "multi_modal_projector.patch_merger.merging_layer",
+    "mm.1": "multi_modal_projector.linear_1",
+    "mm.2": "multi_modal_projector.linear_2",
+    "ln1": "attention_norm",
+    "attn_q": "attention.q_proj",
+    "attn_k": "attention.k_proj",
+    "attn_v": "attention.v_proj",
+    "attn_out": "attention.o_proj",
+    "ln2": "ffn_norm",
+    "ffn_gate": "feed_forward.gate_proj",
+    "ffn_up": "feed_forward.up_proj",
+    "ffn_down": "feed_forward.down_proj",
+}
+
+
+def pixtral_fixture(root, source="gguf", case=None):
+    """Writes the tiny tower's source and the vision/model.bin it must prepare: q, k and
+    v stacked into one matrix, a zero bias after each matrix. source: an mmproj, of BF16
+    or Q8_0 block matrices, or MLX's checkpoint, whose patches end in the channel and
+    whose q and k heads hold their rotation pairs' halves apart."""
+    width, heads = MUSE_HIDDEN, 2
+    tensors, sections = {}, []
+
+    def matrix(name, rows, columns=1, stored=None):
+        index = len(tensors)
+        count = rows * columns
+        values = [((i * 7 + index * 11) % 255 - 127) / 64 for i in range(count)]
+        tensors[name] = [rows, columns, encode(values, "BF16")]
+        if case == "q8" and name.endswith(tuple(QUANTIZED)):
+            tensors[name].append(q8_0(rows, columns, index)[0])
+            return None
+        padding = [0.0] * ((stored or columns) - columns)
+        kept = [
+            value
+            for row in range(rows)
+            for value in values[row * columns : (row + 1) * columns] + padding
+        ]
+        return bf16_nearest(kept)
+
+    QUANTIZED = ("attn_q", "attn_k", "attn_v", "attn_out")
+    QUANTIZED += ("ffn_gate", "ffn_up", "ffn_down")
+
+    def affine(names, rows, columns, stored=None):
+        parts = [matrix(name, rows, columns, stored) for name in names]
+        if None in parts:
+            raw = b"".join(tensors[name][3] for name in names)
+            sections.extend(q8_planes(raw, rows * len(names), columns))
+        else:
+            sections.append(b"".join(parts))
+        sections.append(bytes(2 * rows * len(names)))
+
+    affine(["v.patch_embd"], width, 12, 32)
+    sections.append(matrix("v.pre_ln", width))
+    for layer in range(2):
+        block = f"v.blk.{layer}."
+        sections.append(matrix(block + "ln1", width))
+        affine([block + f"attn_{part}" for part in "qkv"], width, width)
+        affine([block + "attn_out"], width, width)
+        sections.append(matrix(block + "ln2", width))
+        affine([block + "ffn_gate"], PIXTRAL_FFN, width)
+        affine([block + "ffn_up"], PIXTRAL_FFN, width)
+        affine([block + "ffn_down"], width, PIXTRAL_FFN)
+    sections.append(matrix("mm.input_norm", width))
+    affine(["mm.patch_merger"], width, PIXTRAL_MERGED)
+    affine(["mm.1"], width, width)
+    affine(["mm.2"], width, width)
+    (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
+
+    if source != "gguf":
+        checkpoint = {}
+        for name, (rows, columns, raw) in tensors.items():
+            stem, _, part = name.rpartition(".")
+            module = PIXTRAL_MODULES.get(name) or (
+                f"vision_tower.transformer.layers.{stem.split('.')[2]}."
+                + PIXTRAL_MODULES[part]
+            )
+            shape, size = [rows, columns] if columns > 1 else [rows], 2 * columns
+            order = range(rows)
+            if part in ("attn_q", "attn_k"):
+                half = rows // heads // 2
+                order = [
+                    head * 2 * half + 2 * pair + side
+                    for head in range(heads)
+                    for side in range(2)
+                    for pair in range(half)
+                ]
+            stored = [raw[row * size : (row + 1) * size] for row in order]
+            if name == "v.patch_embd":
+                shape = [rows, 2, 2, 3]
+                stored = [
+                    row[(channel * 4 + pixel) * 2 :][:2]
+                    for row in stored
+                    for pixel in range(4)
+                    for channel in range(3)
+                ]
+            checkpoint[module + ".weight"] = (shape, "BF16", b"".join(stored))
+        write_safetensors(root / VISION_SHARD, checkpoint)
+        return
+    metadata = {
+        "general.architecture": "clip",
+        "clip.projector_type": "pixtral",
+        "clip.vision.projection_dim": width,
+        "clip.vision.image_size": 8,
+        "clip.vision.patch_size": 2,
+        "clip.vision.embedding_length": width,
+        "clip.vision.feed_forward_length": PIXTRAL_FFN,
+        "clip.vision.block_count": 2,
+        "clip.vision.attention.head_count": heads,
+        "clip.vision.spatial_merge_size": 2,
+        "clip.vision.attention.layer_norm_epsilon": 1e-5,
+        "clip.vision.image_mean": [0.48145466, 0.4578275, 0.40821073],
+        "clip.vision.image_std": [0.26862954, 0.26130258, 0.27577711],
+        "clip.use_silu": True,
+    }
+    if case == "gelu":
+        metadata["clip.use_silu"] = False
+    if case == "normalization":
+        metadata["clip.vision.image_mean"] = [0.5] * 3
+    if case == "unused":
+        tensors["v.position_embd"] = [width, 1, bytes(2 * width)]
+    # The text model's row for a row break, which the tower leaves to it.
+    listed = [("v.token_embd.img_break", [width], GGML_TYPES["F32"], bytes(4 * width))]
+    for name, (rows, columns, raw, *planes) in tensors.items():
+        shape = [2, 2, 3, rows] if name == "v.patch_embd" else [columns, rows]
+        shape = shape if columns > 1 else [rows]
+        kind = GGML_TYPES["Q8_0" if planes else "BF16"]
+        listed.append((name + ".weight", shape, kind, planes[0] if planes else raw))
+    write_gguf(root / "mmproj.gguf", metadata, listed)
+
+
+def check_pixtral(binary, root):
+    """The tiny Pixtral tower prepares as its oracle from either source, and each invalid
+    one is refused naming what is wrong."""
+    for source, case, refused in (
+        ("gguf", None, ""),
+        ("gguf", "q8", ""),
+        ("safetensors", None, ""),
+        ("gguf", "gelu", "clip.use_silu"),
+        ("gguf", "normalization", "image normalization"),
+        ("gguf", "unused", "v.position_embd.weight"),
+    ):
+        directory = root / f"pixtral-{source}-{case}"
+        directory.mkdir()
+        pixtral_fixture(directory, source, case)
+        expected = str(directory / "expected.bin")
+        command = [binary, f"pixtral-{source}", str(directory), expected]
+        result = subprocess.run(command, text=True, capture_output=True)
+        assert result.returncode == int(bool(refused)) and refused in result.stderr, (
+            source,
+            case,
+            result.stderr,
+        )
+
+
 def quantized_scales(source):
     scales = (
         "scales" if source in ("mlx", "mlx-community", "mlx-lm") else "weight_scale"
@@ -1104,16 +1375,20 @@ def main():
             [binary, "padding", str(directory)], text=True, capture_output=True
         )
         assert result.returncode == 0, result.stderr
+        check_qwen(binary, root)
         check_inkling(binary, root)
         check_muse(binary, root)
         check_muse_checkpoints(binary, root)
+        check_pixtral(binary, root)
         print(
             "Vision layouts from MLX, transformers, mlx-community's Qwen4, MLX-LM and "
             "GGUF, exact BF16 conversion, "
-            "rejected sources and zero padding, Inkling's tower from an mmproj "
+            "rejected sources and zero padding, a Qwen mmproj's Q8_0 matrices, "
+            "Inkling's tower from an mmproj "
             "with Q8_0 matrices and from its release's and transformers' "
             "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower, "
-            "and Muse Glimmer's from GGUF, BF16, MLX, affine and packed INT4. PASS"
+            "Muse Glimmer's from GGUF, BF16, MLX, affine and packed INT4, and "
+            "Pixtral's from GGUF and MLX. PASS"
         )
 
 
