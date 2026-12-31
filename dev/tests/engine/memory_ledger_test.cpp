@@ -2793,6 +2793,27 @@ TEST(StartGrowthFollowsThePressureNow) {
   }
 }
 
+// A costly host shrink under critical pressure restarts the regrowth quiet period once normal pressure returns.
+TEST(HostShrinkRestartsRegrowQuietPeriod) {
+  const double shrinkAt = kRegrowQuietSeconds + 10.0;
+  Fixture fixture(host(32 * kGiB, MemoryPressure::Normal,
+                       {at(shrinkAt * 1000.0, 32 * kGiB, MemoryPressure::Critical),
+                        at((shrinkAt + 1.0) * 1000.0, 32 * kGiB, MemoryPressure::Normal)}));
+  FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 4, 4, 4);
+  fixture.memory.hold("weights", 3 * kGiB);
+  fixture.ledger().addPool(experts);
+  static_cast<void>(fixture.pass(shrinkAt));
+  require(experts.units() == 3 && experts.shrinks == 1,
+          "critical pressure did not shrink the pool above its floor");
+  static_cast<void>(fixture.pass(shrinkAt + 1.0));
+  require(experts.units() == 3,
+          "the pool regrew immediately after a critical host shrink without waiting the quiet period");
+  static_cast<void>(fixture.pass(shrinkAt + kRegrowQuietSeconds - 0.5));
+  require(experts.units() == 3, "the pool regrew before the quiet period elapsed after a host shrink");
+  static_cast<void>(fixture.pass(shrinkAt + kRegrowQuietSeconds));
+  require(experts.units() == 4, "the pool did not regrow once the quiet period elapsed after a host shrink");
+}
+
 } // namespace
 
 // memory-ledger [--list] [--filter ...]

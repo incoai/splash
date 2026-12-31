@@ -723,8 +723,9 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
   }
   // The outcome before the host exemption below, which is never free of cost.
   const bool metAtNoCost = result.outcome == FreeOutcome::Met && !(run && run->costly);
-  // A unit regrown now would go to this request's next claim; one met at no cost does not restart the wait.
-  if (spec.requestId && !metAtNoCost)
+  // A unit regrown now would go to this request's next claim or undo a costly host shrink; one met at no cost does
+  // not restart the 30 s quiet wait.
+  if ((spec.requestId || spec.cls == ClaimClass::Host) && !metAtNoCost)
     quietSinceSeconds_ = nowSeconds_;
   // Logged as met past the host: such a prefill runs at its full rate and must not read as short.
   const bool exempted =
