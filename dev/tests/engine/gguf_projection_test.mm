@@ -2623,7 +2623,7 @@ void splitHeads(MetalBackend &backend) {
       static_cast<void>(backend.submitCommandAsync(load.dispatches()).wait());
       Projection plain = projection({&whole}, N), head(N, K, BlockWeights{{split}});
       plain.destination = head.destination = FloatOutput::Float32;
-      for (const uint32_t rows : {1u, 9u, 20u, 70u}) {
+      for (const uint32_t rows : {1u, 8u, 9u, 20u, 70u}) {
         const uint32_t storage = prefillStorageRows(rows);
         std::vector<float> values = activations(Inputs::Dense, rows, K);
         for (size_t k = 0; bound && k < values.size(); ++k) values[k] = k % 2 ? 1 : -1;

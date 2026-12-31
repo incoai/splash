@@ -1507,9 +1507,37 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
           "fp32 rows were written into a bf16 output");
   require(graph.empty(), "an invalid fp32 block projection encoded a dispatch");
   (void)linear.add(graph, fp32Buffers, head, fp32);
-  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m16",
+  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m8",
           "the fp32 block projection did not encode its fp32 kernel (" +
               (graph.dispatches().empty() ? std::string("none") : std::string(graph.dispatches()[0].pipelineName)) + ")");
+  // Boundary between _m8 (rows <= 8) and _m16 (9 <= rows <= 16) on both addGgufMatrix and addRankedHead.
+  {
+    const LinearPlan fp32m16 = Linear::plan({{5120, 17408}, 9}, {.tile = LinearTile::GgufMatrix}, FloatOutput::Float32);
+    LinearBuffers m16Buffers{.input = allocate(backend, uint64_t{fp32m16.storageRows()} * 17408 * 2),
+                             .output = allocate(backend, uint64_t{fp32m16.storageRows()} * 5120 * sizeof(float))};
+    metal::CommandGraph m16Graph;
+    (void)linear.add(m16Graph, m16Buffers, head, fp32m16);
+    require(m16Graph.dispatches().size() == 1 && m16Graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m16",
+            "a 9-row fp32 matrix projection did not step up from _m8 to _m16");
+    constexpr uint64_t splitGroups = uint64_t{5120} * 17408 / 32;
+    QuantizedSegment splitSeg = QuantizedSegment::planes(
+        GGUF_FMT_Q80, 5120, 17408, allocate(backend, splitGroups * QUANT_LEADING_BYTES),
+        allocate(backend, splitGroups * (32 - QUANT_LEADING_BYTES)), allocate(backend, splitGroups * 2));
+    splitSeg.codes = QuantizedSegment::Codes::Split;
+    splitSeg.norms = allocate(backend, 5120 * sizeof(float));
+    Projection rankedHead(5120, 17408, BlockWeights{{splitSeg}});
+    rankedHead.destination = FloatOutput::Float32;
+    for (const auto &[rankedRows, expectedKernel] :
+         {std::pair{8U, std::string_view("gguf_matrix_ranked_m8")}, {9U, std::string_view("gguf_matrix_ranked_m16")}}) {
+      metal::CommandGraph rankedGraph;
+      const LinearBuffers rankedBuffers{.input = allocate(backend, uint64_t{16} * 17408 * 2),
+                                        .output = allocate(backend, uint64_t{rankedRows} * 5120 * sizeof(float))};
+      linear.addRankedHead(rankedGraph, rankedBuffers, rankedHead, rankedRows,
+                           {allocate(backend, uint64_t{rankedRows} * sizeof(GgufRankedRow)), 16, 5120});
+      require(rankedGraph.dispatches().size() == 2 && rankedGraph.dispatches()[1].pipelineName == expectedKernel,
+              "a ranked head of " + std::to_string(rankedRows) + " rows did not encode " + std::string(expectedKernel));
+    }
+  }
   for (const LinearConfig config : {LinearConfig{.tile = LinearTile::GgufStaged}, {.tile = LinearTile::GgufRegister}}) {
     const LinearPlan plan = Linear::plan({{5120, 17408}, 8}, config, FloatOutput::Float32);
     const LinearScratchSize size = plan.scratchSize();

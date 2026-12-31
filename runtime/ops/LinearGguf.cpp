@@ -841,7 +841,8 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
                     std::ranges::all_of(segments, [](const auto &s) { return s.formatId == GGUF_FMT_Q4K; });
   const MatrixRowGroups groups = wide ? MatrixRowGroups{1, wideRows} : matrixRowGroups(w.rows);
   const uint32_t walk = matrixWalkGroups(policy.matrixSplits, w.rows, w.matrix.inputSize, calibration_.cores);
-  const std::string rows = (groups.groups > 1 ? "_w" : "_m") + std::to_string(groups.rows);
+  const uint32_t kernelRows = groups.groups == 1 && w.rows <= 8 ? 8 : groups.rows;
+  const std::string rows = (groups.groups > 1 ? "_w" : "_m") + std::to_string(kernelRows);
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
     metal::BufferList bindings{b.input, s.plane0, s.plane1Slot(), s.meta, output};
@@ -894,14 +895,14 @@ void Linear::addRankedHead(metal::CommandGraph &graph, const LinearBuffers &b, c
     throw std::invalid_argument("invalid ranked head");
   const QuantizedSegment &s = head.blocks().segments.front();
   const uint32_t n = head.outputSize, k = head.inputSize;
-  const uint32_t storage = matrixStorageRows(rows);
+  const uint32_t storage = matrixStorageRows(rows), kernelRows = rows <= 8 ? 8 : storage;
   requireSegmentPlanes(s, "ranked head");
   requireBytes(s.norms, uint64_t{n} * sizeof(float), "ranked head norms");
   requireBytes(b.input, uint64_t{storage} * k * 2, "ranked head input");
   requireBytes(b.output, uint64_t{rows} * n * sizeof(float), "ranked head output");
   requireBytes(ranks.rows, uint64_t{rows} * sizeof(GgufRankedRow), "ranked rows");
   graph.add("gguf_rank_rows", {b.input, ranks.rows}, k, {rows, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
-  graph.add("gguf_matrix_ranked_m" + std::to_string(storage),
+  graph.add("gguf_matrix_ranked_m" + std::to_string(kernelRows),
             {b.input, s.plane0, s.plane1, s.meta, s.norms, ranks.rows, b.output},
             GgufRankedParams{{rows, k, n, 0, s.kernelFormat(), 1}, ranks.most, ranks.tokens},
             {n / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});

@@ -16,42 +16,51 @@ struct Planes {
   device uchar *w0, *w1, *meta;
 };
 
+// The rows of one fold of a row group of Rows rows: 16 for full fragments, 8 for _m8.
+constexpr ushort fold_rows(ushort rows) { return rows < GGUF_FRAGMENT_ROWS ? rows : ushort(GGUF_FRAGMENT_ROWS); }
+constexpr uint fold_outputs(ushort fold) { return uint(fold) * GGUF_COLUMN_COLUMNS / GGUF_COLUMN_THREADS; }
+static_assert(fold_outputs(GGUF_FRAGMENT_ROWS) == 2 && fold_outputs(kMatrixShortRows) == 1);
+
+// Keep 16-row parts on _m8 too so threadgroup residency stays 1 TG/core under cold weight streaming.
 struct Shared {
   half2 table[kQuantPairTableEntries];
-  float parts[GGUF_COLUMN_SPLITS][GGUF_FRAGMENT_ROWS][GGUF_COLUMN_COLUMNS];
+  alignas(16) float parts[GGUF_COLUMN_SPLITS][GGUF_FRAGMENT_ROWS][GGUF_COLUMN_COLUMNS];
   uint arrival;
 };
 
-// Elements t and t + 256 of a fragment's 16 x 32.
-constant constexpr uint kOutputs = GGUF_FRAGMENT_ROWS * GGUF_COLUMN_COLUMNS / GGUF_COLUMN_THREADS;
-
 // The (column tile, row group) of threadgroup x; Walked, the row groups go in blocks of `block`, 0 all of them.
-template <ushort Fragments, bool Walked> inline uint2 walk(uint x, uint width, uint rows, uint block) {
+template <ushort Rows, bool Walked> inline uint2 walk(uint x, uint width, uint rows, uint block) {
   if (!Walked) return uint2(x, 0);
-  constexpr uint kGroupRows = Fragments * GGUF_FRAGMENT_ROWS;
+  constexpr uint kGroupRows = Rows;
   return row_group_walk(x, width, (rows + kGroupRows - 1) / kGroupRows, block);
 }
 
 // The live rows' sums over groups [begin, end) of K; own[f][o]: element tid + o * GGUF_COLUMN_THREADS of fragment f.
-template <class F, ushort Fragments, bool Walked>
+template <class F, ushort Rows, bool Walked, ushort Fragments = (Rows + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS,
+          uint Outputs = fold_outputs(fold_rows(Rows))>
 inline void tile_sums(device const bfloat *rows, uint K, Planes planes, uint column0, uint begin, uint end, uint live,
-                      uint sg, uint lane, threadgroup Shared &shared, thread float (&own)[Fragments][kOutputs]) {
+                      uint sg, uint lane, threadgroup Shared &shared, thread float (&own)[Fragments][Outputs],
+                      bool prior_shared_reads = false) {
+  constexpr uint kFoldRows = fold_rows(Rows);
   const uint tid = sg * 32 + lane;
   quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
   const auto fold = [&](ushort fi, auto elements) __attribute__((always_inline)) {
     // Rows past the live ones are padding.
-    const uint first = uint(fi) * GGUF_FRAGMENT_ROWS, count = live > first ? min(live - first, GGUF_FRAGMENT_ROWS) : 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    elements([&](uint row, uint column, float v) __attribute__((always_inline)) {
-      if (row < count) shared.parts[sg][row][column] = v;
+    const uint first = uint(fi) * kFoldRows, count = live > first ? min(live - first, kFoldRows) : 0;
+    if (prior_shared_reads || fi > 0 || F::Kind == QuantCodebook) threadgroup_barrier(mem_flags::mem_threadgroup);
+    elements([&](uint row, uint column, float4 v) __attribute__((always_inline)) {
+      if (row < count)
+        *reinterpret_cast<threadgroup float4 *>(&shared.parts[sg][row][column ^ ((row & 7u) << 2)]) = v;
     });
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-    for (uint o = 0; o < kOutputs; ++o) {
-      const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS;
+    for (uint o = 0; o < Outputs; ++o) {
+      const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                 column = index % GGUF_COLUMN_COLUMNS;
       if (row >= count) continue;
+      const uint swizzled = column ^ ((row & 7u) << 2);
       float total = 0.0f;
-      for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][index % GGUF_COLUMN_COLUMNS];
+      for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][swizzled];
       own[fi][o] = total;
     }
   };
@@ -59,34 +68,33 @@ inline void tile_sums(device const bfloat *rows, uint K, Planes planes, uint col
     matrix_sums<F, decltype(tile_rows)::value>(rows, K, planes.w0, planes.w1, planes.meta, column0, begin + sg, end,
                                                GGUF_COLUMN_SPLITS, shared.table, ushort(lane), fold);
   };
-  // Selected once, outside the K loop.
-  constexpr bool shortTile = Fragments == 1 && (F::Id == GGUF_FMT_Q4K || is_same<F, FmtAF4G64>::value ||
-                                                is_same<F, FmtAF4G128>::value);
-  if (shortTile && live <= 8)
-    sums(integral_constant<ushort, 8>());
-  else if (Walked && live <= GGUF_FRAGMENT_ROWS)
+  // Selected once, outside the K loop; plans up to 8 rows run their own _m8 pipelines.
+  if (Walked && live <= GGUF_FRAGMENT_ROWS)
     sums(integral_constant<ushort, GGUF_FRAGMENT_ROWS>());
   else
-    sums(integral_constant<ushort, Fragments * GGUF_FRAGMENT_ROWS>());
+    sums(integral_constant<ushort, Rows>());
 }
 // Calls fn(row of the group, column of the tile, element).
-template <ushort Fragments, class Fn>
-inline void each_element(uint live, uint tid, thread float (&own)[Fragments][kOutputs], Fn fn) {
+template <ushort Rows, ushort Fragments, uint Outputs, class Fn>
+inline void each_element(uint live, uint tid, thread float (&own)[Fragments][Outputs], Fn fn) {
+  constexpr uint kFoldRows = fold_rows(Rows);
 #pragma unroll
   for (ushort fi = 0; fi < Fragments; ++fi)
 #pragma unroll
-    for (uint o = 0; o < kOutputs; ++o) {
-      const uint index = tid + o * GGUF_COLUMN_THREADS, row = fi * GGUF_FRAGMENT_ROWS + index / GGUF_COLUMN_COLUMNS;
+    for (uint o = 0; o < Outputs; ++o) {
+      const uint index = tid + o * GGUF_COLUMN_THREADS, row = fi * kFoldRows + index / GGUF_COLUMN_COLUMNS;
       if (row < live) fn(row, index % GGUF_COLUMN_COLUMNS, own[fi][o]);
     }
 }
 
-template <GgufEpilogue Ep, ushort Fragments, bool Walked, class Out>
+template <GgufEpilogue Ep, ushort Rows, bool Walked, class Out>
 inline void project(device const bfloat *input, Planes planes, device const bfloat *aux, device Out *output,
                     device coherent(device) float *partials, device atomic_uint *counters, const GgufColumnParams p,
                     uint tile, uint split, uint rows_group, uint sg, uint lane, threadgroup Shared &shared) {
+  constexpr ushort Fragments = (Rows + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS;
+  constexpr uint kOutputs = fold_outputs(fold_rows(Rows));
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
-  constexpr uint kGroupRows = Fragments * GGUF_FRAGMENT_ROWS;
+  constexpr uint kGroupRows = Rows;
   const uint row0 = rows_group * kGroupRows, live = min(p.rows - row0, kGroupRows);
   // Simdgroup s takes every GGUF_COLUMN_SPLITS-th group from its s-th: one stream of the planes a threadgroup.
   const uint begin = split * groups / p.splits, end = (split + 1) * groups / p.splits;
@@ -100,10 +108,10 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
   };
   float own[Fragments][kOutputs];
   output_formats<Out>()(p.format, [&](auto f) {
-    tile_sums<decltype(f), Fragments, Walked>(input + ulong(row0) * K, K, planes, column0, begin, end, live, sg, lane,
-                                              shared, own);
+    tile_sums<decltype(f), Rows, Walked>(input + ulong(row0) * K, K, planes, column0, begin, end, live, sg, lane,
+                                         shared, own);
   });
-  each_element(live, tid, own, [&](uint row, uint column, float total) {
+  each_element<Rows>(live, tid, own, [&](uint row, uint column, float total) {
     if (p.splits > 1) partials[partial(split, row, column)] = total;
     else store(row, column, total);
   });
@@ -141,10 +149,12 @@ inline void rank(device RankedRow &row, uint most, uint key, uint lane) {
 }
 // The leading bits give each logit to within `norms` times the row's norm. Where that reaches a row's floor, the tile
 // reads its whole codes: every logit at or above the last floor is then the whole head's, bit for bit.
-template <ushort Fragments>
+template <ushort Rows>
 inline void project_ranked(device const bfloat *input, Planes planes, device const float *norms,
                            device RankedRow *ranked, device float *output, constant GgufRankedParams &params, uint tile,
                            uint sg, uint lane, threadgroup Shared &shared) {
+  constexpr ushort Fragments = (Rows + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS;
+  constexpr uint kFoldRows = fold_rows(Rows), kOutputs = fold_outputs(kFoldRows);
   const GgufColumnParams p = params.column;
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32, live = p.rows;
   const uint column0 = tile * GGUF_COLUMN_COLUMNS;
@@ -152,9 +162,9 @@ inline void project_ranked(device const bfloat *input, Planes planes, device con
   output_formats<float>()(p.format, [&](auto f) {
     typedef decltype(f) F;
     if constexpr (F::Id & GGUF_FMT_SPLIT) {
-      tile_sums<typename F::Leading, Fragments, false>(input, K, planes, column0, 0, groups, live, sg, lane, shared, own);
+      tile_sums<typename F::Leading, Rows, false>(input, K, planes, column0, 0, groups, live, sg, lane, shared, own);
       bool reaches = false;
-      each_element(live, tid, own, [&](uint row, uint column, float value) {
+      each_element<Rows>(live, tid, own, [&](uint row, uint column, float value) {
         const float most = value + norms[column0 + column] * ranked[row].norm;
         reaches |= logit_key(most) >= atomic_load_explicit(&ranked[row].floor, memory_order_relaxed);
       });
@@ -165,38 +175,40 @@ inline void project_ranked(device const bfloat *input, Planes planes, device con
       float reached = 0.0f;
       for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) reached += shared.parts[s][0][0];
       if (reached == 0.0f) return;
-      tile_sums<F, Fragments, false>(input, K, planes, column0, 0, groups, live, sg, lane, shared, own);
+      tile_sums<F, Rows, false>(input, K, planes, column0, 0, groups, live, sg, lane, shared, own, true);
       // A simdgroup's elements o are a row's columns.
 #pragma unroll
       for (ushort fi = 0; fi < Fragments; ++fi)
 #pragma unroll
         for (uint o = 0; o < kOutputs; ++o) {
-          const uint row = fi * GGUF_FRAGMENT_ROWS + o * GGUF_COLUMN_SPLITS + sg;
+          const uint row = fi * kFoldRows + o * GGUF_COLUMN_SPLITS + sg;
           if (row >= live) continue;
           const uint key = simd_max(column0 + lane < params.tokens ? logit_key(own[fi][o]) : kNoKey);
           rank(ranked[row], params.most, key, lane);
         }
     }
   });
-  each_element(live, tid, own, [&](uint row, uint column, float value) {
+  each_element<Rows>(live, tid, own, [&](uint row, uint column, float value) {
     output[ulong(row) * p.out_stride + column0 + column] = value;
   });
 }
 
 // A hyper-connection mix's up projection (LinearEpilogue::HyperMix): adds normalized * sigmoid(sum) of streams 0..3,
 // in order, into each output's running average, so a value is the same bits on any grouping.
-template <ushort Fragments, bool Walked>
+template <ushort Rows, bool Walked>
 inline void project_hyper_mix(device const bfloat *input, Planes planes, device const bfloat *normalized,
                               device bfloat *output, const GgufColumnParams p, uint tile, uint rows_group, uint sg,
                               uint lane, threadgroup Shared &shared) {
+  constexpr ushort Fragments = (Rows + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS;
+  constexpr uint kFoldRows = fold_rows(Rows), kOutputs = fold_outputs(kFoldRows);
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
   const uint hidden = p.out_stride / HYPER_CONNECTION_MAXIMUM_STREAMS;
-  constexpr uint kGroupRows = Fragments * GGUF_FRAGMENT_ROWS;
+  constexpr uint kGroupRows = Rows;
   const uint row0 = rows_group * kGroupRows, live = min(p.rows - row0, kGroupRows);
   const uint out_col0 = tile * GGUF_COLUMN_COLUMNS;
   const auto live_rows = [&](ushort fi) {
-    const uint first = uint(fi) * GGUF_FRAGMENT_ROWS;
-    return live > first ? min(live - first, GGUF_FRAGMENT_ROWS) : 0;
+    const uint first = uint(fi) * kFoldRows;
+    return live > first ? min(live - first, kFoldRows) : 0;
   };
   float mix_sum[Fragments][kOutputs];
 #pragma unroll
@@ -210,9 +222,10 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
       const uint stream_col0 = stream * hidden + out_col0;
       const auto fold = [&](ushort fi, auto elements) __attribute__((always_inline)) {
         const uint rows = live_rows(fi);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        elements([&](uint row, uint col, float v) __attribute__((always_inline)) {
-          if (row < rows) shared.parts[sg][row][col] = v;
+        if (stream > 0 || fi > 0 || F::Kind == QuantCodebook) threadgroup_barrier(mem_flags::mem_threadgroup);
+        elements([&](uint row, uint col, float4 v) __attribute__((always_inline)) {
+          if (row < rows)
+            *reinterpret_cast<threadgroup float4 *>(&shared.parts[sg][row][col ^ ((row & 7u) << 2)]) = v;
         });
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
@@ -220,20 +233,21 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
           const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
                      col = index % GGUF_COLUMN_COLUMNS;
           if (row >= rows) continue;
+          const uint swizzled = col ^ ((row & 7u) << 2);
           float total = 0.0f;
-          for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][col];
-          const ulong norm_at = ulong(row0 + fi * GGUF_FRAGMENT_ROWS + row) * p.out_stride + stream_col0 + col;
+          for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][swizzled];
+          const ulong norm_at = ulong(row0 + fi * kFoldRows + row) * p.out_stride + stream_col0 + col;
           mix_sum[fi][o] = hyper_mix_accum(mix_sum[fi][o], float(normalized[norm_at]), float(bfloat(total)));
         }
       };
-      const auto sums = [&](auto fragments) __attribute__((always_inline)) {
-        constexpr ushort rows = decltype(fragments)::value * GGUF_FRAGMENT_ROWS;
-        matrix_sums<F, rows>(input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, stream_col0, sg,
-                             groups, GGUF_COLUMN_SPLITS, shared.table, ushort(lane), fold);
+      const auto sums = [&](auto tile_rows) __attribute__((always_inline)) {
+        matrix_sums<F, decltype(tile_rows)::value>(input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta,
+                                                   stream_col0, sg, groups, GGUF_COLUMN_SPLITS, shared.table,
+                                                   ushort(lane), fold);
       };
       // A last group of at most one fragment's live rows runs that fragment alone.
-      if (Walked && live <= GGUF_FRAGMENT_ROWS) sums(integral_constant<ushort, 1>());
-      else sums(integral_constant<ushort, Fragments>());
+      if (Walked && live <= GGUF_FRAGMENT_ROWS) sums(integral_constant<ushort, GGUF_FRAGMENT_ROWS>());
+      else sums(integral_constant<ushort, Rows>());
     }
   });
 #pragma unroll
@@ -243,7 +257,7 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
       const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
                  col = index % GGUF_COLUMN_COLUMNS;
       if (row >= live_rows(fi)) continue;
-      output[ulong(row0 + fi * GGUF_FRAGMENT_ROWS + row) * hidden + out_col0 + col] = hyper_mix_finish(mix_sum[fi][o]);
+      output[ulong(row0 + fi * kFoldRows + row) * hidden + out_col0 + col] = hyper_mix_finish(mix_sum[fi][o]);
     }
 }
 
@@ -398,8 +412,9 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
     threadgroup gguf_matrix::Shared shared;                                                                    \
     gguf_matrix::project_ranked<F>(input, {w0, w1, meta}, norms, ranked, output, p, group.x, sg, lane, shared); \
   }
-GGUF_MATRIX_RANKED(gguf_matrix_ranked_m16, 1)
-GGUF_MATRIX_RANKED(gguf_matrix_ranked_m32, 2)
+GGUF_MATRIX_RANKED(gguf_matrix_ranked_m8, 8)
+GGUF_MATRIX_RANKED(gguf_matrix_ranked_m16, 16)
+GGUF_MATRIX_RANKED(gguf_matrix_ranked_m32, 32)
 #undef GGUF_MATRIX_RANKED
 // Empties a row's ranks and takes its input's norm.
 kernel void gguf_rank_rows(device const bfloat *input [[buffer(0)]], device GgufRankedRow *ranked [[buffer(1)]],
@@ -452,12 +467,13 @@ kernel void gguf_split_norms(device uchar *w0 [[buffer(0)]], device uchar *w1 [[
   moved = simd_sum(moved), whole = simd_sum(whole);
   if (lane == 0) norms[row] = sqrt(moved) * (1.0f + 0x1p-10f) + sqrt(whole) * 0x1p-11f;
 }
-GGUF_MATRIX_ROWS(1, false, m16)
-GGUF_MATRIX_ROWS(2, false, m32)
-GGUF_MATRIX_ROWS(2, true, w32)
+GGUF_MATRIX_ROWS(8, false, m8)
+GGUF_MATRIX_ROWS(16, false, m16)
+GGUF_MATRIX_ROWS(32, false, m32)
+GGUF_MATRIX_ROWS(32, true, w32)
 // Unsplit plain Q4_K projections of 33-48 rows can share one group instead of walking two.
-GGUF_MATRIX_PLAIN(gguf_matrix_a_m48, EpNone, bfloat, 3, false)
-GGUF_MATRIX_FUSED(gguf_matrix_fused_m48, 3, false)
+GGUF_MATRIX_PLAIN(gguf_matrix_a_m48, EpNone, bfloat, 48, false)
+GGUF_MATRIX_FUSED(gguf_matrix_fused_m48, 48, false)
 #undef GGUF_MATRIX_ROWS
 // Grid (the segments' output blocks, K partitions); _m<R> takes up to R rows, `s` stages its weights.
 #define GGUF_MATRIX_TRELLIS(Name, Out, Residual, R, Staged)                                                    \
