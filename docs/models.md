@@ -190,6 +190,7 @@ default:
 | --- | --- |
 | `NVFP4`, `W4A16_NVFP4` | NVFP4 in groups of 16 |
 | `FP8` | FP8, one scale a tensor |
+| `FP8_PER_CHANNEL_PER_TOKEN` | FP8, one scale a row (1D `[rows]` `weight_scale`) |
 | `FP8_PB_WO`, `FP8_BLOCK_SCALES` | FP8, one scale for each 128 × 128 block |
 | `MXFP8` | MXFP8 in groups of 32 |
 
