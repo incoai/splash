@@ -132,6 +132,9 @@ inline void radix_select_row(Scores s, uint columns, uint words, device uint *bi
   }
   for (uint i = tid; i < kBins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Zero candidate_count after the entry barrier so callers that read it before entering cannot race with
+  // tid == 0, while needing no extra barrier after radix_threshold.
+  if (tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
   constexpr uint kShift0 = 31 - kRadixBits;
   for (uint b = tid; b < columns; b += Threads)
     atomic_fetch_add_explicit(&x.histogram[(radix_bits(s, b) >> kShift0) & (kBins - 1)], 1u, memory_order_relaxed);
@@ -145,8 +148,6 @@ inline void radix_select_row(Scores s, uint columns, uint words, device uint *bi
   bool all = threshold.all != 0;
   // The first bin fits: write the bitmap in one read, and gather that bin's scores for the later passes.
   if (all || threshold.count <= kRadixCandidates) {
-    if (!all && tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint per = (words + kSimdgroups - 1) / kSimdgroups;
     const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
     for (uint w = w0; w < w1; ++w) {
@@ -157,8 +158,16 @@ inline void radix_select_row(Scores s, uint columns, uint words, device uint *bi
       uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
       if (w == columns / 32) word |= 1u << (columns % 32);
       if (lane == 0) bits[w] = word;
-      if (!all && b < columns && top == bin0)
-        x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = uint2(v, b);
+      if (!all) {
+        const bool eq = b < columns && top == bin0;
+        const uint eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(eq)));
+        if (eq_mask) {
+          uint base = 0;
+          if (lane == 0) base = atomic_fetch_add_explicit(&x.candidate_count, popcount(eq_mask), memory_order_relaxed);
+          base = simd_broadcast_first(base);
+          if (eq) x.candidates[base + popcount(eq_mask & ((1u << lane) - 1u))] = uint2(v, b);
+        }
+      }
     }
     if (all) return;
     threadgroup_barrier(mem_flags::mem_threadgroup);

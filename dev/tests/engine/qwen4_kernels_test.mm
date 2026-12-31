@@ -2918,6 +2918,27 @@ void streamElementsTest(MetalBackend &backend, uint32_t hidden, uint32_t rows) {
                   " are the fp32 ones rounded, and the kernels write the same beside them");
 }
 
+void qsaProjectKeysUnalignedView(MetalBackend &backend) {
+  constexpr uint32_t D = kQsaDimension;
+  std::mt19937 rng(41);
+  const std::vector<float> input = randoms(rng, D, 1.0f);
+  MetalBuffer srcBacking = scratch(backend, 4 + uint64_t{D} * sizeof(float));
+  MetalBuffer dstBacking = scratch(backend, 4 + uint64_t{D} * sizeof(uint16_t));
+  std::memset(dstBacking.contents(), 0x5A, dstBacking.sizeBytes());
+  std::memcpy(static_cast<char *>(srcBacking.contents()) + 4, input.data(), uint64_t{D} * sizeof(float));
+  const MetalBuffer key = backend.view(srcBacking, 4, uint64_t{D} * sizeof(float));
+  const MetalBuffer keys = backend.view(dstBacking, 4, uint64_t{D} * sizeof(uint16_t));
+  const MetalBuffer layout = upload(backend, std::vector<ops::LaneRows>{{0, 1}});
+  CommandGraph graph;
+  ops::BlockIndexer::addProjectKeys(graph, key, keys, layout, {1, 1, 1});
+  run(backend, graph);
+  std::vector<uint16_t> got(D);
+  std::memcpy(got.data(), static_cast<char *>(dstBacking.contents()) + 4, uint64_t{D} * sizeof(uint16_t));
+  bool ok = true;
+  for (uint32_t i = 0; i < D; ++i) ok &= (got[i] == bf16(input[i]));
+  check(ok, "QSA addProjectKeys handles 4-byte-offset views bit-for-bit");
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -3006,6 +3027,7 @@ int main(int argc, const char *argv[]) {
         qsaPackedLanes(backend);
         qsaCommitLayers(backend);
         qsaProjectPackedLanes(backend);
+        qsaProjectKeysUnalignedView(backend);
         qsaScratchCoversWindow(backend);
         qsaRollbackTest(backend);
         qsaSelectRefusesNarrowScratch(backend);
