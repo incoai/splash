@@ -1,0 +1,170 @@
+{
+  "case": "M074",
+  "runner_sha256": "d7ff90d42ca3e1cd8d8dc0f71fb8e48940d0dc6bba8fd07228fe33c385b50157",
+  "media_versions": {
+    "av": "18.1.0",
+    "pillow": "12.3.0",
+    "numpy": "2.5.2"
+  },
+  "line": 738,
+  "prompt_sha256": "e4f1e6550ab27ca5cb5240d9a288648936f3627cef6d4762b5ea0fb083290684",
+  "draft_seed": 0,
+  "refine_noise_seed": 2,
+  "recipe": {
+    "adapter": "loras/pika_h3_flex_fl2va_v1_bf16.safetensors",
+    "draft": [
+      832,
+      480
+    ],
+    "target": [
+      1344,
+      768
+    ],
+    "frames": 124,
+    "fps": 24,
+    "renoise": true,
+    "video": [
+      1.0,
+      0.972972972972973,
+      0.9230769230769231,
+      0.8,
+      0.5714285714285715,
+      0.3333333333333333,
+      0.0
+    ],
+    "audio": [
+      1.0,
+      0.9,
+      0.75,
+      0.5,
+      0.25000000000000006,
+      0.1111111111111111,
+      0.0
+    ]
+  },
+  "complete": true,
+  "stages": {
+    "assets": {
+      "seconds": 3.055739875882864,
+      "peak_allocated_bytes": 11264,
+      "peak_reserved_bytes": 2097152
+    },
+    "conditioning": {
+      "seconds": 50.27456045337021,
+      "peak_allocated_bytes": 66730980864,
+      "peak_reserved_bytes": 66756542464
+    },
+    "load": {
+      "seconds": 48.92845679447055,
+      "peak_allocated_bytes": 78967518720,
+      "peak_reserved_bytes": 78997618688
+    },
+    "draft": {
+      "seconds": 11.762166516855359,
+      "peak_allocated_bytes": 82539988992,
+      "peak_reserved_bytes": 83793805312
+    },
+    "noise": {
+      "seconds": 0.00015281327068805695,
+      "peak_allocated_bytes": 78987488256,
+      "peak_reserved_bytes": 83793805312
+    },
+    "round_trip": {
+      "seconds": 21.54559595696628,
+      "peak_allocated_bytes": 80775773696,
+      "peak_reserved_bytes": 83793805312
+    },
+    "lanczos": {
+      "seconds": 2.2379503659904003,
+      "peak_allocated_bytes": 78987488256,
+      "peak_reserved_bytes": 83793805312
+    },
+    "control_mux": {
+      "seconds": 1.1224634479731321,
+      "peak_allocated_bytes": 78987488256,
+      "peak_reserved_bytes": 83793805312
+    },
+    "reencoded_resize": {
+      "seconds": 14.527426291257143,
+      "peak_allocated_bytes": 86539259392,
+      "peak_reserved_bytes": 91318386688
+    },
+    "reencoded_step": {
+      "seconds": 6.923063049092889,
+      "peak_allocated_bytes": 87989420032,
+      "peak_reserved_bytes": 97811169280
+    },
+    "reencoded_decode_mux": {
+      "seconds": 49.561269557103515,
+      "peak_allocated_bytes": 83638212608,
+      "peak_reserved_bytes": 97811169280
+    },
+    "latent_resize": {
+      "seconds": 0.0047159213572740555,
+      "peak_allocated_bytes": 79001863168,
+      "peak_reserved_bytes": 97811169280
+    },
+    "latent_step": {
+      "seconds": 6.838851403445005,
+      "peak_allocated_bytes": 87989473280,
+      "peak_reserved_bytes": 97811169280
+    },
+    "latent_decode_mux": {
+      "seconds": 49.63895748741925,
+      "peak_allocated_bytes": 83638212608,
+      "peak_reserved_bytes": 97811169280
+    },
+    "verify_and_score": {
+      "seconds": 10.955836774781346,
+      "peak_allocated_bytes": 33555456,
+      "peak_reserved_bytes": 35651584
+    }
+  },
+  "gpu": "NVIDIA H200",
+  "gpu_bytes": 150109880320,
+  "torch": "2.13.0+cu129",
+  "cuda": "12.9",
+  "base_manifest": {
+    "repo_id": "MiniMaxAI/MiniMax-H3",
+    "revision": "42ed227ee7df40d41602854ae760620d6eb651fe"
+  },
+  "adapter_sha256": "8ed6115d647ab11c1b38d04e63c4c6e1594128ae312f7b5635cd50563b7b9327",
+  "policy": "bf16_conditioning_v1",
+  "sha256": {
+    "draft_video": "e3d3b20e4ba9994fb99566b02f00a74d6fbfc5e5e23607f986689447a5030ca3",
+    "draft_audio": "7cc124679b561b4e82fec37659be1da226e69310f43d620e0699adf9468afe78",
+    "target_text": "4d802d9ef0c90ff53858beea0ef9d75d2aec521b2fc4d4415cbf186a60fcae6c",
+    "target_tags": "d335b3bc1461ed30f75513e7c17ed90d15c756ef02e8911aee0c66b1bddaf425",
+    "noise_video": "3339565775d0181404340c6e45b69984e7bd66e92a24bdd88bfe4da9561e1290",
+    "noise_audio": "173b2e3f91d047b572c53013959ffa26a0b17f4433664a0d65db1511df00ef8d",
+    "lanczos_rgb": "2cb7a208ba9dae3d7f540f5b81c28d1b4680ea9944ec3043dd4013d2020fe10c"
+  },
+  "order": [
+    "reencoded",
+    "latent"
+  ],
+  "post_draft_seconds": {
+    "lanczos": 24.906009770929813,
+    "latent": 56.482677625492215,
+    "reencoded": 94.79545803368092
+  },
+  "fidelity_to_lanczos_rgb": {
+    "lanczos": {
+      "mean_psnr_db": 40.36369894984508,
+      "exact_frames": 0,
+      "mean_ssim": 0.9868561922199371
+    },
+    "latent": {
+      "mean_psnr_db": 23.070936205804212,
+      "exact_frames": 0,
+      "mean_ssim": 0.7223757411775166
+    },
+    "reencoded": {
+      "mean_psnr_db": 33.347419580107186,
+      "exact_frames": 0,
+      "mean_ssim": 0.9547747802290523
+    }
+  },
+  "wall_seconds": 282.10270824097097,
+  "peak_allocated_bytes": 87989473280
+}
