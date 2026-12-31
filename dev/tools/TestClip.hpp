@@ -1,14 +1,7 @@
 #pragma once
 
-// Short clips of drawn frames, written with AVFoundation's writer, for the
-// video decoder's test (dev/tests/engine/video_frames_test.mm) and for
-// asking a model about a video (write_test_clip.mm): on white, a red circle
-// that crosses the frame from left to right over the clip, below it the
-// second (or the frame) the frame shows in large black digits, counted from
-// 0, and along its top edge the frame's index in eight black or white
-// blocks, the highest bit at the left, which a test reads back from a
-// decoded frame (clipFrameIndex). Nothing is random: the same clip writes
-// the same frames.
+// Deterministic test clips: a red circle crossing the frame, a counter in digits below it, and the
+// frame's index as eight black or white blocks along the top, the highest bit at the left.
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreText/CoreText.h>
@@ -30,22 +23,18 @@ struct TestClip final {
   uint32_t height = 240;
   uint32_t fps = 10;
   uint32_t frames = 80;
-  // The track's transform: its frames shown turned clockwise by this many
-  // quarter turns, as a phone held upright stores them.
+  // Clockwise quarter turns of the track's transform.
   uint32_t quarterTurns = 0;
-  // The digits count frames rather than seconds.
   bool countsFrames = false;
-  // Its scene played backwards: the circle crossing from right to left and
-  // the digits counting down; the index blocks still count its frames up.
+  // The index blocks still count the frames up.
   bool reversed = false;
 };
 
-// The blocks of a frame's index fill the top tenth of the frame.
 inline constexpr uint32_t kClipIndexBits = 8;
 
 inline void drawClipFrame(CGContextRef context, const TestClip &clip, uint32_t frame) {
   const CGFloat width = clip.width, height = clip.height;
-  // Drawn top down, text upright.
+  // Top down, with upright text.
   CGContextTranslateCTM(context, 0, height);
   CGContextScaleCTM(context, 1, -1);
   CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
@@ -124,10 +113,7 @@ inline void writeTestClip(const TestClip &clip) {
     throw std::runtime_error("cannot write " + clip.path.string() + ": " +
                              writer.error.localizedDescription.UTF8String);
   [writer startSessionAtSourceTime:kCMTimeZero];
-  // Each frame is a buffer of its own, not one from the adaptor's pool: the
-  // writer manages that pool on its own queues, so a pool read from here can
-  // be released under the caller (a crash in CoreVideo) or fail to make a
-  // buffer.
+  // Not from the adaptor's pool: the writer's queues can release that pool under the caller.
   NSDictionary *frameAttributes = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}};
   CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
   for (uint32_t frame = 0; frame < clip.frames; ++frame) {
@@ -165,10 +151,7 @@ inline void writeTestClip(const TestClip &clip) {
                              writer.error.localizedDescription.UTF8String);
 }
 
-// A copy of the clip at `source` that shows `range` of it alone, its samples
-// as stored, as a passthrough trim (QuickTime's Trim) keeps them: from the
-// key frame before the range on, the frames before and after it behind the
-// track's edit, which a reader marks not to be shown.
+// A passthrough trim: samples stay as stored from the key frame before `range` on, hidden by the track's edit.
 inline void trimTestClip(const std::filesystem::path &source, const std::filesystem::path &destination,
                          CMTimeRange range) {
   NSURL *url = [NSURL fileURLWithPath:@(destination.c_str()) isDirectory:NO];
@@ -186,8 +169,7 @@ inline void trimTestClip(const std::filesystem::path &source, const std::filesys
     throw std::runtime_error("cannot trim " + source.string() + ": " + error.localizedDescription.UTF8String);
 }
 
-// The index the blocks along the top of an upright frame of a clip hold, read
-// at each block's centre: RGB rows of `width` pixels.
+// Reads the index blocks of an upright frame in RGB rows of `width` pixels.
 inline uint32_t clipFrameIndex(std::span<const uint8_t> rgb, uint32_t width, uint32_t height) {
   uint32_t index = 0;
   const uint32_t y = height / 20;

@@ -1,3 +1,4 @@
+#include "../../../runtime/ReadsInFlight.hpp"
 #include "../../../runtime/Supervision.hpp"
 #include "../../../runtime/metal/BackendInstrumentation.hpp"
 #include "../../../runtime/metal/CommandGraph.hpp"
@@ -12,6 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <mach/mach.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -39,6 +41,12 @@
 #include <vector>
 
 namespace {
+
+// ThreadSanitizer runs these too (test-sanitizers-metal), not those of "latency", whose wall-clock bounds it breaks.
+constexpr std::string_view testArea = "behaviour";
+
+// The test library every test loads: main's first argument.
+std::string metallib;
 
 using splash::metal::AllocationFailure;
 using splash::metal::BackendInstrumentation;
@@ -106,6 +114,14 @@ struct TemporaryMetallib final {
     std::string path;
 };
 
+uint64_t physicalFootprint() {
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    require(task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS,
+            "the process's memory cannot be measured");
+    return info.phys_footprint;
+}
+
 thread_local bool inCompletionHandler = false;
 IMP originalCompletedHandler = nullptr;
 IMP originalAllocatedSize = nullptr;
@@ -115,10 +131,7 @@ std::shared_future<void> releaseMemoryQuery;
 std::atomic<unsigned> completionMemoryQueries{0};
 std::atomic<unsigned> memoryQueries{0};
 
-// A graph dispatch with the production maximum of buffers and one parameter
-// struct keeps every binding inside the dispatch, each payload keeps its
-// address and alignment as the graph grows, and a list past the inline
-// capacity moves to the heap with its bindings intact, copied or moved.
+// The production maximum stays inline and aligned as the graph grows; a longer list moves to the heap intact.
 void dispatchBindingsStayInline(const MetalBuffer &buffer) {
     constexpr size_t kBindings = splash::metal::kInlineBufferBindings;
     constexpr uint32_t kFirstValue = 7;
@@ -200,8 +213,8 @@ NSUInteger delayedCompletionMemoryQuery(id device, SEL selector) {
     return reinterpret_cast<NSUInteger (*)(id, SEL)>(originalAllocatedSize)(device, selector);
 }
 
-void completionDoesNotWaitForMemoryTelemetry(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
+TEST(CompletionDoesNotWaitForMemoryTelemetry) {
+    MetalBackend backend(metallib, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     *static_cast<uint32_t *>(buffer.contents()) = 0;
     const uint32_t count = 1, increment = 7;
@@ -253,7 +266,6 @@ void completionDoesNotWaitForMemoryTelemetry(const std::string &metallibPath) {
             "an already-released ticket queried device memory again");
     require(*static_cast<uint32_t *>(buffer.contents()) == 2 * increment,
             "completion telemetry test produced the wrong result");
-    std::cout << "PASS GPU completion independent of memory telemetry\n";
 }
 
 id<MTLSharedEvent> commandWatchdogGate = nil;
@@ -405,7 +417,6 @@ void terminalCommandRecovers(const std::string &metallibPath, bool failed,
                 "delayed GPU failure was lost or misclassified: " + error);
         rejects([&] { (void)backend.submitCommandAsync({&dispatch, 1}); },
                 "Metal backend is unhealthy", "failed GPU command admitted further work");
-        std::cout << "PASS delayed GPU failure preserves its error\n";
         return;
     }
     require(error.empty(), "successful command failed: " + error);
@@ -414,9 +425,12 @@ void terminalCommandRecovers(const std::string &metallibPath, bool failed,
     std::cout << (pendingNext ? "PASS late completion preserves the next watchdog\n"
                              : "PASS terminal command completes without its callback\n");
 }
+TEST(TerminalCommandRecoversFailed) { terminalCommandRecovers(metallib, true); }
+TEST(TerminalCommandRecoversFailedAtCommit) { terminalCommandRecovers(metallib, false, true); }
+TEST(TerminalCommandRecovers) { terminalCommandRecovers(metallib, false); }
 
-void pendingCommandStillTimesOut(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
+TEST(PendingCommandStillTimesOut) {
+    MetalBackend backend(metallib, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     *static_cast<uint32_t *>(buffer.contents()) = 0;
     const uint32_t count = 1, increment = 7;
@@ -458,7 +472,7 @@ void pendingCommandStillTimesOut(const std::string &metallibPath) {
 
     // A command split at a signal, whose wait the other agent never meets,
     // times out the same way.
-    MetalBackend split(metallibPath, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
+    MetalBackend split(metallib, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
     auto splitBuffer = sharedBuffer(split, sizeof(uint32_t));
     const ComputeDispatch splitAddition = addition(splitBuffer, count, increment);
     const SharedEvent event = split.newSharedEvent();
@@ -477,7 +491,6 @@ void pendingCommandStillTimesOut(const std::string &metallibPath) {
                 splitFailure.find("sequence=1") != std::string::npos &&
                 splitFailure.find("dispatches=1") != std::string::npos,
             "a split command's timeout lost its submission diagnostics: " + splitFailure);
-    std::cout << "PASS pending GPU command watchdog and resource lifetime\n";
 }
 
 // Polls until the backend holds no allocations.
@@ -489,10 +502,36 @@ bool awaitAllocationsReleased(const MetalBackend &backend) {
     return backend.memoryStats().allocatedBytes == 0;
 }
 
+// A rejected preparation saw the owners in one order. The next command
+// binds them in reverse, including two views of the first allocation.
+TEST(RetainsReorderedViews) {
+    MetalBackend backend(metallib);
+    SharedEvent hold = backend.newSharedEvent();
+    CommandTicket ticket;
+    uint64_t bytes = 0;
+    {
+        const uint32_t one = 1;
+        const MetalBuffer a = sharedBuffer(backend, 2 * sizeof(uint32_t));
+        const MetalBuffer b = sharedBuffer(backend, sizeof(uint32_t));
+        bytes = backend.memoryStats().allocatedBytes;
+        const std::array invalid{addition(a, one, one), addition(b, one, one), addition({}, one, one)};
+        rejects([&] { backend.preparePipelines(invalid); }, "empty buffer", "an empty binding was accepted");
+        const std::array dispatches{addition(b, one, one), addition(a, one, one),
+                                    addition(backend.view(a, sizeof(uint32_t), sizeof(uint32_t)), one, one)};
+        const std::array events{EventStep{0, hold, 1, EventStep::Kind::Wait}};
+        ticket = backend.submitCommandAsync(Command{dispatches, events});
+    }
+    const uint64_t retained = backend.memoryStats().allocatedBytes;
+    hold.signal(1);
+    (void)ticket.wait();
+    require(retained == bytes && awaitAllocationsReleased(backend),
+            "a command did not keep both allocations until completion");
+}
+
 // A synchronous submission throws once the watchdog gives up on its command,
 // which keeps its allocations until the GPU ends it.
-void synchronousWaitObeysTheWatchdog(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
+TEST(SynchronousWaitObeysTheWatchdog) {
+    MetalBackend backend(metallib, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     const uint32_t count = 1, increment = 7;
     ComputeDispatch dispatch{"test_add_u32", {{0, buffer}},
@@ -528,13 +567,12 @@ void synchronousWaitObeysTheWatchdog(const std::string &metallibPath) {
     const bool released = awaitAllocationsReleased(backend);
     commandWatchdogGate = nil;
     require(released, "an abandoned command kept its allocations after the GPU ended it");
-    std::cout << "PASS synchronous wait obeys the command watchdog\n";
 }
 
 // Destroying a ticket whose command the watchdog gave up on returns while the
 // command is still pending, and the command completes once the GPU ends it.
-void abandonedTicketReturnsAfterTheWatchdog(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
+TEST(AbandonedTicketReturnsAfterTheWatchdog) {
+    MetalBackend backend(metallib, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     const uint32_t count = 1, increment = 7;
     ComputeDispatch dispatch{"test_add_u32", {{0, buffer}},
@@ -574,13 +612,12 @@ void abandonedTicketReturnsAfterTheWatchdog(const std::string &metallibPath) {
     commandWatchdogGate = nil;
     require(completed && released,
             "an abandoned command did not complete once the GPU ended it");
-    std::cout << "PASS abandoned ticket returns after the command watchdog\n";
 }
 
 // A stopped backend refuses the next submission before encoding it, and
 // stopping is not a failure: the backend stays healthy with nothing in flight.
-void stopRefusesSubmission(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+TEST(StopRefusesSubmission) {
+    MetalBackend backend(metallib);
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     const uint32_t count = 1, increment = 7;
     const ComputeDispatch dispatch{"test_add_u32", {{0, buffer}},
@@ -592,14 +629,11 @@ void stopRefusesSubmission(const std::string &metallibPath) {
     require(backend.healthy() && !backend.commandInFlight(),
             "refusing a submission while stopping marked the backend unhealthy "
             "or left a command in flight");
-    std::cout << "PASS stopped backend refuses submission\n";
 }
 
-// A shutdown gives up a synchronous wait as the watchdog does: the wait
-// throws and the backend is unhealthy, and the command keeps its allocations
-// until the GPU ends it.
-void shutdownInterruptsACommandWait(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// The backend is unhealthy then, and the command keeps its allocations until the GPU ends it.
+TEST(ShutdownInterruptsACommandWait) {
+    MetalBackend backend(metallib);
     std::atomic<bool> stop{false};
     backend.setWaitInterrupt([&] { return stop.load(); });
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
@@ -639,16 +673,12 @@ void shutdownInterruptsACommandWait(const std::string &metallibPath) {
     const bool released = awaitAllocationsReleased(backend);
     commandWatchdogGate = nil;
     require(released, "an interrupted command kept its allocations after the GPU ended it");
-    std::cout << "PASS shutdown interrupts a command wait\n";
 }
 
-// A shutdown gives up a wait for a command's tail (settleTail) as it gives up
-// a command's wait, long before the watchdog would: the wait throws and the
-// backend is unhealthy, and the tail keeps its allocations until the GPU ends
-// it.
-void shutdownInterruptsATailWait(const std::string &metallibPath) {
+// Long before the watchdog would.
+TEST(ShutdownInterruptsATailWait) {
     constexpr double kTimeoutSeconds = 30.0;
-    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, kTimeoutSeconds);
+    MetalBackend backend(metallib, kResidencyKeepAliveSeconds, kTimeoutSeconds);
     std::atomic<bool> stop{false};
     backend.setWaitInterrupt([&] { return stop.load(); });
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
@@ -702,14 +732,11 @@ void shutdownInterruptsATailWait(const std::string &metallibPath) {
     require(refused, "a release succeeded while the abandoned tail still held the buffer");
     require(kept && released, "an interrupted wait for a tail released its allocations before the GPU ended it, "
                               "or they stayed after");
-    std::cout << "PASS shutdown interrupts a tail wait\n";
 }
 
-// Destroying a ticket during a shutdown still waits for its command: only
-// wait() gives a command up for a shutdown, and only the watchdog judges the
-// backend's health meanwhile.
-void shutdownLeavesTicketTeardownToTheCommand(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// Only wait() gives a command up for a shutdown.
+TEST(ShutdownLeavesTicketTeardownToTheCommand) {
+    MetalBackend backend(metallib);
     backend.setWaitInterrupt([] { return true; });
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     const uint32_t count = 1, increment = 7;
@@ -739,14 +766,10 @@ void shutdownLeavesTicketTeardownToTheCommand(const std::string &metallibPath) {
     commandWatchdogGate = nil;
     require(waited && returned && backend.healthy(),
             "a shutdown gave up a command its ticket's teardown waits for");
-    std::cout << "PASS shutdown leaves ticket teardown to the command\n";
 }
 
-// A command that completes while its wait asks about a shutdown stays a
-// success: the wait gives up only a command still unfinished, so the backend
-// stays healthy.
-void shutdownSparesACommandThatCompletes(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+TEST(ShutdownSparesACommandThatCompletes) {
+    MetalBackend backend(metallib);
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     const uint32_t count = 1, increment = 7;
     ComputeDispatch dispatch{"test_add_u32", {{0, buffer}},
@@ -781,13 +804,12 @@ void shutdownSparesACommandThatCompletes(const std::string &metallibPath) {
     commandWatchdogGate = nil;
     require(completed && failure.empty() && backend.healthy(),
             "a shutdown gave up a command that completed: " + failure);
-    std::cout << "PASS shutdown spares a command that completes\n";
 }
 
 // Profiling times every dispatch of every command, a command of one dispatch
 // included, and hands back a completed ticket with their summed time.
-void dispatchProfilingCoversEveryCommand(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+TEST(DispatchProfilingCoversEveryCommand) {
+    MetalBackend backend(metallib);
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<uint32_t *>(buffer.contents());
     *value = 0;
@@ -828,13 +850,12 @@ void dispatchProfilingCoversEveryCommand(const std::string &metallibPath) {
             "profiling replayed a command without its event steps");
     BackendInstrumentation::setDispatchProfiling(backend, false);
     require(*value == 5, "profiling did not run each dispatch exactly once");
-    std::cout << "PASS dispatch profiling covers every command\n";
 }
 
 // Preparing a dispatch compiles its pipeline without submitting anything, so
 // its submission compiles nothing, and rejects what submission would.
-void preparedPipelinesCompileAhead(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+TEST(PreparedPipelinesCompileAhead) {
+    MetalBackend backend(metallib);
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<uint32_t *>(buffer.contents());
     *value = 0;
@@ -860,16 +881,19 @@ void preparedPipelinesCompileAhead(const std::string &metallibPath) {
     rejects([&] { backend.preparePipelines({&missing, 1}); },
             "missing Metal function: does_not_exist",
             "a dispatch of a missing function was prepared");
+    missing.constants = {3, 0, 7};
+    rejects([&] { backend.preparePipelines({&missing, 1}); },
+            "missing Metal function: does_not_exist(3,0,7)",
+            "a failed specialization did not identify its function constants");
     require(backend.healthy() &&
                 BackendInstrumentation::submittedCommands(backend) == 1,
             "a rejected preparation poisoned the backend or submitted work");
-    std::cout << "PASS prepared pipelines compile ahead\n";
 }
 
 // A dispatch's function constants specialize its pipeline: a pipeline per
 // name and values, each running with its values.
-void functionConstantsSpecializePipelines(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+TEST(FunctionConstantsSpecializePipelines) {
+    MetalBackend backend(metallib);
     auto buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<uint32_t *>(buffer.contents());
     *value = 0;
@@ -880,15 +904,10 @@ void functionConstantsSpecializePipelines(const std::string &metallibPath) {
     }
     require(*value == 11 && BackendInstrumentation::cachedPipelines(backend) == 2,
             "function constants did not specialize a pipeline per value");
-    std::cout << "PASS function constants specialize pipelines\n";
 }
 
-// The pipelines a command names that the backend has not created are created
-// together: each once, as many as creating them a dispatch at a time makes,
-// running as those do; a failure throws as one alone does, the first in
-// dispatch order, with the pipelines created beside it cached. Serving has
-// begun, so the backend counts and logs each pipeline it creates.
-void pipelinesCreatedTogether(const std::string &metallibPath) {
+// Each once; a failure throws the first in dispatch order, with the others cached. Serving has begun, so each counts.
+TEST(PipelinesCreatedTogether) {
     const uint32_t count = 1, one = 1;
     // Nine dispatches of five pipelines: test_add_constant_u32 at 3, 5 and 7,
     // test_add_u32 and test_copy_u32. The word ends at 3 + 5 + 3 + 7 + 4.
@@ -904,7 +923,7 @@ void pipelinesCreatedTogether(const std::string &metallibPath) {
         return result;
     };
     const auto run = [&](bool together, std::string &log) {
-        MetalBackend backend(metallibPath);
+        MetalBackend backend(metallib);
         backend.beginServing();
         const MetalBuffer word = sharedBuffer(backend, sizeof(uint32_t)), copy = sharedBuffer(backend, sizeof(uint32_t));
         *static_cast<uint32_t *>(word.contents()) = 0;
@@ -935,7 +954,7 @@ void pipelinesCreatedTogether(const std::string &metallibPath) {
         at = found + 1;
     }
 
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     const MetalBuffer word = sharedBuffer(backend, sizeof(uint32_t));
     *static_cast<uint32_t *>(word.contents()) = 0;
     ComputeDispatch specialized{"test_add_constant_u32", {{0, word}}, {}, {1, 1, 1}, {1, 1, 1}};
@@ -952,7 +971,6 @@ void pipelinesCreatedTogether(const std::string &metallibPath) {
     (void)backend.submitCommandAsync(working).wait();
     require(*static_cast<uint32_t *>(word.contents()) == 10 && BackendInstrumentation::cachedPipelines(backend) == 2,
             "the pipelines created beside a failing one did not serve their dispatches");
-    std::cout << "PASS pipelines created together\n";
 }
 
 std::atomic<unsigned> blitEncoders{0};
@@ -968,10 +986,7 @@ id countComputeEncoder(id command, SEL selector) {
     return reinterpret_cast<id (*)(id, SEL)>(originalComputeEncoder)(command, selector);
 }
 
-// Counts what residency sets ask of Metal while it lives, passing every call
-// on: requests and ends of residency, removals of a member and commits. All
-// sets share the class of the one it creates. Arm it before the backend it
-// observes, so that no call races the swap.
+// Counts what residency sets ask of Metal. Arm it before the backend it observes, so that no call races the swap.
 class ResidencyCalls final {
 public:
     ResidencyCalls() {
@@ -1029,10 +1044,8 @@ bool waitFor(Predicate done, std::chrono::milliseconds limit) {
     return done();
 }
 
-// A lapsed keep-alive ends residency with one dispatch of a kernel built with
-// the library, never a blit whose driver program compiles at that moment, and
-// destroying a backend that holds its set submits no GPU work at all.
-void residencyEndsWithoutBlits(const std::string &metallibPath) {
+// A blit's driver program would compile at that moment. Destroying a backend that holds its set submits no work.
+TEST(ResidencyEndsWithoutBlits) {
     constexpr double kKeepAliveSeconds = 0.2;
     id<MTLCommandBuffer> command =
         [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
@@ -1051,7 +1064,7 @@ void residencyEndsWithoutBlits(const std::string &metallibPath) {
     ResidencyCalls calls;
     unsigned lapseCommits = 0, lapseComputes = 0;
     {
-        MetalBackend backend(metallibPath, kKeepAliveSeconds);
+        MetalBackend backend(metallib, kKeepAliveSeconds);
         const uint64_t page = static_cast<uint64_t>(getpagesize());
         MetalBuffer lapsing = sharedBuffer(backend, page);
         (void)waitFor([] { return commits != 0; }, std::chrono::seconds(5));
@@ -1068,17 +1081,14 @@ void residencyEndsWithoutBlits(const std::string &metallibPath) {
     require(commits == 0 && computeEncoders == 0 && calls.ends == 2,
             "backend teardown submitted GPU work or did not end residency");
     require(blitEncoders == 0, "residency encoded a blit");
-    std::cout << "PASS residency ends without blits\n";
 }
 
-// A buffer's memory returns once its last view is gone, and a set the
-// backend still holds lets its buffers go with the backend, though the
-// serving thread's autorelease pool, like this one, never drains.
-void residencyReturnsRemovedBuffers(const std::string &metallibPath) {
+// Though the serving thread's autorelease pool, like this one, never drains.
+TEST(ResidencyReturnsRemovedBuffers) {
     constexpr uint64_t kBytes = 64ull << 20;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     {
-        MetalBackend backend(metallibPath);
+        MetalBackend backend(metallib);
         const uint64_t before = device.currentAllocatedSize;
         MetalBuffer buffer = sharedBuffer(backend, kBytes);
         buffer = {};
@@ -1089,22 +1099,19 @@ void residencyReturnsRemovedBuffers(const std::string &metallibPath) {
     {
         MetalBuffer buffer;
         {
-            MetalBackend backend(metallibPath);
+            MetalBackend backend(metallib);
             buffer = sharedBuffer(backend, kBytes);
         }
     }
     require(device.currentAllocatedSize <= before + (32ull << 20),
             "a destroyed backend's residency set kept its buffers");
-    std::cout << "PASS residency returns removed buffers\n";
 }
 
-// Every buffer is held from its allocation until the keep-alive passes
-// without a command, the next command holds it again at once, and its last
-// view takes it out of the set.
-void buffersStayResident(const std::string &metallibPath) {
+// From its allocation until the keep-alive passes; the next command holds it again.
+TEST(BuffersStayResident) {
     constexpr double kKeepAliveSeconds = 1.0;
     ResidencyCalls calls;
-    MetalBackend backend(metallibPath, kKeepAliveSeconds);
+    MetalBackend backend(metallib, kKeepAliveSeconds);
     const uint64_t page = static_cast<uint64_t>(getpagesize());
     const auto start = std::chrono::steady_clock::now();
     MetalBuffer dropped = backend.view(sharedBuffer(backend, page), 0, 64);
@@ -1135,33 +1142,28 @@ void buffersStayResident(const std::string &metallibPath) {
               << " lapsed_after_seconds=" << lapsedAfter.count() << '\n';
 }
 
-// An infinite keep-alive (--idle-release off) holds the set while the backend
-// lives: the heartbeat goes on requesting residency and never ends it. A
-// keep-alive that is not positive is refused.
-void infiniteKeepAliveHoldsResidency(const std::string &metallibPath) {
+// --idle-release off: the heartbeat goes on requesting. A keep-alive that is not positive is refused.
+TEST(InfiniteKeepAliveHoldsResidency) {
     ResidencyCalls calls;
     {
-        MetalBackend backend(metallibPath, std::numeric_limits<double>::infinity());
+        MetalBackend backend(metallib, std::numeric_limits<double>::infinity());
         MetalBuffer held = sharedBuffer(backend, static_cast<uint64_t>(getpagesize()));
         require(waitFor([&] { return calls.requests >= 3; }, std::chrono::seconds(5)),
                 "the heartbeat stopped requesting an infinitely kept set");
         require(calls.ends == 0, "an infinite keep-alive ended residency");
     }
     for (double keepAlive : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()})
-        rejects([&] { MetalBackend backend(metallibPath, keepAlive); },
+        rejects([&] { MetalBackend backend(metallib, keepAlive); },
                 "residency keep-alive must be positive",
                 "a keep-alive that is not positive was accepted");
-    std::cout << "PASS infinite keep-alive holds residency\n";
 }
 
-// Allocating into a held set wires the buffer at the set's commit: the
-// serving thread asks Metal for no residency of its own, and only the
-// heartbeat requests the set while allocations follow one another.
-void allocationDoesNotRequestResidency(const std::string &metallibPath) {
+// The set's commit wires the buffer; only the heartbeat requests the set.
+TEST(AllocationDoesNotRequestResidency) {
     constexpr uint32_t kAllocations = 20;
     constexpr double kBeatSeconds = 0.5;
     ResidencyCalls calls;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     const uint64_t page = static_cast<uint64_t>(getpagesize());
     MetalBuffer used = sharedBuffer(backend, page);
     const uint32_t count = 1, increment = 7;
@@ -1185,15 +1187,12 @@ void allocationDoesNotRequestResidency(const std::string &metallibPath) {
               << " requests=" << requests << '\n';
 }
 
-// Allocating, lapsing and holding again race the heartbeat while another
-// thread drops buffers, as command completion can, and the backend is then
-// destroyed with its heartbeat live and a buffer outliving it. Nothing may
-// block, and every command must see its buffer.
-void residencyRacesTheHeartbeat(const std::string &metallibPath) {
+// Another thread drops buffers meanwhile, and the backend is destroyed with a buffer outliving it.
+TEST(ResidencyRacesTheHeartbeat) {
     constexpr double kKeepAliveSeconds = 0.05;
     constexpr int kRounds = 24;
     ResidencyCalls calls;
-    auto backend = std::make_unique<MetalBackend>(metallibPath, kKeepAliveSeconds);
+    auto backend = std::make_unique<MetalBackend>(metallib, kKeepAliveSeconds);
     const uint64_t page = static_cast<uint64_t>(getpagesize());
     MetalBuffer used = sharedBuffer(*backend, page);
     *static_cast<uint32_t *>(used.contents()) = 0;
@@ -1248,23 +1247,15 @@ void residencyRacesTheHeartbeat(const std::string &metallibPath) {
               << " lapses=" << lapses << '\n';
 }
 
-// Kernels reach shared buffers only through GPU addresses in a table, as
-// they reach KV extents (BufferReach::Addressed). The table names them
-// (MetalBackend::setTableReach), and each encoder that binds it makes them
-// resident, also once the backend's set has lapsed, while no residency set
-// is attached to the command queue; one dispatch reads what the previous one
-// wrote through them; the CPU reads what kernels wrote and kernels read what
-// the CPU wrote between commands; and buffers released and allocated again
-// between commands work at once. Only a Shared table names buffers, only
-// Addressed ones, and only an Addressed buffer has a GPU address.
-void buffersReachedThroughTables(const std::string &metallibPath) {
+// Each encoder that binds the table makes them resident, also once the set lapsed; none is attached to the queue.
+TEST(BuffersReachedThroughTables) {
     constexpr double kKeepAliveSeconds = 0.2;
     constexpr uint32_t kBuffers = 6, kWords = 16384, kRounds = 60;
     constexpr uint64_t kBytes = uint64_t{kWords} * sizeof(uint32_t);
     QueueSets sets;
     EncoderUses recorded;
     ResidencyCalls calls;
-    MetalBackend backend(metallibPath, kKeepAliveSeconds);
+    MetalBackend backend(metallib, kKeepAliveSeconds);
     MetalBuffer table = sharedBuffer(backend, kBuffers * sizeof(uint64_t));
     MetalBuffer mismatches = sharedBuffer(backend, sizeof(uint32_t));
     // A second table of the same buffers.
@@ -1406,19 +1397,11 @@ void buffersReachedThroughTables(const std::string &metallibPath) {
               << " regrown=" << regrown << " lapsed_round=" << lapsedRound << '\n';
 }
 
-// Dispatches reach Bound buffers through the table of their addresses the
-// backend writes at encode time (AddressTable, CommandGraph::addresses): a
-// dispatch writes through a table of views what the next ones read back
-// through it. Each encoder makes a table's buffers resident once per usage,
-// for writing where the dispatch writes, again in the encoder after an
-// event step, and no residency set is attached to the command queue. A
-// buffer released and restored between commands is reached at its new memory
-// by the same table; a table that reaches released memory, lists no buffer
-// or more than setBytes passes, or takes another binding's entry is refused.
-void addressTables(const std::string &metallibPath) {
+// CommandGraph::addresses: once per usage and encoder, also after an event step; restored buffers at their new address.
+TEST(AddressTables) {
     QueueSets sets;
     EncoderUses recorded;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     constexpr uint32_t kBuffers = 4, kWords = 4096;
     constexpr uint64_t kBytes = uint64_t{kWords} * sizeof(uint32_t), kOffset = 256;
     std::vector<MetalBuffer> buffers;
@@ -1518,18 +1501,12 @@ void addressTables(const std::string &metallibPath) {
     dispatch.addresses = {0, table};
     rejects([&] { (void)backend.submit(dispatch); }, "duplicate compute binding index",
             "a table on its dispatch's parameters' entry was accepted");
-    std::cout << "PASS address tables\n";
 }
 
-// A kernel may follow an address to the entries of the table it names
-// (setTableReach), so what an encoder makes resident brings what it reaches:
-// a bound table brings what its bytes reach and in turn what the bytes they
-// name reach, and a table listed in an AddressTable what the listed bytes
-// reach, each buffer once, also when a table reaches itself, as a test
-// fixture's tables lie in the memory they reach.
-void tablesBringWhatTheyReach(const std::string &metallibPath) {
+// A kernel may follow an address to the entries of the table it names. A table may reach itself.
+TEST(TablesBringWhatTheyReach) {
     EncoderUses recorded;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     constexpr uint32_t kWords = 256;
     constexpr uint64_t kBytes = uint64_t{kWords} * sizeof(uint32_t);
     // outer, a Bound table, reaches inner, an Addressed table that reaches leaf.
@@ -1597,17 +1574,12 @@ void tablesBringWhatTheyReach(const std::string &metallibPath) {
     (void)backend.submitCommandAsync(graph.dispatches()).wait();
     require(declared("outer") == 1 && declared("inner") == 1 && declared("leaf") == 0,
             "reached bytes of a table that hold none of its entries made what it reaches resident");
-    std::cout << "PASS tables bring what they reach\n";
 }
 
-// An encoder declares each buffer once per usage, however many of its
-// dispatches list it or tables reach it: x listed by two tables, y listed
-// for writing and then for reading by one, l listed for writing and reached
-// by a bound table, and r, a table that reaches rleaf, listed first for
-// writing and then for reading.
-void encodersDeclareEachUseOnce(const std::string &metallibPath) {
+// x listed by two tables; y written then read by one; l written and reached by a bound table; r a table itself.
+TEST(EncodersDeclareEachUseOnce) {
     EncoderUses recorded;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     constexpr uint64_t kBytes = 256;
     const auto buffer = [&](const char *label, BufferReach reach = BufferReach::Bound) {
         return backend.allocateBuffer(kBytes, BufferStorage::Shared, label, reach);
@@ -1668,7 +1640,6 @@ void encodersDeclareEachUseOnce(const std::string &metallibPath) {
         return text;
     };
     require(declared == expected, "the encoder declared" + describe(declared) + " instead of" + describe(expected));
-    std::cout << "PASS encoders declare each use once\n";
 }
 
 // Bindings of consecutive entries reach Metal as one run, each buffer at its
@@ -1694,9 +1665,64 @@ void bindingRunsKeepOffsets(MetalBackend &backend) {
     }
 }
 
-// An indirect dispatch runs the grid that an earlier dispatch of its command
-// wrote, at the grid's offset into a view; a grid unaligned in its allocation
-// or past its buffer is refused.
+// Two chains step by step, the largest dispatch of a step first, each step behind all of the last.
+void pairedChainsKeepTheirOrder(MetalBackend &backend) {
+    constexpr uint32_t kWords = 4096, kSteps = 32, one = 1;
+    const auto words = [&] {
+        MetalBuffer buffer = sharedBuffer(backend, kWords * sizeof(uint32_t));
+        std::fill_n(static_cast<uint32_t *>(buffer.contents()), kWords, 0u);
+        return buffer;
+    };
+    const MetalBuffer left = words(), right = words(), last = words();
+    const auto add = [&](CommandGraph &graph, const MetalBuffer &values, uint32_t count) {
+        graph.add("test_add_u32", {values}, count, {count / 64, 1, 1}, {64, 1, 1});
+        graph.alsoBind(one);
+    };
+    const auto copy = [&](CommandGraph &graph, const MetalBuffer &from, const MetalBuffer &to) {
+        graph.add("test_copy_u32", {from, to}, kWords, {kWords / 64, 1, 1}, {64, 1, 1});
+    };
+    const auto build = [&](bool overlaps) {
+        CommandGraph graph;
+        if (overlaps) graph.overlap();
+        // Left holds its count of steps in its first half, right in all of its words.
+        graph.pair(
+            [&] {
+                for (uint32_t step = 0; step < kSteps; ++step) add(graph, left, kWords / 2);
+            },
+            [&] {
+                for (uint32_t step = 0; step < kSteps; ++step) add(graph, right, kWords);
+                copy(graph, right, last);
+            });
+        graph.beside([&] { add(graph, left, kWords / 2); });
+        add(graph, last, kWords);
+        return graph;
+    };
+    const CommandGraph graph = build(true);
+    const auto dispatches = graph.dispatches();
+    require(dispatches.size() == 2 * kSteps + 3, "paired chains lost a dispatch");
+    for (uint32_t step = 0; step < kSteps; ++step)
+        require(dispatches[2 * step].buffers[0].buffer.sameView(right) && !dispatches[2 * step].beside &&
+                    dispatches[2 * step + 1].buffers[0].buffer.sameView(left) && dispatches[2 * step + 1].beside,
+                "paired chains do not run step by step with the largest dispatch first");
+    require(!dispatches[2 * kSteps].beside && dispatches[2 * kSteps + 1].beside && !dispatches[2 * kSteps + 2].beside,
+            "a dispatch beside the one before it is not marked, or one that waits is");
+    (void)backend.submitCommandAsync(graph.command()).wait();
+    const auto *counted = static_cast<const uint32_t *>(left.contents()),
+               *copied = static_cast<const uint32_t *>(last.contents());
+    for (uint32_t word = 0; word < kWords; ++word)
+        require(counted[word] == (word < kWords / 2 ? kSteps + 1 : 0) && copied[word] == kSteps + 1,
+                "a step of paired chains did not wait for the last");
+    const CommandGraph apart = build(false);
+    require(std::ranges::none_of(apart.dispatches(), &ComputeDispatch::beside) &&
+                apart.dispatches()[kSteps - 1].buffers[0].buffer.sameView(left),
+            "a graph that overlaps nothing marked or moved a dispatch");
+    CommandGraph stepped;
+    stepped.overlap();
+    rejects([&] { stepped.pair([&] { stepped.host([] {}); }, [&] { add(stepped, left, kWords); }); },
+            "paired chains add dispatches only", "a paired chain took an event step");
+}
+
+// At the grid's offset into a view; unaligned or past its buffer it is refused.
 void indirectGridsRunTheWrittenGrid(MetalBackend &backend) {
     constexpr uint32_t kWords = 8, gridWords = 3, increment = 1;
     MetalBuffer grid = sharedBuffer(backend, 8 * sizeof(uint32_t));
@@ -1733,13 +1759,10 @@ void indirectGridsRunTheWrittenGrid(MetalBackend &backend) {
     }
 }
 
-// Released memory leaves the residency set and the accounting while the
-// buffer's views stay handles that no command may bind; a restore gives the
-// buffer memory again, which commands use as before. Only whole buffers with
-// no command in flight are released, each once until restored.
-void releasedMemory(const std::string &metallibPath) {
+// Only whole buffers with no command in flight, each once until restored.
+TEST(ReleasedMemory) {
     ResidencyCalls calls;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     const uint64_t page = static_cast<uint64_t>(getpagesize());
     const uint64_t before = backend.memoryStats().allocatedBytes;
     MetalBuffer buffer = sharedBuffer(backend, page);
@@ -1774,16 +1797,12 @@ void releasedMemory(const std::string &metallibPath) {
     require(*static_cast<uint32_t *>(view.contents()) == increment,
             "a command on restored memory produced the wrong result");
     buffer = {};
-    std::cout << "PASS released memory\n";
 }
 
-// A reserved buffer starts as a released one is left: no accounting and no
-// contents, its views handles no command may bind, and nothing to release;
-// a restore gives it memory, which commands use as an allocated buffer's,
-// and a release takes it back out of the residency set and the accounting.
-void reservedMemory(const std::string &metallibPath) {
+// As a released one: no accounting, no contents, and nothing to release until a restore.
+TEST(ReservedMemory) {
     ResidencyCalls calls;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     const uint64_t page = static_cast<uint64_t>(getpagesize());
     const uint64_t before = backend.memoryStats().allocatedBytes;
     MetalBuffer buffer = backend.reserveBuffer(page, BufferStorage::Shared, "reserved page");
@@ -1811,14 +1830,11 @@ void reservedMemory(const std::string &metallibPath) {
     require(!view.contents() && backend.memoryStats().allocatedBytes == before && calls.removals == removals + 1,
             "a restored reserved buffer's release kept its accounting or its residency");
     buffer = {};
-    std::cout << "PASS reserved memory\n";
 }
 
-// Memory another agent shares, such as the Neural Engine's surfaces, wrapped
-// without a copy: kernels and the CPU see the same bytes, the accounting
-// counts them, and only their owner frees them.
-void wrappedMemory(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// Such as the Neural Engine's surfaces: counted, and freed only by their owner.
+TEST(WrappedMemory) {
+    MetalBackend backend(metallib);
     const uint64_t page = static_cast<uint64_t>(getpagesize());
     void *memory = nullptr;
     require(posix_memalign(&memory, page, page) == 0, "could not allocate a page");
@@ -1841,15 +1857,12 @@ void wrappedMemory(const std::string &metallibPath) {
                                                owner, "");
             },
             "whole pages", "misaligned memory was wrapped");
-    std::cout << "PASS wrapped memory\n";
 }
 
-// A buffer freed by destruction, which samples nothing, leaves the device
-// count status reads at once, as it leaves Metal's; a sample still reports
-// Metal's count, and the device peak keeps the buffer.
-void destroyedBufferLeavesTheDeviceCount(const std::string &metallibPath) {
+// Without a sample; the device peak keeps the buffer.
+TEST(DestroyedBufferLeavesTheDeviceCount) {
     constexpr uint64_t kBytes = 64ull << 20;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     const uint64_t before = backend.refreshMemoryStats().allocatedBytes;
     MetalBuffer buffer = sharedBuffer(backend, kBytes);
     const auto held = backend.memoryStats();
@@ -1866,14 +1879,11 @@ void destroyedBufferLeavesTheDeviceCount(const std::string &metallibPath) {
     require(sampled.deviceCurrentAllocatedBytes >= sampled.allocatedBytes &&
                 sampled.devicePeakAllocatedBytes >= held.deviceCurrentAllocatedBytes,
             "a sample lost Metal's count, or the device peak lost the freed buffer");
-    std::cout << "PASS a destroyed buffer leaves the device count\n";
 }
 
-// notify() calls back once, when the event reaches its value, and promptly
-// for a value already reached, never on the thread that asked; a signal below
-// the event's value leaves it as it is.
-void sharedEventNotifies(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// Never on the thread that asked; a signal below the event's value leaves it.
+TEST(SharedEventNotifies) {
+    MetalBackend backend(metallib);
     const SharedEvent event = backend.newSharedEvent();
     id<MTLSharedEvent> native = (__bridge id<MTLSharedEvent>)event.nativeHandle();
     const std::thread::id caller = std::this_thread::get_id();
@@ -1903,14 +1913,11 @@ void sharedEventNotifies(const std::string &metallibPath) {
     require(called.get() != caller, "notify called back on the thread that asked");
     rejects([] { SharedEvent{}.notify(1, [] {}); }, "empty shared event",
             "an empty shared event accepted a notification");
-    std::cout << "PASS shared event notifies\n";
 }
 
-// Event steps order a command against another agent, the CPU here: the work
-// before a signal completes before the event rises, and the work after a wait
-// runs only once the agent raises the event to its value.
-void eventSteps(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// Work before a signal completes before it, work after a wait runs once the agent raised the event.
+TEST(EventSteps) {
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -1930,18 +1937,12 @@ void eventSteps(const std::string &metallibPath) {
     event.signal(2);
     (void)ticket.wait();
     require(*value == 11, "the work after a wait did not run once the event reached it");
-    std::cout << "PASS event steps\n";
 }
 
-// Submission refuses event steps it cannot encode before it submits anything:
-// a step without an event or a value, one not a host step that would keep the
-// GPU awake, out of dispatch order or past the dispatches, and a command of
-// more signals (one command buffer each) or host steps (one each, two when
-// awake) than its queue holds command buffers for besides its last. The backend stays healthy, and a command of the most
-// signals it takes runs.
-void malformedEventStepsRefused(const std::string &metallibPath) {
+// Before it submits anything, and a command of the most signals the queue takes still runs.
+TEST(MalformedEventStepsRefused) {
     using enum EventStep::Kind;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -1975,9 +1976,7 @@ void malformedEventStepsRefused(const std::string &metallibPath) {
     const std::vector<EventStep> awakeSteps(256, EventStep{2, {}, 0, Host, [] {}, {}, HostStepGpu::Awake});
     rejects([&] { (void)submit(awakeSteps); }, "more command buffers than its queue holds",
             "a command of 256 awake host steps was submitted");
-    // Beside dispatches and the buffers the work writes: a host step's alone,
-    // within the command, no event step among them and no empty buffer; their
-    // buffer counts.
+    // A host step's alone, within the command, with no event step among them and no empty buffer.
     EventStep besideSignal{1, event, 1, Signal};
     besideSignal.beside = 1;
     rejects([&] { (void)submit({besideSignal}); }, "only a host step has beside dispatches",
@@ -2013,16 +2012,12 @@ void malformedEventStepsRefused(const std::string &metallibPath) {
     id<MTLSharedEvent> native = (__bridge id<MTLSharedEvent>)event.nativeHandle();
     require(*value == 2 && native.signaledValue == 511,
             "a command of 511 signals did not run");
-    std::cout << "PASS malformed event steps are refused\n";
 }
 
-// A command of 100 signal and wait pairs, more command buffers than a queue
-// holds by default, runs in order against an agent that answers each signal:
-// a signal follows the work before it, and the work after its wait waits for
-// the answer.
-void eventPairsRunInOrder(const std::string &metallibPath) {
+// 100 pairs, more command buffers than a queue holds by default.
+TEST(EventPairsRunInOrder) {
     constexpr uint64_t kPairs = 100;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -2058,16 +2053,13 @@ void eventPairsRunInOrder(const std::string &metallibPath) {
     (void)submitted.get();
     require(answered == kPairs && disordered == 0 && *value == kPairs + 1,
             "event pairs ran out of order");
-    std::cout << "PASS 100 event pairs run in order\n";
 }
 
 id<MTLSharedEvent> faultedEvent = nil;
 IMP originalSignalEncoding = nullptr;
 IMP originalCommandError = nullptr;
 
-// The command buffer that signals faultedEvent to 1 fails instead: it reports
-// a failure once it ends (terminalCommandStatus, failedCommandError) and never
-// signals.
+// The buffer that signals faultedEvent to 1 fails instead and never signals.
 void failBeforeSignal(id command, SEL selector, id<MTLSharedEvent> event, uint64_t value) {
     if (event != faultedEvent || value != 1) {
         reinterpret_cast<void (*)(id, SEL, id<MTLSharedEvent>, uint64_t)>(
@@ -2088,15 +2080,9 @@ NSError *failedCommandError(id command, SEL selector) {
     return reinterpret_cast<NSError *(*)(id, SEL)>(originalCommandError)(command, selector);
 }
 
-// A command buffer that fails before its signal, which the GPU then never
-// delivers, still lets its command drain: the CPU delivers the signal, the
-// agent waiting on it answers, and the command fails at once with that
-// buffer's error. Without the signal, the buffer after it would wait until
-// Metal fails it, after 5 seconds on macOS 27.0 ("Caused GPU Timeout
-// Error"), and the command would fail that late; the watchdog here waits
-// longer.
-void failedBufferStillSignals(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, 10.0);
+// The CPU delivers the signal; else the next buffer would wait until Metal fails it after 5 s.
+TEST(FailedBufferStillSignals) {
+    MetalBackend backend(metallib, kResidencyKeepAliveSeconds, 10.0);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -2137,12 +2123,9 @@ void failedBufferStillSignals(const std::string &metallibPath) {
     require(seconds < 2.0 && *value == 2 && !backend.healthy(),
             "a command did not drain promptly past its failed buffer: " +
                 std::to_string(seconds) + " seconds, value " + std::to_string(*value));
-    std::cout << "PASS a failed command buffer still delivers its signal\n";
 }
 
-// The backend's check that a GPU spin sees the CPU end it, run again while
-// it decides nothing (the GPU busy with other work), for up to ten checks;
-// nothing then, with a SKIP line naming what `test` could not check.
+// Again while a busy GPU keeps it from deciding, ten times at most; then none, with a SKIP line naming `test`.
 std::optional<bool> spinCheck(MetalBackend &backend, std::string_view test) {
     for (int check = 0; check < 10; ++check)
         if (const std::optional<bool> spins = BackendInstrumentation::awakeHostStepsSpin(backend)) return spins;
@@ -2150,9 +2133,7 @@ std::optional<bool> spinCheck(MetalBackend &backend, std::string_view test) {
     return std::nullopt;
 }
 
-// How long the GPU work after a host step may take to start: the spin's bound
-// (60 ms or more) is far above both, and a GPU idle through the step only wakes
-// up, at times slowly under the validation layer or other work.
+// The spin's bound (60 ms or more) is far above both.
 constexpr double kSpinningResumeSeconds = 0.01;
 constexpr double kIdleResumeSeconds = 0.05;
 
@@ -2163,16 +2144,7 @@ struct HostStepResumes {
     bool spins = false;
 };
 
-// Host steps run between a command's work in order: each sees what the GPU
-// wrote before it, and the GPU reads what it wrote after it; a command of
-// fifty of them (more command buffers than a queue holds by default) runs
-// them in order, keeping the GPU awake or not, and on the backend's runner,
-// never on the submitting thread; a GPU spin through an awake step sees the
-// CPU end it on this system (host_step.metal).
-// Once the command completed, before its wait returns, each step's round trip
-// reached its `timed`: its work as long as the step took, and pickup and
-// resume within a second. A step without work is refused. Returns the longest
-// resumes it saw.
+// Fifty steps in order, plain and awake, on the runner; each `timed` runs before wait() returns.
 HostStepResumes hostSteps(const std::string &metallibPath) {
     constexpr uint32_t kSteps = 50;
     // How long the step that sleeps works.
@@ -2261,16 +2233,12 @@ HostStepResumes hostSteps(const std::string &metallibPath) {
     require(profiled == std::vector<uint32_t>{1} && *value == 2 && !profiledTimed,
             "dispatch profiling did not run a host step between its dispatches, or timed it");
     require(backend.healthy(), "host steps marked the backend unhealthy");
-    std::cout << "PASS host steps run in order between a command's work\n";
     return resumes;
 }
+TEST(HostSteps) { static_cast<void>(hostSteps(metallib)); }
 
-// The GPU work after a host step starts within kSpinningResumeSeconds of the
-// step's end where the GPU spins through an awake step (the spin,
-// host_step_wait, ends at the runner's release, not at its bound of 60 ms or
-// more), and within kIdleResumeSeconds where it only wakes up.
-void hostStepsResumePromptly(const std::string &metallibPath) {
-    const HostStepResumes resumes = hostSteps(metallibPath);
+TEST_IN("latency", HostStepsResumePromptly) {
+    const HostStepResumes resumes = hostSteps(metallib);
     require(resumes.plain < kIdleResumeSeconds,
             "plain host steps' GPU work resumed as late as " + std::to_string(resumes.plain) + " s");
     const double awakeBound = resumes.spins ? kSpinningResumeSeconds : kIdleResumeSeconds;
@@ -2278,12 +2246,7 @@ void hostStepsResumePromptly(const std::string &metallibPath) {
             "awake host steps' GPU work resumed as late as " + std::to_string(resumes.awake) + " s");
 }
 
-// The first command of a fresh backend may hold an awake host step: the
-// backend builds and checks the spin before it encodes the command, which
-// runs the step between its work, and spins through it on this system once
-// the check decided. A check the busy GPU kept from deciding ran the step
-// without the spin, as designed: its resume is then not the spin's.
-// Returns the step's resume where the check decided.
+// The backend checks the spin before it encodes the command. Returns the step's resume where the check decided.
 std::optional<double> firstCommandWithAnAwakeHostStep(const std::string &metallibPath) {
     MetalBackend backend(metallibPath);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
@@ -2306,14 +2269,14 @@ std::optional<double> firstCommandWithAnAwakeHostStep(const std::string &metalli
                      "to decide\n";
         return std::nullopt;
     }
-    std::cout << "PASS a fresh backend's first command runs its awake host step\n";
     return timing.resumeSeconds;
 }
+TEST(FirstCommandWithAnAwakeHostStep) { static_cast<void>(firstCommandWithAnAwakeHostStep(metallib)); }
 
 // The GPU spins through the awake host step of a fresh backend's first
 // command: its work after the step resumes within kIdleResumeSeconds.
-void firstCommandSpinsThroughItsAwakeHostStep(const std::string &metallibPath) {
-    const std::optional<double> resume = firstCommandWithAnAwakeHostStep(metallibPath);
+TEST_IN("latency", FirstCommandSpinsThroughItsAwakeHostStep) {
+    const std::optional<double> resume = firstCommandWithAnAwakeHostStep(metallib);
     require(!resume || *resume < kIdleResumeSeconds,
             "the GPU did not spin through an awake host step of a fresh backend's first command: resume " +
                 std::to_string(resume.value_or(0.0)) + " s");
@@ -2328,16 +2291,9 @@ CFTimeInterval endedLate(id, SEL) { return std::numeric_limits<CFTimeInterval>::
 // The warning of awake host steps that run as plain ones.
 constexpr std::string_view kNoSpinWarning = "Metal host steps run without keeping the GPU awake";
 
-// Awake host steps run as plain ones, with one warning, when the backend
-// cannot build or check their spin or a spin ran past its release: without
-// host-step.metallib beside the backend's library, with one Metal cannot
-// load, with one whose host_step_wait runs past its release without seeing
-// it (the test library's, metal_backend_test.metal, whose spin ends at once,
-// with its times reported across its release), and when Metal creates no
-// queue for the check.
-// A check whose every spin started after its release, as when the GPU is busy
-// with other work, decides nothing and warns of nothing: a later check spins.
-void hostStepSpinFallsBack(const std::string &metallibPath) {
+// With one warning: without its library, with one Metal cannot load, with a spin past its release, and without a queue.
+// Spins that all began after their release decide nothing.
+TEST(HostStepSpinFallsBack) {
     namespace fs = std::filesystem;
     const auto runAwakeSteps = [](MetalBackend &backend) {
         MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
@@ -2366,7 +2322,7 @@ void hostStepSpinFallsBack(const std::string &metallibPath) {
     TemporaryDirectory directory("splash-host-step");
     const fs::path library = directory.path() / "test.metallib";
     const fs::path spinLibrary = directory.path() / "host-step.metallib";
-    fs::copy_file(metallibPath, library);
+    fs::copy_file(metallib, library);
     {
         MetalBackend backend(library.string());
         fallsBack(backend, spinLibrary.string());
@@ -2390,11 +2346,11 @@ void hostStepSpinFallsBack(const std::string &metallibPath) {
         fallsBack(backend, "did not see the CPU's release", warnings);
     }
     {
-        MetalBackend backend(metallibPath);
+        MetalBackend backend(metallib);
         MethodReplacement noQueue(device, @selector(newCommandQueue), reinterpret_cast<IMP>(noCommandQueue));
         fallsBack(backend, "unable to create Metal command queue");
     }
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     std::string warnings;
     std::optional<bool> decision;
     {
@@ -2407,15 +2363,11 @@ void hostStepSpinFallsBack(const std::string &metallibPath) {
     require(warnings.find(kNoSpinWarning) == std::string::npos &&
                 spinCheck(backend, "a check after one that decided nothing").value_or(true),
             "a check whose spins all started late warned, or kept a later check from spinning: " + warnings);
-    std::cout << "PASS awake host steps run as plain ones without a spin that sees its release\n";
 }
 
-// A check whose every spin ended before its release, which only a GPU faster
-// than the spins' bounds allow for would show (their end times are reported
-// as zero), decides nothing and warns of nothing, like one whose spins all
-// started after their release: a later check spins.
-void hostStepSpinEndedEarlyDecidesNothing(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// Only a GPU faster than the spins' bounds would show this; a later check spins.
+TEST(HostStepSpinEndedEarlyDecidesNothing) {
+    MetalBackend backend(metallib);
     std::optional<bool> decision;
     std::string warnings;
     {
@@ -2428,16 +2380,11 @@ void hostStepSpinEndedEarlyDecidesNothing(const std::string &metallibPath) {
                 spinCheck(backend, "a check after one that decided nothing").value_or(true),
             "a check whose spins all ended before their release warned, or kept a later check from spinning: " +
                 warnings);
-    std::cout << "PASS a spin check whose spins all ended before their release decides nothing\n";
 }
 
-// Once serving began, each pipeline the backend creates is one a request
-// waited for: counted, and logged once with its name and function constants.
-// One created before, or cached, is not, but its function at other constants
-// is; nor is the awake steps' spin again when a check that decided nothing
-// runs once more.
-void pipelinesCreatedWhileServingAreCounted(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// Once each, with its name and constants; not one created before, nor the spin of a repeated check.
+TEST(PipelinesCreatedWhileServingAreCounted) {
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     const uint32_t count = 1, one = 1;
     ComputeDispatch specialized{"test_add_constant_u32", {{0, buffer}}, {}, {1, 1, 1}, {1, 1, 1}};
@@ -2468,27 +2415,20 @@ void pipelinesCreatedWhileServingAreCounted(const std::string &metallibPath) {
     (void)capturedStderr([&] { (void)spinCheck(backend, "a check after one that decided nothing"); });
     require(backend.pipelinesCreatedWhileServing() == 3,
             "a spin check after one that decided nothing created the spin's pipeline again");
-    std::cout << "PASS pipelines created while serving are counted\n";
 }
 
-// The fastest load host_step_wait makes: 0.23 us on the M5 Max, 0.226 us on
-// the 20-core M5 Pro, at the high clocks of a GPU busy with other work.
-constexpr double kFastestSpinLoadSeconds = 0.22e-6;
-
-// The spins of a spin check run on `checker`, recorded by the replacements
-// below: each spin's bound in loads, the release.y its encoder passes
-// host_step_wait, and the seconds from its GPU start to its GPU end, which a
-// spin that sees its release reaches at it.
-std::atomic<std::thread::id> checker;
-std::vector<uint32_t> spinBounds;
+// The seconds after which the spin check releases each of its spins, and those each ran from GPU start to end.
+constexpr std::array kSpinCheckDelays{0.002, 0.02, 0.1};
 std::vector<double> spinRuns;
-IMP originalSetBytes = nullptr, originalGPUStartTime = nullptr, originalGPUEndTime = nullptr;
+std::atomic<std::thread::id> checker;
+// A release counter that stays at zero.
+id<MTLBuffer> unreleased = nil;
+IMP originalSetBuffer = nullptr, originalGPUStartTime = nullptr, originalGPUEndTime = nullptr;
 
-void recordSpinBound(id encoder, SEL selector, const void *bytes, NSUInteger length, NSUInteger index) {
-    if (std::this_thread::get_id() == checker && index == 1 && length == 2 * sizeof(uint32_t))
-        spinBounds.push_back(static_cast<const uint32_t *>(bytes)[1]);
-    reinterpret_cast<void (*)(id, SEL, const void *, NSUInteger, NSUInteger)>(originalSetBytes)(encoder, selector,
-                                                                                               bytes, length, index);
+void bindUnreleased(id encoder, SEL selector, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    if (std::this_thread::get_id() == checker && index == 0) buffer = unreleased;
+    reinterpret_cast<void (*)(id, SEL, id, NSUInteger, NSUInteger)>(originalSetBuffer)(encoder, selector, buffer,
+                                                                                       offset, index);
 }
 
 // The check reads a spin's start once it completed, so its end is known.
@@ -2500,49 +2440,39 @@ CFTimeInterval recordSpinRun(id command, SEL selector) {
     return start;
 }
 
-// Every spin of a spin check is still spinning at its release, at any clock:
-// its bound, at the fastest load host_step_wait makes, outlasts the time from
-// its GPU start to its end at its release. Each spin is reported to end at
-// once (endedEarly), so the check runs all of them.
-void hostStepCheckSpinsOutlastTheirRelease(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// Spins that never see their release run to their bounds, however late the CPU wakes. Each is reported to end at once,
+// so all of them run.
+TEST(HostStepCheckBoundsOutlastItsDelays) {
+    MetalBackend backend(metallib);
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    unreleased = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
     checker = std::this_thread::get_id();
-    spinBounds.clear();
     spinRuns.clear();
     {
-        id<MTLCommandBuffer> command = [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
+        id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         [encoder endEncoding];
-        MethodReplacement bytes(encoder, @selector(setBytes:length:atIndex:), reinterpret_cast<IMP>(recordSpinBound));
+        MethodReplacement buffer(encoder, @selector(setBuffer:offset:atIndex:), reinterpret_cast<IMP>(bindUnreleased));
         MethodReplacement start(command, @selector(GPUStartTime), reinterpret_cast<IMP>(recordSpinRun));
         MethodReplacement end(command, @selector(GPUEndTime), reinterpret_cast<IMP>(endedEarly));
-        originalSetBytes = bytes.original;
+        originalSetBuffer = buffer.original;
         originalGPUStartTime = start.original;
         originalGPUEndTime = end.original;
         require(!BackendInstrumentation::awakeHostStepsSpin(backend).has_value(),
                 "a check whose spins all ended at once decided");
     }
     checker = std::thread::id{};
-    require(!spinBounds.empty() && spinBounds.size() == spinRuns.size(),
-            "a spin check's spins were not recorded: " + std::to_string(spinBounds.size()) + " bounds, " +
-                std::to_string(spinRuns.size()) + " runs");
-    for (size_t spin = 0; spin < spinBounds.size(); ++spin) {
-        const double bound = spinBounds[spin] * kFastestSpinLoadSeconds;
-        require(bound > spinRuns[spin],
-                "the bound of spin " + std::to_string(spin) + " of a check, " + std::to_string(spinBounds[spin]) +
-                    " loads, ends " + std::to_string(bound * 1e3) +
-                    " ms after its start at the fastest load, within the " + std::to_string(spinRuns[spin] * 1e3) +
-                    " ms it ran");
-    }
-    std::cout << "PASS a spin check's spins outlast their release\n";
+    require(spinRuns.size() == kSpinCheckDelays.size(), "a spin check does not run a spin a delay");
+    for (size_t spin = 0; spin < spinRuns.size(); ++spin)
+        require(spinRuns[spin] > kSpinCheckDelays[spin],
+                "a spin check's bound ended after " + std::to_string(spinRuns[spin] * 1e3) +
+                    " ms, before its release after " + std::to_string(kSpinCheckDelays[spin] * 1e3) + " ms");
 }
 
-// The buffers of a command before its last are committed as their encoding
-// ends: a host step after the first dispatch runs while the backend still
-// encodes the many dispatches after it, before submission returns.
-void earlyBuffersRunWhileTheRestEncodes(const std::string &metallibPath) {
+// The first host step runs before submission returns.
+TEST(EarlyBuffersRunWhileTheRestEncodes) {
     constexpr uint32_t kDispatchesAfter = 20000;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -2555,17 +2485,12 @@ void earlyBuffersRunWhileTheRestEncodes(const std::string &metallibPath) {
     (void)ticket.wait();
     require(*value == kDispatchesAfter + 1 && ranBeforeSubmitted,
             "a host step after a command's first buffer did not run before its submission returned");
-    std::cout << "PASS a command's early buffers run while the rest encodes\n";
 }
 
-// A command in two parts is one command whose first part the GPU runs while
-// the caller builds the second: the first part's work shows before the
-// second is built, the second's dispatches and host steps follow it in order,
-// and one submission and one ticket hold both, the ticket's GPU time from the
-// first part's start and its wall time with the building of the second.
-void commandInTwoParts(const std::string &metallibPath) {
+// One submission and one ticket; its wall time includes building the second part.
+TEST(CommandInTwoParts) {
     constexpr auto kBuilding = std::chrono::milliseconds(20);
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -2616,9 +2541,7 @@ void commandInTwoParts(const std::string &metallibPath) {
             "a profiled command in two parts was not its first part's dispatches and then its second's");
     (void)profiled.wait();
     BackendInstrumentation::setDispatchProfiling(backend, false);
-    // Submitted whole (BackendInstrumentation::submitPartsWhole), nothing of
-    // it runs before its second part is built, and it takes a buffer less:
-    // its second part follows its first in the same buffer.
+    // Submitted whole, nothing runs before the second part is built, in one buffer less.
     BackendInstrumentation::submitPartsWhole(backend, true);
     const uint32_t whole = *value;
     uint32_t whileBuilding = 0;
@@ -2635,7 +2558,6 @@ void commandInTwoParts(const std::string &metallibPath) {
                 BackendInstrumentation::lastCommandBuffers(backend) == 2,
             "a command in two parts submitted whole ran before its second part was built, or not as one command "
             "of a buffer less");
-    std::cout << "PASS a command in two parts runs its first while its second is built\n";
 }
 
 // Stop the host-step runner between the commits of the last buffer and
@@ -2652,8 +2574,8 @@ void pauseBetweenCommits(id command, SEL selector) {
     resumedCommits = true;
 }
 
-void continuationReadsTheHeldTail(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+TEST(ContinuationReadsTheHeldTail) {
+    MetalBackend backend(metallib);
     const uint32_t count = 1, one = 1;
     MetalBuffer source = sharedBuffer(backend, 4), snapshot = sharedBuffer(backend, 4);
     *static_cast<uint32_t *>(source.contents()) = 0;
@@ -2687,29 +2609,20 @@ void continuationReadsTheHeldTail(const std::string &metallibPath) {
     require(!blocked && resumedCommits && *static_cast<uint32_t *>(snapshot.contents()) == 3 &&
                 *static_cast<uint32_t *>(source.contents()) == 4,
             "a continuation waited for the runner or read before the tail it continued");
-    std::cout << "PASS a continuation reads a host-held tail in queue order\n";
 }
 
-// A command's tail (submitCommandPartsAsync) runs after the command's last
-// buffer, also one a host step held, outside the command: its ticket
-// completes first, nothing of the tail in flight to the gate. The next
-// command continues it, its time the tail's run and its own, only where no
-// other command came between; any other command, or a release of memory,
-// waits for it first. A tail that cannot be built, or that the backend
-// refuses, throws once its command ended.
-void commandTails(const std::string &metallibPath) {
+// The next command continues it unless another came between, which waits for it first, as a release of memory does.
+TEST(CommandTails) {
     constexpr auto kHeld = std::chrono::milliseconds(20);
     constexpr uint32_t kTailDispatches = 256;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
     const uint32_t count = 1, one = 1;
     const std::vector<ComputeDispatch> part(1, addition(buffer, count, one)),
         tail(kTailDispatches, addition(buffer, count, one));
-    // The command's last buffer follows a host step that returns after
-    // kHeld, and the tail follows that buffer: at the step the tail has not
-    // run.
+    // The tail follows a buffer held by this step, so it has not run at the step.
     std::atomic<uint32_t> atStep{0};
     const std::vector<EventStep> steps{{1, {}, 0, EventStep::Kind::Host, [&] {
                                            std::this_thread::sleep_for(kHeld);
@@ -2758,6 +2671,16 @@ void commandTails(const std::string &metallibPath) {
             "a command that continues a tail does not time the tail's run and its own, apart from the GPU's idle "
             "time between them: " + std::to_string(afterIdle.gpuSeconds * 1000.0) + " ms");
 
+    // The tail outlives its command's steps, and keeps nothing they own.
+    const auto owned = std::make_shared<int>();
+    std::vector<EventStep> owning{{1, {}, 0, EventStep::Kind::Host, [owned] {}}};
+    (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, owning}; }, {}, tailPart)
+        .wait();
+    expected += 2 + kTailDispatches;
+    owning.clear();
+    require(waitFor([&] { return owned.use_count() == 1; }, std::chrono::seconds(5)) && backend.tailFollows() != 0,
+            "a tail kept what the steps of its command own");
+
     // A tail no command continues: the next command waits for it.
     (void)backend.submitCommandPartsAsync(Command{part, {}}, [&] { return Command{part, {}}; }, {}, tailPart).wait();
     (void)backend.submitCommandAsync(part).wait();
@@ -2774,9 +2697,7 @@ void commandTails(const std::string &metallibPath) {
             "a command continues no tail of the command before it", "a command continued a tail another followed");
     require(*value == expected && backend.healthy() && !backend.commandInFlight(),
             "a refused continuation ran or held the backend");
-    // A continuation refused as its submission begins (here: its command is
-    // still in flight, held at a host step) leaves the tail in flight to the
-    // next command.
+    // Refused as its submission begins, a continuation leaves the tail to the next command.
     std::atomic<bool> release{false};
     const std::vector<EventStep> hold{{1, {}, 0, EventStep::Kind::Host, [&] {
                                            while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2805,12 +2726,8 @@ void commandTails(const std::string &metallibPath) {
     expected += 2 + kTailDispatches;
     backend.releaseMemory(released);
     require(backend.tailFollows() == 0 && *value == expected, "memory was released before the tail ended");
-    // A tail that cannot be built, or that the backend refuses as it refuses
-    // a second part, is a mistake, never left out: the submission throws the
-    // reason once the command, which went whole, ended, leaving no tail,
-    // nothing in flight and the backend healthy, and logs nothing; the next
-    // command runs.
-    MetalBackend other(metallibPath);
+    // The submission throws once the command ended, leaves no tail and logs nothing.
+    MetalBackend other(metallib);
     const std::vector<ComputeDispatch> foreign(1, addition(sharedBuffer(other, sizeof(uint32_t)), count, one));
     ComputeDispatch twice = addition(buffer, count, one);
     twice.buffers.push_back(twice.buffers.front());
@@ -2847,17 +2764,53 @@ void commandTails(const std::string &metallibPath) {
         (void)backend.submitCommandAsync(part).wait();
         require(*value == before + 3, "the command after a tail built wrong (" + reason + ") did not run");
     }
-    std::cout << "PASS a command's tail runs after it, continued or waited for\n";
 }
 
-// A second part that throws while it is built, or that the backend refuses
-// before it encodes any of it, leaves the command its first part alone: the
-// submission waits for that part, then throws the reason, with no completion
-// notified, nothing in flight and the backend healthy, as a command built
-// whole that is refused leaves it; the next command runs.
-void unbuiltSecondPartLeavesTheFirstAlone(const std::string &metallibPath) {
+// The work behind a Hold and the tail wait for proceed(), wait() or the ticket's end; the work before it does not.
+TEST(HeldWork) {
+    MetalBackend backend(metallib);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    *value = 0;
+    const uint32_t count = 1, one = 1;
+    const std::vector<ComputeDispatch> part(1, addition(buffer, count, one)), two(2, addition(buffer, count, one));
+    std::atomic<uint32_t> atStep{0};
+    std::atomic<double> firstEnd{0.0};
+    HostStepTiming hold;
+    std::vector<EventStep> steps{
+        {1, {}, 0, EventStep::Kind::Host, [&] { atStep = *value; }},
+        {1, {}, 0, EventStep::Kind::Hold, {}, [&](const HostStepTiming &timing) { hold = timing; }}};
+    const auto submit = [&] {
+        return backend.submitCommandPartsAsync(
+            Command{part, {}}, [&] { return Command{two, steps}; }, {}, [&] { return Command{part, {}}; }, false,
+            [&](bool succeeded, double ended) { firstEnd = succeeded ? ended : -1.0; });
+    };
+    CommandTicket ticket = submit();
+    require(waitFor([&] { return firstEnd > 0.0 && atStep == 2; }, std::chrono::seconds(5)),
+            "work before a Hold waited for it");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(*value == 2 && !ticket.ready(), "work behind a Hold ran before proceed()");
+    ticket.proceed();
+    (void)ticket.wait();
+    backend.settleTail();
+    require(*value == 4 && hold.pickupSeconds >= 0.015 && hold.reachedSeconds >= firstEnd,
+            "a Hold's work or tail did not run once let go, or its wait was not timed");
+    ticket = submit();
+    backend.settleTail();
+    ticket = {};
+    require(*value == 7 && backend.healthy() && !backend.commandInFlight(),
+            "a settled tail ran behind a Hold, or a ticket's end did not let the command go");
+    (void)submit().wait();
+    backend.settleTail();
+    require(*value == 11, "a wait for a held command did not let it go");
+    steps.push_back(steps.back());
+    rejects([&] { (void)submit(); }, "a command holds its work back once at most", "a command with two Holds ran");
+}
+
+// The submission waits for that part, then throws; the backend stays healthy.
+TEST(UnbuiltSecondPartLeavesTheFirstAlone) {
     for (const bool refused : {false, true}) {
-        MetalBackend backend(metallibPath);
+        MetalBackend backend(metallib);
         MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
         auto *value = static_cast<volatile uint32_t *>(buffer.contents());
         *value = 0;
@@ -2884,7 +2837,6 @@ void unbuiltSecondPartLeavesTheFirstAlone(const std::string &metallibPath) {
         (void)backend.submitCommandAsync(first).wait();
         require(*value == 2, "the command after one whose second part was not built did not run");
     }
-    std::cout << "PASS an unbuilt second part leaves the command its first part alone\n";
 }
 
 std::atomic<unsigned> encodersLeft{0};
@@ -2906,18 +2858,10 @@ id limitedCommandBuffer(id queue, SEL selector) {
     return reinterpret_cast<id (*)(id, SEL)>(originalQueueCommandBuffer)(queue, selector);
 }
 
-// A command whose encoding fails after its first buffer was committed (Metal
-// creates no encoder for the work after a host step) throws, marks the
-// backend unhealthy with the reason and keeps the submission, which memory
-// owners read as a command in flight before they free memory that buffer may
-// reach; the committed buffer still runs, and so does the host step after it.
-// One that fails before any commit (Metal creates no buffer for the command,
-// or none for the work after its host step) releases the submission. A
-// command in two parts fails after a commit once its first part went: Metal
-// creates no buffer for its second.
-void encodingFailureAfterACommit(const std::string &metallibPath) {
+// After a commit the backend is unhealthy and keeps the submission; before any, it releases it.
+TEST(EncodingFailureAfterACommit) {
     {
-        MetalBackend backend(metallibPath);
+        MetalBackend backend(metallib);
         MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
         auto *value = static_cast<volatile uint32_t *>(buffer.contents());
         *value = 0;
@@ -2948,7 +2892,7 @@ void encodingFailureAfterACommit(const std::string &metallibPath) {
                               reinterpret_cast<IMP>(limitedCommandBuffer));
     originalQueueCommandBuffer = limited.original;
     for (const int buffers : {0, 1}) {
-        MetalBackend backend(metallibPath);
+        MetalBackend backend(metallib);
         MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
         const uint32_t count = 1, one = 1;
         const std::vector<ComputeDispatch> dispatches(2, addition(buffer, count, one));
@@ -2961,7 +2905,7 @@ void encodingFailureAfterACommit(const std::string &metallibPath) {
                 "a command that failed before any commit kept the submission or the backend healthy");
     }
     {
-        MetalBackend backend(metallibPath);
+        MetalBackend backend(metallib);
         MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
         auto *value = static_cast<volatile uint32_t *>(buffer.contents());
         *value = 0;
@@ -2977,16 +2921,11 @@ void encodingFailureAfterACommit(const std::string &metallibPath) {
                 "backend healthy or did not run that part: " +
                     backend.unhealthyReason());
     }
-    std::cout << "PASS an encoding failure keeps the submission only after a commit\n";
 }
 
-// A command's tail that Metal gives no command buffer, or no encoder, as it
-// may give none to a backend short of memory, is left out: the command ran
-// whole, its submission returns, no tail follows it and the backend stays
-// healthy; the next command runs. The first tail left out is logged, with
-// why, and no later one.
-void tailMetalCannotEncodeIsLeftOut(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// The backend stays healthy, and only the first such tail is logged.
+TEST(TailMetalCannotEncodeIsLeftOut) {
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -3029,15 +2968,11 @@ void tailMetalCannotEncodeIsLeftOut(const std::string &metallibPath) {
     const size_t logged = log.find("Metal left a command's tail out (unable to create Metal command buffer)");
     require(logged != std::string::npos && log.find("Metal left a command's tail", logged + 1) == std::string::npos,
             "a tail left out was not logged once, with why: " + log);
-    std::cout << "PASS a tail Metal cannot encode is left out, logged once\n";
 }
 
-// A host step that throws fails its command with its message once the
-// command ends; the work after it still runs, the backend is unhealthy, and
-// the failed command reports no round trip. A `timed` that throws leaves its
-// command's result alone and marks the backend unhealthy.
-void throwingHostStepFailsItsCommand(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// The work after it still runs. A `timed` that throws leaves its command's result alone.
+TEST(ThrowingHostStepFailsItsCommand) {
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -3058,7 +2993,7 @@ void throwingHostStepFailsItsCommand(const std::string &metallibPath) {
     require(*value == 2 && !backend.healthy(),
             "a failed host step stopped the work after it or left the backend healthy");
     require(!timed, "a failed command reported a host step's round trip");
-    MetalBackend timedBackend(metallibPath);
+    MetalBackend timedBackend(metallib);
     MetalBuffer timedBuffer = sharedBuffer(timedBackend, sizeof(uint32_t));
     const std::vector<ComputeDispatch> timedDispatches(2, addition(timedBuffer, count, one));
     const std::vector<EventStep> throwingTimed{{1, {}, 0, EventStep::Kind::Host, [] {},
@@ -3066,7 +3001,6 @@ void throwingHostStepFailsItsCommand(const std::string &metallibPath) {
     (void)timedBackend.submitCommandAsync(Command{timedDispatches, throwingTimed}).wait();
     require(!timedBackend.healthy() && timedBackend.unhealthyReason().find("timing callback") != std::string::npos,
             "a throwing timing callback left the backend healthy");
-    std::cout << "PASS a throwing host step fails its command\n";
 }
 
 std::atomic<bool> failFirstHostStep{false};
@@ -3084,17 +3018,11 @@ void failBeforeFirstHostStep(id command, SEL selector, id<MTLSharedEvent> event,
     }];
 }
 
-// A command runs none of its host steps after one that threw or did not run
-// (the buffer before it failed): a later step may build on an earlier one, as
-// an expert load's later rounds build on its first. The command fails with
-// the first failure, which names the steps that ran and the longest's work,
-// and the work after the steps still runs, plain or awake: the spin of an
-// awake step whose buffer failed without its signal still ends, so the
-// command fails at once, not when Metal times the spin's wait out (5 s).
-void failedCommandRunsNoLaterHostStep(const std::string &metallibPath) {
+// A later step may build on an earlier one. Awake steps' spins still end, so the command fails at once.
+TEST(FailedCommandRunsNoLaterHostStep) {
     for (const auto [gpu, fault] : {std::pair{HostStepGpu::Idle, false}, std::pair{HostStepGpu::Idle, true},
                                     std::pair{HostStepGpu::Awake, false}, std::pair{HostStepGpu::Awake, true}}) {
-        MetalBackend backend(metallibPath);
+        MetalBackend backend(metallib);
         MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
         auto *value = static_cast<volatile uint32_t *>(buffer.contents());
         *value = 0;
@@ -3149,17 +3077,11 @@ void failedCommandRunsNoLaterHostStep(const std::string &metallibPath) {
                     std::to_string(second) + "), or failed with \"" + error + "\" after " + std::to_string(seconds) +
                     " s, or its work stopped at " + std::to_string(*value));
     }
-    std::cout << "PASS a failed command runs no later host step\n";
 }
 
-// A host step's beside dispatches run while its work runs, plain or awake:
-// its work sees what they wrote before it returns, and the work after the
-// step sees what the work wrote. CommandGraph::host counts them and keeps the
-// buffers the work writes, and refuses beside work that adds an event step;
-// CommandGraph::hostBeside's are those up to joinHost or the next event step,
-// and none where neither comes.
-void hostStepBesideDispatches(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// The step's work sees what they wrote. CommandGraph::hostBeside's go up to joinHost or the next event step.
+TEST(HostStepBesideDispatches) {
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     MetalBuffer besideBuffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
@@ -3227,16 +3149,11 @@ void hostStepBesideDispatches(const std::string &metallibPath) {
                 steps[1].beside == 1 && steps[2].before == 5 && steps[2].beside == 0 && steps[3].beside == 0,
             "CommandGraph::hostBeside did not end its beside dispatches at joinHost or the next event step");
     require(backend.healthy(), "beside dispatches marked the backend unhealthy");
-    std::cout << "PASS a host step's beside dispatches run while its work runs\n";
 }
 
-// A snapshot (BackendInstrumentation::snapshotEvery) of a dispatch among a
-// host step's beside dispatches, as decode-profile's --census and --experts
-// take a MoE route's while a streamed PLE table's rows stage, is taken right
-// after it: the beside dispatches up to it stay beside the step's work, and
-// those after it run after the work, each over what the one before wrote.
-void snapshotAmongBesideDispatches(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// Those up to it stay beside the step's work, those after it run after the work.
+TEST(SnapshotAmongBesideDispatches) {
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     MetalBuffer source = sharedBuffer(backend, sizeof(uint32_t));
     MetalBuffer copy = sharedBuffer(backend, sizeof(uint32_t));
@@ -3265,18 +3182,12 @@ void snapshotAmongBesideDispatches(const std::string &metallibPath) {
                 *value == 1002 && backend.healthy(),
             "a snapshot among a host step's beside dispatches was not taken right after its dispatch, or the "
             "command did not run as without it");
-    std::cout << "PASS a snapshot among a host step's beside dispatches\n";
 }
 
-// A command whose host step's beside dispatches use a 128-byte line of a
-// buffer the step's work writes (EventStep::writes) is refused before any of
-// it runs: a beside dispatch that binds a view of one, binds another view in
-// its line, reads its grid there or lists such a view in its address table,
-// also when CommandGraph::host names the writes. Beside dispatches on the
-// lines next to it in the same buffer, or on another buffer, run.
-void besideDispatchesUseNoLineTheStepWrites(const std::string &metallibPath) {
+// Whether bound, as a grid or through a table; the neighbouring lines are free.
+TEST(BesideDispatchesUseNoLineTheStepWrites) {
     constexpr uint64_t kLine = 128;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     MetalBuffer lines = sharedBuffer(backend, 4 * kLine);
     MetalBuffer other = sharedBuffer(backend, kLine);
     MetalBuffer mismatches = sharedBuffer(backend, sizeof(uint32_t));
@@ -3334,18 +3245,12 @@ void besideDispatchesUseNoLineTheStepWrites(const std::string &metallibPath) {
         submit(beside);
     require(backend.healthy() && BackendInstrumentation::submittedCommands(backend) == before + 5,
             "a beside dispatch apart from what its step's work writes did not run");
-    std::cout << "PASS beside dispatches use no line of what their host step's work writes\n";
 }
 
-// Awake host steps whose beside dispatches outlast them, and the work after
-// each reads what they wrote, as a streamed MoE decode's loads: each step's
-// spin starts once the work before its step completed (encodeHostStep). One
-// that started before that work would at times hold it till the spin's bound
-// (60 ms or more). Of 1024 such steps, each one's work after it resumes
-// within kSpinningResumeSeconds.
-void awakeHostStepsBesideLongWorkResumePromptly(const std::string &metallibPath) {
+// Each spin starts only once the work before its step completed.
+TEST_IN("latency", AwakeHostStepsBesideLongWorkResumePromptly) {
     constexpr uint32_t kSteps = 128, kCommands = 8, kCopyWords = 8u << 20;
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     const std::optional<bool> spins = spinCheck(backend, "awake host steps beside long work");
     require(spins.value_or(true), "a GPU spin through an awake host step did not see the CPU end it");
     if (!spins) return;
@@ -3375,15 +3280,12 @@ void awakeHostStepsBesideLongWorkResumePromptly(const std::string &metallibPath)
         (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
     require(resume < kSpinningResumeSeconds,
             "the work after an awake host step beside long work resumed as late as " + std::to_string(resume) + " s");
-    std::cout << "PASS awake host steps beside long work resume promptly\n";
 }
 
 std::atomic<unsigned> besideCommits{0};
 IMP originalBesideCommit = nullptr;
 
-// Once armed (besideCommits at 1), the second command buffer committed, a
-// first host step's beside dispatches', fails once it ends
-// (terminalCommandStatus, failedCommandError).
+// Once armed, the second command buffer committed fails.
 void failSecondCommit(id command, SEL selector) {
     if (besideCommits && ++besideCommits == 3)
         [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
@@ -3394,8 +3296,8 @@ void failSecondCommit(id command, SEL selector) {
 
 // A host step after a buffer of beside dispatches that failed by its turn is
 // skipped, and the command fails with that buffer's error.
-void failedBesideBufferSkipsLaterSteps(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+TEST(FailedBesideBufferSkipsLaterSteps) {
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     const uint32_t count = 1, one = 1;
     const std::vector<ComputeDispatch> dispatches(3, addition(buffer, count, one));
@@ -3425,15 +3327,11 @@ void failedBesideBufferSkipsLaterSteps(const std::string &metallibPath) {
     require(failed && !second && error.find("Metal command 1 failed: test fault") != std::string::npos,
             "a host step after a failed buffer of beside dispatches ran (" + std::to_string(second) +
                 "), or its command failed with \"" + error + "\"");
-    std::cout << "PASS a failed buffer of beside dispatches skips the later host steps\n";
 }
 
-// A host step's `then` runs after its work, once the work after the step
-// may go: it sees that work's result; it does not run after work that threw,
-// and one that throws marks the backend unhealthy (the command may have
-// completed by then). Dispatch profiling runs it right after its work.
-void hostStepThen(const std::string &metallibPath) {
-    MetalBackend backend(metallibPath);
+// Not after work that threw; one that throws itself marks the backend unhealthy.
+TEST(HostStepThen) {
+    MetalBackend backend(metallib);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -3462,13 +3360,13 @@ void hostStepThen(const std::string &metallibPath) {
     const std::vector<EventStep> throwing{{1, {}, 0, EventStep::Kind::Host,
                                            [] { throw std::runtime_error("test host failure"); }, {}, HostStepGpu::Idle,
                                            [&] { ran = true; }}};
-    MetalBackend failing(metallibPath);
+    MetalBackend failing(metallib);
     MetalBuffer failingBuffer = sharedBuffer(failing, sizeof(uint32_t));
     const std::vector<ComputeDispatch> failingDispatches(2, addition(failingBuffer, count, one));
     rejects([&] { (void)failing.submitCommandAsync(Command{failingDispatches, throwing}).wait(); },
             "test host failure", "a command whose host step threw did not fail");
     require(!ran, "a host step's then ran after its work threw");
-    MetalBackend thenFails(metallibPath);
+    MetalBackend thenFails(metallib);
     MetalBuffer thenBuffer = sharedBuffer(thenFails, sizeof(uint32_t));
     const std::vector<ComputeDispatch> thenDispatches(2, addition(thenBuffer, count, one));
     const std::vector<EventStep> throwingThen{{1, {}, 0, EventStep::Kind::Host, [] {}, {}, HostStepGpu::Idle,
@@ -3477,13 +3375,9 @@ void hostStepThen(const std::string &metallibPath) {
     require(waitFor([&] { return !thenFails.healthy(); }, std::chrono::seconds(5)) &&
                 thenFails.unhealthyReason().find("then threw") != std::string::npos,
             "a host step's then that threw left the backend healthy");
-    std::cout << "PASS a host step's then runs once the work after it went\n";
 }
 
-// A host step whose work before it ends long after the runner began to wait
-// for it (the command held 50 ms on an event, past the runner's spin, so the
-// runner blocks on the step's event) still runs once that work ended.
-// Returns the step's pickup.
+// Past the runner's spin, so that it blocks on the event. Returns the step's pickup.
 double hostStepAfterALongWait(const std::string &metallibPath) {
     MetalBackend backend(metallibPath);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
@@ -3513,24 +3407,20 @@ double hostStepAfterALongWait(const std::string &metallibPath) {
     std::cout << "PASS a host step after a long wait runs (pickup " << timing.pickupSeconds * 1e6 << " us)\n";
     return timing.pickupSeconds;
 }
+TEST(HostStepAfterALongWait) { static_cast<void>(hostStepAfterALongWait(metallib)); }
 
 // A host step after a long wait is taken up within 25 ms of the work before
 // it: the runner looks at the step's event at least every 10 ms.
-void hostStepAfterALongWaitIsTakenUpPromptly(const std::string &metallibPath) {
-    const double pickup = hostStepAfterALongWait(metallibPath);
+TEST_IN("latency", HostStepAfterALongWaitIsTakenUpPromptly) {
+    const double pickup = hostStepAfterALongWait(metallib);
     require(pickup < 0.025, "a host step after a long wait was not taken up promptly: " + std::to_string(pickup) + " s");
 }
 
-// The watchdog bounds each stretch of a command between its progress, its
-// host steps as the work before each ends and as each returns, not the whole
-// command: checked as often as the engine's health checks may, a command of
-// eight host steps of 50 ms each outlasts the 100 ms timeout and completes
-// with the backend healthy, and one host step of 300 ms is given up on.
-void watchdogFollowsHostSteps(const std::string &metallibPath) {
-    // The reason the backend gave up a command of `steps` host steps of
-    // `each`, empty while it stays healthy.
+// Each stretch between a command's steps is bounded, not the whole command.
+TEST(WatchdogFollowsHostSteps) {
+    // Why the backend gave up `steps` host steps of `each`, if it did; a busy Mac wakes a sleeper late, hence 0.5 s.
     const auto givenUp = [&](uint32_t steps, std::chrono::milliseconds each) {
-        MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
+        MetalBackend backend(metallib, kResidencyKeepAliveSeconds, 0.5);
         MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
         auto *value = static_cast<volatile uint32_t *>(buffer.contents());
         *value = 0;
@@ -3558,22 +3448,20 @@ void watchdogFollowsHostSteps(const std::string &metallibPath) {
         require(!backend.healthy() || *value == steps + 1, "a command completed without its work");
         return backend.healthy() ? std::string() : backend.unhealthyReason();
     };
-    const std::string progressing = givenUp(8, std::chrono::milliseconds(50));
+    const std::string progressing = givenUp(8, std::chrono::milliseconds(100));
     require(progressing.empty(),
             "a command whose host steps each ended within the timeout was given up: " + progressing);
-    const std::string stalled = givenUp(1, std::chrono::milliseconds(300));
+    const std::string stalled = givenUp(1, std::chrono::milliseconds(1000));
     require(stalled.find("completion timed out") != std::string::npos,
             "a host step longer than the timeout was not given up: " + stalled);
-    std::cout << "PASS the watchdog follows a command's host steps\n";
 }
 
-// All three timeouts see the last buffer not enqueued. Hold either the GPU
-// before the first host step, the work itself or its then, which runs after
-// the step returned but before the runner can take up the next one.
-void watchdogReportsHostProgress(const std::string &metallibPath) {
-    enum class Hold { Before, Work, Then };
-    for (const Hold hold : {Hold::Before, Hold::Work, Hold::Then}) {
-        MetalBackend backend(metallibPath, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
+// In every case the last buffer is not enqueued yet.
+TEST(WatchdogReportsHostProgress) {
+    // Ended: every step returned, and the command waits for its proceed() while another's read is out.
+    enum class Hold { Before, Work, Then, Ended };
+    for (const Hold hold : {Hold::Before, Hold::Work, Hold::Then, Hold::Ended}) {
+        MetalBackend backend(metallib, kResidencyKeepAliveSeconds, kShortCommandTimeoutSeconds);
         const MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
         const uint32_t count = 1, one = 1;
         const std::vector<ComputeDispatch> dispatches(3, addition(buffer, count, one));
@@ -3581,9 +3469,7 @@ void watchdogReportsHostProgress(const std::string &metallibPath) {
         bool reached = false;
         std::string failure;
         {
-            // Release both gates before waiting for the ticket, including
-            // when pickup was late or a check threw. The runner owns its
-            // captures even if the ticket is abandoned.
+            // Released before the ticket is waited for, also when a check threw.
             struct Gates {
                 SharedEvent before;
                 std::promise<void> release;
@@ -3594,6 +3480,7 @@ void watchdogReportsHostProgress(const std::string &metallibPath) {
             } gates{backend.newSharedEvent(), {}};
             auto entered = std::make_shared<std::promise<void>>();
             const auto block = [entered, released = gates.release.get_future().share()] {
+                const splash::ReadsInFlight::Read read("/models/stuck.gguf", 4096, 512);
                 entered->set_value();
                 released.wait();
             };
@@ -3602,8 +3489,13 @@ void watchdogReportsHostProgress(const std::string &metallibPath) {
             steps.push_back({1, {}, 0, EventStep::Kind::Host, [=] { if (hold == Hold::Work) block(); },
                              {}, HostStepGpu::Idle, [=] { if (hold == Hold::Then) block(); }});
             steps.push_back({2, {}, 0, EventStep::Kind::Host, [] {}});
+            std::optional<splash::ReadsInFlight::Read> other;
+            if (hold == Hold::Ended) {
+                steps.push_back({2, {}, 0, EventStep::Kind::Hold});
+                other.emplace("/models/stuck.gguf", 4096, 512);
+            }
             ticket = backend.submitCommandAsync(Command{dispatches, steps});
-            reached = hold == Hold::Before ||
+            reached = hold == Hold::Before || hold == Hold::Ended ||
                       entered->get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready;
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             try { backend.checkHealth(); }
@@ -3613,23 +3505,22 @@ void watchdogReportsHostProgress(const std::string &metallibPath) {
         require(reached, "the host step did not reach its gate");
         const char *progress = hold == Hold::Before ? "last_pickup=0, last_return=0"
                              : hold == Hold::Work ? "last_pickup=1, last_return=0"
-                                                  : "last_pickup=1, last_return=1";
+                             : hold == Hold::Then ? "last_pickup=1, last_return=1"
+                                                  : "last_pickup=2, last_return=2";
         require(failure.find("completion timed out") != std::string::npos &&
                     failure.find("status=not_enqueued") != std::string::npos &&
                     failure.find("host_steps=2") != std::string::npos && failure.find(progress) != std::string::npos,
                 "a timeout lost the last host progress: " + failure);
+        require((failure.find("; the oldest read of the SSD still out: 512 bytes at 4096 of /models/stuck.gguf") !=
+                 std::string::npos) == (hold == Hold::Work || hold == Hold::Then),
+                "a timeout did not name the read a host step waits for, or named one no step waits for: " + failure);
     }
 }
 
-// A host step may work longer than Metal's wait limit (supervision::
-// kGpuWaitLimit), plain or awake, as an expert load from a slow disk does: the
-// command completes, the work after each step sees what the step wrote, and
-// the backend stays healthy. Were the work after a step committed with a wait
-// for it, Metal would fail that wait and the command ("Caused GPU Timeout
-// Error").
-void hostStepOutlastsTheGpuWaitLimit(const std::string &metallibPath) {
+// So the work after a step must not be committed with a wait for it.
+TEST(HostStepOutlastsTheGpuWaitLimit) {
     constexpr auto kPastLimit = splash::supervision::kGpuWaitLimit + std::chrono::seconds(1);
-    MetalBackend backend(metallibPath);
+    MetalBackend backend(metallib);
     (void)spinCheck(backend, "an awake host step past Metal's wait limit");
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
@@ -3653,18 +3544,9 @@ void hostStepOutlastsTheGpuWaitLimit(const std::string &metallibPath) {
     require(error.empty() && backend.healthy() && seen == std::vector<uint32_t>{1, 1002} && *value == 2003,
             "a command whose host steps outlasted Metal's wait limit failed or lost their work (value " +
                 std::to_string(*value) + "): " + error);
-    std::cout << "PASS a host step may outlast Metal's wait limit\n";
 }
 
-// A backend destroyed while its runner is blocked on a step, plain or awake
-// (the command held on an event past the runner's spin), stops the runner
-// within its stop check: the runner gives the step up without running it and
-// commits the work after it, so the command drains once the event lets its
-// work go, and fails, as its step never ran. It drains at once also when the
-// buffer before the step then fails
-// without its signal, which an awake step's spin waits for: the runner raised
-// it as it gave the step up (else Metal times the wait out after 5 s). Returns
-// the longest destruction of the backend.
+// It gives the step up and commits the work after it, so the command drains and fails. Returns the longest destruction.
 double blockedHostStepRunnerStops(const std::string &metallibPath) {
     double teardownSeconds = 0.0;
     for (const auto [gpu, fault] : {std::pair{HostStepGpu::Idle, false}, std::pair{HostStepGpu::Idle, true},
@@ -3721,27 +3603,34 @@ double blockedHostStepRunnerStops(const std::string &metallibPath) {
     std::cout << "PASS a blocked host-step runner stops (" << teardownSeconds * 1e3 << " ms)\n";
     return teardownSeconds;
 }
+TEST(BlockedHostStepRunnerStops) { static_cast<void>(blockedHostStepRunnerStops(metallib)); }
 
 // The runner's stop check comes at least every 10 ms: a backend whose runner
 // blocked on a step is destroyed within 0.5 s.
-void blockedHostStepRunnerStopsPromptly(const std::string &metallibPath) {
-    const double teardown = blockedHostStepRunnerStops(metallibPath);
+TEST_IN("latency", BlockedHostStepRunnerStopsPromptly) {
+    const double teardown = blockedHostStepRunnerStops(metallib);
     require(teardown < 0.5, "destroying a backend whose runner blocked on a step took " + std::to_string(teardown) + " s");
 }
 
 void run(const std::string &metallibPath) {
-    NSData *libraryData = [NSData dataWithContentsOfFile:
+    NSMutableData *libraryData = [NSMutableData dataWithContentsOfFile:
         [NSString stringWithUTF8String:metallibPath.c_str()]];
+    // Bytes past the library's end, which Metal ignores, make the file as large as the production metallib.
+    constexpr uint64_t kPaddingBytes = uint64_t{128} << 20;
+    [libraryData increaseLengthBy:kPaddingBytes];
     TemporaryMetallib temporary;
     NSString *temporaryPath = [NSString stringWithUTF8String:temporary.path.c_str()];
     require([libraryData writeToFile:temporaryPath options:0 error:nullptr],
             "could not copy test metallib");
+    const uint64_t footprint = physicalFootprint();
     MetalBackend backend(temporary.path);
+    require(physicalFootprint() < footprint + kPaddingBytes / 2, "the metallib's file is held in the process's memory");
     const auto guardedBytes = backend.memoryStats().allocatedBytes;
-    const auto denyOperation = [] {
+    const auto denyOperation = [](uint64_t) {
         throw MetalAllocationError("test host pressure", AllocationFailure::HostPressure);
     };
-    backend.setOperationGuard(denyOperation);
+    // The guard learns the bytes an allocation takes.
+    backend.setOperationGuard([&](uint64_t bytes) { if (bytes == 16384) denyOperation(bytes); });
     try {
         (void)sharedBuffer(backend, 16384);
         fail("operation guard admitted an allocation");
@@ -3884,9 +3773,7 @@ void run(const std::string &metallibPath) {
                 timing = ticket.wait();
                 require(ticket.ready(),
                         "completed async ticket is not ready");
-                // Completion is published before the callback runs, so
-                // wait() may return first; only the callback's own signal
-                // shows the notification was delivered.
+                // wait() may return before the callback runs.
                 require(notified.wait_for(std::chrono::seconds(5)) ==
                             std::future_status::ready,
                         "async completion notification was not delivered");
@@ -3999,6 +3886,7 @@ void run(const std::string &metallibPath) {
 
     bindingRunsKeepOffsets(backend);
     indirectGridsRunTheWrittenGrid(backend);
+    pairedChainsKeepTheirOrder(backend);
     require(capabilities.gpuCoreCount >= 1 && capabilities.gpuCoreCount <= 4096,
             "GPU core count was not read from the IORegistry");
     require(capabilities.meetsMinimumMacos(),
@@ -4012,12 +3900,10 @@ void run(const std::string &metallibPath) {
               << capabilities.recommendedMaxWorkingSetBytes
               << " last_wall_seconds=" << lastWallSeconds << '\n';
 }
+TEST(Run) { run(metallib); }
 
-// A command buffer that failed for want of GPU memory says so in its error
-// (MTLCommandBufferErrorDomain, MTLCommandBufferErrorOutOfMemory), which the
-// error a ticket throws carries (MetalBackendError::outOfMemory) for the
-// engine's start failure and its failure code; no other error does.
-void testACommandOutOfMemoryIsClassed() {
+// For the engine's start failure and its failure code; no other error counts.
+TEST(ACommandOutOfMemoryIsClassed) {
     using splash::metal::commandOutOfMemory;
     require(commandOutOfMemory([NSError errorWithDomain:MTLCommandBufferErrorDomain
                                                    code:MTLCommandBufferErrorOutOfMemory
@@ -4034,93 +3920,6 @@ void testACommandOutOfMemoryIsClassed() {
     require(MetalBackendError("Metal command 1 failed", true).outOfMemory() &&
                 !MetalBackendError("Metal command 1 failed").outOfMemory(),
             "a backend error did not keep whether its command ran out of GPU memory");
-    std::cout << "PASS a command out of GPU memory is classed\n";
-}
-
-// The test library every test loads: main's first argument.
-std::string metallib;
-
-// Tests of what the backend does, its threads' interplay among it, which
-// test-sanitizers-metal also runs under ThreadSanitizer.
-std::span<const splash::test::TestCase> behaviourTests() {
-    static constexpr splash::test::TestCase kTests[] = {
-        {"testACommandOutOfMemoryIsClassed", [] { testACommandOutOfMemoryIsClassed(); }},
-        {"completionDoesNotWaitForMemoryTelemetry", [] { completionDoesNotWaitForMemoryTelemetry(metallib); }},
-        {"terminalCommandRecovers", [] { terminalCommandRecovers(metallib, false); }},
-        {"terminalCommandRecoversFailedAtCommit", [] { terminalCommandRecovers(metallib, false, true); }},
-        {"terminalCommandRecoversFailed", [] { terminalCommandRecovers(metallib, true); }},
-        {"pendingCommandStillTimesOut", [] { pendingCommandStillTimesOut(metallib); }},
-        {"synchronousWaitObeysTheWatchdog", [] { synchronousWaitObeysTheWatchdog(metallib); }},
-        {"abandonedTicketReturnsAfterTheWatchdog", [] { abandonedTicketReturnsAfterTheWatchdog(metallib); }},
-        {"stopRefusesSubmission", [] { stopRefusesSubmission(metallib); }},
-        {"shutdownInterruptsACommandWait", [] { shutdownInterruptsACommandWait(metallib); }},
-        {"shutdownInterruptsATailWait", [] { shutdownInterruptsATailWait(metallib); }},
-        {"shutdownLeavesTicketTeardownToTheCommand", [] { shutdownLeavesTicketTeardownToTheCommand(metallib); }},
-        {"shutdownSparesACommandThatCompletes", [] { shutdownSparesACommandThatCompletes(metallib); }},
-        {"dispatchProfilingCoversEveryCommand", [] { dispatchProfilingCoversEveryCommand(metallib); }},
-        {"preparedPipelinesCompileAhead", [] { preparedPipelinesCompileAhead(metallib); }},
-        {"functionConstantsSpecializePipelines", [] { functionConstantsSpecializePipelines(metallib); }},
-        {"pipelinesCreatedTogether", [] { pipelinesCreatedTogether(metallib); }},
-        {"buffersStayResident", [] { buffersStayResident(metallib); }},
-        {"infiniteKeepAliveHoldsResidency", [] { infiniteKeepAliveHoldsResidency(metallib); }},
-        {"releasedMemory", [] { releasedMemory(metallib); }},
-        {"reservedMemory", [] { reservedMemory(metallib); }},
-        {"wrappedMemory", [] { wrappedMemory(metallib); }},
-        {"destroyedBufferLeavesTheDeviceCount", [] { destroyedBufferLeavesTheDeviceCount(metallib); }},
-        {"sharedEventNotifies", [] { sharedEventNotifies(metallib); }},
-        {"eventSteps", [] { eventSteps(metallib); }},
-        {"eventPairsRunInOrder", [] { eventPairsRunInOrder(metallib); }},
-        {"malformedEventStepsRefused", [] { malformedEventStepsRefused(metallib); }},
-        {"failedBufferStillSignals", [] { failedBufferStillSignals(metallib); }},
-        {"firstCommandWithAnAwakeHostStep", [] { (void)firstCommandWithAnAwakeHostStep(metallib); }},
-        {"hostSteps", [] { (void)hostSteps(metallib); }},
-        {"hostStepSpinFallsBack", [] { hostStepSpinFallsBack(metallib); }},
-        {"hostStepSpinEndedEarlyDecidesNothing", [] { hostStepSpinEndedEarlyDecidesNothing(metallib); }},
-        {"pipelinesCreatedWhileServingAreCounted", [] { pipelinesCreatedWhileServingAreCounted(metallib); }},
-        {"hostStepCheckSpinsOutlastTheirRelease", [] { hostStepCheckSpinsOutlastTheirRelease(metallib); }},
-        {"earlyBuffersRunWhileTheRestEncodes", [] { earlyBuffersRunWhileTheRestEncodes(metallib); }},
-        {"commandInTwoParts", [] { commandInTwoParts(metallib); }},
-        {"commandTails", [] { commandTails(metallib); }},
-        {"continuationReadsTheHeldTail", [] { continuationReadsTheHeldTail(metallib); }},
-        {"unbuiltSecondPartLeavesTheFirstAlone", [] { unbuiltSecondPartLeavesTheFirstAlone(metallib); }},
-        {"encodingFailureAfterACommit", [] { encodingFailureAfterACommit(metallib); }},
-        {"tailMetalCannotEncodeIsLeftOut", [] { tailMetalCannotEncodeIsLeftOut(metallib); }},
-        {"throwingHostStepFailsItsCommand", [] { throwingHostStepFailsItsCommand(metallib); }},
-        {"failedCommandRunsNoLaterHostStep", [] { failedCommandRunsNoLaterHostStep(metallib); }},
-        {"hostStepThen", [] { hostStepThen(metallib); }},
-        {"hostStepBesideDispatches", [] { hostStepBesideDispatches(metallib); }},
-        {"snapshotAmongBesideDispatches", [] { snapshotAmongBesideDispatches(metallib); }},
-        {"besideDispatchesUseNoLineTheStepWrites", [] { besideDispatchesUseNoLineTheStepWrites(metallib); }},
-        {"failedBesideBufferSkipsLaterSteps", [] { failedBesideBufferSkipsLaterSteps(metallib); }},
-        {"hostStepAfterALongWait", [] { (void)hostStepAfterALongWait(metallib); }},
-        {"watchdogFollowsHostSteps", [] { watchdogFollowsHostSteps(metallib); }},
-        {"watchdogReportsHostProgress", [] { watchdogReportsHostProgress(metallib); }},
-        {"hostStepOutlastsTheGpuWaitLimit", [] { hostStepOutlastsTheGpuWaitLimit(metallib); }},
-        {"blockedHostStepRunnerStops", [] { (void)blockedHostStepRunnerStops(metallib); }},
-        {"allocationDoesNotRequestResidency", [] { allocationDoesNotRequestResidency(metallib); }},
-        {"residencyRacesTheHeartbeat", [] { residencyRacesTheHeartbeat(metallib); }},
-        {"residencyEndsWithoutBlits", [] { residencyEndsWithoutBlits(metallib); }},
-        {"residencyReturnsRemovedBuffers", [] { residencyReturnsRemovedBuffers(metallib); }},
-        {"buffersReachedThroughTables", [] { buffersReachedThroughTables(metallib); }},
-        {"addressTables", [] { addressTables(metallib); }},
-        {"tablesBringWhatTheyReach", [] { tablesBringWhatTheyReach(metallib); }},
-        {"encodersDeclareEachUseOnce", [] { encodersDeclareEachUseOnce(metallib); }},
-        {"run", [] { run(metallib); }},
-    };
-    return kTests;
-}
-
-// Tests that bound the host-step runner's times on the wall clock, which
-// ThreadSanitizer's instrumentation of the runner lengthens.
-std::span<const splash::test::TestCase> latencyTests() {
-    static constexpr splash::test::TestCase kTests[] = {
-        {"hostStepsResumePromptly", [] { hostStepsResumePromptly(metallib); }},
-        {"firstCommandSpinsThroughItsAwakeHostStep", [] { firstCommandSpinsThroughItsAwakeHostStep(metallib); }},
-        {"hostStepAfterALongWaitIsTakenUpPromptly", [] { hostStepAfterALongWaitIsTakenUpPromptly(metallib); }},
-        {"blockedHostStepRunnerStopsPromptly", [] { blockedHostStepRunnerStopsPromptly(metallib); }},
-        {"awakeHostStepsBesideLongWorkResumePromptly", [] { awakeHostStepsBesideLongWorkResumePromptly(metallib); }},
-    };
-    return kTests;
 }
 
 }  // namespace
@@ -4133,7 +3932,6 @@ int main(int argc, char *argv[]) {
         }
         metallib = argv[1];
         argv[1] = argv[0];
-        const splash::test::TestGroup groups[] = {{"behaviour", behaviourTests()}, {"latency", latencyTests()}};
-        return splash::test::runTests("metal-backend", groups, argc - 1, argv + 1);
+        return splash::test::runTests("metal-backend", argc - 1, argv + 1);
     }
 }

@@ -1,14 +1,4 @@
-"""Bounded native-protocol crash traces and deterministic local replay.
-
-The ring keeps the newest MAX_TRACE_ENTRIES frames within MAX_TRACE_BYTES of a
-process generation, so the trace of a long-lived engine starts wherever the
-ring did: earlier frames, and whatever engine state they built up, are gone.
-A frame larger than MAX_TRACE_BYTES leaves only a marker with its header, size
-and digest; a trace that lost engine input that way cannot be replayed.
-A replay feeds the recorded client-to-engine frames back at their recorded
-offsets, re-stamping each request's absolute deadline from replay time, since
-the recorded wall-clock deadline has usually elapsed by then.
-"""
+"""Bounded native-protocol crash traces, and their replay from the oldest frame kept."""
 
 from __future__ import annotations
 
@@ -79,13 +69,12 @@ class CrashTraceRing:
         self._started_ns = 0
         self._entries: deque[_TraceEntry] = deque()
         self._bytes = 0
-        self._dumped_generation = 0
         self._last_dump: Path | None = None
 
     @property
     def active(self) -> bool:
-        # Production subprocesses always have an exact replay command. Test
-        # process factories intentionally do not write machine-global logs.
+        # Test process factories have no replay command and must not write
+        # machine-global logs.
         return self._enabled and bool(self._command)
 
     @property
@@ -96,9 +85,7 @@ class CrashTraceRing:
     def start_generation(
         self, generation: int, pid: int, command: Sequence[str] | None = None
     ) -> None:
-        """Record `generation`, process `pid`, which `command` started when
-        given: a relaunch's keeps the first engine's context, so that its
-        replay runs as the relaunch did."""
+        """Record `generation`; a given `command` replaces the replay command."""
         if not self.active:
             return
         with self._lock:
@@ -117,7 +104,6 @@ class CrashTraceRing:
             return
         omitted, digest = 0, ""
         if len(frame) > MAX_TRACE_BYTES:
-            # Only the header is kept, so only the header is copied.
             omitted, digest = len(frame), hashlib.sha256(frame).hexdigest()
             encoded = bytes(memoryview(frame)[: wire.FRAME_HEADER_BYTES])
         else:
@@ -149,9 +135,8 @@ class CrashTraceRing:
         if not self.active:
             return None
         with self._lock:
-            if generation != self._generation or self._dumped_generation == generation:
-                return self._last_dump
-            self._dumped_generation = generation
+            if generation != self._generation:
+                return None
             started_ns = self._started_ns
             pid = self._pid
             command = self._command
@@ -299,8 +284,8 @@ def replay(path: Path) -> int:
                     changed.notify_all()
 
         def check_reader(eof_message=None):
-            # Called with changed held. EOF is only an error while replay
-            # still needs Ready or has input left to send.
+            # Called with changed held. EOF is an error only while replay still
+            # needs Ready or has input left to send.
             if reader_error is not None:
                 raise reader_error
             if reader_done and eof_message is not None:
@@ -338,18 +323,13 @@ def replay(path: Path) -> int:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("replay engine input write timed out")
-                try:
-                    written = process.stdin.write(pending)
-                except BlockingIOError:
-                    written = None
-                if written is None:
-                    # Poll in bounded slices so reader completion also ends a
-                    # write when the engine keeps stdin open without reading.
+                written = process.stdin.write(pending)
+                if not written:
+                    # Poll in slices so reader completion also ends a write when the
+                    # engine keeps stdin open without reading.
                     with selectors.DefaultSelector() as selector:
                         selector.register(process.stdin, selectors.EVENT_WRITE)
                         selector.select(min(remaining, 0.1))
-                elif written <= 0:
-                    raise BrokenPipeError("replay engine input accepted zero bytes")
                 else:
                     pending = pending[written:]
         process.stdin.close()
@@ -360,15 +340,13 @@ def replay(path: Path) -> int:
                 raise subprocess.TimeoutExpired(process.args, REPLAY_TIMEOUT_SECONDS)
             with changed:
                 check_reader()
-                # Clean EOF is expected here; wait for process teardown too.
                 changed.wait(timeout=min(remaining, 0.1))
         reader.join(timeout=5)
         with changed:
             check_reader()
         return returncode
     finally:
-        # Native SIGTERM requests graceful teardown. A hung engine still needs
-        # a kill fallback, and cleanup must preserve the original replay error.
+        # Cleanup must preserve the original replay error.
         with suppress(OSError):
             process.stdin.close()
         if process.poll() is None:

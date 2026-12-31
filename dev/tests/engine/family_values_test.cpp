@@ -50,6 +50,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::inkling2Draft();
   if (family == model::MuseGlimmerLayout{}.family)
     return test::museGlimmerDraft();
+  if (family == model::NemoChonkLayout{}.family)
+    return test::nemoChonkDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -77,8 +79,8 @@ std::string familyValues() {
     const model::FamilyFacts &own = facts.at(index++);
     require(own.family == family.family, std::string(family.family) + "'s facts are another family's");
     out << "family " << family.family << '\n'
-        << "facts experts " << own.experts << " recurrent-state " << own.recurrentState << " ple-table "
-        << own.pleTable << " sparse-kv " << own.sparseKv << " dense-ffn " << own.denseFfn << " context "
+        << "facts experts " << own.experts << " recurrent-state " << own.recurrentState << " streamed-table "
+        << own.streamedTable << " sparse-kv " << own.sparseKv << " dense-ffn " << own.denseFfn << " context "
         << own.contextTokens << ".." << own.maximumContextTokens << " activations " << own.activations << '\n'
         << "kv layers " << kv.attentionLayers << " heads " << kv.kvHeads << " dimension " << kv.headDimension
         << " index " << kv.indexDimension << (kv.valuesTokenMajor ? " values-token-major" : "");
@@ -96,13 +98,15 @@ std::string familyValues() {
         formats.push_back(facts.format);
         continue;
       }
-      require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format Qwen4-35B-A3B was trained with; " +
-                             std::string(family.family) + " takes int8 or bf16",
+      const std::string trained = facts.format == kv::Format::Q4 ? "Muse-Glimmer-1.5-30B" : "Qwen4-35B-A3B";
+      require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format " + trained +
+                             " was trained with; " + std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
               std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));
     }
     for (const kv::Format format : formats) {
       kv::Layout layout = kv;
       layout.format = format;
+      require(layout.valid(), std::string(family.family) + " takes a KV format its layout cannot hold");
       out << "kv " << kv::formatName(format) << " page " << layout.bytesPerModelPage(kv::PageForm::Full)
           << " index-page " << layout.bytesPerModelPage(kv::PageForm::Index)
           << " alignment " << layout.extentAlignmentPages() << " extents " << layout.minimumExtentPages() << ".."

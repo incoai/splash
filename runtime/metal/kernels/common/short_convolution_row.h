@@ -5,18 +5,13 @@
 
 #include <metal_stdlib>
 
-// Where a verify block's row at `depth` of its path `path` (SplashTreeRow)
-// reads its input k rows back: its ancestor's place among the lane's rows,
-// or, past the lane's first row, a negative place t, the row
-// SHORT_CONVOLUTION_STATE_ROWS + t of the lane's state.
+// Where a verify row reads its input k rows back: its ancestor's place among the lane's rows, or a negative t,
+// row SHORT_CONVOLUTION_STATE_ROWS + t of the lane's state.
 __attribute__((always_inline)) inline int short_convolution_back(uint path, int depth, int k) {
   return depth >= k ? int(splash_path_row(path, uint(depth - k))) : depth - k;
 }
 
-// The static taps of a thread's channels, by lag: lag k's weigh the inputs k
-// rows back. Lags float4 holds channels [c, c + 4), as short_convolution's
-// kernels and the mixes that convolve (block_residual_mix_convolved) take
-// them, float channel c alone, as moe_combine_convolution does.
+// The static taps of a thread's channels, by lag; Lags is float4 for channels [c, c + 4), float for channel c.
 template <class Lags>
 struct ShortConvolutionTaps {
   Lags lag0, lag1, lag2, lag3;
@@ -39,14 +34,8 @@ struct ShortConvolutionTaps {
   }
 };
 
-// bf16(y) of a thread's channels (metal/abi/ShortConvolution.h), a Lags of
-// them, from their inputs (Inputs, bf16 of as many) of the row (`own`) and of
-// the three rows back and the row's dynamic taps of their head by lag, zeros
-// without: the one form every kernel that convolves runs, so that a channel's
-// bits are the same whichever runs it. Its sums keep their order
-// (reassociate(off)) and each tap's product and sum are one fma; with
-// contraction on the compiler took the rounding to bf16 and back for nothing
-// and left y as it was.
+// bf16(y) of a thread's channels (metal/abi/ShortConvolution.h), the one form every kernel runs so that the bits agree;
+// contraction must stay off, or the compiler drops the rounding to bf16.
 template <class Lags, class Inputs>
 __attribute__((always_inline)) inline Lags short_convolution_y(ShortConvolutionTaps<Lags> taps, float4 dynamic,
                                                                Inputs own, Inputs back1, Inputs back2, Inputs back3,

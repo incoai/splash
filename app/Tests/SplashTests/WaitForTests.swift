@@ -4,7 +4,6 @@ import Testing
 @MainActor
 struct WaitForTests {
     /// A main-actor callback queued by the last poll gets a turn before the deadline fails.
-    /// UI snapshot work can hold that actor beyond the wait's deadline.
     @Test func aQueuedCallbackGetsTheFinalPoll() async throws {
         var ready = false
         var queued = false

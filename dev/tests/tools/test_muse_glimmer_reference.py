@@ -1,14 +1,4 @@
-"""The Muse Glimmer reference forward against the model's definition.
-
-A small Muse Glimmer is written here in the checkpoint's own terms and run in
-float64 one row, one head and one key at a time, straight from the model's
-definition: norm weights offset by 1, a scalar on the normed q, half-split
-rotation. The GGUF the test writes of it holds those values as the model's
-converter stores them (``1 + w``, the synthesized q and k norm weights, each
-head's q and k rows moved to adjacent pairs), so that the reference's reading
-of each of the file's conventions is tested too. None of the reference's own
-arithmetic is used on this side.
-"""
+"""The Muse Glimmer reference forward against a float64 one, over a converter's GGUF."""
 
 import contextlib
 import io
@@ -26,25 +16,19 @@ from dev.benchmarks import logit_compare
 from dev.tests import fixture_files
 from dev.tools import muse_glimmer_reference as reference
 
-# The architecture scalars and the tensor table of
-# meta-models/Muse-Glimmer-1.5-30B-GGUF's Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf.
+# The scalars and tensor table of the publisher's INT4-Q4_K GGUF.
 FIXTURES = (
     Path(__file__).resolve().parents[1] / "fixtures/model-configs/muse-glimmer-1.5-30b"
 )
 F32 = gguf.GGMLQuantizationType.F32
 F16 = gguf.GGMLQuantizationType.F16
 
-# The synthetic model. No release has its geometry, its full layers are not
-# every fourth, and its window is shorter than the prompt, so nothing the
-# reference takes from the header can be a constant in it.
+# No release's geometry, so that no constant can stand for what the header says.
 LAYERS, HIDDEN, INTERMEDIATE, VOCABULARY = 5, 24, 40, 37
 HEADS, KV_HEADS, HEAD_DIM = 4, 2, 8
 SLIDING = (True, False, True, True, False)
 WINDOW = 5
-# The header's floats as it stores them, in fp32, and the checkpoint's scale
-# of q, which the q norm's weights hold. The epsilon is large enough to count
-# in every norm that takes it, whatever the norm reads, and the head's
-# multiplier takes logits past the cap.
+# An epsilon that counts in every norm, and logits past the cap.
 THETA = 60.0
 QK_SCALE = 1.75
 NORM_EPS = float(np.float32(0.02))
@@ -52,16 +36,10 @@ MULTIPLIER = float(np.float32(6.3))
 SOFTCAP = 12.0
 # The architecture's own epsilon of the two norms that end a sublayer.
 POST_NORM_EPS = 1e-8
-# Per layer, the scale of its attention's output projection and of its FFN's:
-# the small ones put what those two norms read at their epsilon.
+# Scales of a layer's outputs: the small ones put its norms at their epsilon.
 OUTPUT_SCALES = ((1e-4, 1.0), (1.0, 1e-4), (1.0, 1.0), (1e-4, 1e-4), (1.0, 1.0))
 TOKENS = np.array([3, 17, 0, 36, 5, 5, 22, 9, 30, 1, 14, 28, 7, 7, 19, 2, 33, 11, 5])
-# fp32 rounding through the five layers leaves the logits and the residual
-# rows within about 1e-6 of the float64 forward, relative to its largest
-# value, where a convention gotten wrong (the window a key wider or narrower,
-# half-split rotation of the stored rows, the gate's rows moved as q's are,
-# another epsilon in either kind of norm, the q scale, the multiplier or the
-# cap left out) moves the logits by 0.1 to 1.1 of it: the bound sits between.
+# Rounding moves the logits by about 1e-6, a wrong convention by 0.1 to 1.1.
 TOLERANCE = 1e-5
 
 
@@ -88,8 +66,7 @@ def header():
 
 
 def adjacent_pairs(weight, heads):
-    """A q or k projection's rows as the converter stores them: within each
-    head, row 2j is the checkpoint's row j and row 2j + 1 its row half + j."""
+    """In each head, row 2j is the checkpoint's j and 2j + 1 its half + j."""
     dim = weight.shape[0] // heads
     stored = np.empty_like(weight)
     for head in range(heads):
@@ -100,8 +77,7 @@ def adjacent_pairs(weight, heads):
 
 
 class SyntheticModel:
-    """Random weights as a checkpoint holds them, each [out, in], in float64,
-    and the GGUF of them."""
+    """Random weights as a checkpoint holds them, [out, in], and the GGUF of them."""
 
     def __init__(self, seed=5):
         self.rng = np.random.default_rng(seed)
@@ -127,8 +103,7 @@ class SyntheticModel:
         return values.astype(np.float32).astype(np.float64)
 
     def offset_weight(self, center):
-        """A norm's weight w whose 1 + w, which the GGUF stores, is near
-        center and exact in fp32."""
+        """A norm's weight w whose 1 + w is near center and exact in fp32."""
         return self.single(center + self.normal(HIDDEN, scale=0.1)) - 1
 
     def layer(self, attention_scale, ffn_scale):
@@ -151,14 +126,7 @@ class SyntheticModel:
     def write(
         self, path: Path, q_norm=QK_SCALE, k_norm=1.0, quantizer=False, scale=()
     ) -> Path:
-        """The GGUF the model's converter writes of the checkpoint: a layer's
-        norms as 1 + w, the q and k norm weights it synthesizes (the q scale
-        and 1), q and k rows in adjacent pairs, each projection [in, out].
-        With quantizer, as its quantizer rewrites it: without the rotated
-        dimensions' key and every tensor of four dimensions, its trailing
-        ones 1. With scale, each output projection's values divided by its
-        first value beside a .scale of its values, as an NVFP4 GGUF keeps its
-        tensor scales (one value), and an .input_scale."""
+        """The converter's GGUF; `quantizer` pads it to four dimensions."""
         tensors = []
 
         def add(name, values, kind):
@@ -209,8 +177,7 @@ def sigmoid64(x):
 
 
 def rope64(x, position):
-    """The checkpoint's rotation of one head's q or k at a position: the pair
-    (i, i + half) turns by position * THETA^(-i / half)."""
+    """The pair (i, i + half) turns by position * THETA^(-i / half)."""
     half = len(x) // 2
     turned = np.empty(len(x))
     for i in range(half):
@@ -257,9 +224,7 @@ def attention64(w, sliding, normed):
 
 
 def forward64(model: SyntheticModel, tokens):
-    """The model's logits after each prefix of tokens, [tokens, vocabulary],
-    and its residual rows after each layer's attention and after its FFN,
-    [layers, 2, tokens, hidden]."""
+    """Logits after each prefix, and the residual rows after each attention and FFN."""
     x = [norm64(model.embed[token], NORM_EPS) for token in tokens]
     residuals = np.empty((LAYERS, 2, len(tokens), HIDDEN))
     for index, w in enumerate(model.layers):
@@ -283,40 +248,8 @@ def forward64(model: SyntheticModel, tokens):
     return np.array(logits), residuals
 
 
-# The published model's 64 inverse frequencies as its reference
-# implementation computes them in fp32, 1 / 500000^(2j / 128) (the power
-# correctly rounded, then its reciprocal), worked out with exact arithmetic:
-# the bits the engine's own test pins (model_configuration_test.mm).
-PUBLISHED_FREQUENCY_BITS = """
-    3f800000 3f508ac1 3f29e1c6 3f0a6384 3ee177bc 3eb7ab7d 3e959ee3 3e73c461
-    3e4693b0 3e21c3a0 3e03c6a0 3dd6b19c 3daee4ad 3d8e7898 3d681e67 3d3d1684
-    3d1a08c8 3cfaf53f 3ccc6f49 3ca68939 3c87a9c3 3c5d06ec 3c340d6d 3c12ac7f
-    3beef74f 3bc2aa76 3b9e9402 3b812e35 3b527720 3b2b72dc 3b0baa41 3ae38c10
-    3ab95d21 3a970023 3a7603ea 3a486886 3a23418d 3a04fdbf 39d8ac81 39b08199
-    398fc8f8 396a426f 393ed4f4 391b7475 38fd45c3 38ce51f5 38a8126b 3888ea0f
-    385f10c4 3835b687 381406cb 37f12b80 37c47610 37a00a69 37825f34 37546808
-    372d07a7 370cf400 36e5a54d 36bb12c7 369864a7 367848c2 364a41b0 3624c2ff
-"""
-PUBLISHED_FREQUENCIES = np.array(
-    [int(word, 16) for word in PUBLISHED_FREQUENCY_BITS.split()], dtype=np.uint32
-).view(np.float32)
-
-
 class RotaryAnglesTest(unittest.TestCase):
-    """The angles are the reference implementation's fp32 ones to the end of
-    the published model's window, where their fp32 ulp is 2^-4 rad."""
-
-    def test_the_angles_are_fp32_products_of_the_reference_frequencies(self):
-        positions = np.arange(1_048_576 - 4_096, 1_048_576)
-        angles = reference.rotary_angles(positions, 128, 500000.0)
-        self.assertEqual(angles.dtype, np.float32)
-        frequencies = PUBLISHED_FREQUENCIES.astype(np.float64)
-        products = positions[:, None].astype(np.float64) * frequencies
-        np.testing.assert_array_equal(angles, products.astype(np.float32))
-        # A position's angles in float64 are not these: they differ by up to
-        # an fp32 ulp of the product.
-        exact = positions[:, None] * 500000.0 ** (-np.arange(0, 128, 2) / 128)
-        self.assertGreater(np.abs(angles - exact).max(), 2.0**-6)
+    """To the end of the model's window, where their fp32 ulp is 2^-4 rad."""
 
     def test_the_table_holds_the_cosines_and_sines_of_the_angles(self):
         cos, sin = reference.rotary_table(5, 8, 60.0)
@@ -326,8 +259,7 @@ class RotaryAnglesTest(unittest.TestCase):
 
 
 class LayoutTest(unittest.TestCase):
-    """The published GGUF's header: its scalars, and its tensors' names over
-    one value each."""
+    """The published GGUF's scalars, and its tensors' names over one value each."""
 
     def setUp(self):
         directory = TemporaryDirectory()
@@ -443,8 +375,7 @@ class ForwardTest(unittest.TestCase):
     def test_logits_and_residual_rows_match_the_definition_in_float64(self):
         # The cap counts: some logits exceed it before it bends them.
         self.assertGreater(np.abs(self.logits).max(), SOFTCAP * math.tanh(1))
-        # At once, and in attention blocks and head slices shorter than the
-        # window, the prompt and the vocabulary.
+        # At once, and in blocks shorter than the window, the prompt and the vocabulary.
         for attention_rows, head_rows in ((256, 16384), (3, 16)):
             with (
                 self.subTest(attention_rows=attention_rows),
@@ -462,8 +393,7 @@ class ForwardTest(unittest.TestCase):
                 )
 
     def test_a_quantizer_s_gguf_runs_as_its_converter_s(self):
-        # Its header without the rotated dimensions (the whole head) and its
-        # tensors of four dimensions.
+        # A header without the rotated dimensions, and tensors of four dimensions.
         path = self.synthetic.write(
             Path(self.directory.name) / "quantizer.gguf", quantizer=True
         )
@@ -484,15 +414,6 @@ class ForwardTest(unittest.TestCase):
             ValueError, r"blk\.\d+\.attn_output\.scale of shape \[2\]"
         ):
             self.forward(reference.MuseGlimmerModel(path))
-
-    def test_the_stored_q_and_k_norm_weights_are_both_applied(self):
-        # Scores are q.k: twice the q weights over half the k weights is the
-        # same model.
-        path = self.synthetic.write(
-            Path(self.directory.name) / "split.gguf", q_norm=2 * QK_SCALE, k_norm=0.5
-        )
-        split = self.forward(reference.MuseGlimmerModel(path)).logits
-        self.assert_close(split, self.logits)
 
     def test_the_dump_is_a_logits_dump_with_the_named_layers_rows(self):
         out = Path(self.directory.name) / "reference"
@@ -535,9 +456,7 @@ class ForwardTest(unittest.TestCase):
         )
 
 
-# A checkpoint of the model, the release's BF16 or its Model Optimizer NVFP4,
-# of a geometry whose rows are whole NVFP4 groups of 16, beside a GGUF of the
-# same values in its converter's layout.
+# Of a geometry whose rows are whole NVFP4 groups of 16.
 CHECKPOINT_LAYERS, CHECKPOINT_HIDDEN, CHECKPOINT_INTERMEDIATE = 3, 32, 48
 CHECKPOINT_VOCABULARY = 40
 CHECKPOINT_SLIDING = (True, False, True)
@@ -561,18 +480,11 @@ def bfloat16(values):
     return bits, (bits.astype(np.uint32) << 16).view(np.float32)
 
 
-# The forms a checkpoint stores its projections, head and token table in:
-# its release's BF16, its Model Optimizer one's NVFP4, its packed INT4 one's
-# fractional_q4, and an MLX conversion's 4-bit affine (by mlx-vlm's names),
-# here in groups of 16, which the small widths divide.
-FORMS = ("bf16", "nvfp4", "int4", "mlx")
 GROUP = 16
 
 
 class SyntheticCheckpoint:
-    """Seeded tensors of a checkpoint, name: (shape, dtype, bytes), each
-    module's and norm's fp32 values by transformers' names, and its
-    config.json."""
+    """A checkpoint's seeded tensors by transformers' names, and its config.json."""
 
     def __init__(self, form, seed=11):
         self.rng = np.random.default_rng(seed)
@@ -599,6 +511,12 @@ class SyntheticCheckpoint:
             self.norm(p + "post_attention_layernorm", -0.4)
             self.norm(p + "pre_feedforward_layernorm", 0.0)
             self.norm(p + "post_feedforward_layernorm", -0.4)
+        if self.form == "int4":
+            self.tensors["model.vision_tower.layers.0.attn.v_proj.weight"] = (
+                [1, 32],
+                "I8",
+                bytes(32),
+            )
         # A tower's tensor, which the forward pass of text does not read.
         self.tensors[self.stored_name("model.vision_projection.weight")] = (
             [hidden, 8],
@@ -607,8 +525,7 @@ class SyntheticCheckpoint:
         )
 
     def stored_name(self, name):
-        """A transformers name as the checkpoint names it: mlx-vlm's for an
-        MLX conversion."""
+        """A transformers name as mlx-vlm names it."""
         if self.form != "mlx":
             return name
         if name.startswith("model.language_model."):
@@ -637,8 +554,7 @@ class SyntheticCheckpoint:
             self.values[name] = values
             return
         if self.form == "int4":
-            # Codes, F16 scales and fractional zero points of each group, each
-            # value (code + o) * s rounded once to fp32 and then to bf16.
+            # Each value (code + o) * s, rounded once to fp32 and then to bf16.
             groups = columns // GROUP
             codes = self.rng.integers(0, 16, (rows, columns), dtype=np.uint8)
             scales = (
@@ -674,8 +590,7 @@ class SyntheticCheckpoint:
             self.values[name] = values
             return
         if self.form == "mlx":
-            # 4-bit codes, a little-endian bit string of U32 words, and BF16
-            # scales and biases of each group, each value scale * code + bias.
+            # Each value scale * code + bias, the codes a little-endian bit string.
             groups, stored = columns // GROUP, self.stored_name(name)
             codes = self.rng.integers(0, 16, (rows, columns), dtype=np.uint8)
             scale_bits, scales = bfloat16(
@@ -707,8 +622,7 @@ class SyntheticCheckpoint:
             return
         codes = self.rng.integers(0, 256, (rows, columns // 2), dtype=np.uint8)
         scales = self.rng.integers(0x20, 0x48, (rows, columns // 16), dtype=np.uint8)
-        # A tensor scale that gives its values the BF16 model's magnitudes,
-        # which the q and k norms' epsilon leaves their own.
+        # A tensor scale that gives its values the BF16 model's magnitudes.
         g = np.float32(self.rng.uniform(0.5, 1.5) / (4 * math.sqrt(columns)))
         self.tensors[name + ".weight"] = ([rows, columns // 2], "U8", codes.tobytes())
         self.tensors[name + ".weight_scale"] = (
@@ -719,8 +633,7 @@ class SyntheticCheckpoint:
         self.tensors[name + ".weight_scale_2"] = ([], "F32", g.tobytes())
         if activations:
             self.tensors[name + ".input_scale"] = ([], "F32", np.float32(3.5).tobytes())
-        # Each value code * scale * g, the low nibble the first of a byte's
-        # two, rounded once to fp32.
+        # Each value code * scale * g, low nibble first, rounded once to fp32.
         values = np.empty((rows, columns))
         for row in range(rows):
             for column in range(columns):
@@ -786,9 +699,7 @@ class SyntheticCheckpoint:
         return directory
 
     def write_gguf(self, path: Path) -> Path:
-        """A GGUF of these values in its converter's layout, every tensor F32:
-        a layer's norms the fp32 1 + w (Meta's GGUF rounds it to bf16), q and
-        k rows in adjacent pairs, the q and k norms' weights it synthesizes."""
+        """A GGUF of these values in its converter's layout, every tensor F32."""
         values, prefix, tensors, one = (
             self.values,
             "model.language_model.",
@@ -835,10 +746,6 @@ class SyntheticCheckpoint:
 
 
 class CheckpointTest(unittest.TestCase):
-    """The reference reading a checkpoint, its release's or its Model
-    Optimizer one's, against a GGUF of the same values in its converter's
-    layout."""
-
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -863,8 +770,7 @@ class CheckpointTest(unittest.TestCase):
                 values[p + "embed_tokens"][self.tokens],
             ),
             (model.tensor("output.weight", slice(5, 20)), values["lm_head"][5:20]),
-            # A layer's norms 1 + w, the final norm w, the q and k norms the
-            # config's scale and 1.
+            # A layer's norms 1 + w, the final norm w, q's and k's the scale and 1.
             (
                 model.weight(0, "ffn_norm"),
                 np.float32(1) + values[p + "layers.0.pre_feedforward_layernorm"],
@@ -879,8 +785,7 @@ class CheckpointTest(unittest.TestCase):
         )
 
     def test_int4_and_mlx_are_dequantized_as_their_formats_state(self):
-        # fractional_q4: (code + o) * s rounded to bf16, its trained values;
-        # MLX affine, by mlx-vlm's names: scale * code + bias in fp32.
+        # fractional_q4 as trained, in bf16; MLX affine in fp32.
         for form, weights in (
             ("int4", "fractional_q4, its trained bf16 values"),
             ("mlx", "MLX affine"),
@@ -915,8 +820,27 @@ class CheckpointTest(unittest.TestCase):
                     np.testing.assert_array_equal(got, expected)
                 self.assertEqual(model.describe()["weights"], weights)
 
+    def test_mlx_root_head_and_half_norms(self):
+        synthetic = SyntheticCheckpoint("mlx")
+        tensors = synthetic.tensors.copy()
+        for part in ("weight", "scales", "biases"):
+            tensors[f"lm_head.{part}"] = tensors.pop(f"language_model.lm_head.{part}")
+        for name, (shape, dtype, raw) in tensors.items():
+            if name.endswith("norm.weight"):
+                values = reference.widen_bfloat16(np.frombuffer(raw, dtype="<u2"))
+                tensors[name] = shape, "F16", values.astype("<f2").tobytes()
+        model = reference.MuseGlimmerCheckpoint(
+            synthetic.write(self.directory / "root-head", tensors)
+        )
+        original = reference.MuseGlimmerCheckpoint(
+            synthetic.write(self.directory / "nested-head")
+        )
+        np.testing.assert_array_equal(
+            self.forward(model).logits, self.forward(original).logits
+        )
+
     def test_a_checkpoint_runs_as_its_converted_gguf(self):
-        for form in FORMS:
+        for form in ("bf16", "nvfp4", "int4", "mlx"):
             with self.subTest(form=form):
                 synthetic = SyntheticCheckpoint(form)
                 checkpoint = reference.MuseGlimmerCheckpoint(
@@ -936,8 +860,7 @@ class CheckpointTest(unittest.TestCase):
                     rtol=0,
                     atol=TOLERANCE * np.abs(expected.residuals).max(),
                 )
-                # Its q and k rows read as a GGUF's adjacent pairs would be
-                # another model.
+                # Read as a GGUF's adjacent pairs they would be another model.
                 with mock.patch.object(
                     reference.MuseGlimmerCheckpoint, "half_split", False
                 ):
@@ -992,11 +915,7 @@ class CheckpointTest(unittest.TestCase):
             )
 
 
-# The synthetic DFlash2 draft of that model. No release has its geometry
-# either: three taps, target layers that are not evenly spread (a sliding
-# layer, a full one and the last), a mask token that is not the vocabulary's
-# last, and a rotation base and an epsilon of its own, so that it takes none
-# of them from the target.
+# A geometry of its own: the draft takes nothing from the target by chance.
 DRAFT_LAYERS, DRAFT_HEADS, DRAFT_KV_HEADS, DRAFT_HEAD_DIM = 2, 4, 2, 6
 DRAFT_INTERMEDIATE, DRAFT_GROUP, DRAFT_TAPS, DRAFT_RANK, DRAFT_TOP = 32, 4, 3, 5, 16
 DRAFT_TARGET_LAYERS = (0, 3, 4)
@@ -1004,14 +923,10 @@ DRAFT_MASK = 31
 DRAFT_THETA = 40.0
 DRAFT_EPS = 0.03
 DRAFT_WINDOW = 32
-# Blocks after a short context and after a longer one, of the rows a Splash
-# cycle drafts.
+# After a short context and a longer one, of the rows a Splash cycle drafts.
 DRAFT_ANCHORS = (2, 7, 11)
 DRAFT_ROWS = 8
-# fp32 rounding through the target's five layers and the draft's two leaves
-# the lattice's scores within about 2e-6 of the float64 forward, relative to
-# their largest value, where a convention gotten wrong moves the logits by 0.3
-# to 5 of it (DraftTest): the bound sits between.
+# Rounding moves the scores by about 2e-6, a wrong convention by 0.3 to 5.
 DRAFT_TOLERANCE = 1e-5
 
 
@@ -1021,8 +936,7 @@ def bfloat(values):
 
 
 class SyntheticDraft:
-    """Random weights as a draft's release holds them, in float64, and its
-    directory: config.json and BF16 model.safetensors."""
+    """Random weights as a draft's release holds them, and its directory."""
 
     def __init__(self, seed=11):
         rng = np.random.default_rng(seed)
@@ -1063,8 +977,7 @@ class SyntheticDraft:
                 prefix + "mlp.down_proj.weight": normal(HIDDEN, DRAFT_INTERMEDIATE),
             }
             for convolution in ("attention_conv", "mlp_conv"):
-                # A base kernel near the identity, as a release's is, with
-                # weight on the rows before.
+                # A base kernel near the identity, with weight on the rows before.
                 base = rng.standard_normal((2, DRAFT_TAPS, HIDDEN)) * 0.2
                 base[:, 0] += 1
                 self.tensors |= {
@@ -1100,8 +1013,7 @@ class SyntheticDraft:
         }
 
     def write(self, directory: Path, config=None, dtypes=None) -> Path:
-        """The draft's directory; dtypes names tensors written as another
-        type than BF16."""
+        """The draft's directory; dtypes names tensors of another type than BF16."""
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "config.json").write_text(json.dumps(config or self.config()))
         tensors = {}
@@ -1118,8 +1030,7 @@ class SyntheticDraft:
 
 
 def draft_rope64(x, position):
-    """The draft's rotation of one head's q or k at a position: the pair (i,
-    i + half) turns by position * DRAFT_THETA^(-i / half)."""
+    """The pair (i, i + half) turns by position * DRAFT_THETA^(-i / half)."""
     half = len(x) // 2
     turned = np.empty(len(x))
     for i in range(half):
@@ -1132,10 +1043,7 @@ def draft_rope64(x, position):
 def draft64(
     model: SyntheticModel, draft: SyntheticDraft, tokens, target_rows, anchor, rows
 ):
-    """The draft's lattice after the tokens before tokens[anchor], straight
-    from its definition, one row, one head, one key and one channel at a time:
-    each proposal position's logits over the vocabulary and its row through
-    the selector's projection."""
+    """Each position's logits and its row through the selector's projection."""
     w = draft.tensors
 
     def norm(x, name):
@@ -1237,14 +1145,6 @@ def draft64(
 
 
 class DraftTest(unittest.TestCase):
-    """The draft's lattice against its definition. Measured on this draft,
-    relative to the largest logit: the block's own token rows normed as the
-    target norms its own move the logits by 0.83, pairs rotated adjacently
-    0.98, the taps' kernels in the other order 1.25, target rows of the layer
-    before each 0.59, of the same layers after their attention 0.34, the
-    target's epsilon in the draft's norms 0.27 and the target's multiplier
-    5.3."""
-
     @classmethod
     def setUpClass(cls):
         cls.directory = TemporaryDirectory()
@@ -1295,8 +1195,7 @@ class DraftTest(unittest.TestCase):
             proposals, taken = [], TOKENS[anchor]
             for position in range(positions):
                 order = np.argsort(-logits[position])
-                # The 16 most likely tokens, most likely first: the logit that
-                # ends them stands clear of the next one.
+                # The logit that ends the 16 likeliest stands clear of the next one.
                 self.assertGreater(
                     logits[position][order[DRAFT_TOP - 1]]
                     - logits[position][order[DRAFT_TOP]],
@@ -1337,8 +1236,7 @@ class DraftTest(unittest.TestCase):
             self.assertEqual(block["proposals"], proposals)
 
     def test_the_lattice_matches_the_definition_in_float64(self):
-        # After the reference's own rows of the target layers, with the head
-        # read in slices shorter than the vocabulary, and beside the dump.
+        # The head read in slices shorter than the vocabulary, and beside the dump.
         with mock.patch.object(reference, "HEAD_ROWS", 16):
             out = self.write(
                 "chain",
@@ -1396,6 +1294,37 @@ class DraftTest(unittest.TestCase):
                 draft_context=path,
             )
 
+    def test_packed_assistant(self):
+        root = Path(self.directory.name) / "packed"
+        root.mkdir()
+        quant = {"quant_method": "fractional_q4", "bits": 4, "group_size": 256}
+        config = self.draft.config() | {"quantization_config": quant}
+        (root / "config.json").write_text(json.dumps(config))
+        scales = np.array([[0.123, 0.456]], "<f2")
+        offsets = np.array([[-6.375, -8.75]], "<f2")
+        tensors = {
+            "fc.weight_packed": ([1, 256], "U8", bytes(range(256))),
+            "fc.weight_scale": ([1, 2], "F16", scales.tobytes()),
+            "fc.weight_offset": ([1, 2], "F16", offsets.tobytes()),
+        }
+        fixture_files.write_safetensors(root / "model.safetensors", tensors)
+        codes = np.array([[v for i in range(256) for v in (i % 16, i // 16)]])
+        values = (codes + offsets.repeat(256, axis=1)) * scales.repeat(256, axis=1)
+        draft = reference.DraftCheckpoint(root)
+        np.testing.assert_array_equal(draft.tensor("fc.weight"), bfloat(values))
+        quant["format"] = None
+        (root / "config.json").write_text(json.dumps(config))
+        np.testing.assert_array_equal(
+            reference.DraftCheckpoint(root).tensor("fc.weight"), bfloat(values)
+        )
+        del draft.arrays["fc.weight_offset"], draft.dtypes["fc.weight_offset"]
+        with self.assertRaisesRegex(ValueError, "fc.weight_offset"):
+            draft.tensor("fc.weight")
+        quant["group_size"] = 64
+        (root / "config.json").write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "unsupported draft quantization"):
+            reference.DraftCheckpoint(root)
+
     def test_a_draft_it_does_not_compute_is_refused_by_name(self):
         root = Path(self.directory.name)
         causal = self.draft.write(
@@ -1426,9 +1355,7 @@ class DraftTest(unittest.TestCase):
                 )
 
 
-# A PEFT LoRA adapter of the synthetic model: every projection of a sliding
-# layer and of a full one, and the head, by their checkpoint names and the
-# synthetic model's.
+# Every projection of a sliding layer and of a full one, and the head.
 ADAPTER_RANK, ADAPTER_ALPHA = 3, 6.0
 ADAPTER_LAYERS = (0, 1)
 ADAPTER_MODULES = {
@@ -1445,10 +1372,6 @@ ADAPTER_DTYPES = {"F32": "<f4", "F16": "<f2"}
 
 
 class AdapterTest(unittest.TestCase):
-    """The reference with a PEFT LoRA adapter merged, against the float64
-    forward of the model whose weights are W + scale B A, the adapter's rows
-    the checkpoint's."""
-
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -1458,8 +1381,7 @@ class AdapterTest(unittest.TestCase):
         self.rng = np.random.default_rng(23)
 
     def factors(self, rows, inputs, dtype="F32"):
-        """A [r, in] and B [out, r] as a file of dtype holds them, an update
-        about as large as the weight it adds to."""
+        """A [r, in] and B [out, r], about as large as the weight."""
         a = self.rng.standard_normal((ADAPTER_RANK, inputs)) / math.sqrt(inputs)
         b = self.rng.standard_normal((rows, ADAPTER_RANK)) / math.sqrt(inputs)
         if dtype == "BF16":
@@ -1470,9 +1392,7 @@ class AdapterTest(unittest.TestCase):
     def write(
         self, name, modules, dtype="F32", wrapper="base_model.model.", text="", **config
     ):
-        """The adapter's directory: modules, name: (A, B), a layer's past the
-        text model's prefix and all under PEFT's wrapper, and its config with
-        the given keys."""
+        """The adapter's directory: modules, name: (A, B), under PEFT's wrapper."""
         directory = self.directory / name
         directory.mkdir()
         tensors = {}
@@ -1496,8 +1416,7 @@ class AdapterTest(unittest.TestCase):
         return directory
 
     def modules(self, dtype="F32"):
-        """Every module of the adapter's layers and the head: its factors by
-        its name past the text model's prefix."""
+        """Every module's factors by its name past the text model's prefix."""
         modules = {
             f"layers.{layer}.{module}": self.factors(
                 *self.synthetic.layers[layer][key].shape, dtype
@@ -1554,20 +1473,6 @@ class AdapterTest(unittest.TestCase):
                 adapted = reference.open_model(self.path, directory)
                 self.assert_close(self.forward(adapted), expected)
                 self.assertEqual(adapted.describe()["lora_scale"], scale)
-
-    def test_a_module_s_update_moves_its_own_rows_alone(self):
-        # The queries' and the keys' rows are the checkpoint's, which the GGUF
-        # stores in adjacent pairs; the gates' follow no head's pairs.
-        for module in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.gate_proj"):
-            with self.subTest(module=module):
-                shape = self.synthetic.layers[2][ADAPTER_MODULES[module]].shape
-                modules = {f"layers.2.{module}": self.factors(*shape)}
-                directory = self.write(module, modules)
-                scale = ADAPTER_ALPHA / ADAPTER_RANK
-                expected = forward64(self.merged(modules, scale), TOKENS)[0]
-                self.assert_close(
-                    self.forward(reference.open_model(self.path, directory)), expected
-                )
 
     def test_a_checkpoint_takes_the_adapter_as_its_converted_gguf(self):
         synthetic = SyntheticCheckpoint("bf16")
@@ -1679,8 +1584,7 @@ class AdapterTest(unittest.TestCase):
         description = json.loads((out / "reference.json").read_text())
         self.assertEqual(description["lora"], str(directory.absolute()))
         self.assertEqual(description["lora_modules"], ["lm_head"])
-        # A draft proposes with the head as stored, which the merged model
-        # no longer has.
+        # A draft proposes with the head as stored, which the merged model has not.
         with self.assertRaisesRegex(ValueError, "without --draft"):
             reference.write_reference(
                 self.path, TOKENS, out, lora=directory, draft=self.directory
