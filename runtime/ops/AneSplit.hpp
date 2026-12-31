@@ -54,6 +54,12 @@ public:
   [[nodiscard]] bool retired() const { return handoff_->retired(); }
   [[nodiscard]] std::string reason() const { return handoff_->reason(); }
   [[nodiscard]] uint64_t allocatedBytes() const noexcept { return allocatedBytes_; }
+  // What giveBack() returns; 0 for a split that keeps its memory.
+  [[nodiscard]] uint64_t elasticBytes() const noexcept { return elasticBytes_; }
+  // From giveBack() until takeBack(): the GPU runs the split's work alone.
+  [[nodiscard]] bool gaveBack() const noexcept { return gaveBack_; }
+  // Between commands. False too while a stopped split's evaluations may still use its memory.
+  [[nodiscard]] bool canGiveBack() const { return elasticBytes_ && !gaveBack_ && (!handoff_->retired() || handoff_->idle()); }
   // Until this is called, losing to the GPU alone neither pauses nor stops the split.
   void setBreaker(ane_ffn::Breaker breaker, AwakeClock::duration pause = ane_ffn::Pause::kLength) noexcept;
 
@@ -74,6 +80,11 @@ public:
   // Loads the programs release() unloaded; one that does not load stops the split.
   void restore() noexcept;
 
+  // Between commands: frees the elastic memory for a request that needs it more. Returns the bytes; 0 where it cannot.
+  [[nodiscard]] uint64_t giveBack();
+  // Allocates it again. A refusal changes nothing; any other failure stops the split.
+  [[nodiscard]] metal::AllocationResult takeBack(const metal::AllocationAdmission &admit);
+
 protected:
   // `work` names in the log what the split shares and `alone` what the GPU then runs alone.
   AneSplit(metal::MetalBackend &backend, std::string_view work, std::string_view alone);
@@ -90,6 +101,9 @@ protected:
   bool restart();
   // Throws if the encoded command leaves work of the ANE unread.
   virtual void requireJoined() const = 0;
+  // Frees and allocates the elasticBytes_, which no command keeps anything in. A split without any overrides neither.
+  virtual void freeElastic() noexcept {}
+  virtual void allocateElastic() {}
   // finish() without its log line and judgment; none if the command failed, which stops the split.
   [[nodiscard]] std::optional<ane::Handoff::Ran> completed();
   void warnStopped();
@@ -100,13 +114,20 @@ protected:
   // A join that reads a value that is not finite sets it. The derived class allocates it.
   metal::MetalBuffer status_;
   std::vector<std::unique_ptr<ane::Program>> programs_;
-  uint64_t allocatedBytes_ = 0;
+  // elasticBytes_ is a part of allocatedBytes_ but for a split that gave it back.
+  uint64_t allocatedBytes_ = 0, elasticBytes_ = 0;
   // Of the command being encoded.
   std::vector<Job> jobs_;
   uint32_t layersAdded_ = 0;
   std::optional<ane::Handoff> handoff_;
 
 private:
+  // Throws while a command it encoded is unfinished.
+  void requireBetweenCommands(std::string_view what) const;
+  // False if a program did not unload, or load, which stops the split.
+  bool unloadPrograms() noexcept;
+  bool loadPrograms() noexcept;
+
   const std::string work_, alone_;
   // Of the command committed last; the rows are its evaluations' function rows over a layer.
   uint32_t committedLayers_ = 0, committedEvaluations_ = 0, committedRows_ = 0;
@@ -118,6 +139,7 @@ private:
   bool unfinished_ = false;
   // From a release() that unloaded the programs until restore().
   bool released_ = false;
+  bool gaveBack_ = false;
   bool warned_ = false;
 };
 

@@ -332,9 +332,6 @@ bool Engine::tick(double now) {
   spillLanded(false);
   const AwakeClock::time_point planning = AwakeClock::now();
   std::vector<PrefillAdmission> waitingStarts;
-  // A command between its passes keeps the limits it was planned with.
-  if (!passCommand_.progress())
-    scheduler_.setLimits(model_.commandLimits());
   progressed = admitQueued(now, waitingStarts) || progressed;
   sweepTerminal(now);
   // Ends, as each plan sent back excludes a lane, caps its rows or converts it. A runnable lane keeps no retry time.
@@ -356,6 +353,10 @@ bool Engine::tick(double now) {
   } const tickEnd{*this};
   for (;;) {
     settleEndedBetweenPasses();
+    // After every claim, which may take the Neural Engine split's memory and so shorten the commands. One between its
+    // passes keeps the limits it was planned with.
+    if (!passCommand_.progress())
+      scheduler_.setLimits(model_.commandLimits());
     const std::vector<LaneShape> shapes = laneShapes();
     const PlanInputs in{.excluded = excluded,
                         .shapes = shapes,
@@ -1480,12 +1481,15 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
   denied.reserve(plan.items.size());
   // Planning starts again where a claim took the command between its passes, and keeps the memory granted.
   const auto commandTaken = [&] { return commandBetweenPasses && !passCommand_.active(); };
+  const auto splitTaken = [&, rows = model_.commandLimits().overlapRows] {
+    return model_.commandLimits().overlapRows < rows;
+  };
   for (const BatchItem &scheduled : plan.items) {
     Request &active = request(scheduled.requestId);
     if (!active.lane)
       throw std::logic_error("scheduled request is not resident");
     const std::optional<Denied> kv = growLane(active, workEndOf(active, scheduled, prefill), context);
-    if (commandTaken())
+    if (commandTaken() || splitTaken())
       return Prepared::Replan;
     if (kv)
       denied.push_back(*kv);

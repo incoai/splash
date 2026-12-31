@@ -429,6 +429,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
     MemoryLedger &ledger = resources->memoryGovernor().ledger();
     for (model::ElasticPool *pool : modelRuntime->pools())
       ledger.addPool(*pool);
+    ledger.addPool(resources->aneSplitPool());
     ledger.setDecisionLog([](std::string_view line) { logLine(line); });
     config.nativeLoop.engine.spill = resources->spillConfig();
     resources->releasableMemory().addStepScratch(modelRuntime->stepScratch());

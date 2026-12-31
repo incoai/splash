@@ -1258,7 +1258,8 @@ loss first. It skips what its rights do not cover:
 4. Cached units that must first be written to the SSD cache.
 5. The command between its passes, then pages of spilling lanes that have a
    copy, then the claimant's own conversion to spilling.
-6. Chunks of the expert store and of the hot block cache above their floors.
+6. Chunks of the expert store and of the hot block cache above their floors, and
+   the memory of the mixers' Neural Engine split (`AneSplitPool`).
 7. What another request uses.
 8. The state buffers kept for the next lane.
 
@@ -1380,6 +1381,11 @@ A pool grows back one unit at a time, after 30 s in which no request went short:
 chunks that came back sooner went to the next claim, and each round costs their
 refill. A lent chunk also waits until the Mac has not been short for five
 minutes.
+
+The mixers' split is a pool of one unit. Without it the GPU runs the prompt alone, so
+it costs less than a request that waits for another's whole prompt: on a 32 GB M1 Pro a
+short request beside one of 24,500 tokens waited up to 31 s for 162 MiB while the split
+held 450. The programs stay compiled, so it is back in 0.1 s once memory allows.
 
 A group of prompt chunks runs the experts of each two together, which reads a layer's
 experts and pads its last tiles once for both. The scratch for it comes out of the room of

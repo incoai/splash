@@ -13,6 +13,7 @@
 #include "model/ExpertStoreStats.hpp"
 #include "model/KvHistoryStream.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/ModelPools.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/QwenState.hpp"
 #include "model/SparseRowStore.hpp"
@@ -260,6 +261,7 @@ public:
 
   [[nodiscard]] model::RuntimeContext modelContext();
   [[nodiscard]] ReleasableMemory &releasableMemory() noexcept { return releasableMemory_; }
+  [[nodiscard]] model::ElasticPool &aneSplitPool() noexcept { return aneSplitPool_; }
   [[nodiscard]] ActualMemoryReport
   actualMemoryReport(const model::ModelMemoryActual &modelMemory) const;
 
@@ -296,6 +298,7 @@ private:
   std::unique_ptr<model::KvBlockCache> blockCache_;
   std::unique_ptr<model::KvHistoryStream> historyStream_;
   ReleasableMemory releasableMemory_;
+  model::AneSplitPool aneSplitPool_{aneSplit_, [this] { return releasableMemory_.released(); }};
   AneSplitOutcome aneSplitOutcome_;
   std::optional<AneSplitStart> aneSplitPending_;
   kv::Format kvFormat_;

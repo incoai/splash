@@ -9,6 +9,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
+#include "model/ModelPools.hpp"
 #include "ops/AneMixers.hpp"
 #include "ops/Linear.hpp"
 
@@ -324,6 +325,41 @@ void computes(MetalBackend &backend, const Linear &linear) {
   for (uint32_t layer = 1; layer < kLayers; ++layer)
     if (!restored.usable || restored.outputs[layer][0] != whole[layer]) fail("another output after a release");
   section("projections: a release and a restore change no bit");
+
+  // Between commands a request may take the split's memory, through the pool the ledger sees.
+  const std::unique_ptr<AneSplit> held = splitOf(backend, model, AneMixers::kMinimumRows, model.layers());
+  bool idle = false;
+  model::AneSplitPool pool(held, [&] { return idle; });
+  AneMixers &elastic = *held->mixers();
+  const auto allocated = [&] { return backend.refreshMemoryStats().allocatedBytes; };
+  const uint64_t before = allocated(), unit = held->elasticBytes(), own = held->allocatedBytes();
+  if (!unit || unit >= own) fail("the split counts none of its memory, or its status word too, as elastic");
+  if (pool.state().currentBytes != unit || pool.state().releaseUnitBytes != unit || pool.state().growUnitBytes)
+    fail("the pool does not hold the split's memory as one unit");
+  if (pool.release(1) != unit || before - allocated() != unit || held->allocatedBytes() != own - unit)
+    fail("the pool gave back other memory than it counts");
+  if (held->splits(2 * kChunkRows)) fail("a split without memory takes a command");
+  if (pool.state().currentBytes || pool.state().growUnitBytes != unit || pool.release(1))
+    fail("an empty pool gives memory, or does not grow back");
+  if (held->release()) fail("a split without memory unloaded its programs for idleness");
+  idle = true;
+  if (pool.state().growUnitBytes) fail("the split's memory comes back while the weights are released");
+  idle = false;
+  if (pool.grow([](uint64_t, const std::function<void()> &) { return metal::AllocationFailure::HostPressure; }) ||
+      !held->gaveBack() || held->retired())
+    fail("a refused growth changed the split");
+  uint64_t asked = 0;
+  if (!pool.grow([&](uint64_t wanted, const std::function<void()> &allocate) {
+        asked = wanted;
+        allocate();
+        return metal::AllocationResult{};
+      }) ||
+      asked != unit || allocated() != before || !held->splits(2 * kChunkRows))
+    fail("the split did not take its memory back");
+  const Forward regrown = forward(backend, linear, model, &elastic, inputs, {2048, 2048});
+  for (uint32_t layer = 1; layer < kLayers; ++layer)
+    if (!regrown.usable || regrown.outputs[layer][0] != whole[layer]) fail("another output once its memory came back");
+  section("projections: the split gives its memory back whole and takes it again, and no bit changes");
 
   const MetalBuffer normalized = normalizedRows(backend, kChunkRows),
                     projected = test::sharedBuffer(backend, uint64_t{kChunkRows} * 1088 * sizeof(uint16_t));

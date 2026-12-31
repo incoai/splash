@@ -27,7 +27,7 @@ AneSplit::AneSplit(metal::MetalBackend &backend, std::string_view work, std::str
 AneSplit::~AneSplit() = default;
 
 bool AneSplit::splits(uint32_t rows) const {
-  return rows >= minimumRows() && rows <= mostRows() && !handoff_->retired() && !pause_.paused();
+  return rows >= minimumRows() && rows <= mostRows() && !gaveBack_ && !handoff_->retired() && !pause_.paused();
 }
 
 void AneSplit::startKeepingAwake() noexcept {
@@ -39,7 +39,7 @@ void AneSplit::startKeepingAwake() noexcept {
 }
 
 std::optional<AwakeClock::duration> AneSplit::keepAwake() noexcept {
-  if (!awake_ || released_ || handoff_->retired()) return std::nullopt;
+  if (!awake_ || released_ || gaveBack_ || handoff_->retired()) return std::nullopt;
   return awake_->keep();
 }
 
@@ -152,17 +152,43 @@ std::optional<ane::Handoff::Ran> AneSplit::completed() {
   return ran;
 }
 
-bool AneSplit::release() {
+void AneSplit::requireBetweenCommands(std::string_view what) const {
   if (unfinished_ || !jobs_.empty())
-    throw std::logic_error("ANE " + work_ + " split released while a command it encoded is unfinished");
-  if (released_ || (handoff_->retired() && !handoff_->idle())) return false;
+    throw std::logic_error("ANE " + work_ + " split " + std::string(what) + " while a command it encoded is unfinished");
+}
+
+bool AneSplit::unloadPrograms() noexcept {
+  std::string failure = "an unknown exception";
   try {
     for (const std::unique_ptr<ane::Program> &program : programs_) program->unload({kReloadLimit, {}});
+    return true;
   } catch (const std::exception &error) {
-    handoff_->retire(std::string("its program did not unload: ") + error.what());
-    warnStopped();
-    return false;
+    failure = error.what();
+  } catch (...) {
   }
+  handoff_->retire("its program did not unload: " + failure);
+  warnStopped();
+  return false;
+}
+
+bool AneSplit::loadPrograms() noexcept {
+  std::string failure = "an unknown exception";
+  try {
+    for (const std::unique_ptr<ane::Program> &program : programs_) program->load({kReloadLimit, {}});
+    return true;
+  } catch (const std::exception &error) {
+    failure = error.what();
+  } catch (...) {
+  }
+  handoff_->retire("its program did not load again: " + failure);
+  warnStopped();
+  return false;
+}
+
+bool AneSplit::release() {
+  requireBetweenCommands("released");
+  if (released_ || gaveBack_ || (handoff_->retired() && !handoff_->idle())) return false;
+  if (!unloadPrograms()) return false;
   released_ = true;
   logLine("Neural Engine ", work_, " program unloaded while idle");
   return true;
@@ -172,18 +198,47 @@ void AneSplit::restore() noexcept {
   if (!released_ || handoff_->retired()) return;
   released_ = false;
   const auto start = AwakeClock::now();
-  std::string failure = "an unknown exception";
-  try {
-    for (const std::unique_ptr<ane::Program> &program : programs_) program->load({kReloadLimit, {}});
+  if (loadPrograms())
     logLine("Neural Engine ", work_, " program reloaded in ", std::fixed, std::setprecision(2),
             millisecondsSince(start) / 1000.0, " s");
-    return;
+}
+
+uint64_t AneSplit::giveBack() {
+  requireBetweenCommands("gives its memory back");
+  if (!canGiveBack()) return 0;
+  // A program that does not unload stops the split, whose memory is then as free as another's.
+  if (!released_) static_cast<void>(unloadPrograms());
+  released_ = false;
+  freeElastic();
+  allocatedBytes_ -= elasticBytes_;
+  gaveBack_ = true;
+  return elasticBytes_;
+}
+
+metal::AllocationResult AneSplit::takeBack(const metal::AllocationAdmission &admit) {
+  if (!gaveBack_ || handoff_->retired()) return {};
+  const auto start = AwakeClock::now();
+  try {
+    const metal::AllocationResult result = admit(elasticBytes_, [this] {
+      try {
+        allocateElastic();
+      } catch (...) {
+        freeElastic();
+        throw;
+      }
+    });
+    if (!result) return result;
   } catch (const std::exception &error) {
-    failure = error.what();
-  } catch (...) {
+    handoff_->retire(std::string("its memory was not allocated again: ") + error.what());
+    warnStopped();
+    return {};
   }
-  handoff_->retire("its program did not load again: " + failure);
-  warnStopped();
+  allocatedBytes_ += elasticBytes_;
+  gaveBack_ = false;
+  if (loadPrograms())
+    logLine("Neural Engine ", work_, " split takes prompts again, set up in ", std::fixed, std::setprecision(2),
+            millisecondsSince(start) / 1000.0, " s");
+  return {};
 }
 
 void AneSplit::warnStopped() {

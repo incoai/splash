@@ -175,18 +175,9 @@ void AneMixers::prepare(Half &half, std::span<const Projection *const> layers,
   constexpr uint32_t held = kMostInFlight / kChunks;
   half.copies = (static_cast<uint32_t>(layers.size()) + held - 1) / held;
   for (const Projection *projection : layers) half.layers.push_back(*projection);
-  half.memory = allocate(
-      layers,
-      [&](uint64_t bytes, const char *label) {
-        metal::MetalBuffer made = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
-        allocatedBytes_ += made.allocatedBytes();
-        return made;
-      },
-      [&](uint32_t rows, uint32_t width) {
-        ane::Surface made = ane::Surface::create(backend_, rows, width, Element::Float16);
-        allocatedBytes_ += made.buffer.allocatedBytes();
-        return made;
-      });
+  const uint64_t bytes = allocate(half);
+  allocatedBytes_ += bytes;
+  elasticBytes_ += bytes;
   half.factors.assign(half.layers.size(), 1.0f);
   const metal::MetalBuffer peaks = backend_.allocateBuffer(
       half.memory.outputs.front().front().buffer.sizeBytes() / kChunkRows * kPrograms * half.segments * sizeof(float),
@@ -204,23 +195,65 @@ void AneMixers::prepare(Half &half, std::span<const Projection *const> layers,
         for (const uint32_t channels : widths) text += source(half, channels, rows, copy);
         const ane::Program &loaded = *programs_.emplace_back(std::make_unique<ane::Program>(
             text + "}\n", std::span<const uint8_t>{}, ane::Program::Limits{kProgramLimit, interrupted}));
-        for (const uint32_t channels : widths) {
-          Function &function = half.functions.emplace_back(
-              Function{program, channels, rows, copy, static_cast<uint32_t>(programs_.size()) - 1, {}});
-          const uint32_t procedure = loaded.procedure(functionName(channels, rows, copy));
-          for (uint32_t set = 0; set < 2; ++set)
-            for (uint32_t chunk = 0; chunk < kChunks; ++chunk) {
-              std::vector<ane::Surface> surfaces;
-              for (const std::string &name : loaded.inputs(procedure)) {
-                const auto s = static_cast<size_t>(name.back() - '0');
-                surfaces.push_back(name.front() == 'x' ? half.memory.inputs[chunk].at(s)
-                                                       : half.memory.weights[program][set].at(s));
-              }
-              function.bindings[set].push_back(loaded.bind(procedure, surfaces, half.memory.outputs[program][chunk]));
-            }
-        }
+        for (const uint32_t channels : widths)
+          half.functions.push_back({program, channels, rows, copy, static_cast<uint32_t>(programs_.size()) - 1,
+                                    loaded.procedure(functionName(channels, rows, copy)), {}});
       }
     }
+  bind(half);
+}
+
+uint64_t AneMixers::allocate(Half &half) {
+  uint64_t allocated = 0;
+  std::vector<const Projection *> layers;
+  for (const Projection &projection : half.layers) layers.push_back(&projection);
+  half.memory = allocate(
+      layers,
+      [&](uint64_t bytes, const char *label) {
+        metal::MetalBuffer made = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
+        allocated += made.allocatedBytes();
+        return made;
+      },
+      [&](uint32_t rows, uint32_t width) {
+        ane::Surface made = ane::Surface::create(backend_, rows, width, Element::Float16);
+        allocated += made.buffer.allocatedBytes();
+        return made;
+      });
+  return allocated;
+}
+
+void AneMixers::bind(Half &half) {
+  for (Function &function : half.functions) {
+    const ane::Program &program = *programs_[function.loaded];
+    for (uint32_t set = 0; set < 2; ++set) {
+      function.bindings[set].clear();
+      for (uint32_t chunk = 0; chunk < kChunks; ++chunk) {
+        std::vector<ane::Surface> surfaces;
+        for (const std::string &name : program.inputs(function.procedure)) {
+          const auto s = static_cast<size_t>(name.back() - '0');
+          surfaces.push_back(name.front() == 'x' ? half.memory.inputs[chunk].at(s)
+                                                 : half.memory.weights[function.program][set].at(s));
+        }
+        function.bindings[set].push_back(
+            program.bind(function.procedure, surfaces, half.memory.outputs[function.program][chunk]));
+      }
+    }
+  }
+}
+
+void AneMixers::freeElastic() noexcept {
+  for (Half &half : sides_) {
+    for (Function &function : half.functions) function.bindings = {};
+    half.memory = {};
+  }
+}
+
+void AneMixers::allocateElastic() {
+  for (Half &half : sides_) {
+    if (half.layers.empty()) continue;
+    static_cast<void>(allocate(half));
+    bind(half);
+  }
 }
 
 float AneMixers::factorOf(const Half &half, uint32_t layer, const metal::MetalBuffer &peaks) const {
