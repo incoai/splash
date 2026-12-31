@@ -254,12 +254,16 @@ def _compacts(items):
 
 def _rules(items):
     """The items that a summary does not replace."""
-    return [
-        item
-        for item in items
-        if item.get("type") == "additional_tools"
-        or item.get("role") in ("system", "developer")
-    ]
+    rules = []
+    for item in items:
+        kind = item.get("type")
+        if kind == "tool_search_output":
+            # Keep the declarations, not the result of the search call being replaced.
+            if item["tools"]:
+                rules.append({"type": "additional_tools", "tools": item["tools"]})
+        elif kind == "additional_tools" or item.get("role") in ("system", "developer"):
+            rules.append(item)
+    return rules
 
 
 def _summary(item):
