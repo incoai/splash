@@ -85,6 +85,8 @@ void section(const std::string &what) {
   for (const std::string &n : sectionNotes) std::cout << "  " << n << '\n';
   sectionNotes.clear();
   sectionFailures = 0;
+  // Start the next section with the samples it gets when run alone.
+  rng.seed(kSeed);
 }
 std::string fixed(double v, int digits = 4) {
   std::ostringstream s;
