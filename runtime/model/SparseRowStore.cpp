@@ -295,19 +295,43 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   }
 
   std::atomic<uint32_t> cachedRows{0};
+  const uint32_t planes = std::max(1u, s.reader->planesPerRow());
   // Once run() returns, even by an exception, no reader writes into `rows` any more.
   SsdReaders::Tally tally;
   try {
-    s.options.readers->run(
-        missing.size(),
-        [&](size_t index) {
-          const uint32_t u = missing[index];
-          if (s.readRow(distinct.key(u), staged(u)) == WeightReads::Cached)
-            cachedRows.fetch_add(1, std::memory_order_relaxed);
-        },
-        &tally);
+    if (planes == 1) {
+      s.options.readers->run(
+          missing.size(),
+          [&](size_t index) {
+            const uint32_t u = missing[index];
+            if (s.readRow(distinct.key(u), staged(u)) == WeightReads::Cached)
+              cachedRows.fetch_add(1, std::memory_order_relaxed);
+          },
+          &tally);
+    } else if (!missing.empty()) {
+      const size_t missCount = missing.size();
+      s.options.readers->run(
+          missCount * planes,
+          [&](size_t index) {
+            const uint32_t plane = static_cast<uint32_t>(index / missCount);
+            const uint32_t u = missing[index % missCount];
+            const auto startedPlane = Clock::now();
+            const WeightReads reads = s.reader->readPlane(
+                s.table.offset + uint64_t{distinct.key(u)} * rowBytes, plane, {staged(u), rowBytes});
+            if (plane == 0) {
+              s.readLatency.add(nanosecondsSince(startedPlane));
+              s.readBytes.fetch_add(rowBytes, std::memory_order_relaxed);
+              if (reads == WeightReads::Cached) cachedRows.fetch_add(1, std::memory_order_relaxed);
+            }
+          },
+          &tally);
+    }
     // The cached rows too were read from the file as it was opened.
     s.reader->checkUnchanged();
+    if (planes > 1) {
+      for (const uint32_t u : missing)
+        s.reader->assembleRow(s.table.offset + uint64_t{distinct.key(u)} * rowBytes, {staged(u), rowBytes});
+    }
   } catch (const std::exception &error) {
     s.count(tally);
     s.poison(error.what());

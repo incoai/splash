@@ -43,6 +43,15 @@ public:
   [[nodiscard]] virtual uint64_t size() const = 0;
   // The spans it reads through the file cache; null when every read is uncached.
   [[nodiscard]] virtual CachedSpans *cachedSpans() noexcept { return nullptr; }
+  // Independent file planes per row (> 1 fans out stage reads across SsdReaders in plane-major order).
+  [[nodiscard]] virtual uint32_t planesPerRow() const noexcept { return 1; }
+  // Reads one plane of the row at `offset` into its disjoint slice of `rowScratch`; called concurrently per plane.
+  virtual WeightReads readPlane(uint64_t offset, uint32_t plane, std::span<uint8_t> rowScratch) {
+    if (plane != 0) throw SparseRowError("invalid row plane");
+    return read(offset, rowScratch);
+  }
+  // Assembles the planes read into `rowScratch` in place into the final row layout after all planes complete.
+  virtual void assembleRow(uint64_t /*offset*/, std::span<uint8_t> /*rowScratch*/) const {}
 };
 
 // Holds the source as it was opened: a new file at its path changes nothing, a write to the open file is a change.
