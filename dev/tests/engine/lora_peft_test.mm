@@ -67,7 +67,8 @@ constexpr uint16_t kNaN = 0x7FC0;
 constexpr uint8_t kGuard = 0xA5;
 constexpr uint64_t kGuardBytes = 512;
 
-std::mt19937 rng(20261210);
+constexpr uint32_t kSeed = 20261210;
+std::mt19937 rng(kSeed);
 int failures = 0, sectionFailures = 0;
 // The section "negative": a reference that reads the tiled out_proj's inputs in the grouped order and takes q's
 // update 10% larger, which the checks must refuse.
@@ -84,6 +85,8 @@ void section(const std::string &what) {
   for (const std::string &n : sectionNotes) std::cout << "  " << n << '\n';
   sectionNotes.clear();
   sectionFailures = 0;
+  // Start the next section with the samples it gets when run alone.
+  rng.seed(kSeed);
 }
 std::string fixed(double v, int digits = 4) {
   std::ostringstream s;
@@ -988,12 +991,14 @@ void formats(MetalBackend &backend, const std::vector<uint32_t> &only) {
   for (uint32_t f = 0; f <= FMT_COUNT; ++f) {
     for (const bool rotated : {false, true}) {
       if (rotated && f != PQ20 && f != Q4K) continue;
+      // A named format must replay the same adapter, weights and inputs as in the full run.
+      const uint32_t i = index++;
       if (!only.empty() && std::find(only.begin(), only.end(), f) == only.end()) continue;
+      rng.seed(kSeed + i);
       const bool isDeep = std::find(deep.begin(), deep.end(), f) != deep.end() || rotated || f == FMT_COUNT;
       const std::string name = formatName(f) + (rotated ? " rotated" : "");
       try {
         auto layer = makeLayer(backend, f, rotated);
-        const uint32_t i = index++;
         const Adapter a = randomAdapter(*layer, ranks[i % 6], alphas[i % 6], i % 4 == 3, dtypes[i % 3], 0.7);
         const Updated base = withoutUpdates(*layer);
         const Updated lora = attach(backend, *layer, a, root.path() / name, name);
