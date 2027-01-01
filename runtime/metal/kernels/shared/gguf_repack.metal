@@ -142,12 +142,31 @@ static inline GgufRepackOutput gguf_repack_output(constant QuantFormat &f, uint 
   return {plane0 + quant_tile_index(n, g, G) * f.plane0_bytes, plane1 + quant_tile_index(n, g, G) * f.plane1_bytes,
           meta_plane + quant_tile_index(n, b, G / f.meta_groups) * f.meta_bytes};
 }
+// Group g of rows n and n + 1, which share their codes' bytes, into planes by input. The codes of elements e of a row:
+// bits 4 (e % 2) of byte e / 2, or with `halves`, as GGUF's MXFP4 blocks hold them, 4 (e / 16) of byte e % 16.
+static inline void gguf_repack_by_input(device const uchar *even, device const uchar *odd, uchar even_e, uchar odd_e,
+                                        bool halves, uint G, uint n, uint g, device uchar *plane0, device uchar *meta) {
+  const uint block = n / QUANT_INPUT_ROWS * G, row = n % QUANT_INPUT_ROWS;
+  device uchar *to = plane0 + ulong(block + g) * 32 * QUANT_INPUT_LINE_BYTES + row / 2;
+  for (uint e = 0; e < 32; ++e) {
+    const uint byte = halves ? e % 16 : e / 2, shift = halves ? e / 16 * 4 : e % 2 * 4;
+    to[e * QUANT_INPUT_LINE_BYTES] = (even[byte] >> shift & 15) | (odd[byte] >> shift & 15) << 4;
+  }
+  device uchar *exponents = meta + ulong(block + g) * QUANT_INPUT_ROWS + row;
+  exponents[0] = even_e;
+  exponents[1] = odd_e;
+}
 // Reads some formats as words or halfwords: a GGUF's tensors start on 8 bytes, a safetensors file's 16-bit rows on 2
 // (storedRepackRows), and block sizes are multiples of the unit read.
-static inline void gguf_repack_group(device const uchar *row, uint layout, uint G, uint n, uint g, device uchar *plane0,
-                                     device uchar *plane1, device uchar *meta_plane) {
+static inline void gguf_repack_group(device const uchar *row, uint row_bytes, uint layout, uint G, uint n, uint g,
+                                     device uchar *plane0, device uchar *plane1, device uchar *meta_plane) {
   const uint fmt = layout & (GGUF_FMT_Q4K_UNIFORM - 1);
   constant QuantFormat &f = kQuantFormats[fmt];
+  if (layout & GGUF_FMT_BY_INPUT) {
+    device const uchar *even = row + ulong(g) * f.block_bytes, *odd = even + row_bytes;
+    if (n % 2 == 0) gguf_repack_by_input(even + 1, odd + 1, *even, *odd, true, G, n, g, plane0, meta_plane);
+    return;
+  }
   const uint b = g / f.meta_groups, j = g % f.meta_groups;   // native block b holds meta unit b
   device const uchar *blk = row + ulong(b) * f.block_bytes;
   const GgufRepackOutput o = gguf_repack_output(f, G, n, g, plane0, plane1, meta_plane);
@@ -317,14 +336,20 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
 // The same for an MLX affine, MXFP4 or MXFP8 tensor kept as stored planes; `bytes[p]` is plane p's bytes per row.
 // Must give the same bits as repacking the native block built from those planes.
 static inline void gguf_repack_stored_group(device const uchar *codes, device const uchar *scales,
-                                            device const uchar *biases, constant uint *bytes, uint fmt, uint G,
+                                            device const uchar *biases, constant uint *bytes, uint layout, uint G,
                                             uint n, uint g, device uchar *plane0, device uchar *plane1,
                                             device uchar *meta_plane) {
+  const uint fmt = layout & (GGUF_FMT_Q4K_UNIFORM - 1);
   constant QuantFormat &f = kQuantFormats[fmt];
   const uint b = g / f.meta_groups, j = g % f.meta_groups, blocks = G / f.meta_groups;
   const uint codesBytes = bytes[0] / blocks, scaleBytes = bytes[1] / blocks;
   codes += ulong(n) * bytes[0] + ulong(b) * codesBytes;
   scales += ulong(n) * bytes[1] + ulong(b) * scaleBytes;
+  if (layout & GGUF_FMT_BY_INPUT) {
+    if (n % 2 == 0)
+      gguf_repack_by_input(codes, codes + bytes[0], scales[0], scales[bytes[1]], false, G, n, g, plane0, meta_plane);
+    return;
+  }
   const GgufRepackOutput o = gguf_repack_output(f, G, n, g, plane0, plane1, meta_plane);
   if (quant_affine_format(fmt)) {
     gguf_repack_affine_codes(codes, fmt, j, o.out0, o.out1);
@@ -348,7 +373,8 @@ kernel void gguf_repack(device const uchar *src [[buffer(0)]], device uchar *dst
   const uint G = p.input_size / 32;
   if (t >= p.rows * G) return;
   const uint n = t / G, g = t % G;
-  gguf_repack_group(src + ulong(n) * p.src_row_bytes, p.fmt, G, n, g, dst, dst + p.dst_plane1, dst + p.dst_meta);
+  gguf_repack_group(src + ulong(n) * p.src_row_bytes, p.src_row_bytes, p.fmt, G, n, g, dst, dst + p.dst_plane1,
+                    dst + p.dst_meta);
 }
 
 // Streamed experts into their slots. Threads run over one tile's rows first, so that a SIMD group writes consecutive
@@ -373,6 +399,6 @@ kernel void moe_expert_load(device const uchar *staging [[buffer(0)]], device co
       gguf_repack_stored_group(staging + at[0], staging + at[1], staging + at[2], q.stored_bytes, q.format, G, n, g,
                                w0, w1, meta);
     else
-      gguf_repack_group(staging + at[0] + ulong(n) * q.row_bytes, q.format, G, n, g, w0, w1, meta);
+      gguf_repack_group(staging + at[0] + ulong(n) * q.row_bytes, q.row_bytes, q.format, G, n, g, w0, w1, meta);
   }
 }

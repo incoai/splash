@@ -249,6 +249,7 @@ struct ExpertFile {
       repack.format = f;
       repack.rows = t.rows;
       repack.columns = t.columns;
+      repack.byInput = t.segment.codes == QuantizedSegment::Codes::ByInput;
       if (fused && p < 2) {
         const uint64_t rows = t.rows / count;
         for (uint64_t e = 0; e < count; ++e) {
@@ -492,13 +493,18 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
                         {IQ2S, false}, {IQ3S, false}, {IQ3XXS, false}, {Q4K, false}, {Q80, false}, {IQ4NL, false},
                         {MXFP4, false}, {Q20, false}, {GGUF_FMT_AF4G32, true}, {GGUF_FMT_AF4G64, true},
                         {GGUF_FMT_AF3G64, true}, {GGUF_FMT_AF2G64, true}, {GGUF_FMT_AF8G32, true}, {MXFP4, true},
-                        {MXFP8, true}}) {
+                        {MXFP8, true}},
+                    bool byInput = false) {
   std::mt19937 rng(211);
   int failures = 0;
   uint64_t decodePrefetched = 0;
   for (const auto [f, mlx] : formatList) {
-    const Model m = makeModel(backend, shape, f, true, rng);
-    const std::string formats = formatNames(m) + (mlx ? " (MLX)" : "");
+    const Fmt format = Fmt(f);
+    std::array<Fmt, 6> one;
+    one.fill(format);
+    const Model m = byInput ? moe_fixture::downByInput(backend, makeModel(backend, shape, one, rng))
+                            : makeModel(backend, shape, f, true, rng);
+    const std::string formats = formatNames(m) + (mlx ? " (MLX)" : "") + (byInput ? ", down by input" : "");
     ExpertFile file(m, directory / "experts.bin", mlx);
     const uint64_t slots = shape.experts + 3;
     ExpertStoreOptions options = storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape);
@@ -2408,6 +2414,8 @@ int main(int argc, const char *argv[]) {
       failures += streamedExperts(backend, kFlashNextExperts, directory.path(), {{Q20, false}});
       failures += streamedExperts(backend, kUngatedExperts, directory.path(),
                                   {{IQ3XXS, false}, {IQ2S, false}, {MXFP4, true}});
+      if (splash::ops::moeReadsByInput(splash::ops::KernelCalibration::of(backend.capabilities())))
+        failures += streamedExperts(backend, kUngatedExperts, directory.path(), {{MXFP4, false}, {MXFP4, true}}, true);
       failures += streamedUnionLoads(backend, kUngatedExperts, directory.path());
       failures += integerExpertsReadOnce(backend, directory.path());
       for (const auto &[rows, decode] : {std::pair{32u, false}, {32u, true}, {33u, false}, {257u, false}})

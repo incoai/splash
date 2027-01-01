@@ -601,6 +601,13 @@ bounded time, and otherwise leaves its work to the last of them. The rows they
 hand over go through `coherent(device)` pointers, because on a GPU of two dies a
 plain pointer reads stale values.
 
+The activation of experts without a gate (Mistral 5's) is 0 for about five in six
+of the down pass's inputs in a reply. On Apple9 the MXFP4 planes of that
+projection are therefore stored by input (`GGUF_FMT_BY_INPUT`): a line of 128
+bytes holds one input's codes for 256 outputs. The 8-row tiles of decode steps
+read the lines of nonzero inputs alone, for two rows at a time. A prompt's 32-row
+tiles read each line once for all their rows, to the bits of planes by row.
+
 #### Float projections
 
 The router, GDN alpha and beta and the block indexer run in

@@ -450,6 +450,10 @@ uint32_t moeInt8Routes(std::span<const BlockMoeWeights *const> blocks) noexcept 
              : kInt8GateUpRoutesPerExpert;
 }
 
+bool moeReadsByInput(const KernelCalibration &calibration) noexcept {
+  return calibration.matmulLanes != MatmulLanes::Quads;
+}
+
 bool moeCodedIntermediate(std::span<const BlockMoeWeights *const> blocks) noexcept {
   return !blocks.empty() &&
          std::ranges::all_of(blocks, [](const BlockMoeWeights *block) {

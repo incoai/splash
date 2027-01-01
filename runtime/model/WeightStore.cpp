@@ -175,12 +175,13 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
     if (d.type == kOqhImageType) return readTrellis(file, d, experts, label);
     // BF16 values as stored have no meta units; a repacked BF16 tensor has planes.
     if (d.type == ggml::kF32 || (d.type == ggml::kBF16 && !d.metaGroups)) return readFloatRows(file, d, label);
-    const uint32_t format = gguf_format_of(d.type);
+    const bool byInput = d.type == QUANT_MXFP4_BY_INPUT_TYPE;
+    const uint32_t format = byInput ? GGUF_FMT_MXFP4 : gguf_format_of(d.type);
     if (format == GGUF_FMT_COUNT)
         throw WeightStoreError("unsupported GGUF tensor type " + std::to_string(d.type));
     const bool uniform = format == GGUF_FMT_Q4K && d.metaBytes == QUANT_UNIFORM_META_BYTES;
     const QuantFormat layout = quant_planes(uniform ? GGUF_FMT_Q4K_UNIFORM : format);
-    if (d.outputSize % QUANT_TILE_ROWS || d.inputSize % ggufColumnUnit(layout))
+    if (d.outputSize % (byInput ? QUANT_INPUT_ROWS : QUANT_TILE_ROWS) || d.inputSize % ggufColumnUnit(layout))
         throw WeightStoreError("GGUF tensor shape is not tile aligned: " + std::string(label));
     const GgufPlaneBytes planes = ggufPlaneBytes(layout, d.outputSize, d.inputSize);
     if (d.p0 != layout.plane0_bytes || d.p1 != layout.plane1_bytes ||
@@ -194,6 +195,7 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
     auto result = ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
                                                 std::move(plane1), std::move(meta));
     if (uniform) result.codes = ops::QuantizedSegment::Codes::Uniform;
+    if (byInput) result.codes = ops::QuantizedSegment::Codes::ByInput;
     return result;
 }
 

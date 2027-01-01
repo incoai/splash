@@ -92,6 +92,8 @@ struct Int8PrefillThreadgroup final {
 // MoeShape::int8Routes for these blocks.
 [[nodiscard]] uint32_t moeInt8Routes(std::span<const BlockMoeWeights *const> blocks) noexcept;
 // MoeShape::codedIntermediate for them.
+// Whether the device's down passes read planes by input (GGUF_FMT_BY_INPUT): the matrix tile's do not.
+[[nodiscard]] bool moeReadsByInput(const KernelCalibration &calibration) noexcept;
 [[nodiscard]] bool moeCodedIntermediate(std::span<const BlockMoeWeights *const> blocks) noexcept;
 // Whether most of the routed expert tensors are in grid lookup formats; one plan per step serves every block.
 [[nodiscard]] bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexcept;

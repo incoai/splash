@@ -1076,6 +1076,7 @@ std::string QuantizedSegment::name() const {
   case Codes::Uniform: return "q4ku";
   case Codes::Split: return std::string(kQuantFormats[formatId].name) + "_split";
   case Codes::Leading: return std::string(kQuantFormats[formatId].name) + "_leading";
+  case Codes::ByInput: return std::string(kQuantFormats[formatId].name) + "_by_input";
   case Codes::Whole: break;
   }
   return formatId == kFloat32 ? "f32" : kQuantFormats[formatId].name;
