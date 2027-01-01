@@ -219,6 +219,17 @@ void testServerCommandLines(const char *path) {
       {"expert_file_cache", [](NativeArguments &read) { read.resources.expertFileCache = true; }},
       {"expert_file_cache_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"mongrel_kv_dir",
+       [](NativeArguments &read) { read.resources.mongrelKv.allowedDirs = {"/srv/pages"}; }},
+      {"mongrel_kv_strict",
+       [](NativeArguments &read) {
+         read.resources.mongrelKv.allowedDirs = {"/srv/pages"};
+         read.resources.mongrelKv.requireManifest = true;
+         read.resources.mongrelKv.requireChecksum = true;
+         read.resources.mongrelKv.requireSystemPromptSha256 = true;
+         read.resources.mongrelKv.requireBaseFingerprint = true;
+         read.resources.mongrelKv.strictBoltGeometry = true;
+       }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -242,7 +253,7 @@ void testServerCommandLines(const char *path) {
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
            a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
-           a.weights == b.weights && a.lanes == b.lanes;
+           a.weights == b.weights && a.lanes == b.lanes && a.mongrelKv == b.mongrelKv;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -394,6 +405,17 @@ void testRefusals() {
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
   refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");
+  refuses({"auto", "auto", "--mongrel-kv-require-manifest", "on"},
+          "MongrelKV policy flags require at least one --enable-mongrel-kv-dir");
+  refuses({"auto", "auto", "--enable-mongrel-kv-dir", "/srv/pages",
+           "--mongrel-kv-expected-base-fingerprint", std::string(64, 'z')},
+          "--mongrel-kv-expected-base-fingerprint requires a 64-hex-char SHA-256 digest");
+  refuses({"auto", "auto", "--enable-mongrel-kv-dir", "/srv/pages",
+           "--mongrel-kv-expected-system-prompt-sha256", std::string(64, 'g')},
+          "--mongrel-kv-expected-system-prompt-sha256 requires a 64-hex-char SHA-256 digest");
+  refuses({"auto", "auto", "--enable-mongrel-kv-dir", "/srv/pages",
+           "--mongrel-kv-expected-base-fingerprint", "deadbeef"},
+          "--mongrel-kv-expected-base-fingerprint requires a 64-hex-char SHA-256 digest");
   refuses({"auto", "auto", "--persistent-cache", ""}, "--persistent-cache requires a key file");
   refuses({"auto", "auto", "0", "--persistent-cache", "/srv/data/thinking.key"},
           "--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");

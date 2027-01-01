@@ -66,3 +66,5 @@ expert_memory_auto | --expert-memory auto --ple-memory auto | auto auto
 expert_file_cache | --expert-file-cache on | auto auto --expert-file-cache on
 expert_file_cache_off | --expert-file-cache off | auto auto
 sparse_kv_memory | --sparse-kv-memory 1200M | auto auto --sparse-kv-memory 1258291200
+mongrel_kv_dir | --enable-mongrel-kv-dir /srv/pages | auto auto --enable-mongrel-kv-dir /srv/pages
+mongrel_kv_strict | --enable-mongrel-kv-dir /srv/pages --mongrel-kv-require-manifest --mongrel-kv-require-checksum --mongrel-kv-require-system-prompt-sha256 --mongrel-kv-require-base-fingerprint --mongrel-kv-strict-bolt-geometry | auto auto --enable-mongrel-kv-dir /srv/pages --mongrel-kv-require-manifest on --mongrel-kv-require-checksum on --mongrel-kv-require-system-prompt-sha256 on --mongrel-kv-require-base-fingerprint on --mongrel-kv-strict-bolt-geometry on

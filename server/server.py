@@ -28,7 +28,7 @@ from urllib.parse import unquote
 from install import assembly, hub
 from install.models import ModelError
 
-from . import dialects, json_codec, serve_options, serve_record, unix_socket
+from . import dialects, json_codec, mongrelkv, serve_options, serve_record, unix_socket
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -1404,6 +1404,12 @@ def main():
                 "whatever effort its prompt names"
             )
         # Read before the tokenizer loads, so that an unreadable file fails early.
+        try:
+            mongrel_kv_config = mongrelkv.MongrelKvConfig.from_args(
+                args, model_root=model_root
+            )
+        except ValueError as error:
+            raise OptionError(str(error)) from None
         custom = None
         if args.chat_template_file is not None:
             custom = read_template_file(args.chat_template_file)
@@ -1507,6 +1513,8 @@ def main():
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
+            mongrel_kv_config=mongrel_kv_config,
+            model_family=family.name,
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.

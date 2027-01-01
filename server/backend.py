@@ -207,6 +207,8 @@ class Job:
     requested_max_new_tokens: int | None = None
     # A 128-bit hash of the request's cache_salt; zero without one.
     cache_salt: int = 0
+    # Validated opt-in MongrelKV prefix payload, or None for standard requests.
+    mongrel_kv: object | None = None
     latency: RequestLatency | None = None
 
     @property

@@ -3,6 +3,8 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -67,6 +69,16 @@ double parseDecodeGap(std::string_view value) {
     throw UsageError("--decode-gap requires whole milliseconds in [1, " +
                      std::to_string(supervision::kLoopStall.count()) + "]");
   return milliseconds;
+}
+
+bool isHexSha256(std::string_view value) noexcept {
+  if (value.size() != MK_SHA256_HEX_LEN)
+    return false;
+  for (unsigned char c : value) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+      return false;
+  }
+  return true;
 }
 
 // BYTES|auto|off.
@@ -215,9 +227,44 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--enable-mongrel-kv-dir") {
+      if (value.empty())
+        throw UsageError("--enable-mongrel-kv-dir requires a directory");
+      resources.mongrelKv.allowedDirs.push_back(std::filesystem::absolute(std::filesystem::path(value)));
+    } else if (option == "--mongrel-kv-expected-base-fingerprint") {
+      if (!isHexSha256(value))
+        throw UsageError("--mongrel-kv-expected-base-fingerprint requires a 64-hex-char SHA-256 digest");
+      resources.mongrelKv.expectedBaseFingerprint = std::string(value);
+    } else if (option == "--mongrel-kv-expected-system-prompt-sha256") {
+      if (!isHexSha256(value))
+        throw UsageError("--mongrel-kv-expected-system-prompt-sha256 requires a 64-hex-char SHA-256 digest");
+      resources.mongrelKv.expectedSystemPromptSha256 = std::string(value);
+    } else if (option == "--mongrel-kv-hmac-key-env") {
+      if (value.empty())
+        throw UsageError("--mongrel-kv-hmac-key-env requires an environment variable name");
+      resources.mongrelKv.hmacKeyEnv = std::string(value);
+    } else if (option == "--mongrel-kv-require-manifest") {
+      resources.mongrelKv.requireManifest = isFirst("on", "off");
+    } else if (option == "--mongrel-kv-require-checksum") {
+      resources.mongrelKv.requireChecksum = isFirst("on", "off");
+    } else if (option == "--mongrel-kv-require-system-prompt-sha256") {
+      resources.mongrelKv.requireSystemPromptSha256 = isFirst("on", "off");
+    } else if (option == "--mongrel-kv-require-base-fingerprint") {
+      resources.mongrelKv.requireBaseFingerprint = isFirst("on", "off");
+    } else if (option == "--mongrel-kv-strict-bolt-geometry") {
+      resources.mongrelKv.strictBoltGeometry = isFirst("on", "off");
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
+  }
+  if (!resources.mongrelKv.enabled() && resources.mongrelKv.hasPolicyFlags())
+    throw UsageError("MongrelKV policy flags require at least one --enable-mongrel-kv-dir");
+  if (resources.mongrelKv.hmacKeyEnv) {
+    const char *rawKey = std::getenv(resources.mongrelKv.hmacKeyEnv->c_str());
+    if (!rawKey || !*rawKey)
+      throw UsageError("environment variable named by --mongrel-kv-hmac-key-env is unset or empty");
+    resources.mongrelKv.hmacKey.assign(reinterpret_cast<const uint8_t *>(rawKey),
+                                       reinterpret_cast<const uint8_t *>(rawKey) + std::strlen(rawKey));
   }
   if (!resources.persistentCacheKey.empty() && !resources.cacheDisk.automatic && !resources.cacheDisk.bytes)
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
@@ -229,6 +276,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (!resources.cacheRoot.empty() && resources.persistentCacheKey.empty())
     throw UsageError("--cache-dir requires --persistent-cache");
   resources.modelRoot = requireModelRoot(argv[2]);
+  if (resources.mongrelKv.enabled()) {
+    try {
+      static_cast<void>(resources.mongrelKv.loadModelDirBaseFingerprint(resources.modelRoot));
+    } catch (const MongrelKvError &error) {
+      throw UsageError(error.what());
+    }
+  }
   model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
   try {

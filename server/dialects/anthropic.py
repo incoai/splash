@@ -3,7 +3,7 @@
 from functools import partial
 from itertools import islice
 
-from .. import json_codec, request_fields
+from .. import json_codec, mongrelkv, request_fields
 from ..chat_messages import field_value, media_content, media_part
 from ..documents import document_parts
 from ..errors import APIError, ErrorDialect, oldest_image_named
@@ -113,6 +113,7 @@ def to_chat_body(body, *, thinking_resolver):
         max_completion_tokens=max_tokens,
         stop=_stop_sequences(body.get("stop_sequences")),
         **{name: body.get(name) for name in request_fields.CHAT_GENERATION_FIELDS},
+        **{name: body.get(name) for name in request_fields.MONGREL_KV_REQUEST_FIELDS},
     )
     chat = {key: value for key, value in chat.items() if value is not None}
     return chat, omitted
@@ -232,6 +233,12 @@ def _chat(body, thinking_resolver):
     if system_content:
         translated.insert(0, {"role": "system", "content": system_content})
     reasoning_effort, omitted = _thinking(body.get("thinking"), effort)
+    if mongrelkv.has_mongrel_kv_fields(body) and reasoning_effort != "none":
+        raise APIError(
+            400,
+            "enabled or adaptive thinking cannot be combined with MongrelKV injection",
+            "invalid_mongrel_kv_request",
+        )
     chat = {
         "model": body["model"],
         "messages": translated,

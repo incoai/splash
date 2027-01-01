@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass
 from functools import partial
 
-from .. import json_codec, request_fields
+from .. import json_codec, mongrelkv, request_fields
 from .. import protocol as wire
 from ..chat_messages import field_value, media_content, media_part, media_urls
 from ..errors import APIError, oldest_image_named
@@ -90,6 +90,12 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
         not isinstance(previous_id, str) or not previous_id
     ):
         raise APIError(400, "previous_response_id must be a non-empty string")
+    if previous_id is not None and mongrelkv.has_mongrel_kv_fields(body):
+        raise APIError(
+            400,
+            "previous_response_id cannot be combined with MongrelKV injection",
+            "invalid_mongrel_kv_request",
+        )
     with app.preparation(deadline) as without_slot:
         previous_items = []
         if previous_id is not None:
@@ -639,6 +645,7 @@ def to_chat_body(body, items):
     for field_name in (
         "model",
         *request_fields.CHAT_GENERATION_FIELDS,
+        *request_fields.MONGREL_KV_REQUEST_FIELDS,
         "stop",
         "max_output_tokens",
         "chat_template_kwargs",

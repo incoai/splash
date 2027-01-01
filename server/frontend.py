@@ -14,6 +14,7 @@ from pathlib import Path
 from jinja2 import TemplateError
 
 from . import images as image_input
+from . import mongrelkv
 from . import protocol as wire
 from . import request_fields
 from . import videos as video_input
@@ -212,6 +213,8 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
+        mongrel_kv_config=None,
+        model_family=None,
     ):
         # What the engine reported when it became ready. A relaunch may lower the context: read max_context for that.
         served = backend.runtime.capabilities
@@ -268,6 +271,12 @@ class Frontend:
         if strict_thinking not in STRICT_THINKING_MODES:
             raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
+        self.mongrel_kv_config = (
+            mongrel_kv_config
+            if mongrel_kv_config is not None
+            else mongrelkv.MongrelKvConfig()
+        )
+        self.model_family = model_family
         self.sampling_defaults = dict(sampling_defaults or {})
         for name, value in self.sampling_defaults.items():
             if request_fields.sampling_refusal(name, value) is not None:
@@ -562,6 +571,18 @@ class Frontend:
 
     def prepare_completion(self, body, *, deadline, flags=wire.RequestFlag(0)):
         """Prepare a text completion: the prompt is used as given, without template, reasoning, tools or images."""
+        if mongrelkv.has_mongrel_kv_fields(body):
+            if not self.mongrel_kv_config.enabled:
+                raise APIError(
+                    400,
+                    "MongrelKV page loading is disabled; restart Splash with --enable-mongrel-kv-dir",
+                    "mongrel_kv_disabled",
+                )
+            raise APIError(
+                400,
+                "MongrelKV injection is not supported on /v1/completions; use chat, messages, or responses",
+                "invalid_mongrel_kv_request",
+            )
         with self.preparation(deadline):
             self.check_model(body)
             for field in ("suffix", "logprobs"):
@@ -1044,8 +1065,41 @@ class Frontend:
         responses_tools=None,
     ):
         """The generation job of a Chat body, prepared under the caller's preparation slot."""
+        # Fast O(1) check: zero overhead when MongrelKV fields are omitted.
+        prepared_mongrel_kv = None
+        if mongrelkv.has_mongrel_kv_fields(body):
+            if self.reasoning_effort not in (None, "none"):
+                raise APIError(
+                    400,
+                    "server --reasoning-effort conflicts with MongrelKV injection "
+                    "(must be none or unset)",
+                    "invalid_mongrel_kv_request",
+                )
+            prepared_mongrel_kv = mongrelkv.prepare_mongrel_kv_prefix(
+                self.mongrel_kv_config,
+                body,
+                family_name=self.model_family,
+                max_context_tokens=self.max_context,
+            )
+            if not getattr(self.backend, "supports_mongrel_kv_injection", False):
+                raise APIError(
+                    400,
+                    "MongrelKV page verified, but the connected Metal engine runtime does not "
+                    "yet advertise live tensor-pool injection over the native pipe protocol",
+                    "unsupported_mongrel_kv_runtime",
+                )
         # Check cheap fields before the prompt, which may render documents.
         options = self._generation_options(body, stop_field)
+        if prepared_mongrel_kv is not None:
+            options = GenerationOptions(
+                options.sampling,
+                options.stop_sequences,
+                options.ignore_eos,
+                options.seed,
+                options.priority,
+                prepared_mongrel_kv.cache_salt_u128,
+                0,
+            )
         n = body.get("n", 1)
         logprobs = body.get("logprobs")
         if (
@@ -1061,6 +1115,13 @@ class Frontend:
         prompt = self._prepare_prompt(
             body, responses_tools, deadline=deadline, without_slot=without_slot
         )
+        if prepared_mongrel_kv is not None:
+            # Suppress server default_reasoning_effort so MongrelKV never renders thinking mode.
+            prompt.reasoning_effort = "none"
+            prompt.enable_thinking = False
+            prompt.preserve_thinking = False
+            prompt.template_effort = None
+            prompt.template_kwargs.pop("reasoning_effort", None)
         tools, tool_policy = prompt.tools, prompt.tool_policy
         response_schema, response_validator = (
             prompt.response_schema,
@@ -1088,6 +1149,13 @@ class Frontend:
             options.cache_salt,
             without_slot=without_slot,
         )
+        if prepared_mongrel_kv is not None and rendered.thinking:
+            raise APIError(
+                400,
+                "rendered chat template opened thinking mode, which cannot be combined with "
+                "MongrelKV injection",
+                "invalid_mongrel_kv_request",
+            )
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
         image_positions, thinking = rendered.image_positions, rendered.thinking
         constraint = None
@@ -1145,7 +1213,14 @@ class Frontend:
                 if "max_completion_tokens" in body
                 else "max_tokens"
             )
-        max_new = self._output_budget(requested, prompt_tokens, output_field)
+        prefix_tokens = (
+            prepared_mongrel_kv.start_pos + prepared_mongrel_kv.total_tokens
+            if prepared_mongrel_kv is not None
+            else 0
+        )
+        max_new = self._output_budget(
+            requested, prompt_tokens, output_field, prefix_tokens=prefix_tokens
+        )
         # A grammar decides itself when thinking ends, and ignore_eos has no stop token to hold back.
         if (
             thinking
@@ -1199,15 +1274,16 @@ class Frontend:
             tools_signature=tools_signature,
             keep_reply=(
                 partial(self.prompt_tokenizer.turns.keep, rendered.turn)
-                if rendered.turn is not None
+                if rendered.turn is not None and prepared_mongrel_kv is None
                 else None
             ),
             generation_prompt_tokens=rendered.generation_prompt_tokens,
-            head_tokens=rendered.head_tokens,
+            head_tokens=0 if prepared_mongrel_kv is not None else rendered.head_tokens,
             call_opening=self.call_opening
             if offers_calls(tool_policy)
             else wire.call_opening(),
             requested_max_new_tokens=requested,
+            mongrel_kv=prepared_mongrel_kv,
         )
 
     def _call_openings(self, policy, thinking):
@@ -1297,11 +1373,12 @@ class Frontend:
             )
         return None if budget == -1 else budget
 
-    def _output_budget(self, requested, prompt_tokens, field):
+    def _output_budget(self, requested, prompt_tokens, field, *, prefix_tokens=0):
         """The output limit, lowered to what the prompt leaves of the context; `field` names it in errors."""
-        if len(prompt_tokens) >= self.max_context:
-            raise ContextLengthError(len(prompt_tokens), self.max_context - 1)
-        remaining = self.max_context - len(prompt_tokens)
+        used = len(prompt_tokens) + prefix_tokens
+        if used >= self.max_context:
+            raise ContextLengthError(used, self.max_context - 1)
+        remaining = self.max_context - used
         max_new = remaining if requested is None else requested
         if not isinstance(max_new, int) or isinstance(max_new, bool) or max_new <= 0:
             raise APIError(400, f"{field} must be a positive integer")

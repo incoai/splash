@@ -9,7 +9,7 @@ TEST_CONFIG_DIGEST := $(call digest,$(CONFIG_DIGEST)|$(ENGINE_TEST_CXXFLAGS)|$(s
 CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-plan memory-audit memory-ledger \
 	runtime-status json-writer slot-file kv-page-tier-host sparse-row-store ssd-readers slot-recycler cache-directory \
 	disk-space engine-cache persistent-cache ragged-scheduler model-boundary fake-memory timing-profile engine \
-	elastic-kv-pool protocol native-engine-loop native-fd-transport ane-ffn-calibration
+	elastic-kv-pool protocol native-engine-loop native-fd-transport ane-ffn-calibration mongrelkv
 # The CPU tests, in the order they run: engine-sim, the slowest, last.
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
 	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
@@ -188,6 +188,7 @@ $T/native-engine-loop: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/native
 $T/native-fd-transport: dev/tests/engine/metal_stand_in.cpp dev/tests/engine/ProtocolPeer.cpp \
 	dev/tests/engine/native_fd_transport_test.cpp
 $T/ane-ffn-calibration: dev/tests/engine/ane_ffn_calibration_test.cpp
+$T/mongrelkv: dev/tests/engine/mongrelkv_test.cpp | $(MONGRELKV_HEADER_DEP)
 $T/cache-property: dev/tests/engine/cache_property_test.cpp
 $T/engine-sim: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/TimingProfile.cpp \
 	dev/tests/engine/engine_sim_test.cpp

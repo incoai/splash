@@ -604,6 +604,8 @@ EngineSnapshot Engine::snapshot() const {
 }
 
 uint32_t Engine::cachedTokens(Request &active, bool refresh) {
+  if (active.request.bypassPrefixCache)
+    return 0;
   if (!active.admissionProbe)
     active.admissionProbe = cache_.probe(active.exactTokens, promptIdentity(active.request));
   else if (refresh)
@@ -834,7 +836,8 @@ bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary bound
 
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
                                        const Request &right) {
-  if (left.request.cacheSalt != right.request.cacheSalt)
+  if (left.request.bypassPrefixCache || right.request.bypassPrefixCache ||
+      left.request.cacheSalt != right.request.cacheSalt)
     return 0;
   const auto a = std::span<const uint32_t>(left.exactTokens).first(left.promptTokens);
   const auto b = std::span<const uint32_t>(right.exactTokens).first(right.promptTokens);
@@ -912,12 +915,17 @@ bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
-  CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
-                                     active.admissionProbe ? &*active.admissionProbe : nullptr);
+  CacheLookup lookup =
+      active.request.bypassPrefixCache
+          ? CacheLookup{}
+          : cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
+                          active.admissionProbe ? &*active.admissionProbe : nullptr);
   // A start earlier in this pass may have reclaimed a probed state.
-  if (active.admissionProbe && active.admissionProbe->cachedTokens() != lookup.resumeBoundary())
+  if (!active.request.bypassPrefixCache && active.admissionProbe &&
+      active.admissionProbe->cachedTokens() != lookup.resumeBoundary())
     cache_.refresh(*active.admissionProbe, modelRequest.prompt, promptIdentity(active.request));
-  if (!resuming && pendingSharedPrefill(active, lookup.resumeBoundary())) {
+  if (!resuming && !active.request.bypassPrefixCache &&
+      pendingSharedPrefill(active, lookup.resumeBoundary())) {
     deferWait(active);
     scheduler_.waitForPrefix(active.request.id);
     return false;
@@ -994,7 +1002,7 @@ bool Engine::admit(Request &active, double now) {
   cache_.beginRequest(requestId, active.kvMode);
   active.lane = *state.admission.lane;
   active.admission = ++admissions_;
-  if (droppedLease)
+  if (droppedLease && !active.request.bypassPrefixCache)
     lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request));
   // A reclaim since admitSpill may have taken the quota or copies of the chain.
   const Cache::ChainCopies copies = commits ? cache_.chainCopies(chainEnd(lookup)) : Cache::ChainCopies{};
@@ -1186,6 +1194,11 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   if (!active.stateBoundaries.empty() || active.stateBoundaryCursor != 0) {
     throw std::logic_error("request already has a composite-state plan");
   }
+  if (active.request.bypassPrefixCache) {
+    DraftContextPlan isolated = planDraftContext(stateBoundary, active.replayTokens, {});
+    isolated.restoresDraftState = false;
+    return isolated;
+  }
   const uint32_t latestReplayBoundary = replayStateBoundary(active);
   // Planned before prefill, as arbitrary chunk ends do not carry a complete draft state.
   for (const uint32_t checkpoint : plannedCheckpoints(
@@ -1281,6 +1294,8 @@ bool Engine::retireCheckpoint(Request &active) {
 }
 
 void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
+  if (active.request.bypassPrefixCache)
+    return;
   const uint32_t replyBlock = kv::pagesOf(active.promptTokens);
   // Sharing an Index page also makes a Resident lane need the readers of spilled KV.
   const uint64_t id = active.request.id;
@@ -1348,6 +1363,8 @@ void Engine::publishReachedStateBoundaries(
 bool Engine::publishStateBoundary(Request &active, Request::StateBoundary objective,
                                   std::shared_ptr<const CompositeState> state, bool recycled,
                                   bool fromLane, double now) {
+  if (active.request.bypassPrefixCache)
+    return false;
   const bool checkpoint = objective.disposable;
   const bool replay = isReplayPoint(active, objective);
   const bool keeps = keepsCheckpoint(active, objective);
@@ -1439,6 +1456,8 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
 
 bool Engine::publishReply(Request &active, uint32_t tokens, std::shared_ptr<const CompositeState> state,
                           bool recycled, double now) {
+  if (active.request.bypassPrefixCache)
+    return false;
   // A peer or an identical earlier turn may hold a checkpoint here, which keeps its owner's priority.
   const bool fresh = !cache_.checkpointState(cache_.blockAt(active.request.id, tokens));
   if (!publishStateBoundary(active, {.tokens = tokens, .disposable = true}, std::move(state), recycled, false, now) ||
@@ -2107,6 +2126,8 @@ uint32_t Engine::promptTokensHeld(uint64_t kvTokens) noexcept {
 }
 
 bool Engine::saveStagedReply(Request &active) {
+  if (active.request.bypassPrefixCache)
+    return false;
   const uint64_t id = active.request.id;
   const uint32_t at = model_.stagedReply(id);
   if (!at || !active.lane || at > active.publishedTokens ||

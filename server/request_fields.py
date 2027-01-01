@@ -19,6 +19,12 @@ CHAT_GENERATION_FIELDS = (
     "cache_salt",
 )
 
+# Opt-in MongrelKV page fields forwarded by dialects to Frontend (disabled by default).
+MONGREL_KV_REQUEST_FIELDS = (
+    "mongrel_kv_page",
+    "mongrel_kv_pages",
+)
+
 
 MIN_FLOAT32_SUBNORMAL = float.fromhex("0x1p-149")
 FLOAT32_MAX = float.fromhex("0x1.fffffep127")
@@ -80,6 +86,21 @@ def priority(body):
     return _PRIORITIES[priority_name]
 
 
+def escape_standard_cache_salt(salt):
+    """Prevent untrusted client cache_salt strings from spoofing MongrelKV isolation keys."""
+    if salt.lower().startswith("mongrelkv:"):
+        return f"standard:{salt}"
+    return salt
+
+
+def cache_salt_from_key(key):
+    """128-bit engine cache salt derived deterministically from a validated key string."""
+    digest = hashlib.blake2b(
+        key.encode("utf-8", "surrogatepass"), digest_size=16, person=b"splash-salt"
+    ).digest()
+    return int.from_bytes(digest, "little")
+
+
 def cache_salt(body):
     """The salt as the engine keys its cache: 128 bits of its hash, zero without one."""
     salt = body.get("cache_salt")
@@ -87,7 +108,4 @@ def cache_salt(body):
         return 0
     if not isinstance(salt, str) or not salt:
         raise APIError(400, "cache_salt must be a non-empty string")
-    digest = hashlib.blake2b(
-        salt.encode("utf-8", "surrogatepass"), digest_size=16, person=b"splash-salt"
-    ).digest()
-    return int.from_bytes(digest, "little")
+    return cache_salt_from_key(escape_standard_cache_salt(salt))

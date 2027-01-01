@@ -168,6 +168,30 @@ def parse_cache_dir(value):
     return Path(os.path.expanduser(value)).absolute()
 
 
+_SHA256_HEX = re.compile(r"[0-9a-fA-F]{64}")
+_ENV_VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def parse_mongrel_kv_dir(value):
+    if not value.strip() or "\x00" in value:
+        raise argparse.ArgumentTypeError("must name a directory without NUL bytes")
+    return Path(os.path.expanduser(value)).absolute()
+
+
+def parse_sha256_hex(value):
+    if not isinstance(value, str) or not _SHA256_HEX.fullmatch(value):
+        raise argparse.ArgumentTypeError("must be a 64-character hexadecimal SHA-256")
+    return value.lower()
+
+
+def parse_env_var_name(value):
+    if not isinstance(value, str) or not _ENV_VAR_NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError(
+            "must be a valid environment variable name (e.g. MONGREL_KV_HMAC_KEY)"
+        )
+    return value
+
+
 LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
 
 
@@ -1143,6 +1167,116 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--idle-sleep", text=_spelled("allow")),
     ),
+    ServeOption(
+        "--enable-mongrel-kv-dir",
+        "requests",
+        dict(
+            action="append",
+            default=[],
+            type=parse_mongrel_kv_dir,
+            metavar="DIRECTORY",
+            help="allow MongrelKV binary pages to be loaded strictly from this "
+            "directory (repeatable; disabled by default)",
+        ),
+        engine=EngineArgument("--enable-mongrel-kv-dir"),
+    ),
+    ServeOption(
+        "--mongrel-kv-expected-base-fingerprint",
+        "requests",
+        dict(
+            type=parse_sha256_hex,
+            default=None,
+            metavar="HEX64",
+            help="require every MongrelKV manifest base_fingerprint vo_basis_sha256 "
+            "to match this 64-hex digest (needs --enable-mongrel-kv-dir)",
+        ),
+        engine=EngineArgument("--mongrel-kv-expected-base-fingerprint"),
+    ),
+    ServeOption(
+        "--mongrel-kv-expected-system-prompt-sha256",
+        "requests",
+        dict(
+            type=parse_sha256_hex,
+            default=None,
+            metavar="HEX64",
+            help="require every MongrelKV manifest system_prompt_sha256 to match "
+            "this 64-hex digest (needs --enable-mongrel-kv-dir)",
+        ),
+        engine=EngineArgument("--mongrel-kv-expected-system-prompt-sha256"),
+    ),
+    ServeOption(
+        "--mongrel-kv-hmac-key-env",
+        "requests",
+        dict(
+            type=parse_env_var_name,
+            default=None,
+            metavar="ENV_VAR",
+            help="environment variable holding the HMAC-SHA256 key used to verify "
+            "MongrelKV sidecar manifests (needs --enable-mongrel-kv-dir)",
+        ),
+        engine=EngineArgument("--mongrel-kv-hmac-key-env"),
+    ),
+    ServeOption(
+        "--mongrel-kv-require-manifest",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="require a verified .manifest.json sidecar for every MongrelKV "
+            "page (needs --enable-mongrel-kv-dir)",
+        ),
+        engine=EngineArgument("--mongrel-kv-require-manifest", text=_spelled("on")),
+    ),
+    ServeOption(
+        "--mongrel-kv-require-checksum",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="require a verified combined .raw plus page checksum in every "
+            "MongrelKV manifest (needs --enable-mongrel-kv-dir)",
+        ),
+        engine=EngineArgument("--mongrel-kv-require-checksum", text=_spelled("on")),
+    ),
+    ServeOption(
+        "--mongrel-kv-require-system-prompt-sha256",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="require manifest system_prompt_sha256 binding on every MongrelKV "
+            "request (needs --enable-mongrel-kv-dir)",
+        ),
+        engine=EngineArgument(
+            "--mongrel-kv-require-system-prompt-sha256", text=_spelled("on")
+        ),
+    ),
+    ServeOption(
+        "--mongrel-kv-require-base-fingerprint",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="require manifest base_fingerprint binding on every MongrelKV "
+            "request (needs --enable-mongrel-kv-dir)",
+        ),
+        engine=EngineArgument(
+            "--mongrel-kv-require-base-fingerprint", text=_spelled("on")
+        ),
+    ),
+    ServeOption(
+        "--mongrel-kv-strict-bolt-geometry",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="enforce strict Bolt E4B sparse geometry on MKKV pages "
+            "(needs --enable-mongrel-kv-dir)",
+        ),
+        engine=EngineArgument(
+            "--mongrel-kv-strict-bolt-geometry", text=_spelled("on")
+        ),
+    ),
 )
 
 
@@ -1183,6 +1317,12 @@ def check_serve_arguments(parser, args):
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
         )
+    if not args.enable_mongrel_kv_dir:
+        for option in SERVE_OPTIONS:
+            if option.flag.startswith("--mongrel-kv-"):
+                value = getattr(args, option.dest)
+                if value and value != option.default():
+                    parser.error(f"{option.flag} needs --enable-mongrel-kv-dir")
 
 
 def serve_argv(args):
@@ -1211,6 +1351,9 @@ def engine_argv(args):
             continue
         if isinstance(engine.at, int):
             positional[engine.at] = engine.text(value)
+        elif option.options.get("action") == "append":
+            for item in value:
+                flags.extend((engine.at, engine.text(item)))
         else:
             flags.extend((engine.at, engine.text(value)))
     return [positional[position] for position in sorted(positional)] + flags
