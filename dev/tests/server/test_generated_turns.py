@@ -146,6 +146,30 @@ class GeneratedTurnsTests(HarnessTestCase):
             self.assertEqual(prompt[: len(held)], held)
             held = now
 
+    def test_mistral_reuses_whole_numbers_rewritten_by_the_client(self):
+        self.family = next(each for each in served() if each.name == "nemochonk")
+        [call] = CALL["tool_calls"]
+        for sent, replayed, reuse in (
+            (120000.0, 120000, True),
+            (-3, -3.0, True),
+            (-0.0, 0, True),
+            (1.5, 1, False),
+            (True, 1, False),
+            (float(2**53), 2**53, False),
+        ):
+            with self.subTest(sent=sent, replayed=replayed):
+                self.path.unlink(missing_ok=True)
+                function = call["function"] | {"arguments": {"limits": [sent]}}
+                message = CALL | {"tool_calls": [call | {"function": function}]}
+                before = Conversation(self, self.family, self.path)
+                _, held = before.turn(message)
+                [returned] = before.messages[-2]["tool_calls"]
+                arguments = json.loads(returned["function"]["arguments"])
+                self.assertIs(type(arguments["limits"][0]), type(sent))
+                returned["function"]["arguments"] = json.dumps({"limits": [replayed]})
+                prompt, _ = self.restarted(before).turn()
+                self.assertEqual(prompt[: len(held)] == held, reuse)
+
     def test_a_changed_call_keeps_the_tokens_before_it(self):
         for self.family in served():
             chat_format = self.family.chat_format
