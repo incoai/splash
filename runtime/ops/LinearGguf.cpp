@@ -316,6 +316,7 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   if (exl3_) {
     const bool split = config_.splits > 1;
     return {.partials = split ? uint64_t{config_.splits} * workload_.rows * n * sizeof(float) : 0,
+            .counters = split ? uint64_t{n / EXL3_OUTPUT_BLOCK} * sizeof(uint32_t) : 0,
             .rotated = uint64_t{workload_.rows} * k * sizeof(uint16_t)};
   }
   if (trellis_) {
@@ -877,26 +878,23 @@ void Linear::addExl3(metal::CommandGraph &graph, const LinearBuffers &b, const P
       const Exl3LinearParams params{w.rows, k, s.outputSize, n, s.columnOffset, s.trellisCode, 1, epilogue};
       graph.add("exl3_linear_prefill_" + cb, {b.scratch.rotated, s.plane0, s.meta, b.output, aux}, params,
                 {s.outputSize / EXL3_OUTPUT_BLOCK, (w.rows + EXL3_PREFILL_ROWS - 1) / EXL3_PREFILL_ROWS, 1},
-                {EXL3_LINEAR_THREADS, 1, 1});
+                {128u, 1, 1});
       graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(s.trellisCode)}});
       continue;
     }
     uint32_t splits = exl3Splits(calibration_, s.outputSize, k);
     const uint64_t rowBytes = uint64_t{w.rows} * s.outputSize * sizeof(float);
     const uint64_t maxSplits = rowBytes ? b.scratch.partials.sizeBytes() / rowBytes : 1;
+    const uint64_t counterBytes = uint64_t{s.outputSize / EXL3_OUTPUT_BLOCK} * sizeof(uint32_t);
+    if (!b.scratch.counters || b.scratch.counters.sizeBytes() < counterBytes) splits = 1;
     while (splits > 1 && splits > maxSplits) splits /= 2;
+    const auto [partials, counters] = splitScratch(b, splits);
     const Exl3LinearParams params{w.rows, k, s.outputSize, n, s.columnOffset, s.trellisCode, splits, epilogue};
-    if (splits == 1) {
-      graph.add("exl3_linear_decode_" + cb, {b.scratch.rotated, s.plane0, s.meta, b.output, aux}, params,
-                {s.outputSize / EXL3_OUTPUT_BLOCK, 1, 1}, {EXL3_LINEAR_THREADS, 1, 1});
-      graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(s.trellisCode)}});
-    } else {
-      graph.add("exl3_linear_split_" + cb, {b.scratch.rotated, s.plane0, b.scratch.partials}, params,
-                {s.outputSize / EXL3_OUTPUT_BLOCK, splits, 1}, {EXL3_LINEAR_THREADS, 1, 1});
-      graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(s.trellisCode)}});
-      graph.add("exl3_linear_finish", {b.scratch.partials, s.meta, b.output, aux}, params,
-                {s.outputSize / EXL3_OUTPUT_BLOCK, w.rows, 1}, {EXL3_HAD_THREADS, 1, 1});
-    }
+    const bool smat = w.rows > 4;
+    graph.add((smat ? "exl3_linear_decode_smat_" : "exl3_linear_decode_") + cb,
+              {b.scratch.rotated, s.plane0, s.meta, b.output, aux, partials, counters}, params,
+              {s.outputSize / EXL3_OUTPUT_BLOCK, splits, 1}, {128u, 1, 1});
+    graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(s.trellisCode)}});
   }
 }
 

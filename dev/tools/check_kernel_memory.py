@@ -198,9 +198,14 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a threadgroup rewrites its own stream of its rows",
     ),
     (
-        "moe_expert_gguf_*_chained*",
+        "moe_expert_gguf_*_chained* moe_exl3_m8_down_split_*",
         "tile_count (fenced)",
         "the count is an earlier dispatch's, and what follows it atomics",
+    ),
+    (
+        "moe_exl3_gather_rotate_in",
+        "tile_count",
+        "the count is an earlier dispatch's, and each threadgroup zeros its own counter past it",
     ),
 )
 

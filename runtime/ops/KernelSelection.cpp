@@ -294,8 +294,8 @@ uint32_t exl3Splits(const KernelCalibration &calibration, uint32_t n, uint32_t k
   const uint32_t blocks = std::max(1u, n / EXL3_OUTPUT_BLOCK);
   const uint32_t inTiles = k / EXL3_TILE;
   uint32_t splits = 1;
-  while (splits < LinearConfig::kMaximumSplits && uint64_t{blocks} * splits < calibration.cores &&
-         inTiles / (2 * splits) >= 4)
+  while (splits < LinearConfig::kMaximumSplits && uint64_t{blocks} * splits < uint64_t{8} * calibration.cores &&
+         inTiles / (2 * splits) >= 16)
     splits *= 2;
   return splits;
 }

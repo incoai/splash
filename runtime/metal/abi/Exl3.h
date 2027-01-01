@@ -88,8 +88,9 @@ struct Exl3MoeRotateParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t tiles;          // MOE_TILES_*
+  uint32_t down_splits;    // > 1: zero split-K down counters past MoeTileCount
 };
-static_assert(sizeof(Exl3MoeRotateParams) == 20, "EXL3 MoE rotation parameters are 20 bytes on both sides");
+static_assert(sizeof(Exl3MoeRotateParams) == 24, "EXL3 MoE rotation parameters are 24 bytes on both sides");
 
 struct Exl3MoePassParams {
   uint32_t input_size;   // K (multiple of 128)

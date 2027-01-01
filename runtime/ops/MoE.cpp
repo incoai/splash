@@ -120,9 +120,11 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, cons
           ? routes * (shape.expertIntermediateSize +
                       shape.expertIntermediateSize / MOE_INT8_BLOCK * sizeof(MoeInt8Block))
           : matmulRows * shape.expertIntermediateSize * (shape.trellisExperts ? 2 : 1) * sizeof(uint16_t);
-  // Chained passes' counters follow the tile count.
+  // Chained passes' or split-K EXL3 down passes' counters follow the tile count.
   const uint64_t counters =
-      config.chainedPasses ? uint64_t{tiles} * moe_chained_tile_words(shape.hiddenSize / GGUF_TILE_COLUMNS) * sizeof(uint32_t) : 0;
+      config.chainedPasses
+          ? uint64_t{tiles} * moe_chained_tile_words(shape.hiddenSize / GGUF_TILE_COLUMNS) * sizeof(uint32_t)
+          : exl3DownSplits > 1 ? uint64_t{tiles} * (shape.hiddenSize / EXL3_OUTPUT_BLOCK) * sizeof(uint32_t) : 0;
   return {routes * sizeof(uint32_t), routes * sizeof(float),
           uint64_t{tiles} * sizeof(MoeTileDescriptor), sizeof(MoeTileCount) + counters,
           routes * sizeof(uint32_t), routes * sizeof(uint32_t), uint64_t{shape.experts} * sizeof(uint32_t),
@@ -464,14 +466,14 @@ void addExl3Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   graph.add("moe_exl3_gather_rotate_in",
             {buffers.input, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, slots,
              scratch.groupedInput},
-            Exl3MoeRotateParams{shape.hiddenSize, shape.routesPerToken(), floorSlots, chunkSlots, range},
+            Exl3MoeRotateParams{shape.hiddenSize, shape.routesPerToken(), floorSlots, chunkSlots, range, downSplits},
             {tiles, shape.hiddenSize / EXL3_HAD_DIM, 1}, {EXL3_HAD_THREADS, 1, 1});
   graph.addresses(planes);
   graph.add("moe_exl3_" + tileTag + "_up_" + cbTag(weights.up.routed.exl3Codebook),
             {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, scratch.expertIntermediate, slots},
             Exl3MoePassParams{shape.hiddenSize, shape.expertIntermediateSize, weights.up.routed.trellisCode, floorSlots,
                               chunkSlots, range, 1u, routes},
-            {shape.expertIntermediateSize / EXL3_OUTPUT_BLOCK, tiles, 1}, gateUpGrid, {EXL3_LINEAR_THREADS, 1, 1});
+            {shape.expertIntermediateSize / EXL3_OUTPUT_BLOCK, tiles, 1}, gateUpGrid, {128u, 1, 1});
   graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(weights.up.routed.trellisCode)}});
   graph.addresses(planes);
   if (downSplits > 1) {
@@ -479,20 +481,17 @@ void addExl3Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
                                        floorSlots, chunkSlots, range, downSplits, routes};
     const uint64_t splitCols = uint64_t{shape.hiddenSize / EXL3_OUTPUT_BLOCK} * downSplits;
     graph.add("moe_exl3_m8_down_split_" + std::string(cbTag(weights.down.routed.exl3Codebook)),
-              {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, scratch.groupedInput, slots},
-              downParams, {splitCols, tiles, 1}, downGrid, {EXL3_LINEAR_THREADS, 1, 1});
+              {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, scratch.groupedInput,
+               scratch.expertOutput, slots},
+              downParams, {splitCols, tiles, 1}, downGrid, {128u, 1, 1});
     graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(weights.down.routed.trellisCode)}});
-    graph.addresses(planes);
-    graph.add("moe_exl3_down_finish",
-              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, scratch.expertOutput, slots},
-              downParams, {splitCols, tiles, 1}, downGrid, {EXL3_HAD_THREADS, 1, 1});
     graph.addresses(planes);
   } else {
     graph.add("moe_exl3_" + tileTag + "_down_" + cbTag(weights.down.routed.exl3Codebook),
               {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, scratch.expertOutput, slots},
               Exl3MoePassParams{shape.expertIntermediateSize, shape.hiddenSize, weights.down.routed.trellisCode,
                                 floorSlots, chunkSlots, range, 1u, routes},
-              {shape.hiddenSize / EXL3_OUTPUT_BLOCK, tiles, 1}, downGrid, {EXL3_LINEAR_THREADS, 1, 1});
+              {shape.hiddenSize / EXL3_OUTPUT_BLOCK, tiles, 1}, downGrid, {128u, 1, 1});
     graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(weights.down.routed.trellisCode)}});
     graph.addresses(planes);
   }
