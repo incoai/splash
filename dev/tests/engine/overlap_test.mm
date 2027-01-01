@@ -136,7 +136,8 @@ public:
 
   // The command runs again on the GPU, and those after it run there once.
   void aFaultRunsOnTheGpu() {
-    const std::vector<uint32_t> first = tokens(1024, 5), second = tokens(1024, 6);
+    // Chunks of 256 rows run on the first program, the one with the fault.
+    const std::vector<uint32_t> first = tokens(256, 5), second = tokens(256, 6);
     model::Runtime gpu(context());
     const std::vector<LaneLogits> expected = runLanes(gpu, {first, second});
     ane::ProgramInstrumentation::arm({.failingEvaluation = 3});

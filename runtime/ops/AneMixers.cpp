@@ -177,14 +177,14 @@ AneMixers::AneMixers(metal::MetalBackend &backend, std::span<const Projection *c
       if (const uint32_t channels = partOf(projection, program).channels;
           std::ranges::find(widths, channels) == widths.end())
         widths.push_back(channels);
-    std::string text = "program(1.3)\n{\n";
-    for (const uint32_t channels : widths)
-      for (const uint32_t rows : kFunctionRows) text += source(channels, rows);
-    const ane::Program &loaded = *programs_.emplace_back(std::make_unique<ane::Program>(
-        text + "}\n", std::span<const uint8_t>{}, ane::Program::Limits{kProgramLimit, interrupted}));
-    for (const uint32_t channels : widths)
-      for (const uint32_t rows : kFunctionRows) {
-        Function &function = functions_.emplace_back(Function{program, channels, rows, {}});
+    for (const uint32_t rows : kFunctionRows) {
+      std::string text = "program(1.3)\n{\n";
+      for (const uint32_t channels : widths) text += source(channels, rows);
+      const ane::Program &loaded = *programs_.emplace_back(std::make_unique<ane::Program>(
+          text + "}\n", std::span<const uint8_t>{}, ane::Program::Limits{kProgramLimit, interrupted}));
+      for (const uint32_t channels : widths) {
+        Function &function = functions_.emplace_back(
+            Function{program, channels, rows, static_cast<uint32_t>(programs_.size()) - 1, {}});
         const uint32_t procedure = loaded.procedure(functionName(channels, rows));
         for (uint32_t set = 0; set < 2; ++set)
           for (uint32_t chunk = 0; chunk < kChunks; ++chunk) {
@@ -196,6 +196,7 @@ AneMixers::AneMixers(metal::MetalBackend &backend, std::span<const Projection *c
             function.bindings[set].push_back(loaded.bind(procedure, surfaces, memory_.outputs[program][chunk]));
           }
       }
+    }
   }
 }
 
@@ -303,7 +304,7 @@ void AneMixers::hand(metal::CommandGraph &graph, uint32_t layer, uint32_t chunk,
     const uint64_t ready = handoff_->next(lane);
     graph.signal(handoff_->event(lane), ready);
     pending.done[program] = handoff_->next(lane);
-    jobs_.push_back({programs_[program].get(), called.bindings[layer & 1][chunk], lane, called.rows / kPrograms,
+    jobs_.push_back({programs_[called.loaded].get(), called.bindings[layer & 1][chunk], lane, called.rows / kPrograms,
                      ready, pending.done[program]});
   }
 }

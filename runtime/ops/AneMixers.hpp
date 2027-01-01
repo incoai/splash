@@ -82,9 +82,11 @@ private:
     uint32_t layer = 0, rows = 0;
     std::array<uint64_t, kPrograms> done{};
   };
-  // One of a program's, bound by weight set and chunk.
+  // Bound by weight set and chunk. `loaded` is its program's place in programs_. Those of a row count share one, as
+  // after 10 s without use macOS takes the longer to map a function, the more its program has: 22 ms with 16 on an M3
+  // Ultra, 4 with 2, and a prompt uses four or more.
   struct Function final {
-    uint32_t program = 0, channels = 0, rows = 0;
+    uint32_t program = 0, channels = 0, rows = 0, loaded = 0;
     std::array<std::vector<ane::Program::Binding>, 2> bindings;
   };
 

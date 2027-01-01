@@ -972,12 +972,14 @@ layer's projection runs on the GPU, as nothing could run beside it.
   Flint and Mistral 5, whose mixers start with other work, stay on the GPU
   (`QwenHybridLayout::overlapsMixers`), as does an adapter's input projection.
 
-macOS turns the ANE off after about 5 s without work, and a split command after
-that waits for its power-on and its programs' functions: 250 ms on an M3 Ultra
-with Qwen3.6-35B-A3B, more than the split saves of a prompt of 3,300 tokens. As a
-reply often takes longer than that, the loop queues two tiny jobs a second before
-it waits (`ane::Awake`), until the idle release. They run on the loop's thread as
-the split's do, since calls that overlap make macOS cancel a job.
+macOS turns the ANE off after about 5 s without work, a reply being written
+included, and after about 10 s it maps a program's functions again at their first
+use. On an M3 Ultra a prompt after a pause then took 250 ms longer
+(Qwen3.6-35B-A3B), more than the split saves of 3,300 tokens. Two rules keep that
+from it. Each function size is a program of its own, as a function takes the
+longer to map, the more its program has. And the loop queues two tiny jobs a
+second before it waits (`ane::Awake`), until the idle release; they run on the
+loop's thread as the split's do, since calls that overlap make macOS cancel a job.
 
 The split only has its least rows to choose. The start times whole commands of
 five layers with it and without, from 4,096 rows down by halves while it gains 5%

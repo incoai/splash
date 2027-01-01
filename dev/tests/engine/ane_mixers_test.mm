@@ -364,20 +364,20 @@ void faults(MetalBackend &backend, const Linear &linear) {
       {"a stalled evaluation", [](uint64_t at) { return Faults{.stalledEvaluation = at}; }, "did not complete"},
       {"an infinite output", [](uint64_t at) { return Faults{.poisonedEvaluation = at}; }, "not finite"},
   };
-  const Forward alone = forward(backend, linear, model, nullptr, inputs, {512, 512});
+  const Forward alone = forward(backend, linear, model, nullptr, inputs, {256, 256});
   for (const Fault &kind : kinds) {
-    // The first program's evaluations: two a layer after the first.
+    // The first program has the functions of the fewest rows; its evaluations are two a layer after the first.
     for (const uint64_t at : {1u, 2u, 6u}) {
       ane::ProgramInstrumentation::arm(kind.arm(at));
       const auto split = splitOf(backend, model);
       const std::string label = std::string(kind.name) + " at evaluation " + std::to_string(at);
-      const Forward faulted = forward(backend, linear, model, split.get(), inputs, {512, 512});
+      const Forward faulted = forward(backend, linear, model, split.get(), inputs, {256, 256});
       if (faulted.usable) fail(label + ": the results were usable");
       if (!split->retired() || split->splits(1024)) fail(label + ": the split did not stop");
       if (split->reason().find(kind.reason) == std::string::npos) fail(label + ": stopped for " + split->reason());
       if (!backend.healthy()) fail(label + ": the backend is unhealthy: " + backend.unhealthyReason());
       if (!(faulted.milliseconds < 4000.0)) fail(label + ": took " + std::to_string(faulted.milliseconds) + " ms");
-      const Forward after = forward(backend, linear, model, split.get(), inputs, {512, 512});
+      const Forward after = forward(backend, linear, model, split.get(), inputs, {256, 256});
       if (!after.usable || after.outputs != alone.outputs)
         fail(label + ": the command after it is not the GPU alone's, or not usable");
     }
@@ -389,8 +389,8 @@ void faults(MetalBackend &backend, const Linear &linear) {
   const auto slow = splitOf(backend, model);
   slow->setBreaker(ane_ffn::Breaker({{{512, 1.0}, {4096, 8.0}}}, 0.0), AwakeClock::duration::zero());
   for (uint32_t command = 1; command <= 3; ++command) {
-    const bool splits = slow->splits(4096);
-    const Forward got = forward(backend, linear, model, slow.get(), inputs, {2048, 2048});
+    const bool splits = slow->splits(512);
+    const Forward got = forward(backend, linear, model, slow.get(), inputs, {256, 256});
     if (!got.usable || splits != (command != 2))
       fail("a slow Neural Engine, command " + std::to_string(command) + (splits ? " split" : " did not split"));
   }
