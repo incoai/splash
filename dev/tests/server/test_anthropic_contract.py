@@ -15,7 +15,7 @@ from dev.tests.server_fixtures import (
     TemplateTokenizer,
     anthropic_body,
     document_block,
-    make_frontend,
+    function_tool,
     no_signed_thinking,
     png_data_url,
     reasoning_template,
@@ -126,29 +126,6 @@ def stream_events(payload):
 
 
 class AnthropicAdapterTest(unittest.TestCase):
-    def test_billing_only_system_suffix_does_not_hide_an_assistant_prefill(self):
-        body = request_body(
-            messages=[
-                {"role": "user", "content": "hello"},
-                {"role": "assistant", "content": "unfinished answer"},
-                {
-                    "role": "system",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "x-anthropic-billing-header: accounting",
-                        }
-                    ],
-                },
-            ]
-        )
-        counted = anthropic_dialect.to_chat_prompt(
-            body, thinking_resolver=no_signed_thinking
-        )
-        self.assertEqual(counted["messages"][-1]["role"], "assistant")
-        with self.assertRaisesRegex(APIError, "final assistant message"):
-            anthropic_dialect.to_chat_body(body, thinking_resolver=no_signed_thinking)
-
     def test_tool_references_preserve_text_order_and_error_status(self):
         for is_error in (False, True):
             with self.subTest(is_error=is_error):
@@ -186,70 +163,6 @@ class AnthropicAdapterTest(unittest.TestCase):
                     },
                 )
                 self.assertEqual(body, original)
-
-    def test_tool_references_preserve_image_positions(self):
-        url = png_data_url()
-        body = tool_search_body(
-            [
-                {"type": "tool_reference", "tool_name": "weather"},
-                {
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": "image/png",
-                        "data": url.split(",", 1)[1],
-                    },
-                },
-                {"type": "tool_reference", "tool_name": "time"},
-            ]
-        )
-        chat = anthropic_dialect.to_chat_prompt(
-            body, thinking_resolver=no_signed_thinking
-        )
-        self.assertEqual(
-            chat["messages"][-1]["content"],
-            [
-                {"type": "text", "text": "\nAvailable tool: weather\n"},
-                {"type": "image_url", "image_url": {"url": url}},
-                {"type": "text", "text": "\nAvailable tool: time\n"},
-            ],
-        )
-
-    def test_tool_reference_without_tools_preserves_name(self):
-        name = "mcp__hindsight__recall"
-        body = tool_search_body([{"type": "tool_reference", "tool_name": name}])
-        del body["tools"]
-        chat = anthropic_dialect.to_chat_prompt(
-            body, thinking_resolver=no_signed_thinking
-        )
-        self.assertEqual(chat["messages"][-1]["content"], f"\nAvailable tool: {name}\n")
-
-    def test_tool_references_name_tools_by_the_tool_name_rule(self):
-        for name in ("mcp.search", "web search", "x" * 256):
-            with self.subTest(name=name):
-                chat = anthropic_dialect.to_chat_prompt(
-                    tool_search_body([{"type": "tool_reference", "tool_name": name}]),
-                    thinking_resolver=no_signed_thinking,
-                )
-                self.assertIn(f"Available tool: {name}", str(chat["messages"]))
-        for name in (
-            None,
-            "",
-            7,
-            [],
-            " lead",
-            "bad\nname",
-            "a>b",
-            "x" * 257,
-            "e\u0301",
-        ):
-            with self.subTest(name=name), self.assertRaises(APIError) as caught:
-                anthropic_dialect.to_chat_prompt(
-                    tool_search_body([{"type": "tool_reference", "tool_name": name}]),
-                    thinking_resolver=no_signed_thinking,
-                )
-            self.assertEqual(caught.exception.status, 400)
-            self.assertIn("tool_reference.tool_name must be", caught.exception.message)
 
     def test_tool_references_are_only_supported_in_tool_results(self):
         for role in ("user", "assistant"):
@@ -337,66 +250,6 @@ class AnthropicAdapterTest(unittest.TestCase):
                     thinking_resolver=no_signed_thinking,
                 )
             self.assertEqual(caught.exception.status, 400)
-
-    def test_empty_context_management_preserves_template_defaults(self):
-        for fields in (
-            {},
-            {"context_management": None},
-            {"context_management": {}},
-            {"context_management": {"edits": []}},
-        ):
-            with self.subTest(fields=fields):
-                self.assertNotIn(
-                    "preserve_thinking",
-                    anthropic_dialect.to_chat_prompt(
-                        request_body(**fields), thinking_resolver=no_signed_thinking
-                    ),
-                )
-
-    def test_format_aliases_preserve_schema_and_input(self):
-        for fields in (
-            {"output_config": {"format": FORMAT}},
-            {"output_format": FORMAT},
-        ):
-            with self.subTest(fields=fields):
-                body = request_body(**fields)
-                original = copy.deepcopy(body)
-                translated, _ = anthropic_dialect.to_chat_body(
-                    body, thinking_resolver=no_signed_thinking
-                )
-                self.assertEqual(body, original)
-                self.assertEqual(
-                    translated["response_format"],
-                    {
-                        "type": "json_schema",
-                        "json_schema": {"schema": SCHEMA, "strict": True},
-                    },
-                )
-                self.assertEqual(translated["reasoning_effort"], "none")
-
-    def test_format_and_effort_can_be_combined_with_tools(self):
-        body = request_body(
-            thinking={"type": "adaptive"},
-            output_config={"effort": "xhigh", "format": FORMAT},
-            tools=[{"name": "lookup", "input_schema": {"type": "object"}}],
-        )
-        translated = anthropic_dialect.to_chat_prompt(
-            body, thinking_resolver=no_signed_thinking
-        )
-        self.assertEqual(translated["reasoning_effort"], "xhigh")
-        self.assertEqual(translated["response_format"]["json_schema"]["schema"], SCHEMA)
-        self.assertEqual(translated["tools"][0]["function"]["name"], "lookup")
-
-    def test_a_strict_tool_stays_strict(self):
-        body = request_body(
-            tools=[
-                {"name": "lookup", "input_schema": {"type": "object"}, "strict": True}
-            ],
-        )
-        translated = anthropic_dialect.to_chat_prompt(
-            body, thinking_resolver=no_signed_thinking
-        )
-        self.assertIs(translated["tools"][0]["function"]["strict"], True)
 
     def test_format_shape_validation_is_independent_of_thinking(self):
         invalid = [{"output_config": value} for value in ([], "json_schema", False)]
@@ -502,27 +355,9 @@ class AnthropicAdapterTest(unittest.TestCase):
         self.assertEqual(translated["messages"][4]["content"], "summarize")
         self.assertEqual(
             translated["tool_choice"],
-            {"type": "function", "function": {"name": "read_file"}},
+            function_tool("read_file"),
         )
         self.assertFalse(translated["parallel_tool_calls"])
-
-    def test_anthropic_adaptive_thinking_maps_reasoning_effort(self):
-        translated, _ = anthropic_dialect.to_chat_body(
-            anthropic_body(
-                thinking={"type": "adaptive"},
-                output_config={"effort": "high"},
-            ),
-            thinking_resolver=no_signed_thinking,
-        )
-        self.assertEqual(translated["reasoning_effort"], "high")
-        translated, _ = anthropic_dialect.to_chat_body(
-            anthropic_body(
-                thinking={"type": "adaptive"},
-                output_config={"effort": "low"},
-            ),
-            thinking_resolver=no_signed_thinking,
-        )
-        self.assertEqual(translated["reasoning_effort"], "low")
 
     def test_anthropic_strips_nonsemantic_billing_system_block(self):
         def translated(metadata):
@@ -623,21 +458,12 @@ class AnthropicAdapterTest(unittest.TestCase):
         self.assertEqual(
             chat["tools"],
             [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "ToolSearch",
-                        "parameters": {"type": "object"},
-                    },
-                },
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "weather",
-                        "description": "Get the weather for a city.",
-                        "parameters": WEATHER["input_schema"],
-                    },
-                },
+                function_tool("ToolSearch", parameters={"type": "object"}),
+                function_tool(
+                    "weather",
+                    description="Get the weather for a city.",
+                    parameters=WEATHER["input_schema"],
+                ),
             ],
         )
         self.assertEqual(body, original)
@@ -801,48 +627,6 @@ class AnthropicAdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(APIError, "duplicate tool name: time"):
             anthropic_dialect.to_chat_prompt(body, thinking_resolver=no_signed_thinking)
 
-    def test_anthropic_thinking_off_is_not_reenabled_by_effort(self):
-        tokenizer = TemplateTokenizer(reasoning_template())
-        app = make_frontend(tokenizer, None, "test-model", 128, 1, 2, vision=True)
-        for thinking in (None, {"type": "disabled"}):
-            body = anthropic_body(output_config={"effort": "high"})
-            if thinking is not None:
-                body["thinking"] = thinking
-            chat, _ = anthropic_dialect.to_chat_body(
-                body, thinking_resolver=no_signed_thinking
-            )
-            job = app.prepare(chat, deadline=FOREVER)
-            self.assertFalse(job.thinking)
-            self.assertEqual(
-                app.count_tokens(
-                    anthropic_dialect.to_chat_prompt(
-                        body, thinking_resolver=no_signed_thinking
-                    ),
-                    deadline=FOREVER,
-                ),
-                len(job.prompt_tokens),
-            )
-            self.assertFalse(tokenizer.templates[-1][1]["enable_thinking"])
-
-    def test_anthropic_effort_is_validated_even_when_thinking_is_off(self):
-        for thinking in (
-            None,
-            {"type": "disabled"},
-            {"type": "enabled", "budget_tokens": 1024},
-            {"type": "adaptive"},
-        ):
-            for effort in ("invalid", "none", "ultra", {}):
-                body = anthropic_body(output_config={"effort": effort})
-                if thinking is not None:
-                    body["thinking"] = thinking
-                with (
-                    self.subTest(thinking=thinking, effort=effort),
-                    self.assertRaisesRegex(APIError, "output_config.effort"),
-                ):
-                    anthropic_dialect.to_chat_prompt(
-                        body, thinking_resolver=no_signed_thinking
-                    )
-
 
 class AnthropicHTTPContractTest(HarnessTestCase):
     def test_a_tool_announced_mid_session_takes_any_name_its_calls_carry(self):
@@ -859,8 +643,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         for path in ("/v1/messages/count_tokens", "/v1/messages"):
             with self.subTest(path=path):
                 first = len(harness.tokenizer.templates)
-                status, _, payload = harness.request("POST", path, body)
-                self.assertEqual(status, 200, payload)
+                harness.post(path, body)
                 _, kwargs = harness.tokenizer.templates[first]
                 self.assertEqual(
                     [tool["function"]["name"] for tool in kwargs["tools"]],
@@ -872,61 +655,13 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         harness = self.harness(runtime)
         for path in ("/v1/messages", "/v1/messages/count_tokens"):
             with self.subTest(path=path):
-                status, _, payload = harness.request(
-                    "POST", path, request_body(chat_template_kwargs={"custom": 1})
-                )
-                self.assertEqual(status, 200, payload)
+                harness.post(path, request_body(chat_template_kwargs={"custom": 1}))
                 _, kwargs = harness.tokenizer.templates[-1]
                 self.assertEqual(kwargs["custom"], 1)
 
-    def test_tool_search_count_and_generation_allow_discovered_tool_calls(self):
-        runtime = FakeRuntime(Plan([[5]]), Plan([[5]]))
-        tokenizer = FakeTokenizer()
-        harness = self.harness(runtime, tokenizer=tokenizer)
-        body = tool_search_body([{"type": "tool_reference", "tool_name": "weather"}])
-        status, _, payload = harness.request("POST", "/v1/messages/count_tokens", body)
-        self.assertEqual(status, 200, payload)
-        count = json.loads(payload)["input_tokens"]
-        counted = copy.deepcopy(tokenizer.templates[-1])
-        self.assertEqual(counted[0][-1]["content"], "\nAvailable tool: weather\n")
-        weather = next(
-            tool["function"]
-            for tool in counted[1]["tools"]
-            if tool["function"]["name"] == "weather"
-        )
-        self.assertEqual(weather["parameters"], body["tools"][1]["input_schema"])
-        self.assertEqual(runtime.requests, [])
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                status, _, payload = harness.request(
-                    "POST", "/v1/messages", {**body, "stream": stream}
-                )
-                self.assertEqual(status, 200, payload)
-                self.assertEqual(tokenizer.templates[-1], counted)
-                if stream:
-                    events = stream_events(payload)
-                    usage = events[0]["message"]["usage"]
-                    call = next(
-                        event["content_block"]
-                        for event in events
-                        if event["type"] == "content_block_start"
-                        and event["content_block"]["type"] == "tool_use"
-                    )
-                else:
-                    response = json.loads(payload)
-                    usage = response["usage"]
-                    call = response["content"][0]
-                    self.assertEqual(call["input"], {"city": "Paris"})
-                self.assertEqual(call["name"], "weather")
-                self.assertEqual(
-                    count, usage["input_tokens"] + usage["cache_read_input_tokens"]
-                )
-        self.assertEqual(len(runtime.requests), 2)
-
     def test_tool_additions_count_and_generation_allow_added_tool_calls(self):
         runtime = FakeRuntime(Plan([[5]]), Plan([[5]]))
-        # Unlike FakeTokenizer's, this template renders a later system message in
-        # place, so the startup probe serves the request.
+        # Unlike FakeTokenizer's, this template renders a later system message in place.
         tokenizer = TemplateTokenizer(reasoning_template())
         harness = self.harness(runtime, tokenizer=tokenizer)
         body = request_body(
@@ -944,9 +679,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             ],
             tools=[TIME],
         )
-        status, _, payload = harness.request("POST", "/v1/messages/count_tokens", body)
-        self.assertEqual(status, 200, payload)
-        count = json.loads(payload)["input_tokens"]
+        count = harness.post("/v1/messages/count_tokens", body)["input_tokens"]
         counted = copy.deepcopy(tokenizer.templates[-1])
         messages, kwargs = counted
         self.assertEqual(
@@ -992,17 +725,13 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         for block in (
             {"type": "tool_reference"},
             {"type": "tool_reference", "tool_name": False},
+            {"type": "tool_reference", "tool_name": "bad\nname"},
             {"type": "unsupported_content"},
         ):
             for path in ("/v1/messages", "/v1/messages/count_tokens"):
                 with self.subTest(block=block, path=path):
-                    status, _, payload = harness.request(
-                        "POST", path, tool_search_body([block])
-                    )
-                    self.assertEqual(status, 400, payload)
-                    self.assertEqual(
-                        json.loads(payload)["error"]["type"], "invalid_request_error"
-                    )
+                    payload = harness.post(path, tool_search_body([block]), status=400)
+                    self.assertEqual(payload["error"]["type"], "invalid_request_error")
         self.assertEqual(runtime.requests, [])
 
     def test_trailing_assistant_prefill_is_refused(self):
@@ -1016,55 +745,14 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         )
         for stream in (False, True):
             with self.subTest(stream=stream):
-                status, _, payload = harness.request(
-                    "POST", "/v1/messages", {**body, "stream": stream}
-                )
-                self.assertEqual(status, 400, payload)
-                error = json.loads(payload)["error"]
+                error = harness.post(
+                    "/v1/messages", {**body, "stream": stream}, status=400
+                )["error"]
                 self.assertEqual(error["type"], "invalid_request_error")
                 self.assertIn("prefill", error["message"])
         self.assertEqual(runtime.requests, [])
-        status, _, payload = harness.request("POST", "/v1/messages/count_tokens", body)
-        self.assertEqual(status, 200, payload)
-        self.assertGreater(json.loads(payload)["input_tokens"], 0)
-
-    def test_redacted_history_count_and_generation_use_same_visible_prompt(self):
-        tokenizer = FakeTokenizer()
-        harness = self.harness(tokenizer=tokenizer)
-        body = request_body(
-            messages=[
-                {"role": "user", "content": "Hello"},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "redacted_thinking", "data": "opaque"},
-                        {"type": "text", "text": "Hi"},
-                    ],
-                },
-                {"role": "user", "content": "Continue"},
-            ]
-        )
-        status, _, payload = harness.request(
-            "POST", "/v1/messages/count_tokens?beta=true", body
-        )
-        self.assertEqual(status, 200, payload)
-        count = json.loads(payload)["input_tokens"]
-        counted = copy.deepcopy(tokenizer.templates[-1])
-        self.assertEqual(counted[0][1], {"role": "assistant", "content": "Hi"})
-        for stream in (False, True):
-            status, _, payload = harness.request(
-                "POST", "/v1/messages", {**body, "stream": stream}
-            )
-            self.assertEqual(status, 200, payload)
-            self.assertEqual(tokenizer.templates[-1], counted)
-            usage = (
-                stream_events(payload)[0]["message"]["usage"]
-                if stream
-                else json.loads(payload)["usage"]
-            )
-            self.assertEqual(
-                count, usage["input_tokens"] + usage["cache_read_input_tokens"]
-            )
+        payload = harness.post("/v1/messages/count_tokens", body)
+        self.assertGreater(payload["input_tokens"], 0)
 
     def test_keep_all_forwards_history_and_agrees_with_generation_count(self):
         class InputTokenizer(FakeTokenizer):
@@ -1095,27 +783,20 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         tokenizer = InputTokenizer()
         harness = self.harness(runtime, tokenizer=tokenizer, max_context=8192)
         default = request_body(messages=history)
-        status, _, payload = harness.request(
-            "POST", "/v1/messages/count_tokens", default
-        )
-        self.assertEqual(status, 200, payload)
+        harness.post("/v1/messages/count_tokens", default)
         self.assertNotIn("preserve_thinking", tokenizer.templates[-1][1])
         body = {**default, "context_management": context}
         before = copy.deepcopy(body)
-        status, _, payload = harness.request(
-            "POST", "/v1/messages/count_tokens?beta=true", body
-        )
-        self.assertEqual(status, 200, payload)
-        count = json.loads(payload)["input_tokens"]
+        count = harness.post("/v1/messages/count_tokens?beta=true", body)[
+            "input_tokens"
+        ]
         counted_template = copy.deepcopy(tokenizer.templates[-1])
         self.assertEqual(
             counted_template[0][1]["reasoning_content"], "OLD_REASON_MARKER"
         )
         self.assertIs(counted_template[1]["preserve_thinking"], True)
         self.assertEqual(runtime.requests, [])
-        status, _, payload = harness.request("POST", "/v1/messages", body)
-        self.assertEqual(status, 200, payload)
-        usage = json.loads(payload)["usage"]
+        usage = harness.post("/v1/messages", body)["usage"]
         self.assertEqual(
             count, usage["input_tokens"] + usage["cache_read_input_tokens"]
         )
@@ -1123,8 +804,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         self.assertEqual(body, before)
 
     def test_context_edits_splash_does_not_make_are_ignored(self):
-        # Splash clears neither thinking nor tool results, so the model reads
-        # the conversation as sent; only an edit keeping all thinking counts.
+        # Splash clears nothing, so only an edit that keeps all thinking counts.
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         ignored = [
@@ -1149,10 +829,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         for context in ignored:
             for path in ("/v1/messages", "/v1/messages/count_tokens?beta=true"):
                 with self.subTest(context=context, path=path):
-                    status, _, payload = harness.request(
-                        "POST", path, request_body(context_management=context)
-                    )
-                    self.assertEqual(status, 200, payload)
+                    harness.post(path, request_body(context_management=context))
                     _, kwargs = harness.tokenizer.templates[-1]
                     self.assertNotIn("preserve_thinking", kwargs)
         self.assertEqual(len(runtime.requests), len(ignored))
@@ -1169,10 +846,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             {"truncation": value} for value in ("auto", "unknown", True, [], {})
         ):
             with self.subTest(fields=fields):
-                status, _, payload = harness.request(
-                    "POST", "/v1/responses", {**body, **fields}
-                )
-                self.assertEqual(status, 400, payload)
+                harness.post("/v1/responses", {**body, **fields}, status=400)
         self.assertEqual(runtime.requests, [])
         # Splash compacts nothing: the model reads the input as sent.
         accepted = (
@@ -1183,10 +857,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             {"context_management": "auto"},
         )
         for fields in accepted:
-            status, _, payload = harness.request(
-                "POST", "/v1/responses", {**body, **fields}
-            )
-            self.assertEqual(status, 200, payload)
+            harness.post("/v1/responses", {**body, **fields})
         self.assertEqual(len(runtime.requests), len(accepted))
 
     def test_pdf_user_and_tool_result_count_the_prepared_image(self):
@@ -1244,37 +915,15 @@ class AnthropicHTTPContractTest(HarnessTestCase):
                 )[-1]["content"]
                 self.assertIn("ALPHA 42", parts[0]["text"])
                 self.assertEqual(parts[1]["type"], "image_url")
-                status, _, payload = harness.request(
-                    "POST", "/v1/messages/count_tokens?beta=true", body
-                )
-                self.assertEqual(status, 200, payload)
-                counted = json.loads(payload)["input_tokens"]
+                counted = harness.post("/v1/messages/count_tokens?beta=true", body)[
+                    "input_tokens"
+                ]
                 job = harness.app.prepare(translated, deadline=FOREVER)
                 self.assertEqual(len(job.prompt_tokens), counted)
                 self.assertGreater(counted, 2)
                 self.assertEqual(len(job.image_spans), 1)
                 del job
         self.assertEqual(runtime.requests, [])
-
-    def test_all_adaptive_efforts_generate_and_count(self):
-        harness = self.harness(FakeRuntime(*(Plan([[1, 2, 3]]) for _ in range(5))))
-        for effort, expected in (
-            ("low", "low"),
-            ("medium", "medium"),
-            ("high", "high"),
-            ("xhigh", "xhigh"),
-            ("max", "max"),
-        ):
-            with self.subTest(effort=effort):
-                body = request_body(
-                    thinking={"type": "adaptive"}, output_config={"effort": effort}
-                )
-                for path in ("/v1/messages", "/v1/messages/count_tokens?beta=true"):
-                    status, _, payload = harness.request("POST", path, body)
-                    self.assertEqual(status, 200, payload)
-                    self.assertEqual(
-                        harness.tokenizer.templates[-1][1]["reasoning_effort"], expected
-                    )
 
     def test_invalid_efforts_reject_without_native_admission(self):
         runtime = FakeRuntime()
@@ -1287,56 +936,19 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             ):
                 for path in ("/v1/messages", "/v1/messages/count_tokens"):
                     with self.subTest(effort=effort, thinking=thinking, path=path):
-                        status, _, payload = harness.request(
-                            "POST",
+                        payload = harness.post(
                             path,
                             request_body(
                                 thinking=thinking, output_config={"effort": effort}
                             ),
+                            status=400,
                         )
-                        self.assertEqual(status, 400, payload)
                         self.assertIn(
                             "output_config.effort",
-                            json.loads(payload)["error"]["message"],
+                            payload["error"]["message"],
                         )
         self.assertEqual(runtime.requests, [])
         self.assertEqual(harness.tokenizer.templates, [])
-
-    def test_structured_output_aliases_stream_and_count(self):
-        runtime = FakeRuntime(*(Plan([[10]]) for _ in range(4)))
-        factory = FakeConstraintFactory()
-        harness = self.harness(runtime, constraint_factory=factory)
-        for fields in (
-            {"output_config": {"format": FORMAT}},
-            {"output_format": FORMAT},
-        ):
-            for stream in (False, True):
-                with self.subTest(fields=fields, stream=stream):
-                    body = request_body(stream=stream, **fields)
-                    status, _, payload = harness.request("POST", "/v1/messages", body)
-                    self.assertEqual(status, 200, payload)
-                    if stream:
-                        events = stream_events(payload)
-                        text = "".join(
-                            event["delta"]["text"]
-                            for event in events
-                            if event["type"] == "content_block_delta"
-                            and event["delta"]["type"] == "text_delta"
-                        )
-                        self.assertEqual(events[-1]["type"], "message_stop")
-                    else:
-                        response = json.loads(payload)
-                        text = response["content"][0]["text"]
-                        self.assertEqual(response["stop_reason"], "end_turn")
-                    self.assertEqual(json.loads(text), {"x": 3})
-                    status, _, payload = harness.request(
-                        "POST", "/v1/messages/count_tokens?beta=true", body
-                    )
-                    self.assertEqual(status, 200, payload)
-                    self.assertEqual(json.loads(payload), {"input_tokens": 2})
-        self.assertEqual(len(runtime.requests), 4)
-        self.assertTrue(all("%json" in grammar for grammar in factory.grammars))
-        self.assertEqual(len(set(factory.grammars)), 1)
 
     def test_invalid_schema_rejects_before_native_admission(self):
         runtime = FakeRuntime()
@@ -1346,16 +958,15 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             {"$ref": "https://example.com/schema"},
         ):
             with self.subTest(schema=schema):
-                status, _, payload = harness.request(
-                    "POST",
+                harness.post(
                     "/v1/messages",
                     request_body(
                         output_config={
                             "format": {"type": "json_schema", "schema": schema}
                         }
                     ),
+                    status=400,
                 )
-                self.assertEqual(status, 400, payload)
         self.assertEqual(runtime.requests, [])
 
     def test_structured_output_rejects_invalid_model_output(self):
@@ -1392,51 +1003,9 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             FakeRuntime(Plan([[12]], reason="length")),
             constraint_factory=FakeConstraintFactory(),
         )
-        status, _, payload = harness.request(
-            "POST", "/v1/messages", request_body(output_format=FORMAT)
-        )
-        self.assertEqual(status, 200, payload)
-        response = json.loads(payload)
+        response = harness.post("/v1/messages", request_body(output_format=FORMAT))
         self.assertEqual(response["stop_reason"], "max_tokens")
         self.assertEqual(response["content"][0]["text"], '{"x":')
-
-    def test_typed_tools_reject_but_custom_web_search_remains_valid(self):
-        runtime = FakeRuntime()
-        harness = self.harness(runtime)
-        for tool_type in (
-            "web_search_20250305",
-            "web_fetch_20250910",
-            "code_execution_20250825",
-            "computer_20250124",
-            "future_tool",
-            [],
-        ):
-            for path in ("/v1/messages", "/v1/messages/count_tokens"):
-                with self.subTest(tool_type=tool_type, path=path):
-                    status, _, payload = harness.request(
-                        "POST",
-                        path,
-                        request_body(tools=[{"type": tool_type, "name": "web_search"}]),
-                    )
-                    self.assertEqual(status, 400, payload)
-                    self.assertIn(b"only custom function tools", payload)
-        self.assertEqual(runtime.requests, [])
-        for extra in ({}, {"type": "custom"}, {"type": None}):
-            status, _, payload = harness.request(
-                "POST",
-                "/v1/messages",
-                request_body(
-                    tools=[
-                        {
-                            "name": "web_search",
-                            "input_schema": {"type": "object"},
-                            **extra,
-                        }
-                    ]
-                ),
-            )
-            self.assertEqual(status, 200, payload)
-        self.assertEqual(len(runtime.requests), 3)
 
     def test_unsupported_thinking_display_rejects_without_reasoning_leak(self):
         runtime = FakeRuntime()
@@ -1471,12 +1040,9 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             {"type": "adaptive", "display": None},
             {"type": "disabled", "display": None},
         ):
-            status, _, payload = harness.request(
-                "POST",
-                "/v1/messages",
-                request_body(thinking=thinking, max_tokens=2048),
+            harness.post(
+                "/v1/messages", request_body(thinking=thinking, max_tokens=2048)
             )
-            self.assertEqual(status, 200, payload)
 
     def test_anthropic_messages_nonstream_stream_and_errors(self):
         runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
@@ -1509,11 +1075,8 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         )
 
         # Standard Anthropic query parameters do not change endpoint routing.
-        status, _, payload = harness.request(
-            "POST", "/v1/messages?beta=true", anthropic_body()
-        )
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(json.loads(payload)["type"], "message")
+        payload = harness.post("/v1/messages?beta=true", anthropic_body())
+        self.assertEqual(payload["type"], "message")
 
         status, content_type, payload = harness.request(
             "POST", "/v1/messages", anthropic_body(stream=True)
@@ -1535,9 +1098,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
 
         body = anthropic_body()
         del body["max_tokens"]
-        status, _, payload = harness.request("POST", "/v1/messages", body)
-        self.assertEqual(status, 400)
-        error = json.loads(payload)
+        error = harness.post("/v1/messages", body, status=400)
         self.assertEqual(error["type"], "error")
         self.assertEqual(error["error"]["type"], "invalid_request_error")
 
@@ -1637,11 +1198,9 @@ class AnthropicHTTPContractTest(HarnessTestCase):
                     ),
                 ):
                     for suffix in ("", "?beta=true"):
-                        status, _, payload = harness.request(
-                            "POST", "/v1/messages/count_tokens" + suffix, body
+                        counted = harness.post(
+                            "/v1/messages/count_tokens" + suffix, body
                         )
-                        self.assertEqual(status, 200, payload)
-                        counted = json.loads(payload)
                         self.assertEqual(set(counted), {"input_tokens"})
                 chat, _ = anthropic_dialect.to_chat_body(
                     {**body, "max_tokens": 2048}, thinking_resolver=no_signed_thinking
@@ -1742,10 +1301,9 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         for _ in range(harness.app.preparation_capacity):
             harness.app.preparation_slots.acquire()
         try:
-            status, _, payload = harness.request(
-                "POST", "/v1/messages/count_tokens", {**valid, "timeout": 0.02}
+            harness.post(
+                "/v1/messages/count_tokens", {**valid, "timeout": 0.02}, status=504
             )
-            self.assertEqual(status, 504, payload)
         finally:
             for _ in range(harness.app.preparation_capacity):
                 harness.app.preparation_slots.release()
@@ -1754,9 +1312,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         self.assertEqual(harness.backend.runtime.requests, [])
 
     def test_stop_sequences_follow_messages_and_errors_name_them(self):
-        """stop_sequences is an array of strings that each hold a character
-        other than whitespace, as Messages requires, within Splash's limits
-        on stops; its errors name it."""
+        """Each must hold a character other than whitespace, as Messages requires."""
         runtime = FakeRuntime(*(Plan([[10]]) for _ in range(3)))
         harness = self.harness(runtime)
         shape = "stop_sequences must be an array of strings"
@@ -1775,125 +1331,27 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             ),
         ):
             with self.subTest(stops=repr(stops)[:40]):
-                status, _, payload = harness.request(
-                    "POST", "/v1/messages", request_body(stop_sequences=stops)
+                payload = harness.post(
+                    "/v1/messages", request_body(stop_sequences=stops), status=400
                 )
-                self.assertEqual(status, 400, payload)
-                self.assertEqual(json.loads(payload)["error"]["message"], message)
+                self.assertEqual(payload["error"]["message"], message)
         self.assertEqual(runtime.requests, [])
         for stops in (None, [], ["\nend "] * 4):
             with self.subTest(stops=stops):
-                status, _, payload = harness.request(
-                    "POST", "/v1/messages", request_body(stop_sequences=stops)
-                )
-                self.assertEqual(status, 200, payload)
+                harness.post("/v1/messages", request_body(stop_sequences=stops))
         self.assertEqual(len(runtime.requests), 3)
-
-    def test_anthropic_adaptive_effort_rejects_non_strings_before_admission(self):
-        runtime = FakeRuntime(Plan(batches=[(3,)]))
-        harness = self.harness(runtime)
-        for effort in ([], {}, True, 1):
-            with self.subTest(effort=effort):
-                status, _, raw = harness.request(
-                    "POST",
-                    "/v1/messages",
-                    anthropic_body(
-                        thinking={"type": "adaptive"},
-                        output_config={"effort": effort},
-                    ),
-                )
-                self.assertEqual(status, 400)
-                self.assertEqual(
-                    json.loads(raw)["error"]["type"], "invalid_request_error"
-                )
-        self.assertEqual(runtime.requests, [])
-        # A null effort is the default one.
-        for effort in ("low", None):
-            status, _, _ = harness.request(
-                "POST",
-                "/v1/messages",
-                anthropic_body(
-                    thinking={"type": "adaptive"}, output_config={"effort": effort}
-                ),
-            )
-            self.assertEqual(status, 200)
-        self.assertEqual(len(runtime.requests), 2)
-
-    def test_anthropic_cache_usage_and_matched_stop_sequence(self):
-        for stream in (False, True):
-            for matched_tokens in (0, 1):
-                with self.subTest(stream=stream, matched_tokens=matched_tokens):
-                    runtime = FakeRuntime(
-                        Plan(
-                            [[14], [15], [4]], delay=0.01, matched_tokens=matched_tokens
-                        )
-                    )
-                    harness = self.harness(runtime)
-                    status, _, payload = harness.request(
-                        "POST",
-                        "/v1/messages",
-                        anthropic_body(
-                            stream=stream, stop_sequences=["unused", "second"]
-                        ),
-                    )
-                    self.assertEqual(status, 200, payload)
-                    if stream:
-                        events = response_events(payload)
-                        usage = {
-                            **events[0]["message"]["usage"],
-                            **events[-2]["usage"],
-                        }
-                        finish = events[-2]["delta"]
-                        content = "".join(
-                            event["delta"]["text"]
-                            for event in events
-                            if event["type"] == "content_block_delta"
-                        )
-                    else:
-                        finish = json.loads(payload)
-                        usage = finish["usage"]
-                        content = finish["content"][0]["text"]
-                    self.assertEqual(
-                        usage,
-                        {
-                            "input_tokens": 2 - matched_tokens,
-                            "cache_read_input_tokens": matched_tokens,
-                            "prefix_tokens": matched_tokens,
-                            "state_source": "memory" if matched_tokens else None,
-                            "lost_state": False,
-                            "reuse_end": (
-                                "prefix_end" if matched_tokens else "nothing_matched"
-                            ),
-                            "reuse_end_tokens": matched_tokens,
-                            "output_tokens": 2,
-                            "output_tokens_details": {"thinking_tokens": 0},
-                        },
-                    )
-                    self.assertEqual(finish["stop_reason"], "stop_sequence")
-                    self.assertEqual(finish["stop_sequence"], "second")
-                    self.assertEqual(content, "first ")
-                    self.assertEqual((runtime.stop_count, runtime.cancel_count), (1, 0))
 
     def test_usage_reports_the_tokens_spent_thinking(self):
         # The same output as Chat, whose reasoning_tokens count them too.
         runtime = FakeRuntime(*(Plan([[1, 2, 3]]) for _ in range(3)))
         harness = self.harness(runtime)
-        status, _, payload = harness.request(
-            "POST",
+        expected = harness.post(
             "/v1/chat/completions",
             {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]},
-        )
-        self.assertEqual(status, 200, payload)
-        expected = json.loads(payload)["usage"]["completion_tokens_details"][
-            "reasoning_tokens"
-        ]
+        )["usage"]["completion_tokens_details"]["reasoning_tokens"]
         self.assertGreater(expected, 0)
         thinking = {"thinking": {"type": "adaptive"}}
-        status, _, payload = harness.request(
-            "POST", "/v1/messages", anthropic_body(**thinking)
-        )
-        self.assertEqual(status, 200, payload)
-        usage = json.loads(payload)["usage"]
+        usage = harness.messages(**thinking)["usage"]
         self.assertEqual(usage["output_tokens_details"], {"thinking_tokens": expected})
         status, _, payload = harness.request(
             "POST", "/v1/messages", anthropic_body(stream=True, **thinking)

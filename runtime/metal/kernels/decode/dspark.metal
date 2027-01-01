@@ -99,9 +99,8 @@ kernel void dspark_tree(device const uint *proposals [[buffer(0)]],
                         device SplashTreeRow *trees [[buffer(5)]],
                         device float2 *scores [[buffer(6)]],
                         device uint *sizes [[buffer(7)]],
-                        device uchar *draws [[buffer(8)]],
-                        device float *caps [[buffer(9)]],
-                        constant DSparkTreeParams &p [[buffer(10)]],
+                        device float *caps [[buffer(8)]],
+                        constant DSparkTreeParams &p [[buffer(9)]],
                         uint lane [[thread_position_in_grid]]) {
   constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
   if (lane >= p.lanes) return;
@@ -129,7 +128,6 @@ kernel void dspark_tree(device const uint *proposals [[buffer(0)]],
     trees[at] = {(2u << row) - 1u, ushort(row ? row - 1 : SPLASH_TREE_ROOT), ushort(row)};
     scores[at] = float2(q, estimate);
     caps[at] = 1.0f;
-    for (uint child = 0; child < SPLASH_TREE_CHILDREN; ++child) draws[at * SPLASH_TREE_CHILDREN + child] = 0xff;
   }
   sizes[lane] = rows;
 }

@@ -33,7 +33,7 @@ DSparkLayout readDSparkLayout(const GgufFile &file, const DeepSeek41Layout &targ
   layers.slidingLayers = every;
   DeepSeek41Dimensions &d = layers.deepseek;
   d.compressedLayers = d.pairedLayers = d.compressorLayers = d.indexerLayers = d.engramLayers = 0;
-  requireDeepSeek41Layout(layers);
+  requireQwenLayout(layers);
 
   layout.blockSize = static_cast<uint32_t>(value("dflash.block_size"));
   layout.noiseToken = static_cast<uint32_t>(value("tokenizer.ggml.mask_token_id"));
@@ -64,8 +64,7 @@ DFlashDraftLayout dsparkDraftLayout(const DSparkLayout &layout) {
                            .attentionHeadDimension = layers.attentionHeadDimension,
                            .rotaryTheta = layers.rotaryTheta,
                            .kvHeads = layers.attentionKvHeads,
-                           .targetLayerCount = layout.targetLayerCount,
-                           .blockSize = layout.blockSize};
+                           .targetLayerCount = layout.targetLayerCount};
   std::ranges::copy(layout.targetLayers(), result.targetLayers.begin());
   return result;
 }
@@ -85,7 +84,7 @@ DSparkWeights loadDSparkWeights(metal::MetalBackend &backend, WeightImages &imag
                                 const std::filesystem::path &path, const DSparkLayout &layout) {
   const DeepSeek41Layout &layers = layout.layers;
   GgufTargetLoader loader(backend, images, {path},
-                          GgufTargetPlan{layers.layers, 0,
+                          GgufTargetPlan{layers.layers,
                                          [&](const GgufFile &file, gguf::PlanOptions) {
                                            auto planned = gguf::planDSparkImages(file, layers, layout.targetLayerCount,
                                                                                  layout.markovRank);
@@ -95,15 +94,14 @@ DSparkWeights loadDSparkWeights(metal::MetalBackend &backend, WeightImages &imag
                                          },
                                          "draft/"});
   const MoeExperts experts = openMoeExperts(backend, QwenTargetFiles{std::ref(loader)}, layers);
-  const BlockTargetFormat format;
+  const BlockTargetFormat format{.rmsEpsilon = layers.rmsEpsilon};
   DSparkWeights result;
   result.layout = layout;
   result.expertSlots = experts.resident;
   for (uint32_t index = 0; index < layers.layers; ++index) {
     WeightFile file = loader.layer(index);
     result.layers.push_back(readDeepSeek41Layer(file, format, layers, experts, index));
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   {
     WeightFile file = loader.head();
@@ -115,14 +113,12 @@ DSparkWeights loadDSparkWeights(metal::MetalBackend &backend, WeightImages &imag
     result.markovHead.destination = ops::FloatOutput::Float32;
     result.confidence =
         file.section(uint64_t{layers.hiddenSize + layout.markovRank} * kFloat32Bytes, "confidence");
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   {
     WeightFile file = loader.embedding();
     result.markovEmbedding = format.embedding(file, layers.vocabularySize, layout.markovRank);
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   return result;
 }

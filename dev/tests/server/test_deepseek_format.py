@@ -26,7 +26,7 @@ from tokenizers import (
 from transformers import PreTrainedTokenizerFast
 
 from dev.tests import server_fixtures as fixtures
-from dev.tests.tool_output import project, put, streamed_text, tool_policy
+from dev.tests.tool_output import Reader, tool_policy
 from server import constraints, tool_schema
 from server import output as model_output
 from server.chat_format import (
@@ -49,6 +49,34 @@ from server.dialects import scoring
 from server.errors import APIError
 from server.serve_options import REASONING_EFFORTS
 from server.tokenization import PromptTokenizer, unquoted
+
+
+def streamed_text(events):
+    return "".join(value for kind, value in events if kind == "content")
+
+
+def put(reader, text, size=None):
+    """Put `text` into `reader`, whole or in chunks of `size` characters."""
+    size = size or len(text) or 1
+    for offset in range(0, len(text), size):
+        reader.put(text[offset : offset + size])
+
+
+def project(
+    text, policy, request_id="test", incomplete=False, size=None, syntax=QWEN_XML
+):
+    """The content, calls and events of `text` as a streamed request reads it."""
+    reader = Reader(
+        policy,
+        request_id,
+        chat_format=DEEPSEEK if syntax is DEEPSEEK_DSML else None,
+        syntax=syntax,
+        streaming=False,
+    )
+    put(reader, text, size)
+    content, calls, _ = reader.finish(incomplete)
+    return content, calls, reader.events
+
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
 TEMPLATE = (FIXTURES / "deepseek41.jinja").read_text()
@@ -288,9 +316,9 @@ class DsmlReadingTests(unittest.TestCase):
 
     def test_without_tools_a_block_is_text(self):
         text = "Here:" + dsml_calls(("weather", {"city": "Paris"}))
-        projector = model_output.StreamingToolCallProjector(None, "x")
-        put(projector, text + "</think>")
-        self.assertEqual(projector.finish(False)[:2], (text, []))
+        reader = Reader(None, "x", chat_format=DEEPSEEK)
+        put(reader, text + "</think>")
+        self.assertEqual(reader.finish()[:2], (text, []))
 
 
 class DsmlGrammarTests(unittest.TestCase):
@@ -404,11 +432,10 @@ class DsmlGrammarTests(unittest.TestCase):
         self.assertTrue(
             self.accepts(self.grammar(self.policy("required", strict=True), True), text)
         )
-        splitter = model_output.ReasoningSplitter(True, True, self.chat_format)
-        parts = splitter.put(text) + splitter.finish()
-        reasoning = "".join(v for kind, v in parts if kind == "reasoning_content")
-        content = "".join(v for kind, v in parts if kind == "content")
-        _, calls, _ = project(content, self.policy(), syntax=DEEPSEEK_DSML)
+        reader = Reader(
+            self.policy(), chat_format=self.chat_format, thinking=True, streaming=True
+        )
+        reasoning, _, calls, _ = reader.read([text])
         self.assertEqual(reasoning, "Check.")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), arguments)
 
@@ -631,7 +658,7 @@ class DeepSeekTokenizerContractTests(unittest.TestCase):
         )
         self.assertIs(DEEPSEEK.call_syntax, DEEPSEEK_DSML)
         self.assertTrue(DEEPSEEK.reasoning_switch)
-        self.assertFalse(DEEPSEEK.calls_end_reasoning)
+        self.assertFalse(DEEPSEEK.calls_in_reasoning)
         # The image placeholder its template writes and refuses in text.
         self.assertEqual(DEEPSEEK.refused_placeholder, "<｜deepseek_image｜>")
         self.assertIn(f'set IMG = "{DEEPSEEK_IMAGE}"', TEMPLATE)
@@ -656,6 +683,7 @@ class DeepSeekPromptTests(unittest.TestCase):
             2,
             vision=False,
             chat_format=replace(deepseek_format(tokenizer), **changes),
+            chat_templates=ChatTemplates(tokenizer, efforts=DEEPSEEK.efforts),
         )
 
     def test_the_template_renders_deepseek_s_own_encoding_cases(self):
@@ -739,12 +767,18 @@ class DeepSeekPromptTests(unittest.TestCase):
         # names the others by, as they render as their aliases.
         self.assertEqual(
             frontend.reasoning,
-            {"thinks": True, "efforts": ["low", "high", "max"], "default": "high"},
+            {
+                "thinks": True,
+                "efforts": ["low", "high", "max"],
+                "default": "high",
+                "off": True,
+            },
         )
         for effort in REASONING_EFFORTS:
             with self.subTest(effort=effort):
                 body = fixtures.chat_body(reasoning_effort=effort)
                 job = frontend.prepare(body, deadline=fixtures.FOREVER)
+                self.assertNotIn("none", frontend.effort_aliases)
                 prompt = frontend.apply_template(body, deadline=fixtures.FOREVER)
                 self.assertEqual(job.thinking, effort != "none")
                 if effort == "none":
@@ -1121,7 +1155,8 @@ class DeepSeekPromptTests(unittest.TestCase):
                 with self.subTest(body=index, effort=effort):
                     text, tokens = prompt(frontend, request)
                     self.assertEqual(
-                        tokens, tokenizer(text, add_special_tokens=False)["input_ids"]
+                        list(tokens),
+                        tokenizer(text, add_special_tokens=False)["input_ids"],
                     )
 
     def test_a_judgment_of_text_quoting_the_image_placeholder_is_scored(self):
@@ -1240,14 +1275,14 @@ class DeepSeekPromptTests(unittest.TestCase):
         )
         backend.post_processor = processors.ByteLevel(trim_offsets=False)
         cache = PromptTokenizer(
-            tokenizer, DEEPSEEK.message_boundary, fixtures.NATIVE_CONTEXT
+            tokenizer, DEEPSEEK.message_boundary, fixtures.NATIVE_CONTEXT, 1
         )
         self.assertTrue(cache.enabled)
         first = "<｜User｜>" + "Paris 12345 " * 400 + "<｜Assistant｜></think>"
         later = first + "Sunny.<｜end▁of▁sentence｜><｜User｜>Rome?<｜Assistant｜>"
         for text in (first, later):
             self.assertEqual(
-                cache.encode(text),
+                list(cache.encode(text)),
                 tokenizer(text, add_special_tokens=False)["input_ids"],
             )
         self.assertEqual(cache.stats()["hits"], 1)

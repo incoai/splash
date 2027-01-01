@@ -323,7 +323,7 @@ void routerTest(MetalBackend &backend, uint32_t rows) {
   MetalBuffer weights = scratch(backend, uint64_t{rows} * routes * sizeof(float));
   CommandGraph graph;
   ops::MoE::addRoutes(graph, inputBuffer, ops::QuantizedSegment::floats(experts, hidden, routerBuffer), {}, biasBuffer,
-                      scores, selected, weights, rows, shape, ops::FloatTile::Simdgroup);
+                      scores, selected, weights, rows, shape, ops::FloatPlan{});
   run(backend, graph);
   const std::vector<uint32_t> gotSelected = download<uint32_t>(selected, size_t(rows) * routes);
   const std::vector<float> gotWeights = download<float>(weights, size_t(rows) * routes);
@@ -697,8 +697,7 @@ void markovStepTest(MetalBackend &backend, uint32_t position) {
 // row's estimate the product of the calibrated chances along its path; lane
 // 1 the same, no deeper than its depth of 2; lane 2 a host chain of 4
 // tokens, of no draft probability, estimated at its rates' products. Every
-// row a chain's (each row's parent the row before it), drawing no children,
-// its cap 1; nothing past a lane's rows is written.
+// row a chain's (each row's parent the row before it), its cap 1; nothing past a lane's rows is written.
 void dsparkTreeTest(MetalBackend &backend) {
   constexpr uint32_t lanes = 3, block = 5, rows = SPLASH_TARGET_VERIFY_ROWS, proposals = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint32_t chainTokens = SPLASH_TREE_CHAIN_TOKENS, agreements = SPLASH_TREE_AGREEMENTS;
@@ -721,19 +720,17 @@ void dsparkTreeTest(MetalBackend &backend) {
   MetalBuffer trees = upload(backend, std::vector<uint32_t>(lanes * rows * 2, sentinel));
   MetalBuffer scores = upload(backend, std::vector<float>(lanes * rows * 2, -7.0f));
   MetalBuffer sizes = upload(backend, std::vector<uint32_t>(lanes, sentinel));
-  MetalBuffer draws = upload(backend, std::vector<uint8_t>(lanes * rows * SPLASH_TREE_CHILDREN, 0x11));
   MetalBuffer caps = upload(backend, std::vector<float>(lanes * rows, -7.0f));
   CommandGraph graph;
   ops::DSparkMarkov::addTrees(graph,
                               {tokenBuffer, confidenceBuffer, chainBuffer, rateBuffer, treeTokens, trees, scores,
-                               sizes, draws, caps},
+                               sizes, caps},
                               params);
   run(backend, graph);
   const auto gotTokens = download<uint32_t>(treeTokens, lanes * rows);
   const auto gotTrees = download<uint32_t>(trees, lanes * rows * 2);
   const auto gotScores = download<float>(scores, lanes * rows * 2);
   const auto gotSizes = download<uint32_t>(sizes, lanes);
-  const auto gotDraws = download<uint8_t>(draws, lanes * rows * SPLASH_TREE_CHILDREN);
   const auto gotCaps = download<float>(caps, lanes * rows);
   const std::array<uint32_t, lanes> want{1 + block, 1 + 2, 1 + 4};
   bool shape = gotSizes[0] == want[0] && gotSizes[1] == want[1] && gotSizes[2] == want[2], values = true;
@@ -749,8 +746,6 @@ void dsparkTreeTest(MetalBackend &backend) {
       const SplashTreeRow tree = std::bit_cast<SplashTreeRow>(std::array{gotTrees[2 * at], gotTrees[2 * at + 1]});
       shape = shape && tree.ancestors == (2u << row) - 1 && tree.depth == row &&
               tree.parent == (row ? row - 1 : SPLASH_TREE_ROOT) && gotCaps[at] == 1.0f;
-      for (uint32_t child = 0; child < SPLASH_TREE_CHILDREN; ++child)
-        shape = shape && gotDraws[at * SPLASH_TREE_CHILDREN + child] == 0xff;
       uint32_t token = params.anchor[lane];
       double q = 1.0;
       if (row && lane == 2) {
@@ -767,7 +762,7 @@ void dsparkTreeTest(MetalBackend &backend) {
       worst = std::max(worst, std::fabs(gotScores[2 * at + 1] - estimate));
     }
   }
-  check(shape, "DSpark trees: each lane a chain of its rows, no deeper than its depth, drawing no children");
+  check(shape, "DSpark trees: each lane a chain of its rows, no deeper than its depth");
   check(values && worst <= 1e-5,
         "DSpark trees: the proposals' or the host chain's tokens, probabilities and estimates (" + scientific(worst) +
             ")");

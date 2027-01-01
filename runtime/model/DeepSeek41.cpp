@@ -115,7 +115,7 @@ std::vector<float> deepSeek41RopeFrequencies(const DeepSeek41Layout &layout, boo
 }
 
 
-void requireDeepSeek41Layout(const DeepSeek41Layout &layout) {
+void requireQwenLayout(const DeepSeek41Layout &layout) {
   const DeepSeek41Dimensions &d = layout.deepseek;
   const uint64_t layers = layout.layers >= 64 ? ~uint64_t{0} : (uint64_t{1} << layout.layers) - 1;
   const auto among = [](uint64_t bits, uint64_t within) { return !(bits & ~within); };
@@ -231,14 +231,14 @@ EngramHashTables DeepSeek41Weights::engramHash() const noexcept {
           .padToken = d.engramPadToken};
 }
 
-DeepSeek41Weights loadDeepSeek41Weights(metal::MetalBackend &backend, DeepSeek41Layout layout,
-                                        const QwenTargetFiles &files) {
-  requireDeepSeek41Layout(layout);
+DeepSeek41Weights loadTargetWeights(metal::MetalBackend &backend, DeepSeek41Layout layout,
+                                    const QwenTargetFiles &files) {
+  requireQwenLayout(layout);
   const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files);
   if (!gguf) throw WeightStoreError(std::string(layout.family) + " loads from a GGUF only");
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const MoeExperts experts = openMoeExperts(backend, files, layout);
-  const BlockTargetFormat format;
+  const BlockTargetFormat format{.rmsEpsilon = layout.rmsEpsilon};
   GgufTargetLoader &loader = gguf->get();
   DeepSeek41Weights result;
   result.layout = layout;
@@ -246,22 +246,19 @@ DeepSeek41Weights loadDeepSeek41Weights(metal::MetalBackend &backend, DeepSeek41
   for (uint32_t index = 0; index < layout.layers; ++index) {
     WeightFile file = loader.layer(index);
     result.layers.push_back(readDeepSeek41Layer(file, format, layout, experts, index));
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   {
     WeightFile file = loader.head();
     result.finalNorm = format.norm(file, layout.hiddenSize, "final-norm");
     // fp32 logits, as every target's (readQwenTargetHead).
     result.logitsProjection = floatProjection(file, format, layout.vocabularySize, layout.hiddenSize, "logits");
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   {
     WeightFile file = loader.embedding();
     result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
-    file.finish();
-    result.files.push_back(file.record());
+    result.files.push_back(file.finish());
   }
   result.experts = experts.store;
   // The Engram's hash comes from the metadata; its tables stream from the

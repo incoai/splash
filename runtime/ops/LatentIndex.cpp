@@ -18,7 +18,8 @@ void LatentIndex::addCompress(metal::CommandGraph &graph, metal::MetalBuffer kv,
   requireBytes(kv, rows * width * element, "latent compression latents");
   requireBytes(gate, rows * width * element, "latent compression gate");
   requireBytes(out, uint64_t{groups} * width * sizeof(float), "latent compression output");
-  graph.add(floatInput ? "latent_compress_f32" : "latent_compress_bf16", {std::move(kv), std::move(gate), std::move(out)},
+  graph.add(floatInput ? "latent_compress_f32" : "latent_compress_bf16", {std::move(kv), std::move(gate),
+                                                                          std::move(out)},
             LatentCompressParams{groups, width, ratio},
             {groups, (width + LATENT_INDEX_THREADS - 1) / LATENT_INDEX_THREADS, 1}, {LATENT_INDEX_THREADS, 1, 1});
 }

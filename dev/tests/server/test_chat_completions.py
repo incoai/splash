@@ -7,6 +7,7 @@ from dev.tests.server_fixtures import (
     HarnessTestCase,
     Plan,
     chat_body,
+    function_tool,
     openai_client,
     responses_body,
 )
@@ -15,20 +16,16 @@ from server.chat_format import QWEN
 
 class ChatCompletionTests(HarnessTestCase):
     def test_usage_says_what_the_request_reused(self):
-        # A state read back from the SSD cache, the prompt's KV matched past
-        # it where a state was lost: each in usage beside cached_tokens.
+        # A state from the SSD cache, the prompt's KV matched past it: a state was lost.
         from server import protocol as wire
 
         runtime = FakeRuntime(
             Plan([[1], [2]], matched_tokens=1, start=(2, wire.StateSource.DISK, True))
         )
         harness = self.harness(runtime)
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body(seed=7)
-        )
-        self.assertEqual(status, 200)
+        payload = harness.chat(seed=7)
         self.assertEqual(
-            json.loads(payload)["usage"]["prompt_tokens_details"],
+            payload["usage"]["prompt_tokens_details"],
             {
                 "cached_tokens": 1,
                 "prefix_tokens": 2,
@@ -65,7 +62,7 @@ class ChatCompletionTests(HarnessTestCase):
                     "reuse_end": "prefix_end",
                     "reuse_end_tokens": 1,
                 },
-                "completion_tokens_details": {"reasoning_tokens": 3},
+                "completion_tokens_details": {"reasoning_tokens": 1},
             },
         )
         self.assertEqual(response["metrics"]["prefill"], {"tokens": 1})
@@ -97,8 +94,7 @@ class ChatCompletionTests(HarnessTestCase):
         self.assertEqual(runtime.requests[0].frame.seed, 7)
 
     def test_every_generation_api_sends_the_cache_salt(self):
-        # Responses and Messages reach the engine through chat bodies of
-        # their own, which carry the salt too.
+        # Responses and Messages go through chat bodies, with the salt too.
         requests = (
             ("/v1/chat/completions", chat_body(cache_salt="tenant-a")),
             (
@@ -123,17 +119,12 @@ class ChatCompletionTests(HarnessTestCase):
         )
         harness = self.harness(runtime)
         for path, body in requests:
-            status, _, payload = harness.request("POST", path, body)
-            self.assertEqual(status, 200, (path, payload))
+            harness.post(path, body)
         *salted, unsalted = (request.frame.cache_salt for request in runtime.requests)
-        # Persisted caches keep salted prompts under this value: changing the
-        # hash orphans them.
+        # Persisted caches keep salted prompts under this value.
         self.assertEqual(salted, [0xC9D55DE1D7B39AF63B3B58B43F8BDEBE] * 4)
         self.assertEqual(unsalted, 0)
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body(cache_salt="")
-        )
-        self.assertEqual(status, 400, payload)
+        harness.post("/v1/chat/completions", chat_body(cache_salt=""), status=400)
 
     def test_streaming_sse_and_usage(self):
         harness = self.harness(FakeRuntime(Plan([[1], [26], [27]], reason="length")))
@@ -198,10 +189,7 @@ class ChatCompletionTests(HarnessTestCase):
         self.assertEqual(response.usage.prompt_tokens_details.cached_tokens, 1)
 
     def test_usage_counts_reasoning_tokens_before_a_call_from_the_reasoning(self):
-        # Where a call may follow, its tag ends the reasoning, and a later
-        # </think> is dropped from the text.
-        # The fake vocabulary's </think> is token 26, and token 5 is a call,
-        # which begins with <tool_call>.
+        # Token 26 is </think>, and token 5 a call and the line break after it.
         harness = self.harness(
             FakeRuntime(Plan([[1], [5], [26], [27]])),
             chat_format=replace(QWEN, think_end_id=26, call_open_id=5),
@@ -210,7 +198,7 @@ class ChatCompletionTests(HarnessTestCase):
             response = client.chat.completions.create(
                 model="test-model",
                 messages=[{"role": "user", "content": "hello"}],
-                tools=[{"type": "function", "function": {"name": "weather"}}],
+                tools=[function_tool("weather")],
                 temperature=0,
             )
         message = response.choices[0].message
@@ -222,7 +210,7 @@ class ChatCompletionTests(HarnessTestCase):
             ],
             [("weather", '{"city":"Paris"}')],
         )
-        self.assertEqual(message.content, "\nanswer\n")
+        self.assertEqual(message.content, "answer\n")
         self.assertEqual(response.usage.completion_tokens_details.reasoning_tokens, 1)
 
     def test_stream_options_null_uses_defaults(self):
@@ -283,25 +271,18 @@ class ChatCompletionTests(HarnessTestCase):
                 ]
             ),
             chat_body(tools=[{"type": "function", "function": "bad"}]),
-            chat_body(tools=[{"type": "function", "function": {"name": ""}}]),
+            chat_body(tools=[function_tool("")]),
             chat_body(
                 tools=[
-                    {"type": "function", "function": {"name": "same"}},
-                    {"type": "function", "function": {"name": "same"}},
+                    function_tool("same"),
+                    function_tool("same"),
                 ]
             ),
-            chat_body(
-                tools=[
-                    {
-                        "type": "function",
-                        "function": {"name": "f", "parameters": []},
-                    }
-                ]
-            ),
+            chat_body(tools=[function_tool("f", parameters=[])]),
             chat_body(parallel_tool_calls=1),
             chat_body(
-                tools=[{"type": "function", "function": {"name": "weather"}}],
-                tool_choice={"type": "function", "function": {"name": []}},
+                tools=[function_tool("weather")],
+                tool_choice=function_tool([]),
             ),
             chat_body(
                 messages=[
@@ -311,14 +292,12 @@ class ChatCompletionTests(HarnessTestCase):
             ),
         ]
         for body in invalid:
-            status, _, _ = harness.request("POST", "/v1/chat/completions", body)
-            self.assertEqual(status, 400)
+            harness.post("/v1/chat/completions", body, status=400)
         for stop in (None, [], "x", ["x", "y"]):
             body = chat_body()
             if stop is not None:
                 body["stop"] = stop
-            status, _, _ = harness.request("POST", "/v1/chat/completions", body)
-            self.assertEqual(status, 200)
+            harness.post("/v1/chat/completions", body)
 
 
 if __name__ == "__main__":

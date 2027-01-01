@@ -56,7 +56,8 @@ void LatentAttention::addKeys(metal::CommandGraph &graph, metal::MetalBuffer pos
                               uint32_t selectedStride, uint32_t keyStride, uint32_t rows) {
   const bool limited = static_cast<bool>(keys.limits);
   addKeyLists(graph, std::move(positions), std::move(selected), std::move(indices), std::move(counts),
-              {rows, keys.window, keys.ring, selectedStride, keyStride, keys.committed, 1, keys.ratio, limited ? 1u : 0u,
+              {rows, keys.window, keys.ring, selectedStride, keyStride, keys.committed, 1, keys.ratio, limited ?
+               1u : 0u,
                keys.lane},
               keys.limits);
 }
@@ -156,7 +157,7 @@ void LatentAttention::addLaneRows(metal::CommandGraph &graph, metal::MetalBuffer
   requireBytes(gather ? to : from, rows * rowBytes, "latent lane rows");
   LatentLaneRowsParams params{lanes, stride, words, gather ? 1u : 0u, layout.groupStride, {}};
   std::copy(committed.begin(), committed.end(), params.committed);
-  std::vector<metal::MetalBuffer> bindings{std::move(from), std::move(to), layout.packed};
+  metal::BufferList bindings{std::move(from), std::move(to), layout.packed};
   if (gather) {
     requireBytes(layout.counts, lanes * sizeof(uint32_t), "latent lane row counts");
     requireBytes(layout.strided, lanes * sizeof(SplashLaneRows), "latent lane rows layout");
@@ -166,7 +167,7 @@ void LatentAttention::addLaneRows(metal::CommandGraph &graph, metal::MetalBuffer
     bindings.insert(bindings.end(), {layout.counts, layout.strided, layout.positions, layout.groups});
   } else {
     // A scatter writes the rows alone: the layout stands for the rest, unread.
-    bindings.insert(bindings.end(), 4, layout.packed);
+    bindings.insert(bindings.end(), {layout.packed, layout.packed, layout.packed, layout.packed});
   }
   graph.add("latent_lane_rows", std::move(bindings), params,
             {static_cast<uint32_t>((words + 63) / 64), static_cast<uint32_t>(rows), 1}, {64, 1, 1});

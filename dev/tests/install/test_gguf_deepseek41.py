@@ -19,6 +19,7 @@ import io
 import json
 import struct
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -33,6 +34,8 @@ from dev.tests.installer_fixtures import (
     GGML,
     NORMAL,
     USER_DEFINED,
+    FakeHub,
+    selection,
 )
 from install import assembly, gguf, local, models, upstream
 
@@ -246,7 +249,7 @@ class DeepSeek41GgufTests(unittest.TestCase):
         self.assertIs(self.check(table), DEEPSEEK)
 
     def test_the_engine_plans_q5_k_compressor_gates(self):
-        # orcarouter's abliterated Mix-256G stores the compressors' gates of
+        # orcarouter's Mix-256G stores the compressors' gates of
         # layers 2, 8 and 14 as Q5_K beside Q8_0 compressors and indexers.
         gates = {f"blk.{layer}.attn_compressor_gate.weight" for layer in (2, 8, 14)}
         table = [
@@ -336,9 +339,11 @@ class DeepSeek41GgufTests(unittest.TestCase):
             "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00006-of-00006.gguf",
         )
 
-    def test_local_files_prepare_with_their_shared_last_part_and_no_draft(self):
-        directory = self.root / "DeepSeek-V4.1-Flash-GGUF"
-        directory.mkdir()
+    def split_files(self, directory):
+        """A split GGUF of three parts in directory, a new one: two of a variant's
+        own, whose names it returns, and the Engram tables under theirs."""
+        directory.mkdir(parents=True)
+        directory = directory.relative_to(self.root)
         tensors = [tensor for tensor in tensor_table() if tensor[0] != TABLE[0]]
         names = [f"DeepSeek-V4.1-Flash-IQ1_M-{k:05d}-of-00003.gguf" for k in (1, 2)]
         split = {"split.count": 3, "split.tensors.count": len(tensors) + 1}
@@ -346,10 +351,69 @@ class DeepSeek41GgufTests(unittest.TestCase):
             self.metadata(
                 (header_values() if number == 0 else {}) | split | {"split.no": number},
                 tensors[number::2],
-                name=f"{directory.name}/{name}",
+                name=f"{directory}/{name}",
             )
-        # The Engram tables, the third part, under a name of their own.
-        self.shared_part(split | {"split.no": 2}, name=f"{directory.name}/{ENGRAM}")
+        self.shared_part(split | {"split.no": 2}, name=f"{directory}/{ENGRAM}")
+        return names
+
+    def test_draft_model_none_installs_a_repository_s_target_alone(self):
+        repo = "someone/DeepSeek-V4.1-Flash-1214-GGUF"
+        fake = FakeHub(self, self.root / "hub")
+        fake.publish(repo, "a" * 40, self.split_files)
+        chosen = selection(self.root, repo + ":IQ1_M", draft_model=models.NO_DRAFT)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            # The second start finds the first one's installation.
+            for _ in range(2):
+                upstream.prepare(chosen)
+                self.assertEqual({name for name, _ in fake.requests}, {repo})
+                record = assembly.verify(chosen.link)
+                self.assertEqual(
+                    record["sources"]["draft"],
+                    {"repo": models.NO_DRAFT, "revision": None},
+                )
+                self.assertFalse((chosen.link / "draft").exists())
+
+    def test_a_dspark_file_of_the_disk_is_found_again(self):
+        """--draft-model names a DSpark GGUF, which an update without the option
+        keeps and an offline start on the installed target serves."""
+        repo = "someone/DeepSeek-V4.1-Flash-1214-GGUF"
+        fake = FakeHub(self, self.root / "hub")
+        fake.publish(repo, "a" * 40, self.split_files)
+        draft = self.root.resolve() / "my-draft.gguf"
+        draft.write_bytes(b"GGUF")
+        chosen = selection(self.root, repo + ":IQ1_M", draft_model=str(draft))
+        with (
+            mock.patch.object(upstream, "check_model", return_value=DEEPSEEK),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            upstream.prepare(chosen)
+            record = assembly.verify(chosen.link)
+            self.assertEqual(
+                assembly.source(record, "draft").paths, {"my-draft.gguf": draft}
+            )
+            started = local._from_installation(
+                types.SimpleNamespace(
+                    installed=chosen.model,
+                    target=chosen.link,
+                    models=chosen.models_root,
+                    lora=None,
+                    draft_model=str(draft),
+                    language_only=True,
+                    handoff=None,
+                )
+            )
+        self.assertEqual(
+            Path(assembly.verify(started)["files"]["draft/my-draft.gguf"]["path"]),
+            draft,
+        )
+
+    def test_local_files_prepare_with_their_shared_last_part_and_no_draft(self):
+        directory = self.root / "DeepSeek-V4.1-Flash-GGUF"
+        names = self.split_files(directory)
         last = "target/DeepSeek-V4.1-Flash-IQ1_M-00003-of-00003.gguf"
         with (
             mock.patch.object(upstream, "check_model", return_value=DEEPSEEK),

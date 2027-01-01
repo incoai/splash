@@ -1,15 +1,10 @@
-// GDN prefill against a CPU reference through the operator's own dispatch
-// geometry: the convolution/normalisation prepare pass, the blocked recurrent
-// scan (output rows and the fp32 state it hands to decode), and the gated
-// output norm, for both compiled head layouts and ragged token counts that
-// leave partial scan blocks and single-token chunks. The scan over a bf16
-// state is checked against the fp32 scan, and a prefill that caches states
-// inside its rows and at their end against the same rows split there.
+// GDN prefill against a CPU reference, for every compiled head layout and ragged token counts.
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/ops/GDN.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
+#include "metal/abi/Gguf.h"
 
 #include "LinearNumerics.hpp"
 #include "NormReference.hpp"
@@ -19,12 +14,17 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <numeric>
+#include <span>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -38,16 +38,28 @@ using splash::ops::GDN;
 using splash::ops::GdnHeadOrder;
 using splash::ops::GdnPrefillBuffers;
 using splash::ops::GdnPrefillCapture;
+using splash::ops::GdnPrefillPlan;
 using splash::ops::GdnShape;
 using splash::ops::GdnStateFormat;
+using splash::ops::gdnScratchRows;
+using splash::ops::LinearInput;
+using splash::ops::LinearScratch;
 using splash::ops::NormWeights;
 
 constexpr uint32_t kHeadDim = 128;
-// The convolution's taps; a state carries the inputs of all but the current
-// token's.
 constexpr uint32_t kTaps = SPLASH_GDN_CONVOLUTION_TAPS, kCarried = kTaps - 1;
-constexpr double kQueryScale = 0.0078125;
-constexpr double kKeyScale = 0.08838834765;
+// Each scan at any length.
+constexpr GdnPrefillPlan kTokenScan{}, kAcceleratorBlocks{1, true}, kAcceleratorHalves{1, true, true},
+    kAluBlocks{1, false};
+std::string planName(const GdnPrefillPlan &plan) {
+  return plan == kTokenScan  ? ""
+         : plan.halves       ? " accelerator halves"
+         : plan.accelerators ? " accelerator blocks"
+                             : " ALU blocks";
+}
+constexpr double kQueryScale = 0.08838834765;
+// Of the first key head's convolution weights: its queries' and keys' squares sum to about the epsilon of their norm.
+constexpr double kQuiet = 0x1p-12;
 
 [[noreturn]] void fail(const std::string &message) {
   std::cerr << "FAIL: " << message << '\n';
@@ -87,8 +99,6 @@ double bf16Ulp(double value) {
   return std::max(std::fabs(value), 1e-30) * 0.0078125;
 }
 double silu(double value) { return value / (1.0 + std::exp(-value)); }
-// The output gate of a GDN of `shape`: sigmoid(z) (Qwen3.8-Flash-Next) or
-// silu(z).
 double outputGate(const GdnShape &shape, double z) {
   return shape.sigmoidGate ? 1.0 / (1.0 + std::exp(-z)) : silu(z);
 }
@@ -106,7 +116,7 @@ struct Worst final {
   double error = 0.0;
   double reference = 0.0;
   void add(double got, double ref) {
-    // NaN compares false against every tolerance, so reject it here.
+    // NaN compares false against every tolerance.
     require(std::isfinite(got), "GPU output is not finite");
     const double e = std::fabs(got - ref);
     if (e > error) {
@@ -116,8 +126,13 @@ struct Worst final {
   }
 };
 
-// Per-token outputs of a prefill over `tokens` rows; the caller supplies the
-// packed rows, the convolution carry and the recurrent state it starts from.
+uint64_t gateValues(const GdnShape &shape) { return gdn_gate_values(shape.keyHeads, shape.valueHeads); }
+// What a prepared token's held key, or query, leaves of its length.
+double lengthOf(const GdnPrefillBuffers &prepared, const GdnShape &shape, uint64_t token, uint32_t keyHead,
+                bool query) {
+  return data<float>(prepared.decay)[token * gateValues(shape) + shape.valueHeads + query * shape.keyHeads + keyHead];
+}
+
 GdnPrefillBuffers prefillBuffers(MetalBackend &backend, const GdnShape &shape,
                                  uint32_t tokens, MetalBuffer packed,
                                  MetalBuffer convolutionIn,
@@ -134,12 +149,11 @@ GdnPrefillBuffers prefillBuffers(MetalBackend &backend, const GdnShape &shape,
           std::move(convolutionWeights),
           std::move(convolutionIn),
           shared(backend, uint64_t{kCarried} * convDim * 2, "conv out"),
-          shared(backend, uint64_t{tokens} * keyWidth * 2, "queries"),
-          shared(backend, uint64_t{tokens} * keyWidth * 2, "keys"),
-          shared(backend, uint64_t{tokens} * valueWidth * 2, "values"),
+          shared(backend, gdnScratchRows(tokens) * 2 * keyWidth * 2, "key rows"),
+          shared(backend, gdnScratchRows(tokens) * valueWidth * 2, "values"),
           std::move(decayWeights),
           std::move(timeBias),
-          shared(backend, uint64_t{tokens} * shape.valueHeads * 4, "decay"),
+          shared(backend, uint64_t{tokens} * gateValues(shape) * 4, "decay"),
           shared(backend, uint64_t{tokens} * shape.valueHeads * 2, "beta"),
           std::move(recurrentIn),
           shared(backend, stateBytes, "state out"),
@@ -148,10 +162,30 @@ GdnPrefillBuffers prefillBuffers(MetalBackend &backend, const GdnShape &shape,
           shared(backend, uint64_t{tokens} * valueWidth * 2, "hidden")};
 }
 
-// The mixer norm is F32, as every family's GGUFs store it, or bf16 (an MLX
-// target's).
+// Mixed: gentle decays, one head at the strongest. Steady: each head at one rate of its own. Extreme: kExtremes.
+// Overwritten: heads that forget nothing and write over what they hold.
+enum class Gates { Mixed, Steady, Extreme, Overwritten };
+// Head h % kExtremes: a decay of one, near zero, the two by turns; a write gate of one, near zero, zero, the two by
+// turns; ordinary ones. Kind 1's values end at 1e5: past 5.5e5 a block errs by more than kNothing (gdn_blocks.h).
+constexpr uint32_t kExtremes = 8;
+// Overwritten heads keep one key, a decay and a write gate of one; their values are this loud for kLoud tokens, as a
+// model's loudest are, then zero for kSilent.
+constexpr double kLoudest = 46.0;
+constexpr uint32_t kLoud = 21, kSilent = 22;
+const char *gatesName(Gates gates) {
+  return gates == Gates::Mixed     ? " mixed gates"
+         : gates == Gates::Steady  ? " steady gates"
+         : gates == Gates::Extreme ? " extreme gates"
+                                   : " values written over";
+}
+double valueSize(uint32_t head, uint32_t row) {
+  const double size = std::array{1e-12, 1e-6, 1e-3, 1.0, 1e3, 1e6, 1e12}[row % 7];
+  return head % kExtremes == 1 ? std::min(size, 1e5) : size;
+}
+
+// The mixer norm is F32 or bf16.
 GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
-                                uint32_t tokens, bool float32 = true) {
+                                uint32_t tokens, bool float32 = true, Gates gates = Gates::Mixed) {
   const uint32_t valueHeads = shape.valueHeads;
   const uint32_t convDim = shape.convolutionDimension;
   const uint32_t packedWidth = shape.packedWidth;
@@ -167,9 +201,7 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
 
   Random random(0x9E3779B97F4A7C15ULL ^ (uint64_t{valueHeads} << 32) ^ tokens);
   auto *packed = data<uint16_t>(buffers.packed);
-  // Qwen3.8-Flash-Next's 16512-column rows hold the first 16512 values of the
-  // 16640-column rows, so its _p16512 kernels see the same values, and the
-  // same bounds hold for them.
+  // 16512-column rows take the first values of 16640-column ones, so that the same bounds hold.
   const uint32_t drawn = packedWidth == 16512 ? 16640 : packedWidth;
   for (uint64_t token = 0; token < tokens; ++token)
     for (uint32_t column = 0; column < drawn; ++column) {
@@ -177,16 +209,19 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
       if (column < packedWidth) packed[token * packedWidth + column] = value;
     }
   auto *convWeights = data<uint16_t>(buffers.convolutionWeights);
-  for (uint64_t i = 0; i < uint64_t{convDim} * kTaps; ++i)
-    convWeights[i] = toBf16(0.3 * random.gauss());
+  const uint32_t keyWidth = shape.keyHeads * kHeadDim;
+  for (uint64_t i = 0; i < uint64_t{convDim} * kTaps; ++i) {
+    const uint64_t channel = i / kTaps;
+    const bool quiet = gates == Gates::Mixed && channel < 2 * keyWidth && channel % keyWidth < kHeadDim;
+    convWeights[i] = toBf16((quiet ? kQuiet : 1.0) * 0.3 * random.gauss());
+  }
   auto *convIn = data<uint16_t>(buffers.convolutionIn);
   for (uint64_t i = 0; i < uint64_t{kCarried} * convDim; ++i)
     convIn[i] = toBf16(random.gauss());
   auto *aScale = data<float>(buffers.decayWeights);
   auto *dtBias = data<uint16_t>(buffers.timeBias);
   for (uint32_t head = 0; head < valueHeads; ++head) {
-    // Mostly gentle decays with one head at the reference's strongest
-    // a_scale, whose decay underflows to zero for most tokens.
+    // One head at the reference's strongest a_scale, whose decay underflows at most tokens.
     const float unit = 0.5F * (random.unit() + 1.0F);
     aScale[head] = head % 11 == 7 ? -105.0F : -(0.05F + 8.0F * unit * unit);
     dtBias[head] = toBf16(random.gauss());
@@ -197,23 +232,110 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
   buffers.mixerNorm = splash::test::makeNormWeights(backend, kHeadDim, float32, [&](uint32_t) {
     return static_cast<float>(1.0 + 0.2 * random.gauss());
   });
+  const uint32_t bOffset = convDim + valueHeads * kHeadDim;
+  if (gates == Gates::Steady)
+    for (uint32_t head = 0; head < valueHeads; ++head) {
+      aScale[head] = static_cast<float>(-8.0 * std::pow(10.0, -8.0 * head / (valueHeads - 1)));
+      for (uint32_t token = 0; token < tokens; ++token) {
+        uint16_t *beta = packed + uint64_t{token} * packedWidth + bOffset + head;
+        if (head % 2) *beta = toBf16(-4.6);
+        beta[valueHeads] = packed[bOffset + valueHeads + head];
+      }
+    }
+  if (gates == Gates::Extreme) {
+    for (uint32_t head = 0; head < valueHeads; ++head) {
+      const uint32_t kind = head % kExtremes;
+      aScale[head] = kind == 0 ? 0.0F : kind == 1 ? -105.0F : -1.0F;
+      for (uint32_t token = 0; token < tokens; ++token) {
+        uint16_t *beta = packed + uint64_t{token} * packedWidth + bOffset + head, *alpha = beta + valueHeads;
+        const bool turn = random.next() & 1;
+        if (kind == 2) *alpha = toBf16(turn ? 60.0 : -60.0);
+        if (kind >= 3 && kind <= 5) *beta = toBf16(kind == 3 ? 40.0 : kind == 4 ? -40.0 : -100.0);
+        if (kind == 6) *beta = toBf16(turn ? 40.0 : -40.0);
+      }
+    }
+    // Positive sums: SiLU would take a loud row's negative ones below what a block resolves (gdn_blocks.h).
+    const uint32_t values = 2 * shape.keyHeads * kHeadDim;
+    const auto positive = [](uint16_t &value) { value &= 0x7fff; };
+    for (uint64_t channel = values; channel < convDim; ++channel) {
+      const auto head = static_cast<uint32_t>((channel - values) / kHeadDim);
+      for (uint32_t tap = 0; tap < kTaps; ++tap) {
+        uint16_t &weight = convWeights[channel * kTaps + tap];
+        weight = toBf16(std::fabs(fromBf16(weight)) * valueSize(head, (channel - values) % kHeadDim));
+      }
+      for (uint64_t carried = 0; carried < kCarried; ++carried) positive(convIn[carried * convDim + channel]);
+      // The heads that forget everything write nothing in the second block.
+      const bool pauses = head % kExtremes == 1;
+      for (uint64_t token = 0; token < tokens; ++token) {
+        uint16_t &input = packed[token * packedWidth + channel];
+        positive(input);
+        if (pauses && token >= SPLASH_GDN_BLOCK_ROWS - kCarried && token < 2 * SPLASH_GDN_BLOCK_ROWS) input = 0;
+      }
+    }
+    for (uint64_t i = 0; i < stateElements; ++i)
+      stateIn[i] *= static_cast<float>(valueSize(i / (kHeadDim * kHeadDim), i / kHeadDim % kHeadDim));
+  }
+  if (gates == Gates::Overwritten) {
+    std::fill(aScale, aScale + valueHeads, 0.0F);
+    for (uint64_t channel = 0; channel < convDim; ++channel) {
+      // A query channel takes its key's weights and inputs, the same at every token.
+      const bool key = channel < 2 * keyWidth;
+      const uint64_t from = channel < keyWidth ? channel + keyWidth : channel;
+      for (uint32_t tap = 0; tap < kTaps; ++tap)
+        convWeights[channel * kTaps + tap] = key ? convWeights[from * kTaps + tap] : toBf16(tap == kCarried);
+      for (uint64_t carried = 0; key && carried < kCarried; ++carried) convIn[carried * convDim + channel] = packed[from];
+      for (uint64_t token = 0; token < tokens; ++token)
+        packed[token * packedWidth + channel] =
+            key ? packed[from] : toBf16(token % (kLoud + kSilent) < kLoud ? kLoudest * std::fabs(random.unit()) : 0.0);
+    }
+    for (uint64_t token = 0; token < tokens; ++token)
+      std::fill_n(packed + token * packedWidth + bOffset, valueHeads, toBf16(40.0));
+  }
   return buffers;
+}
+
+// A run's keys, a row of every key head a token, then its queries.
+std::vector<uint16_t> keysOf(const GdnPrefillBuffers &buffers, const GdnShape &shape, uint32_t tokens,
+                             GdnPrefillPlan plan) {
+  const uint64_t width = uint64_t{shape.keyHeads} * kHeadDim;
+  const auto *rows = data<uint16_t>(buffers.keyRows);
+  if (!plan.inBlocks(tokens)) return {rows, rows + 2 * tokens * width};
+  std::vector<uint16_t> result(2 * tokens * width);
+  for (uint32_t token = 0; token < tokens; ++token)
+    for (uint32_t head = 0; head < shape.keyHeads; ++head)
+      for (uint32_t query = 0; query < 2; ++query) {
+        const uint64_t to = query * tokens * width + token * width + head * kHeadDim;
+        const uint64_t from = uint64_t{token / SPLASH_GDN_BLOCK_ROWS * shape.keyHeads + head} *
+                                  (SPLASH_GDN_KEY_BLOCK_BYTES / 2) +
+                              (query * SPLASH_GDN_BLOCK_ROWS + token % SPLASH_GDN_BLOCK_ROWS) * kHeadDim;
+        std::copy_n(rows + from, kHeadDim, result.data() + to);
+      }
+  return result;
 }
 
 void submitPrefill(MetalBackend &backend, const GdnPrefillBuffers &buffers,
                    const GdnShape &shape, uint32_t tokens,
                    const std::string &label,
                    GdnHeadOrder order = GdnHeadOrder::Grouped,
-                   GdnStateFormat state = GdnStateFormat::Float32) {
+                   GdnStateFormat state = GdnStateFormat::Float32, GdnPrefillPlan plan = kTokenScan) {
   CommandGraph graph;
-  GDN::addPrefill(graph, backend, buffers, shape, tokens, state, order);
-  require(graph.dispatches().size() == 3,
-          label + "prefill is not three dispatches");
+  GDN::addPrefill(graph, backend, buffers, shape, tokens, state, order, {}, true, plan);
+  const bool blocks = plan.inBlocks(tokens);
+  require(graph.dispatches().size() == 3, label + "a run is not a prepare, a scan and the gate");
+  for (const auto &[index, pass] : {std::pair{0, "prefill_gdn_prepare_blocks"}, {1, "prefill_gdn_scan_blocks"}}) {
+    const std::string &name = graph.dispatches()[index].pipelineName;
+    require(name.starts_with(pass) == blocks &&
+                name.starts_with(std::string(pass) + "_alu") == (blocks && !plan.accelerators),
+            label + "the prefill's dispatches are not its scan's");
+  }
+  require(graph.dispatches()[1].pipelineName.starts_with("prefill_gdn_scan_blocks_halves") ==
+              (blocks && plan.halves),
+          label + "the scan's simdgroups do not halve the state rows as planned");
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
 }
 
 void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
-             bool float32) {
+             bool float32, GdnPrefillPlan plan = kTokenScan) {
   const uint32_t keyHeads = shape.keyHeads, valueHeads = shape.valueHeads;
   const uint32_t convDim = shape.convolutionDimension;
   const uint32_t packedWidth = shape.packedWidth;
@@ -223,7 +345,7 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   const uint32_t bOffset = convDim + valueWidth, aOffset = bOffset + valueHeads;
   const std::string label = "vh" + std::to_string(valueHeads) + " tokens=" +
                             std::to_string(tokens) +
-                            (float32 ? " f32 norm: " : ": ");
+                            planName(plan) + (float32 ? " f32 norm: " : ": ");
 
   GdnPrefillBuffers buffers = randomPrefill(backend, shape, tokens, float32);
   const auto *packed = data<uint16_t>(buffers.packed);
@@ -232,9 +354,15 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   const auto *aScale = data<float>(buffers.decayWeights);
   const auto *dtBias = data<uint16_t>(buffers.timeBias);
   const auto *stateIn = data<float>(buffers.recurrentIn);
-  submitPrefill(backend, buffers, shape, tokens, label);
+  submitPrefill(backend, buffers, shape, tokens, label, GdnHeadOrder::Grouped, GdnStateFormat::Float32, plan);
+  // A scan in blocks stores no values and gates; the token scan's prepare gives them.
+  GdnPrefillBuffers prepared = buffers;
+  if (plan != kTokenScan) {
+    require(plan.inBlocks(tokens), label + "the rows scan by tokens");
+    prepared = randomPrefill(backend, shape, tokens, float32);
+    submitPrefill(backend, prepared, shape, tokens, label);
+  }
 
-  // Prepare pass: convolution + SiLU per channel, q/k RMS normalisation.
   auto convolved = [&](uint32_t token, uint32_t channel) {
     double value = 0.0;
     for (uint32_t tap = 0; tap < kTaps; ++tap) {
@@ -248,9 +376,10 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
     }
     return roundBf16(silu(roundBf16(value)));
   };
-  const auto *queries = data<uint16_t>(buffers.queries);
-  const auto *keys = data<uint16_t>(buffers.keys);
-  const auto *values = data<uint16_t>(buffers.values);
+  const std::vector<uint16_t> keyRows = keysOf(buffers, shape, tokens, plan);
+  require(keyRows == keysOf(prepared, shape, tokens, kTokenScan), label + "the blocks' keys are not the token scan's");
+  const uint16_t *keys = keyRows.data(), *queries = keys + uint64_t{tokens} * keyWidth;
+  const auto *values = data<uint16_t>(prepared.values);
   Worst worstPrepare;
   double prepareUlps = 0.0;
   auto checkPrepare = [&](double got, double ref) {
@@ -258,6 +387,8 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
     prepareUlps = std::max(prepareUlps, std::fabs(got - ref) / bf16Ulp(ref));
   };
   std::vector<double> row(kHeadDim);
+  double lengthError = 0.0;
+  uint64_t misrounded = 0;
   for (uint32_t token = 0; token < tokens; ++token) {
     for (uint32_t head = 0; head < keyHeads; ++head) {
       for (uint32_t which = 0; which < 2; ++which) {
@@ -266,14 +397,22 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
           row[dim] = convolved(token, which * keyWidth + head * kHeadDim + dim);
           squares += row[dim] * row[dim];
         }
-        const double inverse =
-            1.0 / std::sqrt(squares / kHeadDim + SPLASH_RMS_EPSILON);
-        const double scale = which == 0 ? kQueryScale : kKeyScale;
+        const double scale = which == 0 ? kQueryScale : 1.0;
+        const auto factor = [&](double sum) { return scale / std::sqrt(sum + SPLASH_GDN_QK_EPSILON); };
         const uint16_t *out = (which == 0 ? queries : keys) +
                               uint64_t{token} * keyWidth + head * kHeadDim;
-        for (uint32_t dim = 0; dim < kHeadDim; ++dim)
-          checkPrepare(fromBf16(out[dim]),
-                       roundBf16(roundBf16(row[dim] * inverse) * scale));
+        // The row is held times a power of two, which leaves its bits, and the factor's rest is its length.
+        const double length = lengthOf(prepared, shape, token, head, which == 0);
+        require(length >= 1.0 && length < 2.0, label + "a length is not in [1, 2)");
+        const double power = std::exp2(std::round(std::log2(factor(squares) / length)));
+        squares = 0.0;
+        for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
+          const double got = fromBf16(out[dim]) / power;
+          checkPrepare(got, row[dim]);
+          misrounded += got != row[dim];
+          squares += got * got;
+        }
+        lengthError = std::max(lengthError, std::fabs(length * power / factor(squares) - 1.0));
       }
     }
     for (uint32_t channel = 0; channel < valueWidth; ++channel)
@@ -282,36 +421,34 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   }
   require(prepareUlps <= 2.0, label + "prepare output is off by " +
                                   std::to_string(prepareUlps) + " bf16 ulps");
+  // A convolution next to a boundary may fall on its other side; what the norm leaves is off by its fp32 factor alone.
+  require(misrounded * 500 <= uint64_t{tokens} * 2 * keyWidth,
+          label + std::to_string(misrounded) + " values of the keys and queries are not the convolutions'");
+  require(lengthError <= 8.0 * 0x1p-24, label + "keys and queries are off by " + std::to_string(lengthError * 0x1p24) +
+                                            " of 2^-24");
 
-  // Gates: beta = bf16(sigmoid(b)); decay = exp(a_scale * bf16(softplus(x)))
-  // where the GPU's fp32 softplus may round to either bf16 neighbour.
-  const auto *decay = data<float>(buffers.decay);
-  const auto *beta = data<uint16_t>(buffers.beta);
+  const auto *decay = data<float>(prepared.decay);
+  const auto *beta = data<uint16_t>(prepared.beta);
   Worst worstBeta, worstDecay;
   for (uint32_t token = 0; token < tokens; ++token) {
     const uint16_t *packedRow = packed + uint64_t{token} * packedWidth;
     for (uint32_t head = 0; head < valueHeads; ++head) {
       const uint64_t gate = uint64_t{token} * valueHeads + head;
+      const double got = decay[token * gateValues(shape) + head];
       const double b = fromBf16(packedRow[bOffset + head]);
       const double refBeta = roundBf16(1.0 / (1.0 + std::exp(-b)));
       worstBeta.add(fromBf16(beta[gate]), refBeta);
       require(std::fabs(fromBf16(beta[gate]) - refBeta) <= bf16Ulp(refBeta),
               label + "beta differs from the reference");
-      const double x =
-          roundBf16(fromBf16(packedRow[aOffset + head]) + fromBf16(dtBias[head]));
-      const double softplus = std::log1p(std::exp(-std::fabs(x))) + std::max(x, 0.0);
-      const uint16_t nearest = toBf16(softplus);
-      const double low = std::exp(aScale[head] * fromBf16(nearest + 1));
-      const double high = std::exp(aScale[head] * fromBf16(nearest - 1));
-      const double got = decay[gate];
-      worstDecay.add(got, std::exp(aScale[head] * fromBf16(nearest)));
-      require(got >= low * (1.0 - 1e-5) - 1e-30 &&
-                  got <= high * (1.0 + 1e-5) + 1e-30,
+      const double x = fromBf16(packedRow[aOffset + head]) + fromBf16(dtBias[head]);
+      const double exponent = aScale[head] * (std::log1p(std::exp(-std::fabs(x))) + std::max(x, 0.0));
+      const double exact = std::exp(exponent);
+      worstDecay.add(got, exact);
+      require(std::fabs(got - exact) <= 0x1p-20 * (1.0 + std::fabs(exponent)) * exact + 1e-30,
               label + "decay differs from the reference");
     }
   }
 
-  // Carried convolution state: the last inputs seen, one per carried row.
   const auto *convOut = data<uint16_t>(buffers.convolutionOut);
   for (uint32_t carried = 0; carried < kCarried; ++carried) {
     for (uint32_t channel = 0; channel < convDim; ++channel) {
@@ -325,8 +462,7 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
     }
   }
 
-  // Recurrence in fp64 from the GPU's own q/k/v/gates. Every head for short
-  // chunks, a spread of heads for the long ones.
+  // From the GPU's own q, k, v and gates; long chunks check a spread of heads.
   std::vector<uint32_t> heads;
   if (tokens <= 64) {
     for (uint32_t head = 0; head < valueHeads; ++head)
@@ -345,7 +481,9 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
       state[i] = stateIn[uint64_t{head} * kHeadDim * kHeadDim + i];
     for (uint32_t token = 0; token < tokens; ++token) {
       const uint64_t gate = uint64_t{token} * valueHeads + head;
-      const double d = decay[gate], b = fromBf16(beta[gate]);
+      const double d = decay[token * gateValues(shape) + head], b = fromBf16(beta[gate]);
+      const double keyLength = lengthOf(prepared, shape, token, keyHead, false),
+                   queryLength = lengthOf(prepared, shape, token, keyHead, true);
       const uint16_t *k = keys + (uint64_t{token} * keyHeads + keyHead) * kHeadDim;
       const uint16_t *q = queries + (uint64_t{token} * keyHeads + keyHead) * kHeadDim;
       const uint64_t rowBase = (uint64_t{token} * valueHeads + head) * kHeadDim;
@@ -354,13 +492,13 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
         double memory = 0.0;
         for (uint32_t c = 0; c < kHeadDim; ++c) {
           s[c] *= d;
-          memory += s[c] * fromBf16(k[c]);
+          memory += s[c] * fromBf16(k[c]) * keyLength;
         }
         const double delta = (fromBf16(values[rowBase + r]) - memory) * b;
         double output = 0.0;
         for (uint32_t c = 0; c < kHeadDim; ++c) {
-          s[c] += fromBf16(k[c]) * delta;
-          output += s[c] * fromBf16(q[c]);
+          s[c] += fromBf16(k[c]) * keyLength * delta;
+          output += s[c] * fromBf16(q[c]) * queryLength;
         }
         const double got = fromBf16(recurrent[rowBase + r]);
         worstRows.add(got, output);
@@ -379,10 +517,7 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
           label + "recurrent state differs from the fp64 reference by " +
               std::to_string(worstState.error));
 
-  // Gated output norm from the GPU's recurrent rows. Almost every output is
-  // the reference's own double rounding; the rest are rounding ties the
-  // kernel's fp32 math breaks the other way. Norm weights rounded to bf16
-  // would move a large fraction of them.
+  // From the GPU's recurrent rows; all but rounding ties are the reference's own double rounding.
   const auto *hidden = data<uint16_t>(buffers.hidden);
   double hiddenUlps = 0.0;
   uint64_t hiddenInexact = 0;
@@ -417,6 +552,249 @@ void runCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
             << inexact * 100 << "% inexact)\n";
 }
 
+// Of each value head's state over its root mean square; the share of misrounded outputs; and the worst output's error
+// beyond rounding, over the query's length times its state row's.
+struct ScanError final {
+  struct Output {
+    double error = 0.0;
+    uint32_t head = 0, token = 0, row = 0;
+  };
+  std::vector<double> heads;
+  double misrounded = 0.0;
+  Output worst;
+
+  [[nodiscard]] double state() const {
+    double squares = 0.0;
+    for (const double head : heads) squares += head * head;
+    return std::sqrt(squares / heads.size());
+  }
+  [[nodiscard]] uint32_t worstHead() const {
+    return static_cast<uint32_t>(std::max_element(heads.begin(), heads.end()) - heads.begin());
+  }
+};
+
+// Near-exact token scans: a block has about ten fp32 roundings, some two units of 2^-24 of a state. Elsewhere the token
+// scan's own error is the bar. The outputs of a head that forgets all but one token are one number's products with bf16
+// values, which can lie at boundaries dozens at a time.
+constexpr double kNearState = 2.5 * 0x1p-24, kNearHead = 5.0 * 0x1p-24, kNearRows = 4e-4;
+// Of a head that forgets steadily: GDNBlockSolution::decay_rest carries what its decays round off.
+constexpr double kSteadyHead = 20.0 * 0x1p-24;
+// Of a single output, which the share of misrounded ones does not bound; more where a block writes over loud values.
+constexpr double kOutput = 8.0 * 0x1p-24, kOverwritten = 64.0 * 0x1p-24;
+
+void requireOutputs(const ScanError &blocks, double most, const std::string &label) {
+  const ScanError::Output &worst = blocks.worst;
+  require(worst.error <= most, label + "output " + std::to_string(worst.row) + " of head " +
+                                   std::to_string(worst.head) + " at token " + std::to_string(worst.token) +
+                                   " is off by " + std::to_string(worst.error * 0x1p24) +
+                                   " of 2^-24 of what its state row can give");
+}
+
+void requireNoWorse(const ScanError &blocks, const ScanError &byToken, const std::string &label) {
+  const auto hold = [&](double got, double bar, double near, double unit, const std::string &what) {
+    require(got <= std::max(bar, near), label + "the scan in blocks is less exact than the scan by tokens: " + what +
+                                            " " + std::to_string(got / unit) + " against " + std::to_string(bar / unit));
+  };
+  const uint32_t worst = blocks.worstHead();
+  hold(blocks.state(), byToken.state(), kNearState, 0x1p-24, "its state, in 2^-24,");
+  hold(blocks.heads[worst], byToken.heads[byToken.worstHead()], kNearHead, 0x1p-24,
+       "its worst head (" + std::to_string(worst) + "), in 2^-24,");
+  hold(blocks.misrounded, byToken.misrounded, kNearRows, 1e-2, "its outputs not rounded right, in percent,");
+  requireOutputs(blocks, kOutput, label);
+}
+
+// Under this root mean square the gate's epsilon (kRmsEpsilon) takes a token's outputs for nothing.
+constexpr double kNothing = 1e-6;
+
+// The errors of scans whose buffers share the rows `prepared` holds. States below 1e-16 of their row's size and outputs
+// below 1e-30 count as nothing; an output the gate drops is judged by its size alone.
+std::vector<ScanError> scanErrors(const GdnShape &shape, uint32_t tokens, Gates gates, const GdnPrefillBuffers &prepared,
+                                  std::span<const GdnPrefillBuffers *const> scans, const std::string &label) {
+  const uint32_t keyHeads = shape.keyHeads, valueHeads = shape.valueHeads;
+  const uint16_t *keys = data<uint16_t>(prepared.keyRows), *queries = keys + uint64_t{tokens} * keyHeads * kHeadDim;
+  const uint16_t *values = data<uint16_t>(prepared.values), *beta = data<uint16_t>(prepared.beta);
+  const float *decay = data<float>(prepared.decay), *stateIn = data<float>(prepared.recurrentIn);
+  struct Head {
+    std::vector<double> state;
+    std::vector<uint64_t> misrounded, vanished;
+    std::vector<ScanError::Output> worst;
+  };
+  std::vector<Head> results(valueHeads);
+  const auto check = [&](uint32_t head) {
+    const uint32_t keyHead = head / (valueHeads / keyHeads);
+    const uint64_t cell = uint64_t{head} * kHeadDim * kHeadDim;
+    std::vector<double> state(stateIn + cell, stateIn + cell + kHeadDim * kHeadDim);
+    Head &result = results[head];
+    result.misrounded.resize(scans.size());
+    result.vanished.resize(scans.size());
+    result.worst.resize(scans.size());
+    // Of the token's block and of the state it starts from.
+    constexpr uint32_t kLengths = SPLASH_GDN_BLOCK_ROWS + 1;
+    std::vector<std::array<double, kLengths>> lengths(kHeadDim);
+    for (uint32_t row = 0; row < kHeadDim; ++row) {
+      const double *s = &state[uint64_t{row} * kHeadDim];
+      lengths[row].fill(std::inner_product(s, s + kHeadDim, s, 0.0));
+    }
+    double k[kHeadDim], q[kHeadDim];
+    for (uint32_t token = 0; token < tokens; ++token) {
+      const uint64_t gate = uint64_t{token} * valueHeads + head, key = (uint64_t{token} * keyHeads + keyHead) * kHeadDim;
+      const double d = decay[token * gateValues(shape) + head], b = fromBf16(beta[gate]);
+      const double keyLength = lengthOf(prepared, shape, token, keyHead, false),
+                   queryLength = lengthOf(prepared, shape, token, keyHead, true);
+      for (uint32_t c = 0; c < kHeadDim; ++c) {
+        k[c] = fromBf16(keys[key + c]) * keyLength;
+        q[c] = fromBf16(queries[key + c]) * queryLength;
+      }
+      const double query = std::inner_product(q, q + kHeadDim, q, 0.0);
+      double outputs[kHeadDim], squares = 0.0;
+      for (uint32_t row = 0; row < kHeadDim; ++row) {
+        double *s = &state[uint64_t{row} * kHeadDim], memory = 0.0, output = 0.0, length = 0.0;
+        for (uint32_t c = 0; c < kHeadDim; ++c) memory += (s[c] *= d) * k[c];
+        const double delta = (fromBf16(values[gate * kHeadDim + row]) - memory) * b;
+        for (uint32_t c = 0; c < kHeadDim; ++c) {
+          output += (s[c] += k[c] * delta) * q[c];
+          length += s[c] * s[c];
+        }
+        lengths[row][token % kLengths] = length;
+        outputs[row] = output;
+        squares += output * output;
+      }
+      const bool nothing = std::sqrt(squares / kHeadDim) < kNothing;
+      for (size_t scan = 0; scan < scans.size(); ++scan) {
+        const uint16_t *got = data<uint16_t>(scans[scan]->recurrentRows) + gate * kHeadDim;
+        double errors = 0.0;
+        for (uint32_t row = 0; row < kHeadDim; ++row) {
+          const double value = fromBf16(got[row]), off = std::fabs(value - outputs[row]);
+          const double rounding = bf16Ulp(outputs[row]) / 2;
+          errors += off * off;
+          result.misrounded[scan] += !nothing && std::fabs(outputs[row]) > 1e-30 && value != roundBf16(outputs[row]);
+          if (off <= rounding) continue;
+          const double error = (off - rounding) / std::sqrt(query * std::ranges::max(lengths[row]));
+          // A NaN compares false, and nothing is worse.
+          if (!(error <= result.worst[scan].error))
+            result.worst[scan] = {std::isnan(error) ? INFINITY : error, head, token, row};
+        }
+        // A NaN compares false.
+        result.vanished[scan] += nothing && !(std::sqrt(errors / kHeadDim) < kNothing);
+      }
+    }
+    for (const GdnPrefillBuffers *scan : scans) {
+      const float *got = data<float>(scan->recurrentOut) + cell;
+      double errors = 0.0, squares = 0.0;
+      for (uint32_t row = 0; row < kHeadDim; ++row) {
+        const double unit = gates == Gates::Extreme ? valueSize(head, row) : 1.0;
+        for (uint32_t c = 0; c < kHeadDim; ++c) {
+          const uint64_t i = uint64_t{row} * kHeadDim + c;
+          errors += (got[i] - state[i]) * (got[i] - state[i]) / (unit * unit);
+          squares += std::max(state[i] * state[i] / (unit * unit), 1e-32);
+        }
+      }
+      result.state.push_back(std::sqrt(errors / squares));
+    }
+  };
+  std::atomic<uint32_t> next = 0;
+  std::vector<std::thread> threads;
+  for (uint32_t thread = 0; thread < std::max(1u, std::thread::hardware_concurrency()); ++thread)
+    threads.emplace_back([&] {
+      for (uint32_t head = next++; head < valueHeads; head = next++) check(head);
+    });
+  for (std::thread &thread : threads) thread.join();
+  std::vector<ScanError> errors(scans.size());
+  for (size_t scan = 0; scan < scans.size(); ++scan) {
+    uint64_t misrounded = 0;
+    for (const Head &head : results) {
+      errors[scan].heads.push_back(head.state[scan]);
+      misrounded += head.misrounded[scan];
+      require(std::isfinite(head.state[scan]), label + "the state of head " + std::to_string(&head - results.data()) +
+                                                   " of scan " + std::to_string(scan) + " is not finite");
+      // Keys of length one write over a loud value whole: fp32 leaves some 2^-24 of it, which requireOutputs bounds.
+      require(gates == Gates::Overwritten || !head.vanished[scan],
+              label + std::to_string(head.vanished[scan]) + " tokens of head " +
+                  std::to_string(&head - results.data()) + " of scan " + std::to_string(scan) +
+                  " whose outputs the gate takes for nothing have an error it does not");
+      if (head.worst[scan].error > errors[scan].worst.error) errors[scan].worst = head.worst[scan];
+    }
+    errors[scan].misrounded = double(misrounded) / (double(valueHeads) * kHeadDim * tokens);
+  }
+  return errors;
+}
+
+// Scans in blocks against the token scan: the same keys, queries and carry, states and outputs no further from fp64.
+// The scratch holds NaN, so that an early read or a row past the last block shows.
+std::vector<ScanError> compareScans(MetalBackend &backend, const GdnShape &shape, uint32_t tokens, Gates gates,
+                                    std::span<const GdnPrefillPlan> plans) {
+  const std::string label = "vh" + std::to_string(shape.valueHeads) + " tokens=" + std::to_string(tokens) +
+                            gatesName(gates) + ": ";
+  const uint64_t rowBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
+  std::vector<GdnPrefillBuffers> runs{randomPrefill(backend, shape, tokens, true, gates)};
+  for (size_t index = 0; index < plans.size(); ++index) {
+    const GdnPrefillBuffers &first = runs.front();
+    runs.push_back(prefillBuffers(backend, shape, tokens, first.packed, first.convolutionIn, first.recurrentIn,
+                                  first.convolutionWeights, first.decayWeights, first.timeBias, first.mixerNorm));
+    runs.back().recurrentRows = shared(backend, (uint64_t{tokens} + 1) * rowBytes, "recurrent rows");
+  }
+  std::vector<const GdnPrefillBuffers *> scans;
+  for (const GdnPrefillBuffers &run : runs) {
+    for (const MetalBuffer *scratch : {&run.keyRows, &run.values, &run.decay, &run.beta, &run.recurrentRows,
+                                       &run.recurrentOut, &run.hidden})
+      std::memset(scratch->contents(), 0xff, scratch->sizeBytes());
+    const GdnPrefillPlan plan = scans.empty() ? kTokenScan : plans[scans.size() - 1];
+    submitPrefill(backend, run, shape, tokens, label, GdnHeadOrder::Grouped, GdnStateFormat::Float32, plan);
+    scans.push_back(&run);
+  }
+  const GdnPrefillBuffers &byToken = runs.front();
+  const std::vector<uint16_t> keys = keysOf(byToken, shape, tokens, kTokenScan);
+  std::vector<ScanError> errors = scanErrors(shape, tokens, gates, byToken, scans, label);
+  for (size_t index = 0; index < plans.size(); ++index) {
+    const GdnPrefillBuffers &inBlocks = runs[index + 1];
+    const std::string where = label.substr(0, label.size() - 2) + planName(plans[index]) + ": ";
+    require(keysOf(inBlocks, shape, tokens, plans[index]) == keys, where + "its keys are not the tokens'");
+    require(std::memcmp(inBlocks.convolutionOut.contents(), byToken.convolutionOut.contents(),
+                        byToken.convolutionOut.sizeBytes()) == 0,
+            where + "its convolution carry is not the tokens'");
+    const auto *past = data<uint8_t>(inBlocks.recurrentRows) + tokens * rowBytes;
+    require(std::all_of(past, past + rowBytes, [](uint8_t byte) { return byte == 0xff; }),
+            where + "it writes past its rows");
+    const ScanError &error = errors[index + 1];
+    if (gates == Gates::Overwritten) requireOutputs(error, kOverwritten, where);
+    else requireNoWorse(error, errors[0], where);
+    const uint32_t worst = error.worstHead();
+    require(gates != Gates::Steady || error.heads[worst] <= kSteadyHead,
+            where + "head " + std::to_string(worst) + " drifts, " + std::to_string(error.heads[worst] * 0x1p24) +
+                " of 2^-24");
+  }
+  errors.erase(errors.begin());
+  return errors;
+}
+
+// Every row count from the least in blocks (ExecutionPlans::gdnPrefill) to five blocks', then longer ones.
+void runBlockScans(MetalBackend &backend, const GdnShape &shape, std::span<const GdnPrefillPlan> plans) {
+  for (const Gates gates : {Gates::Mixed, Gates::Steady, Gates::Extreme, Gates::Overwritten}) {
+    struct Most {
+      double state = 0.0, head = 0.0, misrounded = 0.0, output = 0.0;
+      uint32_t cases = 0;
+    };
+    std::vector<Most> most(plans.size());
+    const auto compare = [&](uint32_t tokens) {
+      const std::vector<ScanError> errors = compareScans(backend, shape, tokens, gates, plans);
+      for (size_t index = 0; index < plans.size(); ++index) {
+        Most &of = most[index];
+        const ScanError &error = errors[index];
+        of = {std::max(of.state, error.state()), std::max(of.head, error.heads[error.worstHead()]),
+              std::max(of.misrounded, error.misrounded), std::max(of.output, error.worst.error), of.cases + 1};
+      }
+    };
+    for (uint32_t tokens = 2 * SPLASH_GDN_BLOCK_ROWS; tokens <= 5 * SPLASH_GDN_BLOCK_ROWS; ++tokens) compare(tokens);
+    for (const uint32_t tokens : {127u, 129u, 300u, 1001u, 2048u}) compare(tokens);
+    for (size_t index = 0; index < plans.size(); ++index)
+      std::cout << "vh" << shape.valueHeads << gatesName(gates) << planName(plans[index]) << ": " << most[index].cases
+                << " row counts; the state at most " << most[index].state * 0x1p24 << " of 2^-24 from the recurrence, "
+                << most[index].head * 0x1p24 << " a head, " << most[index].misrounded * 100
+                << "% of the outputs not rounded right, the worst off by " << most[index].output * 0x1p24
+                << " of 2^-24 of what its state row can give\n";
+  }
+}
+
 void requireSameBytes(const MetalBuffer &got, const MetalBuffer &want,
                       uint64_t wantOffset, uint64_t bytes,
                       const std::string &message) {
@@ -427,67 +805,12 @@ void requireSameBytes(const MetalBuffer &got, const MetalBuffer &want,
           message);
 }
 
-// The scan is exactly sequential, so a chunk split at any token, with the
-// fp32 state and the convolution carry handed from the first part to the
-// second, reproduces the single-pass outputs byte for byte. Decode continues
-// a prefill state on that basis; a reassociated or deferred-decay scan would
-// break it, so the invariant is checked rather than assumed. The split points
-// are not multiples of the sixteen-token scan block.
-void runSplitCase(MetalBackend &backend, const GdnShape &shape,
-                  uint32_t tokens, uint32_t split) {
-  const std::string label = "vh" + std::to_string(shape.valueHeads) +
-                            " tokens=" + std::to_string(tokens) + " split=" +
-                            std::to_string(split) + ": ";
-  const uint64_t rowBytes = uint64_t{shape.packedWidth} * 2;
-  const uint64_t keyBytes = uint64_t{shape.keyHeads} * kHeadDim * 2;
-  const uint64_t valueBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
-  const uint32_t rest = tokens - split;
-
-  GdnPrefillBuffers whole = randomPrefill(backend, shape, tokens);
-  submitPrefill(backend, whole, shape, tokens, label);
-  GdnPrefillBuffers first = prefillBuffers(
-      backend, shape, split, backend.view(whole.packed, 0, split * rowBytes),
-      whole.convolutionIn, whole.recurrentIn, whole.convolutionWeights,
-      whole.decayWeights, whole.timeBias, whole.mixerNorm);
-  submitPrefill(backend, first, shape, split, label);
-  GdnPrefillBuffers second = prefillBuffers(
-      backend, shape, rest,
-      backend.view(whole.packed, split * rowBytes, rest * rowBytes),
-      first.convolutionOut, first.recurrentOut, whole.convolutionWeights,
-      whole.decayWeights, whole.timeBias, whole.mixerNorm);
-  submitPrefill(backend, second, shape, rest, label);
-
-  requireSameBytes(second.queries, whole.queries, split * keyBytes,
-                   rest * keyBytes, label + "queries differ after the carry");
-  requireSameBytes(second.keys, whole.keys, split * keyBytes,
-                   rest * keyBytes, label + "keys differ after the carry");
-  requireSameBytes(second.values, whole.values, split * valueBytes,
-                   rest * valueBytes, label + "values differ after the carry");
-  requireSameBytes(second.convolutionOut, whole.convolutionOut, 0,
-                   whole.convolutionOut.sizeBytes(),
-                   label + "convolution carry differs");
-  requireSameBytes(first.recurrentRows, whole.recurrentRows, 0,
-                   split * valueBytes, label + "first-part rows differ");
-  requireSameBytes(second.recurrentRows, whole.recurrentRows,
-                   split * valueBytes, rest * valueBytes,
-                   label + "second-part rows differ");
-  requireSameBytes(second.recurrentOut, whole.recurrentOut, 0,
-                   whole.recurrentOut.sizeBytes(),
-                   label + "recurrent state differs");
-  requireSameBytes(second.hidden, whole.hidden, split * valueBytes,
-                   rest * valueBytes, label + "hidden rows differ");
-  std::cout << label << "byte-identical to the single pass\n";
-}
-
-// A bf16 state's scan computes as the fp32 state's does: from the same state,
-// whose values bf16 holds, its recurrent and hidden rows are the fp32 scan's
-// byte for byte, and the state it stores is the fp32 scan's rounded to
-// nearest even.
+// From a state bf16 holds, a bf16 scan gives the fp32 scan's rows byte for byte and stores its state rounded to even.
 void runBfloatStateCase(MetalBackend &backend, const GdnShape &shape,
-                        uint32_t tokens) {
+                        uint32_t tokens, GdnPrefillPlan plan) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) +
                             " tokens=" + std::to_string(tokens) +
-                            " bf16 state: ";
+                            planName(plan) + " bf16 state: ";
   GdnPrefillBuffers wide = randomPrefill(backend, shape, tokens);
   const uint64_t elements = wide.recurrentIn.sizeBytes() / 4;
   MetalBuffer narrowIn = shared(backend, elements * 2, "bf16 state in");
@@ -501,9 +824,9 @@ void runBfloatStateCase(MetalBackend &backend, const GdnShape &shape,
       backend, shape, tokens, wide.packed, wide.convolutionIn, narrowIn,
       wide.convolutionWeights, wide.decayWeights, wide.timeBias,
       wide.mixerNorm);
-  submitPrefill(backend, wide, shape, tokens, label);
+  submitPrefill(backend, wide, shape, tokens, label, GdnHeadOrder::Grouped, GdnStateFormat::Float32, plan);
   submitPrefill(backend, narrow, shape, tokens, label, GdnHeadOrder::Grouped,
-                GdnStateFormat::BFloat16);
+                GdnStateFormat::BFloat16, plan);
   requireSameBytes(narrow.recurrentRows, wide.recurrentRows, 0,
                    wide.recurrentRows.sizeBytes(),
                    label + "recurrent rows differ from the fp32 scan's");
@@ -517,17 +840,13 @@ void runBfloatStateCase(MetalBackend &backend, const GdnShape &shape,
   std::cout << label << "the fp32 scan's rows and its state rounded\n";
 }
 
-// A lane of a ragged prefill command: its rows among the command's and the
-// rows after which it caches its state, the last of which may be its rows'
-// end.
+// A lane's rows among the command's, and the rows after which it caches its state.
 struct RaggedLane final {
   uint32_t rowBegin = 0;
   uint32_t tokens = 0;
   std::vector<uint32_t> captures;
 };
 
-// One run of a ragged command: the command's row buffers and each lane's
-// final state and, where the run caches them, the states inside its rows.
 struct RaggedRun final {
   GdnPrefillBuffers rows;
   std::vector<MetalBuffer> convolution;
@@ -535,19 +854,12 @@ struct RaggedRun final {
   std::vector<std::vector<GdnPrefillCapture>> captures;
 };
 
-// A prefill that caches states inside its rows runs the prepare and scan
-// dispatches once per run between them, chaining the state through its own
-// output, and the gate once, each cached state's codes following the run
-// that ends at it: ragged lanes in one command, each from the shared
-// starting state, caching one to three states at rows off the sixteen-token
-// scan block, with segments of one and two rows, one also at its rows' end.
-// Each cached state is the state a prefill split there stores, convolution
-// carry byte for byte and its recurrent state's codes as the CPU makes them
-// of the split's state, and the whole command equals the split; with an fp32
-// state, whose segments are invisible, it also equals the single pass.
-void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
+// Ragged lanes that cache states inside their rows and at their end: each is the state a prefill split there stores, and
+// the command equals the split and, by tokens in fp32, the single pass. Blocks stay as near fp64 as the token scan.
+void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format, GdnPrefillPlan plan) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) + " " +
-                            std::string(splash::ops::formatName(format)) + " captured states: ";
+                            std::string(splash::ops::formatName(format)) +
+                            planName(plan) + " captured states: ";
   const std::vector<RaggedLane> lanes{
       {0, 37, {17}}, {37, 1000, {1, 333, 998, 1000}}, {1037, 611, {300, 302}}, {1648, 400, {}}};
   const uint32_t tokens = 2048;
@@ -576,18 +888,20 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     }
     return result;
   };
-  // A run's rows [begin, begin + count) from the given states to the given
-  // states.
   const auto rows = [&](const RaggedRun &target, uint32_t begin, uint32_t count, MetalBuffer convolutionIn,
                         MetalBuffer recurrentIn, MetalBuffer convolutionOut, MetalBuffer recurrentOut) {
     const auto view = [&](const MetalBuffer &buffer, uint64_t rowBytes) {
       return backend.view(buffer, begin * rowBytes, count * rowBytes);
     };
     const GdnPrefillBuffers &r = target.rows;
+    // The scratch's whole blocks reach past the rows, into ones written later.
+    const auto blocks = [&](const MetalBuffer &buffer, uint64_t rowBytes) {
+      return backend.view(buffer, begin * rowBytes, gdnScratchRows(count) * rowBytes);
+    };
     return GdnPrefillBuffers{view(r.packed, uint64_t{shape.packedWidth} * 2), r.convolutionWeights,
-                             std::move(convolutionIn), std::move(convolutionOut), view(r.queries, keyBytes),
-                             view(r.keys, keyBytes), view(r.values, valueBytes), r.decayWeights, r.timeBias,
-                             view(r.decay, uint64_t{shape.valueHeads} * 4),
+                             std::move(convolutionIn), std::move(convolutionOut), blocks(r.keyRows, 2 * keyBytes),
+                             blocks(r.values, valueBytes), r.decayWeights, r.timeBias,
+                             view(r.decay, gateValues(shape) * 4),
                              view(r.beta, uint64_t{shape.valueHeads} * 2), std::move(recurrentIn),
                              std::move(recurrentOut), view(r.recurrentRows, valueBytes), r.mixerNorm,
                              view(r.hidden, valueBytes)};
@@ -611,13 +925,13 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     GDN::addPrefill(capturing, backend,
                     rows(captured, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
                          captured.convolution[lane], captured.recurrent[lane]),
-                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane]);
+                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, captured.captures[lane], true, plan);
     const bool atEnd = !ragged.captures.empty() && ragged.captures.back() == ragged.tokens;
     dispatches += 2 * (ragged.captures.size() - (atEnd ? 1 : 0) + 1) + 1 + ragged.captures.size();
     GDN::addPrefill(whole, backend,
                     rows(single, ragged.rowBegin, ragged.tokens, source.convolutionIn, source.recurrentIn,
                          single.convolution[lane], single.recurrent[lane]),
-                    shape, ragged.tokens, format, GdnHeadOrder::Grouped);
+                    shape, ragged.tokens, format, GdnHeadOrder::Grouped, {}, true, plan);
     MetalBuffer convolution = source.convolutionIn, recurrent = source.recurrentIn;
     uint32_t begin = 0;
     const size_t splitParts = ragged.captures.size() - (atEnd ? 1 : 0) + 1;
@@ -629,7 +943,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
       GDN::addPrefill(parts, backend,
                       rows(split, ragged.rowBegin + begin, end - begin, convolution, recurrent, convolutionOut,
                            recurrentOut),
-                      shape, end - begin, format, GdnHeadOrder::Grouped);
+                      shape, end - begin, format, GdnHeadOrder::Grouped, {}, true, plan);
       convolution = convolutionOut;
       recurrent = recurrentOut;
       begin = end;
@@ -645,12 +959,14 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     requireSameBytes(got, want, 0, want.sizeBytes(), label + what);
   };
   const auto sameRows = [&](const RaggedRun &got, const RaggedRun &want, const std::string &against) {
-    for (const auto &[member, what] :
-         std::initializer_list<std::pair<MetalBuffer GdnPrefillBuffers::*, const char *>>{
-             {&GdnPrefillBuffers::queries, "queries"}, {&GdnPrefillBuffers::keys, "keys"},
-             {&GdnPrefillBuffers::values, "values"}, {&GdnPrefillBuffers::decay, "decay"},
-             {&GdnPrefillBuffers::beta, "beta"}, {&GdnPrefillBuffers::recurrentRows, "recurrent rows"},
-             {&GdnPrefillBuffers::hidden, "hidden rows"}})
+    std::vector<std::pair<MetalBuffer GdnPrefillBuffers::*, const char *>> members{
+        {&GdnPrefillBuffers::recurrentRows, "recurrent rows"}, {&GdnPrefillBuffers::hidden, "hidden rows"}};
+    // The runs in blocks leave no rows of these.
+    if (plan == kTokenScan)
+      members.insert(members.end(), {{&GdnPrefillBuffers::values, "values"},
+                                     {&GdnPrefillBuffers::decay, "decay"},
+                                     {&GdnPrefillBuffers::beta, "beta"}});
+    for (const auto &[member, what] : members)
       same(got.rows.*member, want.rows.*member, std::string(what) + " differ from " + against);
     for (size_t lane = 0; lane < lanes.size(); ++lane) {
       same(got.convolution[lane], want.convolution[lane], "convolution carry differs from " + against);
@@ -677,8 +993,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
       require(std::memcmp(captured.captures[lane][index].recurrent.contents(), codes.data(), codes.size()) == 0,
               label + "cached codes differ from the CPU's of the split's state" + where);
     }
-  // A cached state in the running format (--cached-states exact) captures
-  // the split's state as it is, byte for byte.
+  // --cached-states exact captures the split's state as it is.
   RaggedRun exact = run();
   exact.captures.resize(lanes.size());
   CommandGraph exactCapturing;
@@ -689,7 +1004,7 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
     GDN::addPrefill(exactCapturing, backend,
                     rows(exact, lanes[lane].rowBegin, lanes[lane].tokens, source.convolutionIn, source.recurrentIn,
                          exact.convolution[lane], exact.recurrent[lane]),
-                    shape, lanes[lane].tokens, format, GdnHeadOrder::Grouped, exact.captures[lane], false);
+                    shape, lanes[lane].tokens, format, GdnHeadOrder::Grouped, exact.captures[lane], false, plan);
   }
   submit(exactCapturing);
   for (size_t lane = 0; lane < lanes.size(); ++lane)
@@ -700,17 +1015,27 @@ void runCapturedStatesCase(MetalBackend &backend, const GdnShape &shape, GdnStat
                std::to_string(lanes[lane].captures[index]));
     }
   sameRows(captured, split, "the split");
-  if (format == GdnStateFormat::Float32)
+  const bool invisible = format == GdnStateFormat::Float32 && plan == kTokenScan;
+  if (invisible)
     sameRows(captured, single, "the single pass");
+  if (format == GdnStateFormat::Float32 && plan != kTokenScan)
+    for (size_t lane = 0; lane < lanes.size(); ++lane) {
+      const RaggedLane &ragged = lanes[lane];
+      const RaggedRun tokenRun = run();
+      const GdnPrefillBuffers byToken = rows(tokenRun, ragged.rowBegin, ragged.tokens, source.convolutionIn,
+                                             source.recurrentIn, tokenRun.convolution[lane], tokenRun.recurrent[lane]),
+                              inBlocks = rows(captured, ragged.rowBegin, ragged.tokens, source.convolutionIn,
+                                              source.recurrentIn, captured.convolution[lane], captured.recurrent[lane]);
+      submitPrefill(backend, byToken, shape, ragged.tokens, label);
+      const GdnPrefillBuffers *const scans[] = {&byToken, &inBlocks};
+      const std::vector<ScanError> errors = scanErrors(shape, ragged.tokens, Gates::Mixed, byToken, scans, label);
+      requireNoWorse(errors[1], errors[0], label + "lane " + std::to_string(lane) + ", ");
+    }
   std::cout << label << "each captured state is the split's, and the command "
-            << (format == GdnStateFormat::Float32 ? "the single pass\n" : "the split\n");
+            << (invisible ? "the single pass\n" : "the split\n");
 }
 
-// The tiled head order only moves each value head's output block: over the
-// same inputs, the tiled hidden rows are the grouped ones with head h at
-// (h % heads per key) * key heads + h / heads per key, byte for byte, and the
-// recurrent rows and state are unchanged. Tiled is a GGUF's order, so the
-// norm is F32 as a GGUF stores it.
+// The tiled order moves value head h's block to (h % heads per key) * key heads + h / heads per key, and nothing else.
 void runTiledCase(MetalBackend &backend, const GdnShape &shape,
                   uint32_t tokens) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) +
@@ -745,28 +1070,51 @@ void runTiledCase(MetalBackend &backend, const GdnShape &shape,
   std::cout << label << "byte-identical to the grouped order\n";
 }
 
-// Each buffer the prefill reaches, at its extent and one element short: the
-// packed rows up to the last row's alpha, the four taps of every channel's
-// convolution weights and its three carried rows, the q/k/v and gate rows of
-// every token, a value head's state in its format, and the mixer norm in
-// its type. The prefill captures a state inside its rows, so each run of its
-// dispatches reaches its views' extents, and the captured state's buffers have
-// the state's.
+// Int8 rows from a row inside a row tile on are the quantizer's of the bf16 rows.
+void runGateCodes(MetalBackend &backend, const GdnShape &shape, bool float32, uint32_t tokens) {
+  constexpr uint32_t kFirst = 5;
+  const uint32_t width = shape.valueHeads * kHeadDim, rows = kFirst + tokens,
+                 storage = splash::ops::prefillStorageRows(rows);
+  const GdnPrefillBuffers buffers = randomPrefill(backend, shape, tokens, float32);
+  data<uint16_t>(buffers.packed)[shape.convolutionDimension] = 0x7fc0;
+  submitPrefill(backend, buffers, shape, tokens, "gate codes: ", GdnHeadOrder::Tiled);
+  const MetalBuffer hidden = shared(backend, uint64_t{rows} * width * 2, "hidden rows");
+  std::memcpy(data<uint16_t>(hidden) + uint64_t{kFirst} * width, buffers.hidden.contents(), uint64_t{tokens} * width * 2);
+  for (const LinearInput layout : {LinearInput::Int8Tiles, LinearInput::Int8Tiles64}) {
+    const auto scratch = [&] {
+      return LinearScratch{.input = shared(backend, gguf_prefill_int8_table_bytes(width, storage), "codes"),
+                           .sums = shared(backend, gguf_int8_tiles_sums_bytes(width, storage), "scales")};
+    };
+    const LinearScratch got = scratch(), want = scratch();
+    CommandGraph graph;
+    splash::ops::addGgufPrefillInt8Quantize(graph, hidden, want.input, want.sums, width, rows, storage, layout);
+    splash::ops::addGgufPrefillInt8Quantize(graph, hidden, got.input, got.sums, width, kFirst, storage, layout);
+    GDN::addPrefill(graph, backend, buffers, shape, tokens, GdnStateFormat::Float32, GdnHeadOrder::Tiled, {}, true,
+                    kTokenScan, {got, layout, storage, kFirst});
+    (void)backend.submitCommandAsync(graph.dispatches()).wait();
+    const std::string label = "vh" + std::to_string(shape.valueHeads) + " tokens=" + std::to_string(tokens) + " scale=" +
+                              std::to_string(uint32_t(layout)) + " gate ";
+    requireSameBytes(got.input, want.input, 0, want.input.sizeBytes(), label + "codes differ from the quantizer's");
+    requireSameBytes(got.sums, want.sums, 0, want.sums.sizeBytes(), label + "scales differ from the quantizer's");
+  }
+}
+
+// Each buffer a prefill that captures a state inside its rows reaches is refused one element short.
 void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
-                   GdnStateFormat format) {
-  constexpr uint32_t tokens = 37;
+                   GdnStateFormat format, GdnPrefillPlan plan) {
+  const uint32_t tokens = plan == kTokenScan ? 37 : 117, captured = plan == kTokenScan ? 17 : 57;
   const GdnPrefillBuffers buffers = randomPrefill(backend, shape, tokens, float32);
   const uint64_t valueWidth = uint64_t{shape.valueHeads} * kHeadDim;
-  const uint64_t keyRows = uint64_t{tokens} * shape.keyHeads * kHeadDim * 2;
+  const uint64_t keyRows = gdnScratchRows(tokens) * shape.keyHeads * kHeadDim * 2;
   const uint64_t valueRows = tokens * valueWidth * 2;
   const uint64_t stateElement = splash::ops::elementBytes(format);
   const uint64_t state = valueWidth * kHeadDim * stateElement;
   const uint64_t codes = state_codec_layer_bytes(static_cast<uint32_t>(valueWidth), kHeadDim);
   const uint64_t carried = uint64_t{kCarried} * shape.convolutionDimension * 2;
-  const GdnPrefillCapture capture{17, shared(backend, carried, "captured conv"), shared(backend, codes, "captured codes")};
+  const GdnPrefillCapture capture{captured, shared(backend, carried, "captured conv"), shared(backend, codes, "captured codes")};
   const auto encode = [&](CommandGraph &graph, const GdnPrefillBuffers &changed,
                           const GdnPrefillCapture &capture) {
-    GDN::addPrefill(graph, backend, changed, shape, tokens, format, GdnHeadOrder::Grouped, {&capture, 1});
+    GDN::addPrefill(graph, backend, changed, shape, tokens, format, GdnHeadOrder::Grouped, {&capture, 1}, true, plan);
   };
   for (const auto &[member, bytes, element, what] :
        std::initializer_list<std::tuple<MetalBuffer GdnPrefillBuffers::*, uint64_t, uint64_t, const char *>>{
@@ -780,12 +1128,11 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
             "GDN convolution state"},
            {&GdnPrefillBuffers::convolutionOut, uint64_t{kCarried} * shape.convolutionDimension * 2, 2,
             "GDN next convolution state"},
-           {&GdnPrefillBuffers::queries, keyRows, 2, "GDN query"},
-           {&GdnPrefillBuffers::keys, keyRows, 2, "GDN key"},
-           {&GdnPrefillBuffers::values, valueRows, 2, "GDN value"},
+           {&GdnPrefillBuffers::keyRows, 2 * keyRows, 2, "GDN key"},
+           {&GdnPrefillBuffers::values, gdnScratchRows(tokens) * valueWidth * 2, 2, "GDN value"},
            {&GdnPrefillBuffers::decayWeights, uint64_t{shape.valueHeads} * 4, 4, "GDN decay weight"},
            {&GdnPrefillBuffers::timeBias, uint64_t{shape.valueHeads} * 2, 2, "GDN time bias"},
-           {&GdnPrefillBuffers::decay, uint64_t{tokens} * shape.valueHeads * 4, 4, "GDN decay"},
+           {&GdnPrefillBuffers::decay, tokens * gateValues(shape) * 4, 4, "GDN decay"},
            {&GdnPrefillBuffers::beta, uint64_t{tokens} * shape.valueHeads * 2, 2, "GDN beta"},
            {&GdnPrefillBuffers::recurrentIn, state, stateElement, "GDN recurrent state"},
            {&GdnPrefillBuffers::recurrentOut, state, stateElement, "GDN next recurrent state"},
@@ -818,24 +1165,37 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
 
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
+  // Apple9's kernels for accelerators compute nothing.
+  std::vector<GdnPrefillPlan> blocks{kAluBlocks};
+  if (backend.capabilities().gpuClass() != splash::GpuClass::Apple9)
+    blocks.insert(blocks.end(), {kAcceleratorBlocks, kAcceleratorHalves});
+  std::vector<GdnPrefillPlan> plans{kTokenScan};
+  plans.insert(plans.end(), blocks.begin(), blocks.end());
   for (const GdnShape &shape : splash::test::familyGdnShapes()) {
-    // The reference cases and the fp32 state's extents run norms of each
-    // type the shape's families store; the other cases draw F32 ones.
+    // Each norm type the shape's families store; the other cases draw F32 ones.
     const std::vector<bool> norms = splash::test::familyNorms(shape);
-    for (bool float32 : norms)
-      bufferExtents(backend, shape, float32, GdnStateFormat::Float32);
-    bufferExtents(backend, shape, true, GdnStateFormat::BFloat16);
-    for (bool float32 : norms)
-      for (uint32_t tokens : {1u, 37u, 1000u, 2048u})
+    for (const GdnPrefillPlan &plan : plans) {
+      for (bool float32 : norms)
+        bufferExtents(backend, shape, float32, GdnStateFormat::Float32, plan);
+      bufferExtents(backend, shape, true, GdnStateFormat::BFloat16, plan);
+      for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
+        runCapturedStatesCase(backend, shape, format, plan);
+    }
+    for (bool float32 : norms) {
+      for (uint32_t tokens : {1u, 37u, 1001u, 2048u})
         runCase(backend, shape, tokens, float32);
-    runSplitCase(backend, shape, 2048, 1000);
-    runSplitCase(backend, shape, 37, 17);
-    for (uint32_t tokens : {1u, 37u, 1000u})
+      runGateCodes(backend, shape, float32, 1001);
+    }
+    for (uint32_t tokens : {1u, 37u, 1001u}) {
       runTiledCase(backend, shape, tokens);
-    for (uint32_t tokens : {1u, 37u, 1000u})
-      runBfloatStateCase(backend, shape, tokens);
-    for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
-      runCapturedStatesCase(backend, shape, format);
+      runBfloatStateCase(backend, shape, tokens, kTokenScan);
+    }
+    for (const GdnPrefillPlan &plan : blocks)
+      for (uint32_t tokens : {64u, 1001u}) {
+        runCase(backend, shape, tokens, true, plan);
+        runBfloatStateCase(backend, shape, tokens, plan);
+      }
+    runBlockScans(backend, shape, blocks);
   }
   std::cout << "gdn_metal_test passed\n";
 }

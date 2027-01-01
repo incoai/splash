@@ -62,16 +62,19 @@ class DSparkDraft final {
 public:
   // DSpark of `weights` beside a target whose head is `head`.
   DSparkDraft(const DSparkWeights &weights, const ops::Projection &head, metal::MetalBackend &backend,
-              const ops::ExecutionPlans &operators);
+              const ops::ExecutionPlans &operators, uint32_t lanes);
   ~DSparkDraft();
   DSparkDraft(const DSparkDraft &) = delete;
   DSparkDraft &operator=(const DSparkDraft &) = delete;
 
-  // The scratch a DSpark of `weights` allocates beside a target whose head
-  // is `head`.
+  // The scratch a DSpark of `weights` and `lanes` lanes allocates beside a target whose head is `head`.
   [[nodiscard]] static uint64_t scratchBytes(const DSparkWeights &weights, const ops::Projection &head,
-                                             const ops::ExecutionPlans &operators);
+                                             const ops::ExecutionPlans &operators, uint32_t lanes);
   [[nodiscard]] uint64_t allocatedScratchBytes() const noexcept { return allocated_; }
+  // Every buffer may be released: a cycle writes what it reads of its scratch, and a lane's latents lie in its rings.
+  [[nodiscard]] const std::vector<metal::MetalBuffer> &scratchBuffers() const noexcept { return buffers_; }
+  // What the scratch holds before a command, written at construction and after a restore.
+  void writeScratchConstants();
 
   // The context of `rows` captured rows (buffers.capturedTargetHidden) at
   // positions (uint32 [rows]): DSpark's view of each, into each span's
@@ -91,9 +94,6 @@ public:
   void addContextCommit(metal::CommandGraph &graph, const DSparkCommitBuffers &buffers,
                         std::span<const uint32_t> startPositions, const ops::StepRows &step) const;
 
-  // Lanes of storage of SPLASH_DRAFT_QUERY_ROWS its projections bind of the
-  // arenas in a decode step of `lanes` lanes (ops::Linear::storageRows).
-  [[nodiscard]] uint32_t decodeStorageLanes(uint32_t lanes) const;
   // Each lane's block through the layers and the target's head, its first
   // cacheLengths[lane] positions in its rings; it writes the positions of
   // its blocks' rows, and of the commit's rows of the cycle's step `step`.
@@ -134,6 +134,8 @@ private:
   uint32_t moeRouterFormat_ = ops::QuantizedSegment::kFloat32;
   std::unique_ptr<Scratch> scratch_;
   uint64_t allocated_ = 0;
+  uint32_t lanes_ = 0;
+  std::vector<metal::MetalBuffer> buffers_;
 };
 
 } // namespace splash::model

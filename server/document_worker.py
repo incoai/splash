@@ -1,5 +1,4 @@
-"""Run PDFium in a disposable, sandboxed process with supervised memory and
-time budgets."""
+"""Run PDFium in a disposable, sandboxed process within memory and time budgets."""
 
 import atexit
 import ctypes
@@ -7,43 +6,29 @@ import json
 import math
 import os
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
-from .errors import APIError
+from .errors import APIError, held_on_disk, write_all
 
 MAX_SECONDS = 30.0
 MAX_MEMORY_BYTES = 1024 * 1024 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 POLL_SECONDS = 0.01
-# The folder that holds the server package: the worker runs there, so that -m
-# imports the package however the server was started.
+# The folder that holds the server package, which the worker's -m imports.
 ROOT = Path(__file__).resolve().parents[1]
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-# sandbox-exec's status (EX_OSERR) when it cannot apply the profile or start
-# the interpreter, as inside another sandbox; the worker never exits with it.
+# sandbox-exec's EX_OSERR: it could not apply the profile or start the interpreter.
 SANDBOX_FAILED = 71
-# PDFium parses whatever PDF a request sends, which a model may have fetched
-# from the web, so the worker runs under a profile that refuses all that
-# rendering does without: it reads the system's libraries and fonts (PDFium
-# names ~/Library/Fonts too, but never expands it), the interpreter and the
-# server package, and nothing of the user's; it writes only to the descriptors
-# it is given, and reaches no network, no service and no other program. Of the
-# sysctls it reads those os.uname() needs. The rest it tries (the time zone,
-# the locale's data, the user database, the log) is refused and changes
-# nothing it writes: the pages are byte-identical outside the sandbox. It
-# learns nothing of other processes: kern.procargs2 tells any process of the
-# user another's arguments and the environment it started with, the server's
-# included, and the kernel checks it as process-info-pidinfo, which (deny
-# default) leaves open and (deny process-info*) refuses. Of itself it may
-# learn all: PDFium asks as it loads a page, and stops the worker (SIGTRAP)
-# when refused. _sandbox() adds the interpreter, which it starts, its
-# prefixes, which it reads, and the symbolic links on the way to them.
+# (deny default) leaves kern.procargs2 of other processes open, so process-info is
+# denied by name; PDFium stops (SIGTRAP) unless it may query itself.
 PROFILE = """(version 1)
 (deny default)
 (allow sysctl-read
@@ -62,14 +47,14 @@ PROFILE = """(version 1)
 (deny process-info*)
 (allow process-info* (target self))
 """
-# The most symbolic links the kernel follows in resolving a path (MAXSYMLINKS).
+# The kernel's MAXSYMLINKS.
 MAX_LINKS = 32
 _workers = set()
 _workers_lock = threading.Lock()
 
 
 class _RusageInfo(ctypes.Structure):
-    # Darwin's public rusage_info_v2 layout, queried only for our own child.
+    # Darwin's rusage_info_v2 layout.
     _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [
         (name, ctypes.c_uint64)
         for name in (
@@ -103,7 +88,7 @@ _libproc.proc_pid_rusage.restype = ctypes.c_int
 def _memory_bytes(pid):
     usage = _RusageInfo()
     if _libproc.proc_pid_rusage(pid, 2, ctypes.byref(usage)):
-        raise OSError(ctypes.get_errno(), "cannot inspect document worker")
+        raise OSError(ctypes.get_errno(), "cannot inspect worker")
     return max(usage.resident_size, usage.phys_footprint)
 
 
@@ -119,6 +104,79 @@ def _close_workers():
         workers = tuple(_workers)
     for process in workers:
         _stop(process)
+
+
+class Worker:
+    """A supervised process, stopped when the context is left."""
+
+    def __init__(self, *, name, work, code, max_seconds, max_memory_bytes, remaining):
+        self.name = name
+        self.work = work
+        self.code = code
+        self.max_seconds = max_seconds
+        self.max_memory_bytes = max_memory_bytes
+        self.remaining = remaining
+        self.duration = min(max_seconds, remaining)
+        self.deadline = time.monotonic() + self.duration
+        self.process = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        process = self.process
+        if process is None:
+            return
+        _stop(process)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+        with _workers_lock:
+            _workers.discard(process)
+
+    def start(self, spawn, *arguments, **options):
+        try:
+            self.process = spawn(*arguments, **options)
+        except OSError:
+            raise self._unavailable() from None
+        with _workers_lock:
+            _workers.add(self.process)
+        return self.process
+
+    def check(self):
+        """Raise once the worker is past its deadline or over its memory budget."""
+        if time.monotonic() >= self.deadline:
+            if self.remaining <= self.max_seconds:
+                raise APIError(504, "request timed out", "request_timeout")
+            raise APIError(400, f"{self.work} exceeded the time limit")
+        try:
+            memory = _memory_bytes(self.process.pid)
+        except OSError:
+            if self.process.poll() is not None:
+                return
+            raise APIError(
+                503, f"{self.name} memory measurement failed", self.code
+            ) from None
+        if memory > self.max_memory_bytes:
+            raise APIError(400, f"{self.work} exceeded the memory limit")
+
+    def wait(self):
+        """The worker's exit status once it ends."""
+        while self.process.poll() is None:
+            self.check()
+            try:
+                self.process.wait(timeout=POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.process.returncode == SANDBOX_FAILED:
+            raise self._unavailable()
+        return self.process.returncode
+
+    def failed(self):
+        return APIError(400, f"{self.work} failed or exceeded its resource limit")
+
+    def _unavailable(self):
+        return APIError(503, f"{self.name} could not start", self.code)
 
 
 def _links(path):
@@ -146,30 +204,15 @@ def _links(path):
 
 
 def _sandbox():
-    """sandbox-exec's command that runs the interpreter under PROFILE. Each
-    worker builds its own: an upgrade under a running server moves the real
-    paths it names.
-
-    The kernel checks a path the worker opens by its real path, and each
-    symbolic link it follows to get there as a read of the link: a venv's
-    interpreter is one, and a folder on the way to it or to a prefix may be
-    one. So the profile lets it read its prefixes by their real paths and
-    the links on the way to them, and start the interpreter's real file.
-    A framework build's interpreter, Homebrew's and python.org's, is a
-    launcher: it resolves the folder it was started from, which takes the
-    metadata of each folder on the way, and starts the interpreter in the
-    framework's Python.app. Paths go in as parameters, which need no
-    quoting; -- ends the options."""
+    """The sandbox-exec command that runs the interpreter under PROFILE."""
     prefixes = (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
     links = [link for path in (sys.executable, *prefixes) for link in _links(path)]
     app = Path(sys.base_prefix, "Resources/Python.app/Contents/MacOS/Python")
-    # By their real paths, which the kernel checks: Homebrew's prefix is a link.
+    # The kernel checks real paths, and each symbolic link on the way as a read of it.
+    # A framework build's interpreter is a launcher that starts its Python.app.
     interpreters = [
         os.path.realpath(path) for path in (sys.executable, app) if Path(path).is_file()
     ]
-    # The kernel checks each folder by its real path, the links on the way
-    # apart (links): a folder reached through a link, as /var is, is checked
-    # where the link leads.
     folders = {
         str(folder)
         for path in (sys.executable, os.path.realpath(sys.executable))
@@ -183,10 +226,7 @@ def _sandbox():
     }
 
     def allow(operation, kind, name, paths):
-        """The rule that allows `operation` on each of `paths`, a filter of
-        `kind` each, whose paths go in as the parameters NAME0, NAME1, ...;
-        none for no paths, as an allow without a filter allows the
-        operation everywhere."""
+        """The rule for `paths`; none for no paths, as a bare allow allows all."""
         filters = []
         for index, path in enumerate(dict.fromkeys(paths)):
             parameters[f"{name}{index}"] = path
@@ -210,10 +250,7 @@ def _sandbox():
 
 
 def _start(arguments, source, output):
-    """The interpreter, started with `arguments` as the worker starts: under
-    the sandbox, in ROOT, and with no environment, so that no secret of the
-    server's, such as SPLASH_API_KEY, reaches a process parsing untrusted
-    PDFs; with -B it writes no bytecode, which the profile would refuse."""
+    """Start the sandboxed interpreter, without the environment's secrets."""
     return subprocess.Popen(
         [*_sandbox(), sys.executable, "-B", *arguments],
         stdin=source,
@@ -224,101 +261,64 @@ def _start(arguments, source, output):
     )
 
 
-def render(payload, limits, remaining):
-    """Render a PDF in a worker within the `remaining` seconds of its request,
-    infinite when it has no deadline, and the worker's own time limit."""
-    duration = min(MAX_SECONDS, remaining)
-    deadline = time.monotonic() + duration
-    # TemporaryFile is private and unlinked. File-backed transport also lets
-    # the child enforce its output limit without blocking on a pipe reader.
-    with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output:
-        source.write(payload)
-        source.seek(0)
+def render(payload, budget):
+    """Render a PDF in a worker within what is left of its request's `budget`."""
+    worker = Worker(
+        name="document worker",
+        work="PDF processing",
+        code="document_unavailable",
+        max_seconds=MAX_SECONDS,
+        max_memory_bytes=MAX_MEMORY_BYTES,
+        remaining=budget.remaining_time(),
+    )
+    # A file lets the child enforce its output limit without blocking on a pipe reader.
+    # Left in this order, the worker's process stops before its files close.
+    with ExitStack() as files, worker:
+        with held_on_disk("PDF", worker.code):
+            source = files.enter_context(tempfile.TemporaryFile(buffering=0))
+            write_all(source, payload)
+            source.seek(0)
+        with held_on_disk("rendered PDF", worker.code):
+            output = files.enter_context(tempfile.TemporaryFile())
+        limits = worker.duration, budget.remaining_bytes, budget.remaining_pages
+        worker.start(
+            _start, ["-m", "server.document_worker", *map(str, limits)], source, output
+        )
+        if worker.wait() != 0:
+            raise worker.failed()
+        output.seek(0)
+        encoded = output.read(MAX_OUTPUT_BYTES + 1)
+        if len(encoded) > MAX_OUTPUT_BYTES:
+            raise APIError(400, "rendered PDF exceeds the size limit")
         try:
-            process = _start(
-                ["-m", "server.document_worker", json.dumps(limits), str(duration)],
-                source,
-                output,
-            )
-        except OSError:
+            result = json.loads(encoded)
+        except (ValueError, UnicodeError):
             raise APIError(
-                503, "document worker could not start", "document_unavailable"
+                500,
+                "document worker returned an invalid result",
+                "document_worker_failed",
             ) from None
-        with _workers_lock:
-            _workers.add(process)
-        try:
-            while process.poll() is None:
-                if time.monotonic() >= deadline:
-                    if remaining <= MAX_SECONDS:
-                        raise APIError(504, "request timed out", "request_timeout")
-                    raise APIError(400, "PDF processing exceeded the time limit")
-                try:
-                    memory = _memory_bytes(process.pid)
-                except OSError:
-                    if process.poll() is not None:
-                        break
-                    raise APIError(
-                        503,
-                        "document worker memory measurement failed",
-                        "document_unavailable",
-                    ) from None
-                if memory > MAX_MEMORY_BYTES:
-                    raise APIError(400, "PDF processing exceeded the memory limit")
-                try:
-                    process.wait(timeout=POLL_SECONDS)
-                except subprocess.TimeoutExpired:
-                    pass
-            if process.returncode == SANDBOX_FAILED:
-                raise APIError(
-                    503, "document worker could not start", "document_unavailable"
-                )
-            if process.returncode != 0:
-                raise APIError(
-                    400, "PDF processing failed or exceeded its resource limit"
-                )
-            output.seek(0)
-            encoded = output.read(MAX_OUTPUT_BYTES + 1)
-            if len(encoded) > MAX_OUTPUT_BYTES:
-                raise APIError(400, "rendered PDF exceeds the size limit")
-            try:
-                result = json.loads(encoded)
-            except (ValueError, UnicodeError):
-                raise APIError(
-                    500,
-                    "document worker returned an invalid result",
-                    "document_worker_failed",
-                ) from None
-            if "error" in result:
-                error = result["error"]
-                raise APIError(error["status"], error["message"], error["code"])
-            return result["pages"]
-        finally:
-            _stop(process)
-            with _workers_lock:
-                _workers.discard(process)
+        if "error" in result:
+            error = result["error"]
+            raise APIError(error["status"], error["message"], error["code"])
+        return result["pages"]
 
 
 def main():
-    from .documents import MAX_PDF_BYTES, DocumentBudget, RenderLimits, render_pages
+    from .documents import PNG_THREADS, DocumentBudget, render_pages
 
-    limits = RenderLimits(**json.loads(sys.argv[1]))
-    duration = float(sys.argv[2])
+    duration = float(sys.argv[1])
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES))
-    cpu_seconds = max(1, math.ceil(duration))
+    # The time of all threads counts together.
+    cpu_seconds = max(1, math.ceil(duration)) * (1 + PNG_THREADS)
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
-    # On macOS RLIMIT_AS aliases the advisory RSS limit. The parent instead
-    # measures resident/physical footprint and terminates an over-budget child.
-    budget = DocumentBudget(
-        deadline=time.monotonic() + duration,
-        remaining_bytes=limits.request_bytes,
-        remaining_pages=limits.request_pages,
-    )
+    # The parent stops the worker at `duration`; this ends it where the parent is gone.
+    signal.setitimer(signal.ITIMER_REAL, duration + 1)
+    # macOS does not enforce RLIMIT_AS, so the parent measures the footprint instead.
+    budget = DocumentBudget(time.monotonic() + duration, *map(int, sys.argv[2:]))
     try:
-        payload = sys.stdin.buffer.read(MAX_PDF_BYTES + 1)
-        if len(payload) > MAX_PDF_BYTES:
-            raise APIError(400, "PDF document exceeds the size limit")
-        pages = render_pages(payload, budget, limits)
+        pages = render_pages(sys.stdin.buffer.read(), budget)
         result = {"pages": [asdict(page) for page in pages]}
     except APIError as error:
         result = {

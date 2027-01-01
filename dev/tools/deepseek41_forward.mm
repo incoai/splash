@@ -159,9 +159,8 @@ float f32(uint16_t bits) {
 }
 
 // The rows a buffer of `rows` rows holds: the whole tiles a prefill
-// projection reads, the staged tile's 32 rows up to 32
-// (ops::kMaximumDecodeTileRows) and 128-row tiles past them
-// (Linear::ggufBaseline).
+// projection reads, at most 32 rows up to 32 and whole 32 past them
+// (ops::mostStorageRows), here 128.
 uint32_t pad(uint32_t rows) { return rows <= 32 ? 32 : (rows + 127) / 128 * 128; }
 
 // RoPE's per-pair frequencies: a compressed layer's, base 160000 stretched by
@@ -433,7 +432,7 @@ public:
       // The heads' weights, 32 columns, are no whole 64-row tile: the float
       // projection alone, in 8-column tiles, as a router's.
       ops::addGgufFloat(graph, x, layer.indexer->weights.blocks().segments.front(), iw, R, indexHeads, 0,
-                        ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
+                        ops::FloatOutput::Float32, {ops::FloatTile::Simdgroup});
       ops::LatentIndex::addScores(graph, iqRotated, iw, indexKeys_, positions_, scores, indexHeads, groups_, stride,
                                   ratio, 1.0f / std::sqrt(float(indexDim)) / std::sqrt(float(indexHeads)), R);
       const uint32_t block = d_.candidateBlockGroups, blocks = (groups_ + block - 1) / block;
@@ -570,7 +569,7 @@ private:
   void floatProjection(metal::CommandGraph &graph, const MetalBuffer &input, const ops::Projection &projection,
                        const MetalBuffer &output, uint32_t rows) {
     ops::addGgufFloat(graph, input, projection.blocks().segments.front(), output, rows, projection.outputSize, 0,
-                      ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
+                      ops::FloatOutput::Float32, {ops::FloatTile::Simdgroup});
   }
 
   template <class T> MetalBuffer upload(const std::vector<T> &values) {
@@ -843,7 +842,7 @@ public:
       metal::CommandGraph step;
       ops::Embedding::add(step, token, weights_.markovEmbedding, markov, 1);
       ops::addGgufFloat(step, markov, weights_.markovHead.blocks().segments.front(), bias, 1, vocabulary, 0,
-                        ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
+                        ops::FloatOutput::Float32, {ops::FloatTile::Simdgroup});
       run(step);
       const auto *b = static_cast<const float *>(bias.contents());
       const float *l = rowLogits + size_t(r) * vocabulary;
@@ -987,9 +986,9 @@ int main(int argc, const char *argv[]) {
       const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
       const model::ExpertStoreOptions experts{.memoryBytes = uint64_t(std::stod(argv[4]) * (1ull << 30)),
                                               .readers = readers};
-      model::GgufTargetLoader files(backend, images, model::findTargetGgufs(argv[2]), layout.ggufArchitecture, layout,
+      model::GgufTargetLoader files(backend, images, model::findTargetGgufs(argv[2]), model::ggufTargetPlan(layout),
                                     {}, experts);
-      const model::DeepSeek41Weights weights = model::loadDeepSeek41Weights(backend, layout, files);
+      const model::DeepSeek41Weights weights = model::loadTargetWeights(backend, layout, files);
       std::printf("loaded in %.1f s\n", seconds());
       const bool compared = std::filesystem::exists(reference + "/streams.npy");
       std::optional<Npy> streams;

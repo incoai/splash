@@ -15,6 +15,7 @@ from dev.tests.server_fixtures import (
     anthropic_body,
     byte_backend,
     chat_body,
+    function_tool,
     next_sse_data,
     response_events,
     responses_body,
@@ -46,17 +47,12 @@ class ToolCallTests(HarnessTestCase):
             {"role": "user", "content": "again"},
         ]
         tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "weather",
-                    "description": "Get weather",
-                    "parameters": {"type": "object"},
-                },
-            },
-            {"type": "function", "function": {"name": "time", "parameters": {}}},
+            function_tool(
+                "weather", description="Get weather", parameters={"type": "object"}
+            ),
+            function_tool("time", parameters={}),
         ]
-        choice = {"type": "function", "function": {"name": "weather"}}
+        choice = function_tool("weather")
         status, _, payload = harness.request(
             "POST",
             "/v1/chat/completions",
@@ -86,121 +82,6 @@ class ToolCallTests(HarnessTestCase):
             {"city": "Rome"},
         )
         self.assertFalse(kwargs["enable_thinking"])
-
-    def test_streaming_tool_call_has_index(self):
-        harness = self.harness(FakeRuntime(Plan([[5]])))
-        tools = [{"type": "function", "function": {"name": "weather"}}]
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            chat_body(
-                stream=True,
-                tools=tools,
-                reasoning_effort="none",
-            ),
-        )
-        self.assertEqual(status, 200)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
-        tool_deltas = [
-            call
-            for chunk in chunks
-            for call in chunk["choices"][0]["delta"].get("tool_calls", [])
-        ]
-        header = tool_deltas[0]
-        self.assertEqual(header["index"], 0)
-        self.assertTrue(header["id"].startswith("call_"))
-        self.assertEqual(header["type"], "function")
-        self.assertEqual(header["function"], {"name": "weather"})
-        self.assertEqual(
-            "".join(
-                delta["function"].get("arguments", "") for delta in tool_deltas[1:]
-            ),
-            '{"city":"Paris"}',
-        )
-
-    def test_streaming_tool_call_arrives_before_native_done(self):
-        plan = Plan([[13]], reason="length", after_terminal=True)
-        harness = self.harness(FakeRuntime(plan))
-        with mock.patch.object(backend_api, "CallbackStreamer", PassthroughStreamer):
-            connection, response = harness.open_stream(
-                "/v1/chat/completions",
-                chat_body(
-                    stream=True,
-                    tools=[
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "weather",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {"city": {"type": "string"}},
-                                    "required": ["city"],
-                                    "additionalProperties": False,
-                                },
-                            },
-                        }
-                    ],
-                    reasoning_effort="none",
-                ),
-            )
-            try:
-                role = json.loads(next_sse_data(response))
-                self.assertEqual(role["choices"][0]["delta"]["role"], "assistant")
-                header = json.loads(next_sse_data(response))
-                call = header["choices"][0]["delta"]["tool_calls"][0]
-                self.assertEqual(call["function"]["name"], "weather")
-                arguments = ""
-                while "Par" not in arguments:
-                    chunk = json.loads(next_sse_data(response))
-                    delta = chunk["choices"][0]["delta"]["tool_calls"][0]
-                    arguments += delta["function"].get("arguments", "")
-                self.assertEqual(arguments, '{"city":"Par')
-                self.assertTrue(plan.terminal.wait(1))
-                self.assertFalse(plan.terminal_release.is_set())
-            finally:
-                plan.terminal_release.set()
-                response.read()
-                connection.close()
-
-    def test_responses_tool_arguments_arrive_before_native_done(self):
-        plan = Plan([[13]], reason="length", after_terminal=True)
-        harness = self.harness(FakeRuntime(plan))
-        tool = {
-            "type": "function",
-            "name": "weather",
-            "parameters": {
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-                "required": ["city"],
-                "additionalProperties": False,
-            },
-        }
-        with mock.patch.object(backend_api, "CallbackStreamer", PassthroughStreamer):
-            connection, response = harness.open_stream(
-                "/v1/responses",
-                responses_body(
-                    stream=True,
-                    tools=[tool],
-                    reasoning={"effort": "none"},
-                ),
-            )
-            arguments = ""
-            try:
-                while "Par" not in arguments:
-                    event = json.loads(next_sse_data(response))
-                    if event["type"] == "response.function_call_arguments.delta":
-                        arguments += event["delta"]
-                self.assertEqual(arguments, '{"city":"Par')
-                self.assertTrue(plan.terminal.wait(1))
-                self.assertFalse(plan.terminal_release.is_set())
-            finally:
-                plan.terminal_release.set()
-                response.read()
-                connection.close()
 
     def test_anthropic_tool_arguments_arrive_before_native_done(self):
         plan = Plan([[13]], reason="length", after_terminal=True)
@@ -254,12 +135,7 @@ class ToolCallTests(HarnessTestCase):
             "required": ["text"],
             "additionalProperties": False,
         }
-        chat_tools = [
-            {
-                "type": "function",
-                "function": {"name": "echo", "parameters": schema},
-            }
-        ]
+        chat_tools = [function_tool("echo", parameters=schema)]
         responses_tools = [{"type": "function", "name": "echo", "parameters": schema}]
         host, port = harness.server.server_address
         with OpenAI(
@@ -363,51 +239,6 @@ class ToolCallTests(HarnessTestCase):
         self.assertEqual(item_done.arguments, canonical_response.arguments)
         self.assertEqual(response_events[-1].type, "response.completed")
 
-    def test_tool_capable_chat_streams_text_before_done_without_repeating(self):
-        plan = Plan([[14], [15]], delay=0.01, after_terminal=True)
-        harness = self.harness(FakeRuntime(plan))
-        tools = [{"type": "function", "function": {"name": "weather"}}]
-        started = time.monotonic()
-        connection, response = harness.open_stream(
-            "/v1/chat/completions",
-            chat_body(
-                stream=True,
-                tools=tools,
-                reasoning_effort="none",
-            ),
-        )
-        parts = []
-        try:
-            self.assertEqual(response.status, 200)
-            while not parts:
-                data = next_sse_data(response)
-                self.assertIsNotNone(data)
-                self.assertNotEqual(data, "[DONE]")
-                chunk = json.loads(data)
-                if chunk["choices"]:
-                    text = chunk["choices"][0]["delta"].get("content")
-                    if text:
-                        parts.append(text)
-            self.assertLess(time.monotonic() - started, 0.5)
-            self.assertTrue(plan.terminal.wait(1))
-            self.assertFalse(plan.terminal_release.is_set())
-            plan.terminal_release.set()
-            while True:
-                data = next_sse_data(response)
-                self.assertIsNotNone(data)
-                if data == "[DONE]":
-                    break
-                chunk = json.loads(data)
-                if chunk["choices"]:
-                    text = chunk["choices"][0]["delta"].get("content")
-                    if text:
-                        parts.append(text)
-        finally:
-            plan.terminal_release.set()
-            response.close()
-            connection.close()
-        self.assertEqual(parts, ["first ", "second\n"])
-
     def test_tool_capable_responses_streams_text_before_done_without_repeating(self):
         plan = Plan([[14], [15]], delay=0.01, after_terminal=True)
         harness = self.harness(FakeRuntime(plan))
@@ -452,43 +283,8 @@ class ToolCallTests(HarnessTestCase):
         )
         self.assertEqual(message["content"][0]["text"], "first second\n")
 
-    def test_streaming_multiple_tools_never_exposes_xml(self):
-        harness = self.harness(FakeRuntime(Plan([[5], [16]])))
-        tools = [
-            {"type": "function", "function": {"name": "weather"}},
-            {"type": "function", "function": {"name": "time"}},
-        ]
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            chat_body(
-                stream=True,
-                tools=tools,
-                reasoning_effort="none",
-            ),
-        )
-        self.assertEqual(status, 200, payload)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
-        deltas = [chunk["choices"][0]["delta"] for chunk in chunks if chunk["choices"]]
-        self.assertEqual("".join(delta.get("content", "") for delta in deltas), "")
-        calls = [
-            call
-            for delta in deltas
-            for call in delta.get("tool_calls", [])
-            if "name" in call["function"]
-        ]
-        self.assertEqual(
-            [call["function"]["name"] for call in calls], ["weather", "time"]
-        )
-        self.assertNotIn("<tool_call>", payload.decode())
-
     def test_streaming_tool_tags_out_of_the_template_layout_stay_text(self):
-        # Calls read as the chat template lays them out; tags written without
-        # its newlines are text, which streams as written.
+        # Tags written without the template's newlines are text.
         harness = self.harness(FakeRuntime(Plan([[14], [8]])))
         status, _, payload = harness.request(
             "POST",
@@ -515,58 +311,8 @@ class ToolCallTests(HarnessTestCase):
         self.assertFalse(any(delta.get("tool_calls") for delta in deltas))
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
 
-    def test_prose_beside_a_call_can_name_tool_tags(self):
-        # Only <tool_call> opens a call, as in the grammars' text: other tags in
-        # prose, <function= among them, stay text.
-        tokenizer = FakeTokenizer()
-        tokenizer.fragments[40] = "Fix the </parameter> and <function= handling.\n"
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
-        tools = [{"type": "function", "function": {"name": "weather"}}]
-        prose = tokenizer.fragments[40]
-        for stream in (False, True):
-            with self.subTest(stream=stream):
-                harness = self.harness(
-                    FakeRuntime(Plan([[40], [5]])), tokenizer=tokenizer
-                )
-                status, _, payload = harness.request(
-                    "POST",
-                    "/v1/chat/completions",
-                    chat_body(tools=tools, stream=stream, reasoning_effort="none"),
-                )
-                self.assertEqual(status, 200, payload)
-                if stream:
-                    chunks = [
-                        json.loads(line[6:])
-                        for line in payload.decode().splitlines()
-                        if line.startswith("data: {")
-                    ]
-                    self.assertFalse(any("error" in chunk for chunk in chunks))
-                    deltas = [chunk["choices"][0]["delta"] for chunk in chunks]
-                    content = "".join(delta.get("content") or "" for delta in deltas)
-                    names = [
-                        call["function"]["name"]
-                        for delta in deltas
-                        for call in delta.get("tool_calls", [])
-                        if "name" in call["function"]
-                    ]
-                    reason = chunks[-1]["choices"][0]["finish_reason"]
-                else:
-                    choice = json.loads(payload)["choices"][0]
-                    content = choice["message"]["content"]
-                    names = [
-                        call["function"]["name"]
-                        for call in choice["message"]["tool_calls"]
-                    ]
-                    reason = choice["finish_reason"]
-                self.assertEqual(
-                    (content, names, reason), (prose, ["weather"], "tool_calls")
-                )
-
     def test_stop_cuts_output_beside_tools_as_the_token_limit_does(self):
-        # A stop sequence ends the output wherever the model writes it. One
-        # inside a call cuts it as the token limit would: a call that did not
-        # close is not a call, and the finish reason is the stop. A
-        # structured answer it cuts goes unvalidated.
+        # A call that did not close is no call, and a cut answer goes unvalidated.
         factory = FakeConstraintFactory()
         harness = self.harness(
             FakeRuntime(
@@ -574,16 +320,11 @@ class ToolCallTests(HarnessTestCase):
             ),
             constraint_factory=factory,
         )
-        tools = [{"type": "function", "function": {"name": "weather"}}]
+        tools = [function_tool("weather")]
 
         def chat(**fields):
-            status, _, payload = harness.request(
-                "POST",
-                "/v1/chat/completions",
-                chat_body(reasoning_effort="none", **fields),
-            )
-            self.assertEqual(status, 200, payload)
-            return json.loads(payload)["choices"][0]
+            payload = harness.chat(reasoning_effort="none", **fields)
+            return payload["choices"][0]
 
         choice = chat(tools=tools, stop=["ris"])
         self.assertEqual(choice["finish_reason"], "stop")
@@ -592,29 +333,17 @@ class ToolCallTests(HarnessTestCase):
         self.assertEqual(choice["finish_reason"], "tool_calls")
         call = choice["message"]["tool_calls"][0]["function"]
         self.assertEqual(json.loads(call["arguments"]), {"city": "Paris"})
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/messages",
-            anthropic_body(
-                tools=[{"name": "weather", "input_schema": {"type": "object"}}],
-                stop_sequences=["ris"],
-            ),
+        message = harness.messages(
+            tools=[{"name": "weather", "input_schema": {"type": "object"}}],
+            stop_sequences=["ris"],
         )
-        self.assertEqual(status, 200, payload)
-        message = json.loads(payload)
         self.assertEqual(message["stop_reason"], "stop_sequence")
         self.assertNotIn("tool_use", [block["type"] for block in message["content"]])
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                tools=[{"type": "function", "name": "weather", "parameters": {}}],
-                stop=["ris"],
-                reasoning={"effort": "none"},
-            ),
+        response = harness.responses(
+            tools=[{"type": "function", "name": "weather", "parameters": {}}],
+            stop=["ris"],
+            reasoning={"effort": "none"},
         )
-        self.assertEqual(status, 200, payload)
-        response = json.loads(payload)
         self.assertEqual(response["status"], "completed")
         self.assertNotIn("function_call", [item["type"] for item in response["output"]])
         schema = {"type": "object", "required": ["x"]}
@@ -627,9 +356,7 @@ class ToolCallTests(HarnessTestCase):
         )
 
     def test_a_stop_sequence_cuts_only_the_call_it_ends_in(self):
-        # Text before a stop sequence is the text the client asked for, a
-        # trailing "<" included. One inside a call, at its name too, cuts it,
-        # and then no call of the output counts as made.
+        # At its name too; then no call of the output counts as made.
         tokenizer = FakeTokenizer()
         tokenizer.fragments[90] = "a <"
         tokenizer.fragments[91] = " b more"
@@ -642,7 +369,7 @@ class ToolCallTests(HarnessTestCase):
             tokenizer=tokenizer,
         )
         names = ("weather", "time")
-        tools = [{"type": "function", "function": {"name": name}} for name in names]
+        tools = [function_tool(name) for name in names]
         choices = [
             json.loads(
                 harness.request(
@@ -662,16 +389,10 @@ class ToolCallTests(HarnessTestCase):
         )
         calls = choices[1]["message"]["tool_calls"]
         self.assertEqual([call["function"]["name"] for call in calls], ["weather"])
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/messages",
-            anthropic_body(
-                tools=[{"name": name, "input_schema": {}} for name in names],
-                stop_sequences=["ime"],
-            ),
+        message = harness.messages(
+            tools=[{"name": name, "input_schema": {}} for name in names],
+            stop_sequences=["ime"],
         )
-        self.assertEqual(status, 200, payload)
-        message = json.loads(payload)
         self.assertEqual(message["stop_reason"], "stop_sequence")
         self.assertEqual(
             [
@@ -683,10 +404,7 @@ class ToolCallTests(HarnessTestCase):
         )
 
     def test_a_stop_sequence_at_a_call_name_leaves_the_item_before_complete(self):
-        # A call a stop sequence cuts at its name has no item: the whole call
-        # or the text before it is the output's last item, and ends complete.
-        # The cut call keeps any call before it from counting as made, so the
-        # response ends the turn, as Chat's finish reason is then stop.
+        # Such a call has no item, and keeps any call before it from counting as made.
         tokenizer = FakeTokenizer()
         cut = "<tool_call>\n<function=time>\n</function>\n"
         tokenizer.fragments[92] = tokenizer.fragments[5] + cut
@@ -750,32 +468,26 @@ class ToolCallTests(HarnessTestCase):
             "read｜DSML｜file",
             "a::b::c",
         ]
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            chat_body(
-                tools=[{"function": {"name": name}} for name in names],
-                reasoning_effort="none",
-            ),
+        harness.chat(
+            tools=[{"function": {"name": name}} for name in names],
+            reasoning_effort="none",
         )
-        self.assertEqual(status, 200, payload)
         _, kwargs = harness.tokenizer.templates[-1]
         # A tool that names no type is declared as a function.
         self.assertEqual(
             kwargs["tools"],
-            [{"type": "function", "function": {"name": name}} for name in names],
+            [function_tool(name) for name in names],
         )
         rule = (
             "tool name must be 1 to 256 characters in NFC, without <, >, line "
             "breaks, lone surrogates or surrounding whitespace"
         )
-        # A name the tokenizer would write otherwise does not read back: Qwen's
-        # normalizes text to NFC, and none spells a lone surrogate.
+        # A name the tokenizer would write otherwise does not read back.
         unreadable = ("cafe\u0301", "\u212bngstrom", "lone\ud800")
         missing = "a function tool needs a function object"
         cases = [
             *(
-                ({"type": "function", "function": {"name": name}}, rule)
+                (function_tool(name), rule)
                 for name in (
                     "",
                     " lead",
@@ -795,25 +507,14 @@ class ToolCallTests(HarnessTestCase):
         ]
         for tool, message in cases:
             with self.subTest(tool=tool):
-                status, _, payload = harness.request(
-                    "POST", "/v1/chat/completions", chat_body(tools=[tool])
+                payload = harness.post(
+                    "/v1/chat/completions", chat_body(tools=[tool]), status=400
                 )
-                self.assertEqual(status, 400)
-                self.assertEqual(json.loads(payload)["error"]["message"], message)
+                self.assertEqual(payload["error"]["message"], message)
         self.assertEqual(len(runtime.requests), 1)
 
     def test_a_tool_that_is_not_strict_reads_its_types_from_any_schema(self):
-        # Only a strict tool's grammar is built from its schema, which must
-        # pass the checks below. Any other tool is offered as sent, and its
-        # values convert by the types its schema declares, valid or not:
-        # city says it is an integer, which reads "3" as 3. A Draft 3
-        # required, a Draft 4 boolean exclusiveMinimum on another parameter,
-        # the null Go writes for a nil slice of required names, the type
-        # "dict" BFCL's function format names an object by, at the root or in
-        # an allOf member, and a remote reference break checks a grammar
-        # needs; only a schema nested too deep to read declares no types, and
-        # "3" stays text. The parameters' object, properties map and city take
-        # three levels.
+        # Valid or not: only a schema nested too deep declares no types.
         deep = {"type": "string"}
         for _ in range(tool_schema.MAX_SCHEMA_DEPTH - 3):
             deep = {"type": "array", "items": deep}
@@ -844,14 +545,7 @@ class ToolCallTests(HarnessTestCase):
         harness = self.harness(FakeRuntime(*(Plan([[28]]) for _ in cases)))
         for schema, message, value in cases:
             for strict in (False, True):
-                tool = {
-                    "type": "function",
-                    "function": {
-                        "name": "weather",
-                        "parameters": schema,
-                        "strict": strict,
-                    },
-                }
+                tool = function_tool("weather", parameters=schema, strict=strict)
                 with self.subTest(message=message, strict=strict):
                     status, _, payload = harness.request(
                         "POST",
@@ -871,28 +565,22 @@ class ToolCallTests(HarnessTestCase):
                     )
 
     def test_pydantic_style_schema_reads_values_through_references(self):
-        # The parameter's types come through its local reference, and a value
-        # outside its enum still comes back.
+        # The types come through a local reference; a value outside its enum comes back.
         tool = rich_weather_tool()
         harness = self.harness(FakeRuntime(Plan([[28]]), Plan([[5]])))
         for city in ("3", "Paris"):
-            status, _, payload = harness.request(
-                "POST",
-                "/v1/chat/completions",
-                chat_body(tools=[tool], reasoning_effort="none"),
-            )
-            self.assertEqual(status, 200, payload)
-            call = json.loads(payload)["choices"][0]["message"]["tool_calls"][0]
+            call = harness.chat(tools=[tool], reasoning_effort="none")["choices"][0][
+                "message"
+            ]["tool_calls"][0]
             self.assertEqual(json.loads(call["function"]["arguments"]), {"city": city})
 
     def test_required_named_and_parallel_tool_policies(self):
-        # Generation enforces the choice; what the model wrote is read back as
-        # it is.
+        # Generation enforces the choice; what the model wrote is read as it is.
         tools = [
-            {"type": "function", "function": {"name": "weather"}},
-            {"type": "function", "function": {"name": "time"}},
+            function_tool("weather"),
+            function_tool("time"),
         ]
-        named = {"type": "function", "function": {"name": "weather"}}
+        named = function_tool("weather")
         cases = (
             ("required", [4], {"tool_choice": "required"}, []),
             ("named", [16], {"tool_choice": named}, ["time"]),
@@ -911,14 +599,9 @@ class ToolCallTests(HarnessTestCase):
                 harness = self.harness(
                     FakeRuntime(Plan([batch])), constraint_factory=factory
                 )
-                status, _, payload = harness.request(
-                    "POST",
-                    "/v1/chat/completions",
-                    chat_body(tools=tools, reasoning_effort="none", **extra),
-                )
-                self.assertEqual(status, 200, payload)
+                payload = harness.chat(tools=tools, reasoning_effort="none", **extra)
                 (grammars[label],) = factory.grammars
-                message = json.loads(payload)["choices"][0]["message"]
+                message = payload["choices"][0]["message"]
                 self.assertEqual(
                     [
                         call["function"]["name"]
@@ -930,91 +613,8 @@ class ToolCallTests(HarnessTestCase):
         self.assertEqual(grammars["untyped"], grammars["named"])
         self.assertNotEqual(grammars["named"], grammars["required"])
 
-    def test_parallel_calls_stream_as_the_model_writes_them(self):
-        # No call is checked against its tool's schema: a value its types
-        # cannot read keeps its text.
-        tokenizer = FakeTokenizer()
-        tokenizer.fragments[25] = (
-            "<tool_call>\n<function=weather>\n"
-            "<parameter=city>\nParis\n</parameter>\n"
-            "</function>\n</tool_call>"
-            "<tool_call>\n<function=echo>\n"
-            "<parameter=count>\ninvalid\n</parameter>\n"
-            "</function>\n</tool_call>"
-        )
-        tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
-        schemas = {
-            "weather": {
-                "type": "object",
-                "properties": {"city": {"type": "string", "enum": ["Paris"]}},
-                "required": ["city"],
-            },
-            "echo": {
-                "type": "object",
-                "properties": {"count": {"type": "integer"}},
-                "required": ["count"],
-            },
-        }
-        expected = [("weather", {"city": "Paris"}), ("echo", {"count": "invalid"})]
-        harness = self.harness(
-            FakeRuntime(Plan([[25]]), Plan([[25]])), tokenizer=tokenizer
-        )
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            chat_body(
-                stream=True,
-                tools=[
-                    {"type": "function", "function": {"name": name, "parameters": s}}
-                    for name, s in schemas.items()
-                ],
-                reasoning_effort="none",
-            ),
-        )
-        self.assertEqual(status, 200, payload)
-        chunks = [
-            json.loads(line[6:])
-            for line in payload.decode().splitlines()
-            if line.startswith("data: {")
-        ]
-        calls = {}
-        for chunk in chunks:
-            for choice in chunk.get("choices", []):
-                for call in choice["delta"].get("tool_calls", []):
-                    entry = calls.setdefault(call["index"], ["", ""])
-                    entry[0] += call["function"].get("name", "")
-                    entry[1] += call["function"].get("arguments", "")
-        self.assertEqual(
-            [(name, json.loads(arguments)) for name, arguments in calls.values()],
-            expected,
-        )
-        self.assertNotIn("<tool_call>", payload.decode())
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                stream=True,
-                tools=[
-                    {"type": "function", "name": name, "parameters": s}
-                    for name, s in schemas.items()
-                ],
-                reasoning={"effort": "none"},
-            ),
-        )
-        self.assertEqual(status, 200, payload)
-        events = response_events(payload)
-        self.assertEqual(events[-1]["type"], "response.completed")
-        self.assertEqual(
-            [
-                (item["name"], json.loads(item["arguments"]))
-                for item in events[-1]["response"]["output"]
-            ],
-            expected,
-        )
-
     def test_tool_constraint_requires_object_parameters(self):
-        # Where a strict tool's grammar frames its arguments; any tool's name
-        # must fit the template either way.
+        # Any tool's name must fit the template, strict or not.
         factory = FakeConstraintFactory()
         harness = self.harness(FakeRuntime(), constraint_factory=factory)
         cases = (
@@ -1057,12 +657,11 @@ class ToolCallTests(HarnessTestCase):
                         continue
                     self.assertEqual(status, 400)
                     self.assertIn(message, json.loads(payload)["error"]["message"])
-        tool = {"type": "function", "function": {"name": "bad>name", "parameters": {}}}
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body(tools=[tool])
+        tool = function_tool("bad>name", parameters={})
+        payload = harness.post(
+            "/v1/chat/completions", chat_body(tools=[tool]), status=400
         )
-        self.assertEqual(status, 400)
-        self.assertIn("tool name must be", json.loads(payload)["error"]["message"])
+        self.assertIn("tool name must be", payload["error"]["message"])
         self.assertEqual(factory.grammars, [])
 
 

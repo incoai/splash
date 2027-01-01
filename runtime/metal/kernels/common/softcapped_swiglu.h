@@ -5,11 +5,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// A SwiGLU whose sigmoid sees the raw gate g while softcaps bound its linear
-// gate factor and its up value u:
-// GateCap tanh(g / GateCap) * sigmoid(g) * UpCap tanh(u / UpCap), in fp32,
-// the factors in that order. The caps are a compiled MoE routing's
-// (ops::kCompiledMoeRoutings); tanh is the precise one.
+struct MoeSiluGate {
+  static float value(float up, float gate) { return up * splash_silu(gate); }
+};
+// The sigmoid sees the raw gate; only the linear factors are softcapped.
 template <uint GateCap, uint UpCap> struct SoftcappedSwiglu {
   static float value(float up, float gate) {
     const float gate_cap = float(GateCap), up_cap = float(UpCap);
@@ -18,9 +17,7 @@ template <uint GateCap, uint UpCap> struct SoftcappedSwiglu {
   }
 };
 
-// A SwiGLU whose experts clamp their inputs, as DeepSeek-V4.1's do: up to
-// [-Limit, Limit] and the gate to at most Limit, then up * silu(gate), in
-// fp32. The limit is a compiled MoE routing's (ops::kCompiledMoeRoutings).
+// DeepSeek-V4.1's: up clamped to [-Limit, Limit] and the gate to at most Limit, then up * silu(gate) in fp32.
 template <uint Limit> struct ClampedSwiglu {
   static float value(float up, float gate) {
     const float limit = float(Limit);

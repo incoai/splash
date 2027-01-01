@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Security
 import Testing
 
 @testable import Splash
@@ -37,7 +38,7 @@ struct CatalogTests {
         #expect(catalog.name(of: "someone/Other-4bit") == "Other-4bit")
         #expect(Catalog.variant(of: "someone/Other-GGUF:Q8_0") == "Q8_0")
         #expect(Catalog.variant(of: "mlx-community/Other-4bit") == "MLX")
-        #expect(Catalog.variant(of: "someone/Other-4bit") == "Other-4bit")
+        #expect(Catalog.variant(of: "someone/Other-4bit") == "someone")
         // Model files on this Mac, by their folder.
         #expect(catalog.name(of: "/a/mlx-models/Qwen3-8B.gguf") == "Qwen3-8B")
         #expect(Catalog.variant(of: "/a/mlx-models/Qwen3-8B.gguf") == "mlx-models")
@@ -115,8 +116,7 @@ struct ServeSettingsTests {
                 "--port", "8100", "--offline", "--language-only"])
     }
 
-    /// Listening on every network, the server accepts this Mac's .local name, once, which the API
-    /// address it gives other devices names; on this Mac alone, neither.
+    /// Listening on every network, the server accepts this Mac's .local name, once, which its API address names.
     @Test func givesOtherDevicesThisMacsLocalName() {
         var settings = ServeSettings(values: ["--port": "8100", "--host": "0.0.0.0"])
         #expect(settings.serveArguments(model: "a/b", localName: "mymac.local").suffix(2) == ["--allowed-host", "mymac.local"])
@@ -130,8 +130,7 @@ struct ServeSettingsTests {
     }
 
     @Test func leavesOutOptionsTheOthersLeaveNoEffect() {
-        // An SSD cache that is off keeps nothing, writes nothing and has no folder; the first other
-        // name needs one.
+        // An SSD cache that is off keeps nothing and has no folder; the first other name needs one.
         let off = ServeSettings(values: ["--max-cache-disk": "0", "--persistent-cache": "true", "--cache-dir": "/tmp/c",
                                          "--max-cache-disk-writes": "100G", "--announce-served-name": "true"])
         #expect(off.serveArguments(model: "a/b") == ServeSettings(values: ["--max-cache-disk": "0"]).serveArguments(model: "a/b"))
@@ -168,22 +167,19 @@ struct ServeSettingsTests {
         #expect(LaunchOption.all.allSatisfy { $0.applies(all) && $0.lacks(all) == nil })
     }
 
-    /// Flint's options, as the runtime reports its family: no vision, recurrent state, PLE table,
-    /// sparse KV, Neural Engine or thinking switch.
-    static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
+    /// Flint's options, as the runtime reports its family.
+    static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
                                               "--disable-ane", "--recalibrate-ane", "--max-image-pixels", "--default-reasoning-effort",
                                               "--strict-thinking"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
-    static let moe = ModelFamily(unusable: ["--ple-memory", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane"],
+    static let moe = ModelFamily(unusable: ["--ple-memory", "--ple-file-cache", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane"],
                                  contextTokens: 262_144, maxContextTokens: 1_010_000)
-    /// Inkling 2's options, as the runtime reports its family: no recurrent state, PLE table,
-    /// sparse KV, Neural Engine or thinking switch.
-    static let inkling = ModelFamily(unusable: ["--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
+    /// Inkling 2's options, as the runtime reports its family.
+    static let inkling = ModelFamily(unusable: ["--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
                                                 "--disable-ane", "--recalibrate-ane", "--strict-thinking"],
                                      contextTokens: 1_010_000, maxContextTokens: 1_010_000)
 
-    /// One thinking end text serves every model: its `</think>` stands for the close of a model
-    /// that closes its thinking otherwise, Inkling 2's, whose server takes it as that close.
+    /// Its `</think>` stands for the close of a model that closes its thinking otherwise, as Inkling 2 does.
     @Test func aThinkingEndTextStartsEveryModelThatTakesABudget() {
         let settings = ServeSettings(values: ["--thinking-token-budget": "4096",
                                               "--thinking-end-text": "Now the answer. </think>"])
@@ -212,12 +208,11 @@ struct ServeSettingsTests {
         #expect(settings.differs(from: other, model: "a/b", family: .unknown))
         // The card leaves them out, and the bands of parts left empty.
         #expect(LaunchOptions.options(.memory, for: Self.flint).map(\.flag)
-            == ["--weights", "--kv-format", "--expert-memory"])
-        // Weights is kept only for a model some of whose weights Auto would load otherwise: left
-        // out for one that has none and for one whose record doesn't say, which starts without it.
+            == ["--weights", "--kv-format", "--expert-memory", "--expert-file-cache"])
+        // Weights is kept only for a model some of whose weights Auto would load otherwise.
         for quantizable in [false, nil] as [Bool?] {
             #expect(LaunchOptions.options(.memory, for: Self.flint.weights(quantizable: quantizable)).map(\.flag)
-                == ["--kv-format", "--expert-memory"])
+                == ["--kv-format", "--expert-memory", "--expert-file-cache"])
             #expect(ServeSettings(values: ["--weights": "auto"], apiKey: "k")
                 .usable(by: Self.flint.weights(quantizable: quantizable)).values.isEmpty)
         }
@@ -229,8 +224,7 @@ struct ServeSettingsTests {
             == ["--disable-ane", "--recalibrate-ane"])
     }
 
-    /// A context length longer than the model picked serves stays kept for a model that serves it,
-    /// and a start passes Auto; none is longer than `splash serve` takes.
+    /// It stays kept for a model that serves it, and a start passes Auto; none is longer than `splash serve` takes.
     @Test func aContextLengthPastTheModelsMostIsKeptButNotPassed() {
         let long = ServeSettings(values: ["--max-context": "1000000"])
         #expect(long.usable(by: Self.flint).serveArguments(model: "a/b") == ["serve", "--model", "a/b", "--port", "8000", "--offline"])
@@ -245,52 +239,53 @@ struct ServeSettingsTests {
         #expect(ContextLength.parse("5M") == nil && ContextLength.parse("1048577") == nil)
     }
 
-    /// The 4-bit KV cache goes only to a model of a family trained with it, as its report's
-    /// `kv_formats` names: any other model, or one whose family is not known yet, starts on 8-bit,
-    /// and its menu leaves the choice out.
+    /// Any other model, or one whose family is not known yet, starts on 8-bit, and its menu leaves the choice out.
     @Test func fourBitKvGoesOnlyToAFamilyTrainedWithIt() {
-        var qwen4 = Self.moe, flashNext = Self.moe
-        qwen4.kvFormats = ["int8", "bf16", "nvfp4"]
-        flashNext.kvFormats = ["int8", "bf16"]
-        let fourBit = ServeSettings(values: ["--kv-format": "nvfp4"])
+        let qwen4 = ModelFamily(kvFormats: ["int8", "bf16", "nvfp4"])
+        let muse = ModelFamily(kvFormats: ["int8", "bf16", "q4_gs32_zpf16"])
+        let flashNext = ModelFamily(kvFormats: ["int8", "bf16"])
         let plain = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
-        #expect(fourBit.usable(by: qwen4).serveArguments(model: "a/b") == plain + ["--kv-format", "nvfp4"])
-        #expect(fourBit.usable(by: flashNext).serveArguments(model: "a/b") == plain)
-        #expect(fourBit.usable(by: .unknown).serveArguments(model: "a/b") == plain)
-        #expect(flashNext.refusal("--kv-format", "nvfp4") == "The model picked was not trained with this KV cache; it starts on 8-bit.")
-        #expect(qwen4.refusal("--kv-format", "nvfp4") == nil && flashNext.refusal("--kv-format", "bf16") == nil)
         let option = LaunchOption.all.first { $0.flag == "--kv-format" }
-        #expect(option?.choices(for: qwen4).map(\.value) == ["bf16", "nvfp4"])
-        #expect(option?.choices(for: flashNext).map(\.value) == ["bf16"])
+        for (family, other, format) in [(qwen4, muse, "nvfp4"), (muse, qwen4, "q4_gs32_zpf16")] {
+            let fourBit = ServeSettings(values: ["--kv-format": format])
+            #expect(family.refusal("--kv-format", format) == nil)
+            #expect(fourBit.usable(by: family).serveArguments(model: "a/b") == plain + ["--kv-format", format])
+            #expect(option?.choices(for: family).map(\.value) == [nil, "bf16", format])
+            for unsupported in [other, flashNext, .unknown] {
+                #expect(fourBit.usable(by: unsupported).serveArguments(model: "a/b") == plain)
+                #expect(unsupported.refusal("--kv-format", format) == "The model picked was not trained with this KV cache; it starts on 8-bit.")
+            }
+        }
+        #expect(flashNext.refusal("--kv-format", "bf16") == nil)
+        #expect(option?.choices(for: flashNext).map(\.value) == [nil, "bf16"])
     }
 
-    /// The app takes the context lengths `splash serve` takes: its ceiling is the server's
-    /// MAX_CONTEXT_TOKENS.
-    @Test func theAppTakesTheContextLengthsSplashServeTakes() throws {
-        let options = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/serve_options.py")
-        let source = try String(contentsOf: options, encoding: .utf8)
-        let bound = try #require(source.firstMatch(of: /(?m)^MAX_CONTEXT_TOKENS = ([\d_]+)$/))
-        #expect(Int(bound.1.replacing("_", with: "")) == ContextLength.ceiling)
+    /// The whole number `server/<file>` gives `name`, as a constant or a field.
+    static func served(_ name: String, in file: String = "serve_options.py") throws -> Int {
+        let path = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/" + file)
+        let source = try String(contentsOf: path, encoding: .utf8)
+        let line = try #require(source.firstMatch(of: try Regex("(?m)^ *\\Q\(name)\\E ?= ?([0-9_]+),?$", as: (Substring, Substring).self)))
+        return try #require(Int(line.1.replacing("_", with: "")))
     }
 
-    /// The app’s Checkpoint interval starts at, and takes no spacing below, those of `splash serve`:
-    /// DEFAULT_CACHE_HISTORY_SPACING and MIN_CACHE_HISTORY_SPACING.
-    @Test func theAppTakesTheHistorySpacingSplashServeTakes() throws {
-        let options = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/serve_options.py")
-        let source = try String(contentsOf: options, encoding: .utf8)
-        let standard = try #require(source.firstMatch(of: /(?m)^DEFAULT_CACHE_HISTORY_SPACING = (\d+)$/))
-        let floor = try #require(source.firstMatch(of: /(?m)^MIN_CACHE_HISTORY_SPACING = (\d+)$/))
-        #expect(Int(standard.1) == HistorySpacing.standard)
-        #expect(Int(floor.1) == HistorySpacing.floor)
-    }
-
-    /// The app takes the GPU shares `splash serve` takes: its least is the server's
-    /// LEAST_GPU_SHARE_PERCENT.
-    @Test func theAppTakesTheGpuSharesSplashServeTakes() throws {
-        let protocolSource = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/protocol.py")
-        let source = try String(contentsOf: protocolSource, encoding: .utf8)
-        let least = try #require(source.firstMatch(of: /(?m)^LEAST_GPU_SHARE_PERCENT = (\d+)$/))
-        #expect(Int(least.1) == GpuShare.least)
+    /// The app takes the values `splash serve` takes: the server's own ceilings, floors and defaults.
+    @Test func theAppTakesTheValuesSplashServeTakes() throws {
+        #expect(try Self.served("MAX_CONTEXT_TOKENS") == ContextLength.ceiling)
+        #expect(try Self.served("DEFAULT_CONCURRENT_REQUESTS") == ServeSettings.defaultConcurrentRequests)
+        #expect(try Self.served("MAX_CONCURRENT_REQUESTS") == ServeSettings.mostConcurrentRequests)
+        #expect(try Self.served("DEFAULT_QUEUE_SIZE") == ServeSettings.leastQueueSize)
+        #expect(try Self.served("MAX_QUEUE_SIZE") == ServeSettings.mostQueueSize)
+        #expect(try Self.served("DEFAULT_CACHE_HISTORY_SPACING") == HistorySpacing.standard)
+        #expect(try Self.served("MIN_CACHE_HISTORY_SPACING") == HistorySpacing.floor)
+        #expect(try Self.served("LEAST_GPU_SHARE_PERCENT", in: "protocol.py") == GpuShare.least)
+        #expect(try Self.served("loop_stall_ms", in: "protocol.py") == DecodeGap.most)
+        #expect(try Self.served("DEFAULT_DECODE_GAP_MS") == DecodeGap.standard)
+        let requests = try #require(LaunchOption.all.first { $0.flag == "--max-concurrent-requests" })
+        #expect(requests.choices(for: .unknown).first?.title == String(ServeSettings.defaultConcurrentRequests))
+        let option = try #require(LaunchOption.all.first { $0.flag == "--decode-gap" })
+        #expect(option.choices(for: .unknown).first?.title == "\(DecodeGap.standard) ms")
+        #expect(["1", "250", "30000"].allSatisfy(option.accepts))
+        #expect(["0", "-250", "30001", "37.5", "1e300", "1e-300", "5e-324", "250ms", ""].allSatisfy { !option.accepts($0) })
     }
 
     @Test func energyModeUsesTheSameSharesAndLoopIsAdvanced() throws {
@@ -304,6 +299,56 @@ struct ServeSettingsTests {
         #expect(choices.map(\.value) == ["75", "50"] && choices.map(\.title) == ["Balanced", "Power Saver"])
         #expect(custom == nil && choices.last.flatMap { Int($0.value) } == GpuShare.least)
         #expect(["100", "60", "49", "40", "10"].allSatisfy { !option.accepts($0) })
+    }
+
+    @Test func fileCachesFollowTheModelAndKeepTheirOwnDefaults() throws {
+        let expert = "--expert-file-cache", ple = "--ple-file-cache"
+        let both = ModelFamily()
+        let options = LaunchOptions.options(.memory, for: both)
+        let experts = try #require(options.first { $0.flag == expert })
+        let table = try #require(options.first { $0.flag == ple })
+        #expect(experts.choices(for: both).first?.title == "Off" && experts.choices(for: both).map(\.value) == [nil, "on"])
+        #expect(table.choices(for: both).first?.title == "Auto" && table.choices(for: both).map(\.value) == [nil, "on", "off"])
+
+        let saved = ServeSettings(values: [expert: "on", ple: "off"])
+        let plain = ServeSettings().serveArguments(model: "a/b")
+        for family in [ModelFamily.unknown, ModelFamily(unusable: [expert, ple, "--expert-memory", "--ple-memory"])] {
+            #expect(!LaunchOptions.options(.memory, for: family).contains { $0.flag == expert || $0.flag == ple })
+            #expect(saved.usable(by: family).serveArguments(model: "a/b") == plain)
+            #expect(saved.defaults(for: family) == saved)
+        }
+        #expect(saved.usable(by: Self.moe).serveArguments(model: "a/b") == plain + [expert, "on"])
+        #expect(saved.usable(by: both).serveArguments(model: "a/b") == plain + [expert, "on", ple, "off"])
+        #expect(saved.defaults(for: both).serveArguments(model: "a/b") == plain)
+    }
+
+    @Test func fileCachesShareTheirSourceRows() throws {
+        let expert = "--expert-file-cache", ple = "--ple-file-cache"
+        let saved = ServeSettings(values: [expert: "on", ple: "off"])
+        for family in [ModelFamily(), Self.moe, ModelFamily.unknown] {
+            let group = try #require(LaunchOptions.groups(for: family, settings: saved).first { $0.id == .memory })
+            #expect(!group.rows.contains { $0.flag == expert || $0.flag == ple })
+            let caches = group.rows.compactMap { parent in
+                group.fileCache(for: parent).map { [parent.flag, $0.flag] }
+            }
+            let expected = [["--expert-memory", expert], ["--ple-memory", ple]].filter { family.uses($0[1]) }
+            #expect(caches == expected)
+            #expect(group.count == expected.count)
+        }
+    }
+
+    @Test func loadingAllWeightsDisablesOnlyTheirFileCache() throws {
+        for (memory, cache, other) in [("--expert-memory", "--expert-file-cache", "--ple-file-cache"),
+                                      ("--ple-memory", "--ple-file-cache", "--expert-file-cache")] {
+            let option = try #require(LaunchOption.all.first { $0.flag == cache })
+            var settings = ServeSettings(values: [memory: "off", cache: "on", other: "on", "--max-cache-disk": "0"])
+            #expect(option.lacks(settings) != nil)
+            let arguments = settings.serveArguments(model: "a/b")
+            #expect(!arguments.contains(cache) && arguments.contains(other))
+            settings[memory] = "2G"
+            #expect(option.applies(settings))
+            #expect(settings.serveArguments(model: "a/b").contains(cache))
+        }
     }
 
     @Test func loopNeedsAnIdentifiedCompatibleFamily() throws {
@@ -340,8 +385,7 @@ struct ServeSettingsTests {
         #expect(!LaunchOptions.groups(for: hidden, settings: settings).contains { $0.id == .inference })
     }
 
-    /// Restore Defaults acts on the options the card shows the model picked; the values kept for
-    /// those it leaves out stay, and the API key; alone they don't offer it.
+    /// The values kept for options the card leaves out stay, and the API key; alone they don't offer it.
     @Test func defaultsAreRestoredForTheOptionsShown() {
         let hidden = ServeSettings(values: ["--state-format": "bf16"], apiKey: "k")
         let set = ServeSettings(values: ["--state-format": "bf16", "--expert-memory": "16G"], apiKey: "k")
@@ -356,17 +400,17 @@ struct ServeSettingsTests {
         #expect(ContextLength.message(.unknown).contains("YaRN"))
     }
 
-    /// The Activation precision menu names the family's own default as its default item and offers the
-    /// other value; a start passes neither that default nor a value kept that equals it.
+    /// A start passes neither the family's own default nor a value kept that equals it.
     @Test func theActivationsMenuNamesTheFamilysDefault() throws {
         let activations = try #require(LaunchOption.all.first { $0.flag == "--activations" })
         var inkling = Self.moe
         inkling.activations = "bf16"
         var qwen = Self.moe
         qwen.activations = "auto"
-        #expect(activations.standard(for: inkling) == "16-bit" && activations.choices(for: inkling).map(\.value) == ["auto"])
-        #expect(activations.standard(for: qwen) == "Auto" && activations.choices(for: qwen).map(\.value) == ["bf16"])
-        #expect(activations.standard(for: .unknown) == "Auto" && activations.choices(for: .unknown).map(\.value) == ["bf16"])
+        for (family, values) in [(inkling, ["auto", nil]), (qwen, [nil, "bf16"]), (.unknown, [nil, "bf16"])] {
+            #expect(activations.choices(for: family).map(\.title) == ["Auto", "16-bit"])
+            #expect(activations.choices(for: family).map(\.value) == values)
+        }
         let kept = ServeSettings(values: ["--activations": "bf16"], apiKey: nil)
         #expect(!kept.usable(by: inkling).serveArguments(model: "a/b").contains("--activations"))
         #expect(kept.usable(by: qwen).serveArguments(model: "a/b").contains("bf16"))
@@ -374,39 +418,41 @@ struct ServeSettingsTests {
         #expect(family.activations == "bf16" && family.standard("--weights") == nil)
     }
 
-    /// Thinking offers what the model picked's own chat template renders, as its record says: its
-    /// default named and left out of the choices, No Thinking, and only the efforts it tells
-    /// apart; one whose efforts all render alike has thinking on and off. An effort the model
-    /// doesn't have is not passed. A model whose record doesn't say has every effort.
+    /// As its record says: the efforts its template tells apart, or thinking on and off; none for a record that doesn't say.
     @Test func thinkingOffersTheEffortsTheModelHas() throws {
         let thinking = try #require(LaunchOption.all.first { $0.flag == "--default-reasoning-effort" })
+        func menu(_ family: ModelFamily) -> [String] {
+            thinking.choices(for: family).map { $0.value == nil ? "\($0.title), default" : $0.title }
+        }
         let levels = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["low", "medium", "xhigh"], standard: "xhigh"))
-        #expect(thinking.standard(for: levels) == "Extra High")
         // In the Chat's order, most to least and No Thinking last, the default in its own place.
-        #expect(thinking.choices(for: levels).map(\.title) == ["Medium", "Low", "No Thinking"] && levels.standardIndex("--default-reasoning-effort") == 0)
-        let inkling = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["minimal", "low", "medium", "high", "xhigh"], standard: "high"))
-        #expect(thinking.choices(for: inkling).map(\.title) == ["Extra High", "Medium", "Low", "Minimal", "No Thinking"])
-        #expect(inkling.standardIndex("--default-reasoning-effort") == 1 && Self.moe.standardIndex("--default-reasoning-effort") == 0)
+        #expect(menu(levels) == ["Extra High, default", "Medium", "Low", "No Thinking"])
+        let inkling = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["minimal", "low", "medium", "high", "xhigh"], standard: "high", off: true))
+        #expect(menu(inkling) == ["Extra High", "High, default", "Medium", "Low", "Minimal", "No Thinking"])
         let kept = ServeSettings(values: ["--default-reasoning-effort": "max"], apiKey: nil)
         #expect(!kept.usable(by: levels).serveArguments(model: "a/b").contains("--default-reasoning-effort"))
         #expect(ServeSettings(values: ["--default-reasoning-effort": "xhigh"], apiKey: nil).usable(by: levels).values.isEmpty)
         #expect(ServeSettings(values: ["--default-reasoning-effort": "low"], apiKey: nil).usable(by: levels).values.count == 1)
         let on = Self.moe.thinking(ModelReasoning(thinks: true, efforts: [], standard: nil))
-        #expect(thinking.standard(for: on) == "Thinking" && thinking.choices(for: on).map(\.title) == ["No Thinking"])
+        #expect(menu(on) == ["Thinking, default", "No Thinking"])
         #expect(kept.usable(by: on).values.isEmpty)
+        // An effort the Chat kept under another template turns it on.
+        #expect(on.reasoning?.level("high") == "medium" && on.reasoning?.level("none") == "none")
+        // A model without a none is offered none; one the Chat or the option kept is its least effort.
+        let always = Self.moe.thinking(ModelReasoning(thinks: true, efforts: ["low", "high", "max"], standard: "high", off: false))
+        #expect(menu(always) == ["Max", "High, default", "Low"])
+        #expect(always.reasoning?.level("none") == "low" && levels.reasoning?.level("none") == "none")
+        #expect(ServeSettings(values: ["--default-reasoning-effort": "none"], apiKey: nil).usable(by: always).values
+            == ["--default-reasoning-effort": "low"])
         let off = Self.moe.thinking(ModelReasoning(thinks: false, efforts: [], standard: nil))
-        #expect(thinking.standard(for: off) == "No Thinking")
-        #expect(thinking.choices(for: off).map(\.value) == ["medium"] && thinking.choices(for: off).map(\.title) == ["Thinking"])
-        #expect(off.standardIndex("--default-reasoning-effort") == 1 && on.standardIndex("--default-reasoning-effort") == 0)
-        #expect(thinking.standard(for: Self.moe) == "Model’s Default" && thinking.choices(for: Self.moe).count == 7)
+        #expect(menu(off) == ["Thinking", "No Thinking, default"] && thinking.choices(for: off).first?.value == "medium")
+        #expect(menu(Self.moe).first == "Model’s Default, default" && menu(Self.moe).count == 8)
         #expect(kept.usable(by: Self.moe).values.count == 1)
-        let record = try JSONDecoder().decode(ModelReasoning.self, from: Data(#"{"thinks": true, "efforts": ["low"], "default": "low"}"#.utf8))
-        #expect(record == ModelReasoning(thinks: true, efforts: ["low"], standard: "low"))
+        let record = try JSONDecoder().decode(ModelReasoning.self, from: Data(#"{"thinks": true, "efforts": ["low"], "default": "low", "off": false}"#.utf8))
+        #expect(record == ModelReasoning(thinks: true, efforts: ["low"], standard: "low", off: false))
     }
 
-    /// The sampling fields keep their settings as the option keeps them, so that what 1.7.3's one
-    /// field kept reads into them and a start passes each; an empty field passes nothing. Each
-    /// takes the server's forms and ranges, and shows what the model picked's requests get.
+    /// What 1.7.3's one field kept reads into them, and an empty field passes nothing.
     @Test func theSamplingFieldsKeepTheOptionsPairs() throws {
         let old = "temperature=0.6, top_k=20"
         #expect(Sampling.values(old) == ["temperature": "0.6", "top_k": "20"])
@@ -438,6 +484,8 @@ struct ServeSettingsTests {
         oversized.sampling = ["top_k": 1e100]
         #expect(Sampling.placeholder(topK, oversized) == String(1e100))
         #expect(Sampling.more.map { Sampling.placeholder($0, qwen) } == ["0", "0", "1", "0"])
+        qwen.sampling?["min_p"] = 0.005
+        #expect(Sampling.placeholder(minP, qwen) == "0.005")
         let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}"#.utf8))
         #expect(family.sampling?["top_k"] == 20)
         // Qwen3.5-122B-A10B's temperature of 0.6, as its family's record writes it, shows as written.
@@ -445,8 +493,7 @@ struct ServeSettingsTests {
         #expect(Sampling.main.map { Sampling.placeholder($0, large) } == ["0.6", "0.95", "20"])
     }
 
-    /// The context menu offers the lengths the model picked serves, 1M tokens where YaRN stretches
-    /// its window that far, and a length past its window says so under it.
+    /// 1M tokens where YaRN stretches its window that far; a length past its window says so under it.
     @Test func theContextMenuOffersTheLengthsTheModelServes() throws {
         let context = try #require(LaunchOption.all.first { $0.flag == "--max-context" })
         #expect(context.choices(for: Self.moe).last?.title == "1M tokens")
@@ -472,6 +519,16 @@ struct ServeSettingsTests {
 
     @Test func offersMemoryLimitsBelowTheMacs() {
         #expect(ServeSettings.memoryLimits(memory: 36) == [8, 12, 16, 24, 32])
+    }
+
+    @Test func offersManyConcurrentRequestsPast36GB() throws {
+        #expect(ServeSettings.concurrencyLimits(memory: 24) == [1, 2, 8, 16])
+        #expect(ServeSettings.concurrencyLimits(memory: 36) == [1, 2, 8, 16])
+        #expect(ServeSettings.concurrencyLimits(memory: 48) == [1, 2, 8, 16, 32, 64])
+        // Any count up to the engine's 64 may be typed, the menu's or another.
+        let option = try #require(LaunchOption.all.first { $0.flag == "--max-concurrent-requests" })
+        #expect(["3", "7", "12", "64"].allSatisfy(option.accepts))
+        #expect(!["0", "65", "many"].contains(where: option.accepts))
     }
 
     @Test func wordsAStartFailureByItsClass() {
@@ -525,9 +582,7 @@ struct ServeSettingsTests {
         }
     }
 
-    /// A start that failed for want of memory offers the start that would fit: under a memory
-    /// limit, the least limit the options offer that holds what it needs, or none where none does;
-    /// with a context length set, Auto. Other failures offer none.
+    /// Under a memory limit, the least that holds what it needs; with a context length set, Auto. Other failures offer none.
     @Test func aFailureForWantOfMemoryOffersTheStartThatWouldFit() {
         func failure(_ kind: String, _ bound: String?, required: Int64? = nil) -> ServeRecord.Failure {
             ServeRecord.Failure(kind: kind, message: "", bound: bound, required_bytes: required, budget_bytes: nil,
@@ -549,9 +604,7 @@ struct ServeSettingsTests {
             == ["Start with 12 GB", "Start Without a Limit", "Start with Auto Context"])
     }
 
-    /// Model files on this Mac that Splash couldn't prepare or serve offer the start without the
-    /// projector or draft chosen for them, where it passed either, as either may be what failed;
-    /// without, taking them off the list.
+    /// Without the projector or draft chosen for them, either of which may be what failed; else taking them off the list.
     @Test func aFailureOfModelFilesOffersTheStartWithoutWhatWasChosenForThem() {
         let failure = ServeRecord.Failure(kind: "model", message: "", bound: nil, required_bytes: nil, budget_bytes: nil,
                                           plan_context_tokens: nil)
@@ -583,7 +636,8 @@ struct ServeSettingsTests {
         let defaults = UserDefaults.kept(in: folder)
         #expect(ServeSettings.current(defaults).values.isEmpty)
         let settings = ServeSettings(values: ["--port": "9000", "--max-context": "100000", "--max-memory": "20G",
-                                              "--allowed-host": "mymac.local", "--allow-idle-sleep": "true"])
+                                              "--allowed-host": "mymac.local", "--allow-idle-sleep": "true",
+                                              "--expert-file-cache": "on", "--ple-file-cache": "off"])
         settings.save(defaults)
         #expect(ServeSettings.current(defaults) == settings)
         defaults.set(["--port": "70000", "--max-context": "-1", "--max-memory": "lots", "--nope": "1",
@@ -591,8 +645,7 @@ struct ServeSettingsTests {
         #expect(ServeSettings.current(defaults).values == ["--kv-format": "bf16"])
     }
 
-    /// Finish thinking was a switch in earlier versions: one kept on reads as Always, and a start passes
-    /// nothing at its default, Off.
+    /// A switch in earlier versions: one kept on reads as Always, and a start passes nothing at its default, Off.
     @Test func finishThinkingKeptOnReadsAsAlways() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -610,6 +663,20 @@ struct ServeSettingsTests {
         }
     }
 
+    /// Earlier versions took any number.
+    @Test func aQueueSizeKeptAboveTheLargestBecomesTheLargest() {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = UserDefaults.kept(in: folder)
+        for (kept, read) in [("64", "64"), ("3000", "3000"), ("3001", "3000"), ("4096", "3000")] {
+            defaults.set(["--queue-size": kept, "--port": "8100"], forKey: Preference.launchOptions)
+            #expect(ServeSettings.current(defaults).values == ["--queue-size": read, "--port": "8100"])
+        }
+        #expect(ServeSettings.current(defaults).serveArguments(model: "a/b").suffix(2) == ["--queue-size", "3000"])
+        defaults.set(["--queue-size": "0"], forKey: Preference.launchOptions)
+        #expect(ServeSettings.current(defaults).values.isEmpty)
+    }
+
     @Test func typedValuesTakeServesForms() throws {
         func custom(_ flag: String) throws -> LaunchOption.Value {
             let option = try #require(LaunchOption.all.first { $0.flag == flag })
@@ -623,17 +690,17 @@ struct ServeSettingsTests {
         #expect(try custom("--max-memory").parse("40") == "40G")
         #expect(try custom("--expert-memory").parse("2.5 g") == "2.5G")
         #expect(try custom("--expert-memory").parse("lots") == nil)
+        #expect(try custom("--expert-memory").parse("16") == nil)
+        #expect(try custom("--max-cache-disk").parse("48000000000") == "48000000000")
         #expect(try custom("--idle-release").parse("45M") == "45m")
         #expect(try custom("--port").parse("0") == nil)
         #expect(try custom("--served-model-name").parse("gpt-4o,  o3 ") == "gpt-4o, o3")
-        // The sampling defaults the server takes (parse_sampling_default): a setting it names, top_k
-        // a whole number; a value out of range is the server's to refuse.
+        // The defaults the server takes (parse_sampling_default); a value out of range is the server's to refuse.
         let sampling = try custom("--sampling-default")
         #expect(sampling.parse("temperature=0.7  top_k=20,min_p=0") == "temperature=0.7, top_k=20, min_p=0")
         #expect(sampling.parse("top_k=-1") == "top_k=-1" && sampling.parse("top_p=5") == "top_p=5")
         #expect(["temp=0.7", "top_k=0.5", "top_k=", "=0.7", "temperature=0.7=1", "temperature", ""].allSatisfy { sampling.parse($0) == nil })
-        // A value typed in is one the option takes, as kept and read back: every example, and the
-        // menu's choices.
+        // Every example, and the menu's choices.
         for option in LaunchOption.all {
             switch option.kind {
             case .choice(_, let choices, let custom):
@@ -658,9 +725,15 @@ struct ServeSettingsTests {
         #expect(origins.warning(ServeSettings(values: ["--allowed-origin": "a.example"])) == nil)
     }
 
-    /// Whether this session can write the login Keychain, which is locked over SSH.
+    /// A service of one test's own in the login Keychain, apart from the user's.
+    static func ownKeychain() -> Keychain { Keychain(service: "Splash Tests \(UUID().uuidString)") }
+
+    /// Whether this session can write the login Keychain, which is locked over SSH and not asked there.
     static let keychainWritable: Bool = {
-        let keychain = Keychain.forTests()
+        var session = SecuritySessionId(), attributes = SessionAttributeBits()
+        guard SessionGetInfo(callerSecuritySession, &session, &attributes) == errSecSuccess,
+              attributes.contains(.sessionHasGraphicAccess) else { return false }
+        let keychain = ownKeychain()
         guard (try? keychain.write("probe")) != nil else { return false }
         try? keychain.write(nil)
         return true
@@ -668,7 +741,7 @@ struct ServeSettingsTests {
 
     @Test(.enabled(if: keychainWritable, "the login Keychain is locked, as over SSH"))
     func keepsTheKeyInTheKeychain() throws {
-        let keychain = Keychain.forTests()
+        let keychain = Self.ownKeychain()
         defer { try? keychain.write(nil) }
         #expect(try keychain.read() == nil)
         try keychain.write("first")
@@ -682,32 +755,29 @@ struct ServeSettingsTests {
 
 @MainActor
 struct AppStateTests {
-    @Test(.enabled(if: ServeSettingsTests.keychainWritable, "the login Keychain is locked, as over SSH"))
-    func keepsTheKeyTheOptionsHave() throws {
-        let keychain = Keychain.forTests()
-        defer { try? keychain.write(nil) }
+    @Test func keepsTheKeyTheOptionsHave() throws {
+        let keychain = MemoryKeychain()
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-state-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        try keychain.write("first")
+        keychain.write("first")
         let state = AppState(runtime: Runtime(root: root), folders: .init(in: root.appending(path: "Chats")), keychain: keychain,
                              defaults: .kept(in: root), shell: { .bare })
         #expect(state.options.apiKey == "first" && state.keyProblem == nil)
         // Kept once typed, not at each key.
         state.options.apiKey = "second"
-        #expect(try keychain.read() == "first")
+        #expect(keychain.read() == "first")
         state.keepKey()
-        #expect(try keychain.read() == "second")
+        #expect(keychain.read() == "second")
         // A key changed elsewhere is read again.
-        try keychain.write("third")
+        keychain.write("third")
         state.readKey()
         #expect(state.options.apiKey == "third")
         state.options.apiKey = nil
         state.keepKey()
-        #expect(try keychain.read() == nil)
+        #expect(keychain.read() == nil)
     }
 
-    /// No app a test builds writes in the user's Library: its logs, chats and drafts are in its
-    /// own folder.
+    /// No app a test builds writes in the user's Library.
     @Test func noTestsAppReachesTheUsersPlaces() throws {
         let (state, folder) = AppState.forTests()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -724,9 +794,7 @@ struct AppStateTests {
         }
     }
 
-    /// A start's settings say whether its model takes Weights, as its record's
-    /// `quantizable_weights` says, which a failure for want of this Mac's memory names
-    /// (`Server.problem`); a model whose record doesn't say doesn't.
+    /// As its record's `quantizable_weights` says, which a failure for want of memory names (`Server.problem`).
     @Test func aStartsSettingsSayWhetherItsModelTakesWeights() async throws {
         let fake = try FakeRuntime("splash-takes-weights", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -745,8 +813,7 @@ struct AppStateTests {
         #expect(!state.settings(for: "mlx-community/Qwen3.8-27B-4bit").takesWeights)
     }
 
-    /// What model files on this Mac start with besides is kept as it is set, joins the settings
-    /// their start uses, and goes with them off the list.
+    /// It joins the settings their start uses, and goes with them off the list.
     @Test func keepsWhatModelFilesStartWith() throws {
         let fake = try FakeRuntime("splash-model-files", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -880,6 +947,16 @@ struct AppStateTests {
         #expect(again.components(.lora).isEmpty && again.components(.draft) == [draft])
         // Missing files must be diagnosed on start, never silently revert to an unadapted model.
         #expect(again.settings(for: hub).lora == adapter.path)
+        try FileManager.default.createDirectory(atPath: adapter.path, withIntermediateDirectories: false)
+        await again.refresh().value
+        #expect(again.components(.lora) == [adapter])
+        // Downloaded again where a listing did not find it, it is offered at once.
+        try FileManager.default.removeItem(atPath: adapter.path)
+        await again.refresh().value
+        again.downloadComponent(.lora, repo: repo, for: hub)
+        try await waitFor(!again.installer.running, "the adapter downloaded again")
+        await again.listed()
+        #expect(again.components(.lora) == [adapter])
 
         try "raise SystemExit(1)".write(to: script, atomically: true, encoding: .utf8)
         again.downloadComponent(.draft, repo: "owner/other", for: local.path)
@@ -925,9 +1002,7 @@ struct AppStateTests {
         #expect(state.settings(for: id).lora == "/previous")
     }
 
-    /// A check for updates says what the installer reports it found last: that the model is up
-    /// to date or updated, or that it couldn't be checked or updated, whatever downloaded; nothing
-    /// where the installer reported nothing.
+    /// Whatever downloaded; nothing where the installer reported nothing.
     @Test func aCheckForUpdatesSaysWhatItFound() async throws {
         let fake = try FakeRuntime("splash-check", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -953,7 +1028,7 @@ struct AppStateTests {
             try await waitFor(!state.installer.running, "the check")
             #expect(state.installer.finished?.model == "a/b" && state.installer.finished?.result == .checked(outcome))
         }
-        state.installer.dismissFinished()
+        state.installer.dismiss()
         #expect(state.installer.finished == nil)
         // A check that fetches a draft alone counts it, as the model's own download has not begun.
         let fetched = fake.root.appending(path: "fetched")
@@ -977,14 +1052,17 @@ struct AppStateTests {
         #expect(state.installer.finished == nil)
     }
 
-    /// Deleting a model runs the installer's removal, says what it freed, and lists the models
-    /// again; a removal the installer refuses says why, and lists them again too, as one that
-    /// failed may have removed the model all the same.
+    /// A removal the installer refuses says why, and lists the models again, as it may have removed the model all the same.
     @Test func deletingAModelRunsTheInstallersRemoval() async throws {
         let fake = try FakeRuntime("splash-delete", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
         try fake.install("a/b")
         try fake.install("c/d")
+        // The model alone names an installation with Text only too.
+        let models = Runtime(root: fake.root).models
+        let textOnly = models.appending(path: ".selections/\(Runtime.textOnlySelection("a/b"))")
+        try FileManager.default.createDirectory(at: textOnly.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: models.appending(path: "a/b"), to: textOnly)
         let state = fake.state()
         defer { state.quit() }
         await state.launch()
@@ -992,12 +1070,11 @@ struct AppStateTests {
         #expect(state.isInstalled("a/b"))
         // An installer whose removal takes the model's installation away, as `remove` does.
         let installer = fake.root.appending(path: "install/models.py")
-        let models = Runtime(root: fake.root).models
         try """
         import json, shutil, sys
         if sys.argv[-1] != "remove" or sys.argv[-2] != "a/b":
             sys.exit(2)
-        shutil.rmtree("\(models.appending(path: "a/b").path)")
+        shutil.rmtree("\(textOnly.path)")
         print(json.dumps({"event": "removed", "bytes": 1}), flush=True)
         """.write(to: installer, atomically: true, encoding: .utf8)
         // Not while the launch still looks through the Hugging Face cache for models.
@@ -1019,15 +1096,14 @@ struct AppStateTests {
         raise SystemExit(1)
         """.write(to: installer, atomically: true, encoding: .utf8)
         #expect(state.isInstalled("c/d"))
-        state.installer.remove("c/d")
+        state.installer.start("c/d", .removal)
         #expect(state.installer.finished == nil)
         try await waitFor(!state.installer.running, "the refusal")
         #expect(state.installer.failure?.message == "c/d is being served: stop it, then remove it")
         try await waitFor(!state.isInstalled("c/d"), "the list")
     }
 
-    /// A failed removal can leave a model unlisted without deleting its selection, or fail
-    /// after unlinking it. Only the latter should forget the target's overrides on reinstall.
+    /// Only a removal that failed after unlinking the model forgets the target's overrides on reinstall.
     @Test(arguments: [false, true])
     func failedRemovalFollowsTheRequestedSelection(textOnly: Bool) async throws {
         let fake = try FakeRuntime("splash-unlink", launcher: "stepped_server")
@@ -1037,12 +1113,14 @@ struct AppStateTests {
         try fake.install(model)
         try fake.install(other)
         let models = Runtime(root: fake.root).models
-        let selection = textOnly ? ".selections/" + Runtime.textOnlySelection(model) : model
-        let link = models.appending(path: selection)
+        let textOnlyLink = models.appending(path: ".selections/" + Runtime.textOnlySelection(model))
+        let link = textOnly ? textOnlyLink : models.appending(path: model)
         let assembly = fake.root.appending(path: "assembly")
         try manager.moveItem(at: models.appending(path: model), to: assembly)
-        try manager.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try manager.createSymbolicLink(at: link, withDestinationURL: assembly)
+        try manager.createDirectory(at: textOnlyLink.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for each in Set([textOnlyLink, link]) {
+            try manager.createSymbolicLink(at: each, withDestinationURL: assembly)
+        }
 
         let state = fake.state()
         defer { state.quit() }
@@ -1071,7 +1149,8 @@ struct AppStateTests {
             #expect(state.modelFiles[other] == files)
         }
 
-        try await fail(after: "pass", listed: true)
+        // The model's own selection goes after the one with Text only.
+        try await fail(after: textOnly ? "pass" : "Path('\(textOnlyLink.path)').unlink()", listed: true)
         #expect(state.modelFiles[model] == files)
         try await fail(after: "link.unlink(); link.symlink_to('\(assembly.path)')", listed: true)
         #expect(state.modelFiles[model] == files)
@@ -1090,8 +1169,7 @@ struct AppStateTests {
         #expect(fake.state().modelFiles == [other: files])
     }
 
-    /// The server's status is asked less often while neither the window nor the menu bar's panel
-    /// shows it.
+    /// The server's status is asked less often while neither the window nor the menu bar's panel shows it.
     @Test func theStatusIsAskedLessOftenWhileNothingShowsIt() throws {
         let fake = try FakeRuntime("splash-watched", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -1107,9 +1185,7 @@ struct AppStateTests {
         #expect(!state.server.unwatched)
     }
 
-    /// A model whose files are gone, as when its Hugging Face cache folder was deleted, is not on
-    /// this Mac: it leaves the list, and the pick of it falls to the first model listed, as for a
-    /// model taken off the list. Its files back, as installed again, it is listed and picked again.
+    /// A model whose files are gone is offered for download again and is picked no more until they are back.
     @Test func listsOnlyInstallationsWhoseFilesAreOnThisMac() async throws {
         let manager = FileManager.default
         let folder = manager.temporaryDirectory.appending(path: "splash-installed-\(UUID().uuidString)")
@@ -1117,8 +1193,7 @@ struct AppStateTests {
         let runtime = Runtime(root: folder.appending(path: "Runtime"))
         let snapshot = folder.appending(path: "hub/models--owner--repo/snapshots/abc")
         let metadata = runtime.models.appending(path: ".metadata/key/config.json")
-        // An installation as the installer builds it: an assembly linking the files its record
-        // names, which a selection link names, its files a snapshot's and derived metadata.
+        // As the installer builds one: an assembly linking its record's files, which a selection link names.
         func install(_ variant: String, _ files: [String: URL]) throws {
             let assembly = runtime.models.appending(path: ".resolved/\(variant)")
             var record: [String: [String: Any]] = [:]
@@ -1136,36 +1211,59 @@ struct AppStateTests {
             try manager.createSymbolicLink(at: runtime.models.appending(path: "owner/repo:\(variant)"), withDestinationURL: assembly)
         }
         let q2 = snapshot.appending(path: "Q2_0/m-00001-of-00001.gguf")
+        let draft = folder.appending(path: "hub/models--maker--draft/snapshots/def/model.safetensors")
         try install("IQ3_S", ["target/m-00001-of-00002.gguf": snapshot.appending(path: "IQ3_S/m-00001-of-00002.gguf"),
                               "target/m-00002-of-00002.gguf": snapshot.appending(path: "IQ3_S/m-00002-of-00002.gguf"),
                               "config.json": metadata])
-        try install("Q2_0", ["target/m-00001-of-00001.gguf": q2, "config.json": metadata])
+        try install("Q2_0", ["target/m-00001-of-00001.gguf": q2, "draft/model.safetensors": draft, "config.json": metadata])
         #expect(runtime.installedModels() == [InstalledModel(id: "owner/repo:IQ3_S", bytes: 3000),
-                                              InstalledModel(id: "owner/repo:Q2_0", bytes: 2000)])
+                                              InstalledModel(id: "owner/repo:Q2_0", bytes: 3000)])
         let state = AppState.forTests(in: folder, runtime: runtime)
         await state.listed()
         state.selection = "owner/repo:Q2_0"
         #expect(state.selection == "owner/repo:Q2_0")
 
         try manager.removeItem(at: q2.deletingLastPathComponent())
-        #expect(runtime.installedModels() == [InstalledModel(id: "owner/repo:IQ3_S", bytes: 3000)])
-        await state.refresh().value
+        try manager.removeItem(at: draft)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didUnmountNotification, object: nil)
+        await state.listed()
         #expect(state.installed.map(\.id) == ["owner/repo:IQ3_S"])
+        #expect(state.incomplete == [InstalledModel(id: "owner/repo:Q2_0", bytes: 3000,
+                                                    missingFrom: folder.appending(path: "hub/models--owner--repo").path)])
+        let words = IncompleteRow(model: state.incomplete[0]).words(state.catalog)
+        #expect(words.title == "repo · Files missing" && words.message.hasPrefix("owner/repo:Q2_0: files are gone from "))
         #expect(state.selection == "owner/repo:IQ3_S")
+        // Neither it nor one not installed goes by the name of the other variant alone.
+        #expect(["IQ3_S", "Q2_0", "Q8_0"].allSatisfy { state.displayName(of: "owner/repo:\($0)") == "repo (\($0))" })
         // Nothing of the installation is deleted.
         #expect(manager.fileExists(atPath: runtime.models.appending(path: "owner/repo:Q2_0/model.json").path))
 
         try manager.createDirectory(at: q2.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(count: 1000).write(to: q2)
-        await state.refresh().value
-        #expect(state.installed.map(\.id) == ["owner/repo:IQ3_S", "owner/repo:Q2_0"])
+        for file in [q2, draft] { try Data(count: 1000).write(to: file) }
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didMountNotification, object: nil)
+        await state.listed()
+        #expect(state.installed.map(\.id) == ["owner/repo:IQ3_S", "owner/repo:Q2_0"] && state.incomplete.isEmpty)
         #expect(state.selection == "owner/repo:Q2_0")
+
+        try manager.removeItem(at: metadata)
+        await state.refresh().value
+        #expect(state.installed.count == 2 && state.incomplete.isEmpty)
     }
 
-    /// Nothing starts before the app is ready or once it quits (`canStart`). The menu bar's panel
-    /// checks the model that starts or runs, then the one a switch goes to, and none once it
-    /// failed, whether its server ended or runs on, or while it stops; choosing another starts or
-    /// switches to it, choosing the failed one starts it again, and the one checked goes on as it is.
+    /// Models of one name go by the variant or owner that tells them apart, or by their IDs.
+    @Test func noTwoModelsGoByOneName() async throws {
+        let fake = try FakeRuntime("splash-names", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let names = ["a/Big": "Big (a)", "b/Big": "Big (b)", "b/Big-GGUF:Q8": "Big (Q8)",
+                     "a/Big-GGUF:Q4": "Big (a/Big-GGUF:Q4)", "b/Big-GGUF:Q4": "Big (b/Big-GGUF:Q4)"]
+        for id in names.keys { try fake.install(id) }
+        let state = fake.state()
+        defer { state.quit() }
+        await state.listed()
+        for (id, name) in names { #expect(state.displayName(of: id) == name) }
+    }
+
+    /// The panel checks the model that starts or runs, then the one a switch goes to, and none once it failed or while it stops.
     @Test func thePanelStartsTheModelChosen() async throws {
         let fake = try FakeRuntime("splash-menus", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -1181,8 +1279,7 @@ struct AppStateTests {
         await state.launch()
         #expect(state.canStart(first) && state.checkedModel == nil)
         state.options["--port"] = String(fake.port)
-        // Refused by the engine, the start fails and stops: nothing is checked, and choosing the
-        // model again starts it again.
+        // Refused by the engine, the start fails and stops; choosing the model again starts it again.
         step("refused")
         step("loaded")
         state.choose(first)
@@ -1201,8 +1298,7 @@ struct AppStateTests {
         #expect(state.checkedModel == second && state.selection == second)
         try await waitFor(state.server.model == second && state.server.phase == .ready, "\(second) ready")
         #expect(state.server.since > since)
-        // Its engine stopped, its server stops too, as it no longer starts the engine again: nothing
-        // is checked, and choosing the model starts it again.
+        // Its engine stopped, its server stops too; choosing the model starts it again.
         step("broken")
         try await waitFor(state.serverStatus.look == .failed && !state.server.running, "the engine's stop")
         #expect(state.checkedModel == nil)
@@ -1245,10 +1341,14 @@ struct ServerTests {
         #expect(report.lanesCost == nil)
         let lanes = Server.report(Data(#"{"capabilities": {"max_context_tokens": 180224}, "memory_plan": {"maximum_context_tokens": 196608, "budget": {"maximum_batch_width": 8, "default_lanes_context_tokens": 262144}}}"#.utf8))
         #expect(lanes?.lanesCost == Server.LanesCost(lanes: 8, context: 180224, defaultContext: 262144))
+        // Memory that runs fewer requests than the lanes says how many at each context.
+        #expect(report.concurrency == nil)
+        let fewer = Server.report(Data(#"{"memory_plan": {"budget": {"maximum_batch_width": 16, "typical_requests": [{"context_tokens": 4096, "requests": 16}, {"context_tokens": 16384, "requests": 9}, {"context_tokens": 32768, "requests": 5}]}}}"#.utf8))
+        #expect(fewer?.concurrency == Server.Concurrency(lanes: 16, typical: [.init(context: 4096, requests: 16), .init(context: 16384, requests: 9),
+                                                                            .init(context: 32768, requests: 5)]))
     }
 
-    /// What a running request does, as the engine's phase gives it, and when it came; one without
-    /// the engine's id, which nothing could tell from another, counts but has no row.
+    /// One without the engine's id, which nothing could tell from another, counts but has no row.
     @Test func readsTheRequestsRunning() throws {
         let now = Date(timeIntervalSince1970: 1_000)
         let status = Data(#"""
@@ -1266,9 +1366,7 @@ struct ServerTests {
         #expect(report.activity.running == 6)
     }
 
-    /// A status the server answered from an earlier snapshot, as while a long prefill keeps the
-    /// engine from answering, says how old it is: the requests in it were so, and came, that much
-    /// earlier. One that lists no requests says nothing of them.
+    /// Its requests came that much earlier; one that lists no requests says nothing of them.
     @Test func readsWhenTheStatusWasTaken() throws {
         let now = Date(timeIntervalSince1970: 1_000)
         let request = #"{"id": 1, "phase": "decode", "prompt_tokens": 10, "generated_tokens": 3, "age_ms": 500}"#
@@ -1287,11 +1385,9 @@ struct ServerTests {
         #expect(Server.report(Data(#"{"requests": {"completed": 5}}"#.utf8), at: now)?.taken == nil)
     }
 
-    /// Each request the engine took is one row, in the order they came: its start or the status
-    /// adds it, the status moves it on, its end ends it in its place, and a status from before its
-    /// end leaves it ended; a line that names no request is a row of its own.
+    /// In the order they came: its start or the status adds it, and its end ends it in its place, whatever an older status says.
     @Test func keepsOneRowPerRequest() throws {
-        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry(text)) }
+        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry("2026-12-25 " + text)) }
         func live(_ id: Int, _ stage: LiveRequest.Stage, input: Int) -> LiveRequest {
             LiveRequest(id: id, time: "12:00:00", input: input, stage: stage)
         }
@@ -1304,8 +1400,7 @@ struct ServerTests {
         #expect(rows.map(\.stage) == [.answering(52), .reading(6656)] && rows.allSatisfy(\.running))
         rows = ServedRequest.taking(try line("12:00:05 Done · request 1 · input 881 · cached 0 · output 65 · TTFT 1.6s · 32.7 tok/s"),
                                     at: at(5), into: rows)
-        // A status from before that end and the last one, as one the server answers from an
-        // earlier snapshot.
+        // From before that end, as one the server answers from an earlier snapshot.
         rows = ServedRequest.taking([live(1, .answering(52), input: 881), live(2, .reading(4096), input: 8193)], taken: at(1.5),
                                     into: rows)
         #expect(rows.count == 2 && rows[0].end?.output == 65 && rows[1].running && rows[1].stage == .reading(6656))
@@ -1322,13 +1417,9 @@ struct ServerTests {
         #expect(ServedRequest.taking(try line("12:01:02 Done · input 5 · cached 0 · output 1"), at: at(62), into: earlier).map(\.id) == [-1])
     }
 
-    /// Each status says where each running request seen before its snapshot was taken is, back
-    /// too, as the engine suspends a request for memory and later reads its prompt again, and that
-    /// one it no longer has has ended, its line not come; it adds the requests it has first. One
-    /// from a snapshot older than a row says nothing of it, as a status asked while a line starts
-    /// a request; a row ended stays ended; one that lists no requests says nothing.
+    /// A row moves on by a status newer than it; a request the status no longer has has ended, its line not come.
     @Test func aStatusSaysWhereEachRequestSeenBeforeItIs() throws {
-        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry(text)) }
+        func line(_ text: String) throws -> RequestEntry { try #require(RequestEntry("2026-12-25 " + text)) }
         func live(_ id: Int, _ stage: LiveRequest.Stage) -> LiveRequest { LiveRequest(id: id, time: "12:00:00", input: 900, stage: stage) }
         let start = Date(timeIntervalSince1970: 1_000)
         func at(_ seconds: Double) -> Date { start + seconds }
@@ -1357,8 +1448,7 @@ struct ServerTests {
         #expect(ServedRequest.taking([], taken: nil, into: rows) == rows)
     }
 
-    /// The request lines the server writes, as the golden the server's tests check them against
-    /// holds them.
+    /// As the golden the server's tests check them against holds them.
     @Test func readsTheRequestLinesTheServerWrites() throws {
         let golden = try String(contentsOf: ServerTests.goldens.appending(path: "server/log_lines_golden.txt"), encoding: .utf8)
         let lines = golden.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("#") }
@@ -1399,8 +1489,7 @@ struct ServerTests {
         let warming = try JSONDecoder().decode(ServeRecord.self, from: Data(contentsOf: Self.goldens.appending(
             path: "server/serve_record_warming_golden.json")))
         #expect(warming.phase == .warming && warming.warmup == ServeRecord.Warmup(steps_done: 3, steps: 9))
-        // A ready server that starts a failed engine again: it has started, and is at no step of
-        // a start.
+        // A ready server that starts a failed engine again is at no step of a start.
         let recovering = try JSONDecoder().decode(ServeRecord.self, from: Data(contentsOf: Self.goldens.appending(
             path: "server/serve_record_recovering_golden.json")))
         #expect(recovering.pid == 4242 && recovering.phase == .recovering)
@@ -1408,9 +1497,7 @@ struct ServerTests {
         #expect(ServeRecord.Phase.ready.started && !ServeRecord.Phase.warming.started && !ServeRecord.Phase.failed.started)
     }
 
-    /// A phase a later server writes is no news of the server, and its record still reads: the
-    /// process that wrote it and the failure it names (the whole record read as none, so that the
-    /// exit it explained was worded as a crash).
+    /// Its record still reads: the process that wrote it and the failure it names.
     @Test func keepsARecordWhosePhaseItDoesNotKnow() throws {
         let record = try JSONDecoder().decode(ServeRecord.self, from: Data(
             #"{"pid":4242,"phase":"draining","failure":{"kind":"stopped","message":"why it stopped"}}"#.utf8))
@@ -1436,8 +1523,7 @@ struct ServerTests {
         let unknown = "It stopped unexpectedly. The log has the details."
         #expect(problem(record, pid: 4243) == unknown)
         #expect(problem(nil, pid: 4242) == unknown)
-        // A start, or a ready server, its engine serving or being started again, that crashed or
-        // was killed.
+        // A start, or a ready server, that crashed or was killed.
         for phase in ["starting", "ready", "recovering"] {
             let unsaid = try JSONDecoder().decode(ServeRecord.self, from: Data(#"{"pid":4242,"phase":"\#(phase)"}"#.utf8))
             #expect(problem(unsaid, pid: 4242) == unknown)
@@ -1465,8 +1551,39 @@ struct ServerTests {
         #expect(runtime.serveLockHolder(port: 8123) == 4242)
     }
 
-    /// The app gives a server the engine's stop budget twice, the longest the server's own stop of
-    /// its engine takes, as the golden both sides read holds it.
+    @MainActor @Test func aStartAtATakenPortSaysWhoseItIs() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "splash-port-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = Runtime(root: root)
+        try FileManager.default.createDirectory(at: runtime.locks, withIntermediateDirectories: true)
+        let server = Server(runtime: runtime, log: root.appending(path: "server.log"), defaults: .kept(in: root))
+        /// The failure of a start while a program listens on the port, which holds the port's lock too where it is a `splash serve`.
+        func failure(splash: Bool) async throws -> Server.Phase {
+            let port = freePort()
+            let lock = runtime.locks.appending(path: "serve-\(port).lock")
+            let script = """
+                import fcntl, json, os, socket, sys, time
+                if len(sys.argv) > 2:
+                    lock = open(sys.argv[2], "w")
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    json.dump({"pid": os.getpid()}, lock)
+                    lock.flush()
+                listener = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+                time.sleep(60)
+                """
+            let other = try ChildProcess(command: ["/usr/bin/python3", "-c", script, String(port)] + (splash ? [lock.path] : []),
+                                         environment: [:], log: root.appending(path: "other.log")) { _ in }
+            defer { other.stop(SIGKILL, killAfter: .zero) }
+            try await waitFor(portInUse(port), "the listener")
+            server.start("a/b", settings: ServeSettings(values: ["--port": String(port)]))
+            return server.phase
+        }
+        #expect(try await failure(splash: true) == .failed(Server.portTaken(server.settings.port, bySplash: true)))
+        #expect(try await failure(splash: false) == .failed(Server.portTaken(server.settings.port)))
+        #expect(!server.running)
+    }
+
+    /// The engine's stop budget twice, the longest the server's own stop takes, as the golden both sides read holds it.
     @Test func appStopBudgetIsTheEngines() throws {
         let golden = try String(contentsOf: Self.goldens.appending(path: "engine/protocol_golden.txt"), encoding: .utf8)
         let line = try #require(golden.split(separator: "\n").first { $0.hasPrefix("supervision ") })
@@ -1482,9 +1599,7 @@ struct ServerTests {
         #expect(Server.killAfter == Supervision.stop * 2)
     }
 
-    /// A stop interrupts the server once, as Ctrl+C does, which stops its engine with its flush;
-    /// a second interrupt would stop the engine at once. Only its kill budget later is the server
-    /// killed.
+    /// A second interrupt would stop the engine at once; only its kill budget later is the server killed.
     @MainActor @Test func aStopInterruptsOnceThenKills() async throws {
         // A checkout whose Python says its process ID, then each interrupt, and runs on.
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-stop-\(UUID().uuidString)")
@@ -1527,18 +1642,14 @@ struct ServerTests {
         #expect(lines.count == 2 && lines[0].hasPrefix("── Starting a/b, ") && lines[1] == "SPLASH_APP_PID=\(getpid())")
     }
 
-    /// A start with Loop gets the adapter into the Hugging Face cache first, saying how far its
-    /// download is, which VoiceOver announces once, not at each percent, then serves offline, as
-    /// every start does; a fetch that fails fails the start, saying why, and one stopped stops the
-    /// start: nothing serves after either.
+    /// It says how far the download is, once to VoiceOver, then serves offline; a fetch that fails or is stopped serves nothing.
     @MainActor @Test func aStartWithLoopGetsTheAdapterThenServesOffline() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-loop-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let runtime = Runtime(root: root)
         try FileManager.default.createDirectory(at: runtime.python.deletingLastPathComponent(), withIntermediateDirectories: true)
         var go = root.appending(path: "go").path(percentEncoded: false)
-        // A checkout whose Python says its arguments and ends; its installer reports half the
-        // download and waits for the test, then ends as `outcome` says.
+        // A checkout whose installer reports half the download and waits for the test, then ends as `outcome` says.
         func python(_ outcome: String) throws {
             try """
             #!/bin/sh
@@ -1591,9 +1702,7 @@ struct ServerTests {
         #expect(lines.last!.hasPrefix(#"{"event": "download""#))
     }
 
-    /// A start that needs more memory than this Mac gives fails saying so, and, for a model whose
-    /// 16-bit weights Weights: Auto loads in 8 bits, started as stored, that Auto is an option: its
-    /// settings say it takes Weights (`AppState.settings`, from its record's `quantizable_weights`).
+    /// And, for a model whose 16-bit weights Auto loads in 8 bits, that Weights: Auto is an option.
     @MainActor @Test func aStartOutOfTheMacsMemorySaysWhetherAutoWeightsIsAnOption() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-device-memory-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1627,10 +1736,7 @@ struct ServerTests {
         }
     }
 
-    /// A server whose engine failed as its start ended has started: its record says recovering,
-    /// and the app shows it ready and recovering at once, before any status says so (it read no
-    /// record in a phase it did not know, and showed the start's last step until the relaunch
-    /// served).
+    /// Its record says recovering, and the app shows it ready and recovering at once, before any status says so.
     @MainActor @Test func aServerRecoveringAsItsStartEndsHasStarted() async throws {
         // A checkout whose Python writes the record of a server that recovers, and runs on.
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-recovering-\(UUID().uuidString)")
@@ -1659,8 +1765,7 @@ struct ServerTests {
     }
 }
 
-/// A program the app started, kept for the next launch: stopped then, whichever copy of the app
-/// started it, and never a later process given its ID.
+/// Whichever copy of the app started it, and never a later process given its ID.
 @MainActor
 struct ChildRecordTests {
     @Test func stopsTheProgramItKeepsAndForgetsIt() async throws {
@@ -1688,8 +1793,7 @@ struct ChildRecordTests {
         let record = ChildRecord(defaults: defaults, key: "child", stop: SIGINT, killAfter: .seconds(20))
         let other = try ChildProcess(command: ["/bin/sleep", "60"], environment: [:], log: folder.appending(path: "child.log")) { _ in }
         defer { other.stop(SIGKILL, killAfter: .zero) }
-        // Kept with another start: an earlier process that had the ID, or a record an older app
-        // kept as the ID alone.
+        // An earlier process that had the ID, or a record an older app kept as the ID alone.
         defaults.set([Int(other.pid), try #require(other.started) - 1], forKey: record.key)
         var stopping = false
         await record.stopLeftover(olderApps: { _ in false }) { stopping = true }
@@ -1701,9 +1805,7 @@ struct ChildRecordTests {
         #expect(defaults.object(forKey: record.key) == nil)
     }
 
-    /// A server an app before 1.6 left running, which it kept as its ID alone beside its port, is
-    /// stopped where it still holds that port's lock under the ID; a process the ID names that
-    /// holds no such lock is left alone. Either way the record is forgotten.
+    /// Stopped where it still holds that port's lock under the ID; either way the record is forgotten.
     @Test func aServerAnOlderAppLeftIsStoppedByItsPortLock() async throws {
         let folder = Self.folder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -1739,9 +1841,7 @@ struct ChildRecordTests {
         #expect(defaults.object(forKey: Preference.olderServerPort) == nil)
     }
 
-    /// A download an app before 1.6 left running, which it kept as its ID alone, is stopped where
-    /// the process the ID names still runs the installer as an app starts it; a process the ID
-    /// names that runs anything else is left alone. Either way the record is forgotten.
+    /// Stopped where the process the ID names still runs the installer; either way the record is forgotten.
     @Test func aDownloadAnOlderAppLeftIsStoppedByItsCommand() async throws {
         let folder = Self.folder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -1750,8 +1850,7 @@ struct ChildRecordTests {
         try FileManager.default.createDirectory(at: folder.appending(path: "install"), withIntermediateDirectories: true)
         try "print('started')\nimport time\ntime.sleep(60)\n"
             .write(to: folder.appending(path: "install/models.py"), atomically: true, encoding: .utf8)
-        // The older download: the runtime's installer as an app starts it, which here waits. The
-        // system's Python can start another program in its place, under the same ID and arguments.
+        // The system's Python can start another program in its place, under the same ID and arguments.
         let log = folder.appending(path: "older.log")
         let older = try ChildProcess(command: ["/usr/bin/python3"] + runtime.installCommand("a/b").dropFirst(),
                                      environment: ProcessInfo.processInfo.environment, log: log) { _ in }
@@ -1779,13 +1878,9 @@ struct ChildRecordTests {
         #expect(Array(runtime.installCommand("a/b").suffix(4)) == ["--model", "a/b", "prepare", "--json-progress"])
         #expect(Array(runtime.installCommand("a/b", textOnly: true).suffix(5))
                 == ["--model", "a/b", "--language-only", "prepare", "--json-progress"])
-        #expect(Array(runtime.removeCommand("a/b", textOnly: true).suffix(4))
-                == ["--model", "a/b", "--language-only", "remove"])
     }
 
-    /// A leftover server stops by itself once its app has ended, as SIGTERM stops it, and a
-    /// Ctrl+C would then stop its engine at once: the next launch sends SIGTERM, which it ignores
-    /// by then, and waits for it.
+    /// A second stop signal would stop its engine at once: it ignores SIGTERM by then, and the launch waits for it.
     @Test func aLeftoverServerAlreadyStoppingIsLeftToFinish() async throws {
         let log = try await Self.leftover("trap 'echo interrupted' INT; trap '' TERM; echo ready; sleep 1") {
             Server(runtime: Showcase.runtime, log: URL(filePath: "/dev/null"), defaults: $0).record
@@ -1801,9 +1896,7 @@ struct ChildRecordTests {
         #expect(log == "ready\ninterrupted\n")
     }
 
-    /// A leftover that ignores its stop signal is killed, with its process group, once the record's
-    /// delay has passed, and the next launch waits that and at most 10 s more. A server's record
-    /// gives it as long as the server's own stop of its engine takes.
+    /// With its process group, once the record's delay has passed, and the next launch waits that and at most 10 s more.
     @Test func aLeftoverIgnoringItsStopIsKilledAfterItsDelay() async throws {
         let folder = Self.folder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -1812,8 +1905,7 @@ struct ChildRecordTests {
         let killAfter = Duration.seconds(1)
         let record = ChildRecord(defaults: defaults, key: "child", stop: SIGTERM, killAfter: killAfter)
         let log = folder.appending(path: "child.log")
-        // A shell that ignores SIGTERM, and a program of its group, which ignores it too, whose
-        // process ID it writes.
+        // A shell that ignores SIGTERM, and a program of its group, which ignores it too.
         let child = try ChildProcess(command: ["/bin/sh", "-c", "trap '' TERM; sleep 60 & echo $!; wait"],
                                      environment: [:], log: log) { _ in }
         defer { child.stop(SIGKILL, killAfter: .zero) }
@@ -1834,8 +1926,7 @@ struct ChildRecordTests {
         #expect(processStart(member) == nil)
     }
 
-    /// What `script` wrote by the time `record`, made on a test's own defaults, has stopped it,
-    /// once it has written `ready`.
+    /// What `script` wrote by the time `record` has stopped it, once it has written `ready`.
     private static func leftover(_ script: String, record: (UserDefaults) -> ChildRecord) async throws -> String {
         let folder = Self.folder()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -1850,8 +1941,7 @@ struct ChildRecordTests {
         return try String(contentsOf: log, encoding: .utf8)
     }
 
-    /// A folder of a test's own, for its record's defaults and its program's log, which
-    /// `UserDefaults.kept(in:)` makes.
+    /// A folder of a test's own, for its record's defaults and its program's log.
     private static func folder() -> URL {
         FileManager.default.temporaryDirectory.appending(path: "splash-record-\(UUID().uuidString)")
     }
@@ -1898,8 +1988,7 @@ struct ChildProcessRunTests {
     }
 }
 
-/// Each installation's family, from its assembly record, and what each family makes of the launch
-/// options, as the runtime reports it.
+/// From its assembly record, and what each family makes of the launch options, as the runtime reports it.
 @MainActor
 struct ModelFamilyTests {
     @Test func installationsHaveTheirRecordsFamily() throws {
@@ -1918,18 +2007,15 @@ struct ModelFamilyTests {
         #expect(runtime.preparedLocal("/models/27B.gguf", settings: ServeSettings()) == nil)
     }
 
-    /// A model installed with Text only alone, as the app downloads one with it on, is listed by the
-    /// selection link `install/models.py` gives it (`selection_link`, whose name for owner/repo:Q4
-    /// this pins), and its removal names that option; installed without it too, it is listed once,
-    /// and the model alone removes both. A selection of other options than the app's is not listed.
+    /// The link's name is that of `selection_link` in `install/models.py`.
     @Test func aModelInstalledWithTextOnlyAloneIsListed() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-text-only-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let runtime = Runtime(root: root)
-        func record(_ link: String, model: String) throws {
+        func record(_ link: String, model: String, files: String = "{}") throws {
             let folder = runtime.models.appending(path: link)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try #"{"model": "\#(model)", "family": "Gemma", "files": {}}"#
+            try #"{"model": "\#(model)", "family": "Gemma", "files": \#(files)}"#
                 .write(to: folder.appending(path: "model.json"), atomically: true, encoding: .utf8)
         }
         #expect(Runtime.textOnlySelection("owner/repo:Q4")
@@ -1940,18 +2026,16 @@ struct ModelFamilyTests {
         #expect(listed() == [["a/b:Q4", "text only"]])
         try record("a/b:Q4", model: "a/b:Q4")
         #expect(listed() == [["a/b:Q4", "named"]])
-        #expect(Array(runtime.removeCommand("a/b:Q4").suffix(3)) == ["--model", "a/b:Q4", "remove"])
+        try record("a/b:Q4", model: "a/b:Q4", files: #"{"target": {"path": "/gone/b.gguf", "bytes": 1}}"#)
+        #expect(listed() == [["a/b:Q4", "text only"]])
     }
 
-    /// An installation made text only before Splash served its family's images awaits its vision
-    /// tower, which an update takes in: its record names no tower and no reason, its family serves
-    /// images, and Text only is off. One whose repository has no tower Splash serves
-    /// (`vision_unavailable`), one that has its tower and one of a family without vision do not.
+    /// So does one whose tower a release refused that read fewer kinds of source than its family's now does.
     @Test func anInstallationMadeBeforeItsFamilyServedImagesAwaitsItsTower() async throws {
         let fake = try FakeRuntime("splash-families", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
         let runtime = Runtime(root: fake.root)
-        try #"print('{"Inkling-2-Mini": {"unusable": []}, "Flint": {"unusable": ["--language-only"]}}')"#
+        try #"print('{"Inkling-2-Mini": {"unusable": [], "tower_sources": 2}, "Flint": {"unusable": ["--language-only"], "tower_sources": 2}}')"#
             .write(to: runtime.root.appending(path: "install/families.py"), atomically: true, encoding: .utf8)
         func record(_ model: String, family: String, _ vision: String) throws {
             let folder = runtime.models.appending(path: model)
@@ -1961,24 +2045,23 @@ struct ModelFamilyTests {
         }
         try record("a/Inkling-GGUF:Q4", family: "Inkling-2-Mini", #""vision_format": "none""#)
         try record("b/Inkling-GGUF:Q4", family: "Inkling-2-Mini",
-                   #""vision_format": "none", "vision_unavailable": "its repository holds no projector""#)
+                   #""vision_format": "none", "vision_unavailable": "its repository holds no projector", "tower_sources": 2"#)
         try record("c/Inkling-GGUF:Q4", family: "Inkling-2-Mini", #""vision_format": "gguf""#)
         try record("d/Flint-GGUF:Q4", family: "Flint", #""vision_format": "none""#)
+        try record("e/Inkling-MLX", family: "Inkling-2-Mini",
+                   #""vision_format": "none", "vision_unavailable": "its vision tower: the vision tower is quantized""#)
         #expect(runtime.installedModels().filter(\.towerless).map(\.id) == ["a/Inkling-GGUF:Q4", "d/Flint-GGUF:Q4"])
         let state = fake.state()
         defer { state.quit() }
         await state.launch()
-        #expect(state.installed.count == 4)
-        #expect(state.awaitingVision.map(\.id) == ["a/Inkling-GGUF:Q4"])
+        #expect(state.installed.count == 5)
+        #expect(state.awaitingVision.map(\.id) == ["a/Inkling-GGUF:Q4", "e/Inkling-MLX"])
         await Snapshot.save("server-awaiting-vision", MainView().environment(state))
         state.options["--language-only"] = "true"
         #expect(state.awaitingVision.isEmpty)
     }
 
-    /// An installation of a draft its family named before its own, as Splash before 1.8.0 installed
-    /// Qwen4-35B-A3B's, awaits the family's, which an update installs: the record's draft of the
-    /// installation a start serves, by Text only as set, is one of the family's `former_drafts`.
-    /// One of the family's own draft and one of a family that named none before do not.
+    /// As Splash before 1.8.0 installed Qwen4-35B-A3B's: the installation a start serves has one of the family's `former_drafts`.
     @Test func anInstallationOfItsFamilysFormerDraftAwaitsItsDraft() async throws {
         let fake = try FakeRuntime("splash-families", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -2015,8 +2098,7 @@ struct ModelFamilyTests {
         state.setComponent(.draft, path: nil, for: "a/Qwen4-GGUF:Q4")
         #expect(state.awaitingDraft.map(\.id) == ["a/Qwen4-GGUF:Q4"])
         await Snapshot.save("server-awaiting-draft", MainView().environment(state))
-        // A start with Text only on serves b's and d's installations of RadixArk's draft; a has
-        // none with that option until its next start makes one.
+        // With Text only a start serves other installations: a has none until its next start makes one.
         state.options["--language-only"] = "true"
         #expect(state.awaitingDraft.map(\.id) == ["b/Qwen4-GGUF:Q4", "d/Qwen4-GGUF:Q4"])
     }
@@ -2067,6 +2149,9 @@ struct ModelFamilyTests {
         #expect(runtime.preparedLocal(file.path, settings: settings)?.family == "Other")
         settings.draft = nil
         #expect(runtime.preparedLocal(file.path, settings: settings) == nil)
+        // An extended attribute, which moves the file's change time alone, keeps its preparation.
+        try #require(setxattr(file.path, "com.example.splash", "1", 1, 0, 0) == 0)
+        #expect(runtime.preparedLocal(file.path, settings: ServeSettings())?.family == "Flint")
         // Replacing a file at the same path, even at the same size, invalidates both selections.
         try Data(repeating: 4, count: 10).write(to: file, options: .atomic)
         #expect(runtime.preparedLocal(file.path, settings: ServeSettings()) == nil)
@@ -2078,17 +2163,17 @@ struct ModelFamilyTests {
         var info = stat()
         try #require(stat(file.path, &info) == 0)
         func ns(_ time: timespec) -> Int { time.tv_sec * 1_000_000_000 + time.tv_nsec }
-        let source: [String: Any] = ["path": file.path, "bytes": info.st_size,
-                                     "mtime_ns": ns(info.st_mtimespec), "ctime_ns": ns(info.st_ctimespec)]
+        let source: [String: Any] = ["path": file.path, "bytes": info.st_size, "mtime_ns": ns(info.st_mtimespec)]
         let record: [String: Any] = [
             "model": Runtime.localPath(file.path),
-            "family": family, "files": ["target": source], "quantizable_weights": true,
+            "family": family, "quantizable_weights": true,
+            // Its derived metadata was under the former name of a folder that `models` links to.
+            "files": ["target": source, "config.json": ["path": "/former/weights/.metadata/key/config.json", "bytes": 1, "mtime_ns": 1]],
             "reasoning": ["efforts": ["medium", "high"], "default": "medium"],
         ]
         try JSONSerialization.data(withJSONObject: record).write(to: folder.appending(path: "model.json"))
     }
 
-    /// First use need not download an adapter to find out that a local model cannot take it.
     /// The same preferences still apply to a Qwen4, even when it replaces a file in place.
     @Test func localStartChecksItsFamilyBeforeFetchingLoop() async throws {
         let fake = try FakeRuntime("splash-loop-check", launcher: "stepped_server")
@@ -2107,7 +2192,7 @@ struct ModelFamilyTests {
         link = pathlib.Path(sys.argv[sys.argv.index('--models')+1]) / '.selections' / key
         link.mkdir(parents=True, exist_ok=True)
         info = target.stat()
-        source = dict(path=path, bytes=info.st_size, mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)
+        source = dict(path=path, bytes=info.st_size, mtime_ns=info.st_mtime_ns)
         family = 'Qwen4' if target.read_bytes()[0] else 'Other'
         record = dict(model=path, family=family, files=dict(target=source), quantizable_weights=True,
                       reasoning=dict(efforts=['medium','high'], default='medium'))
@@ -2135,7 +2220,7 @@ struct ModelFamilyTests {
         #expect(!FileManager.default.fileExists(atPath: download.path))
         #expect(state.server.settings["--loop-adapter"] == nil && state.options["--loop-adapter"] == adapter)
         #expect(state.server.settings["--weights"] == "auto" && state.server.settings.takesWeights)
-        #expect(state.settings(for: file.path)["--weights"] == "auto" && state.family(of: file.path).efforts() == ["high", "none"])
+        #expect(state.settings(for: file.path)["--weights"] == "auto" && state.family(of: file.path).reasoning?.levels.map(\.value) == ["high", "medium", "none"])
         #expect(state.server.settings[ModelFamily.effort] == "high")
         state.stop()
         try await waitFor(state.server.phase == .stopped, "stopped")
@@ -2158,8 +2243,7 @@ struct ModelFamilyTests {
         }
     }
 
-    /// Each change of files selects a new preparation. The first serve must already have
-    /// the options a restart with that record would use.
+    /// The first serve must already have the options a restart with that record would use.
     @Test func localFileChangesApplyFamilyOptionsOnTheFirstStart() async throws {
         let fake = try FakeRuntime("splash-local-options", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -2291,8 +2375,7 @@ struct ModelFamilyTests {
         #expect(message.contains("Set Weights to Auto"))
     }
 
-    /// Model files on this Mac have the family of their preparation, which their first start
-    /// writes: the list has it once that start has ended, failed too.
+    /// The list has it once their first start has ended, failed too.
     @Test func modelFilesOnThisMacHaveTheFamilyTheirStartPrepared() async throws {
         let fake = try FakeRuntime("splash-families", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -2311,8 +2394,7 @@ struct ModelFamilyTests {
         #expect(state.family(of: file.path) == ModelFamily.unknown.weights(quantizable: nil))
         state.options["--port"] = String(fake.port)
         state.start(file.path)
-        // The start prepares the files under a selection link of its options, as `splash serve` does,
-        // then the engine refuses them.
+        // Prepared under a selection link of its options, then refused by the engine.
         try localRecord(runtime, file, family: "Flint")
         for step in ["refused", "loaded"] { FileManager.default.createFile(atPath: fake.root.appending(path: step).path, contents: nil) }
         try await waitFor(state.serverStatus.look == .failed, "failed")
@@ -2321,10 +2403,27 @@ struct ModelFamilyTests {
         #expect(!state.family(of: file.path).uses("--state-format"))
     }
 
-    /// The card offers a model the options its family can use, and a start passes only those; model
-    /// files on this Mac, whose family is not known until a start prepares them, get them all. The
-    /// models are listed once launched, a model added is picked once listed, and the model that runs
-    /// stays listed, with its pick and its family, while it runs, its files gone.
+    @Test func theLastModelStartsWithTheAppWhereAsked() async throws {
+        let fake = try FakeRuntime("splash-start-last", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let last = "a/Second-GGUF:Q4"
+        for model in ["a/First-GGUF:Q4", last] { try fake.install(model) }
+        /// The model that starts as the app opens.
+        func opened(_ change: (AppState) -> Void) async -> String? {
+            let state = fake.state()
+            defer { state.quit() }
+            await state.launch()
+            state.startLastModel()
+            change(state)
+            return state.server.running ? state.server.model : nil
+        }
+        #expect(await opened { $0.options["--port"] = String(fake.port); $0.selection = last } == nil)
+        #expect(await opened { $0.startsLastModel = true } == nil)
+        #expect(await opened { $0.selection = "a/Gone-GGUF:Q4" } == last)
+        #expect(await opened { _ in } == nil)
+    }
+
+    /// Model files whose family is not known until a start get them all; the model that runs stays listed.
     @Test func aModelIsOfferedAndStartedWithTheOptionsItsFamilyCanUse() async throws {
         let fake = try FakeRuntime("splash-families", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -2377,11 +2476,7 @@ struct ModelFamilyTests {
         #expect(!state.isInstalled(flint) && state.selection == other)
     }
 
-    /// Only the models of a family the runtime serves are offered, on the Server, in the menu bar's
-    /// panel and the composer, which list `installed`: a model of another, which a newer or
-    /// development build installs into the models folder every Splash on the Mac shares, is not, nor
-    /// picked where it was the model picked last. Model files on this Mac not prepared yet are
-    /// offered. Where the runtime doesn't say which families it serves, every model is.
+    /// A newer or development build shares the models folder: a model of another family is neither offered nor picked.
     @Test func onlyTheModelsOfAFamilyTheRuntimeServesAreOffered() async throws {
         let fake = try FakeRuntime("splash-families", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -2411,8 +2506,7 @@ struct ModelFamilyTests {
 }
 
 struct AgentTests {
-    /// An agent's command line runs this runtime's `splash` on the server's port, each word quoted
-    /// for the shell that types it.
+    /// Each word quoted for the shell that types it.
     @Test func runsThisRuntimesSplashOnTheServersPort() {
         let runtime = Runtime(root: URL(filePath: "/opt/it's splash"))
         let command = Agent.claude.command(runtime: runtime, port: 8100)
@@ -2436,54 +2530,31 @@ struct AgentTests {
 }
 
 struct OutputTests {
-    /// The installer classes a Hub or network failure as it ends (install/hub.py failure_kind),
-    /// which the app words; any other failure keeps the installer's message.
-    @Test func installerErrorsAreWordedByKind() throws {
-        func words(_ kind: String) throws -> String {
-            let line = #"{"event": "error", "kind": "\#(kind)", "message": "cannot install a/b: refused"}"#
-            return Installer.problem(try #require(Installer.Failure(line: line)), model: "a/b:Q4")
+    /// install/hub.py failure_kind; any other failure keeps the installer's message.
+    @Test func installerErrorsAreWordedByKind() {
+        func words(_ kind: String?, needed: Int64? = nil, available: Int64? = nil) -> String {
+            Installer.problem(.init(kind: kind, message: "cannot install a/b: refused", needed: needed, available: available), model: "a/b:Q4")
         }
-        #expect(try words("not_found") == "Hugging Face has no public model named a/b. Check the name, then try again.")
-        #expect(try words("offline") == "Splash couldn’t reach Hugging Face. Check the internet connection, then try again.")
-        #expect(try words("auth")
+        #expect(words("not_found") == "Hugging Face has no public model named a/b. Check the name, then try again.")
+        #expect(words("offline") == "Splash couldn’t reach Hugging Face. Check the internet connection, then try again.")
+        #expect(words("auth")
             == "Hugging Face refused access to a/b. Sign in with an account that can read it (hf auth login) and, "
                 + "if the model asks, accept its terms at huggingface.co/a/b, then try again.")
-        // A disk without room is worded by its numbers, not by the message, which names the
-        // repository downloading (the draft, first) and the cache's path for the log: what it
-        // needs and how much more than is free, which read apart even where what is free rounds
-        // to what it needs.
+        // What it needs and how much more than is free, which read apart even where both round alike.
         for (needed, available, said) in [(3_870_000_000, 310_000_000, "It needs \(3.9.formatted()) GB of disk space, \(3.6.formatted()) GB more than is free."),
                                            (4_040_000_000, 3_960_000_000, "It needs \(4.0.formatted(.number.precision(.fractionLength(1)))) GB of disk space, \(Format.size(80_000_000)) more than is free."),
-                                           (25_400_000_000, 24_600_000_000, "It needs 25 GB of disk space, \(Format.size(800_000_000)) more than is free.")] {
-            let disk = try #require(Installer.Failure(line: #"{"event": "error", "kind": "disk", "needed": \#(needed), "#
-                + #""available": \#(available), "message": "not enough disk space for incoai/b-DFlash2: the installation "#
-                + #"needs more than is available in /Users/x/.cache/huggingface/hub"}"#))
-            #expect(Installer.problem(disk, model: "a/b:Q4") == said + " Free some space, then try again.")
+                                           (25_400_000_000, 24_600_000_000, "It needs 25 GB of disk space, \(Format.size(800_000_000)) more than is free.")] as [(Int64, Int64, String)] {
+            #expect(words("disk", needed: needed, available: available) == said + " Free some space, then try again.")
         }
-        // A disk that filled during the download, and a connection that dropped during it, are
-        // worded by their kind, not the installer's message ("[Errno 28] No space left on device").
-        #expect(try words("disk") == "The disk is full. Free some space, then try again.")
-        #expect(try words("interrupted")
+        // By their kind, not the installer's message ("[Errno 28] No space left on device").
+        #expect(words("disk") == "The disk is full. Free some space, then try again.")
+        #expect(words("interrupted")
             == "The connection to Hugging Face dropped during the download. Check the internet connection, then try again.")
-        let unclassed = try #require(Installer.Failure(
-            line: #"{"event": "error", "kind": null, "message": "cannot install a/b: no supported model"}"#))
-        #expect(Installer.problem(unclassed, model: "a/b") == "cannot install a/b: no supported model")
-        #expect(Installer.Failure(line: #"{"event": "download", "repo": "a/b", "done": 1, "total": 2}"#) == nil)
-        #expect(Installer.Failure(line: "error: cannot install a/b") == nil)
+        #expect(words(nil) == "cannot install a/b: refused")
     }
 
-    /// What a check for updates found and what a deletion freed are worded as the installer
-    /// reports them last (install/models.py prepare --json-progress, remove).
-    @Test func checkAndDeletionResultsAreWordedAsReported() throws {
-        func outcome(_ name: String) -> Installer.Outcome? {
-            Installer.Outcome(line: #"{"event": "prepared", "outcome": "\#(name)"}"#)
-        }
-        #expect(outcome("updated") == .updated && outcome("up_to_date") == .upToDate)
-        #expect(outcome("unreachable") == .unreachable && outcome("kept") == .kept)
-        #expect(outcome("later") == nil)
-        #expect(Installer.Outcome(line: #"{"event": "removed", "bytes": 1}"#) == nil)
-        #expect(Installer.freed(line: #"{"event": "removed", "bytes": 15000000000}"#) == 15_000_000_000)
-        #expect(Installer.freed(line: #"{"event": "prepared", "outcome": "kept"}"#) == nil)
+    /// As the installer reports them last (install/models.py prepare --json-progress, remove).
+    @Test func checkAndDeletionResultsAreWordedAsReported() {
         func words(_ result: Installer.Result) -> String {
             let words = Installer.words(result, name: "Q")
             return "\(words.title) / \(words.detail)\(words.done ? "" : " !")"
@@ -2493,16 +2564,26 @@ struct OutputTests {
         #expect(words(.checked(.unreachable)) == "Splash couldn’t check Q for updates / Hugging Face was not reachable. !")
         #expect(words(.checked(.kept)) == "Splash couldn’t update Q / It kept the installed version. !")
         #expect(words(.deleted(freed: 15_000_000_000)) == "Deleted Q / Freed 15 GB.")
-        #expect(words(.deleted(freed: 0)) == "Deleted Q / Its files stayed: other models or tools use them.")
+        #expect(words(.deleted(freed: 0)) == "Deleted Q / It freed no space: its files weren’t found, or other models or tools may use them.")
     }
 
-    @Test func readsDownloadEvents() {
-        let progress = Installer.Progress(
-            line: #"{"event": "download", "repo": "a/b", "done": 250, "total": 1000}"#)
-        #expect(progress?.repo == "a/b")
-        #expect(progress?.fraction == 0.25)
-        #expect(Installer.Progress(line: #"{"event": "other", "repo": "a/b", "done": 1, "total": 2}"#) == nil)
-        #expect(Installer.Progress(line: "Fetching 1 file(s), 0.93 GB") == nil)
+    @Test func readsTheInstallersEvents() {
+        func event(_ fields: String) -> Installer.Event? { Installer.Event(line: "{\"event\": \(fields)}") }
+        let progress = Installer.Progress(repo: "a/b", done: 250, total: 1000)
+        #expect(event(#""download", "repo": "a/b", "done": 250, "total": 1000"#) == .download(progress) && progress.fraction == 0.25)
+        #expect(event(#""error", "kind": "disk", "needed": 2, "available": 1, "message": "no room""#)
+            == .error(.init(kind: "disk", message: "no room", needed: 2, available: 1)))
+        #expect(event(#""error", "kind": null, "message": "refused""#) == .error(.init(kind: nil, message: "refused")))
+        for (name, outcome) in [("updated", Installer.Outcome.updated), ("up_to_date", .upToDate), ("unreachable", .unreachable), ("kept", .kept)] {
+            #expect(event(#""prepared", "outcome": "\#(name)""#) == .prepared(outcome))
+        }
+        #expect(event(#""removed", "bytes": 15000000000"#) == .removed(bytes: 15_000_000_000))
+        #expect(event(#""component", "kind": "lora", "repo": "a/b", "path": "/c""#)
+            == .component(InstalledComponent(kind: .lora, repo: "a/b", path: "/c")))
+        for fields in [#""prepared", "outcome": "later""#, #""other", "repo": "a/b", "done": 1, "total": 2"#, #""download""#] {
+            #expect(event(fields) == nil)
+        }
+        #expect(Installer.Event(line: "Fetching 1 file(s), 0.93 GB") == nil)
     }
 
     @Test func formatsFiguresAndTimes() {
@@ -2558,8 +2639,7 @@ struct ChatTests {
         #expect(ChatClient.message(of: overflow, for: [chat[0]], server: target) == "This message is longer than the model’s \(57_337.formatted())-token context.")
         target.context = nil
         #expect(ChatClient.message(of: overflow, for: chat, server: target) == "This chat is longer than the model’s context. Start a new chat to continue.")
-        // The server gives the code to a request that does not fit in its memory, or in its SSD
-        // cache's quota, as well: its message says why, and what helps.
+        // The server gives the code to a request that does not fit in its memory as well: its message says why.
         target.context = 262_144
         let fit = "prompt does not fit in this server's memory: 66 tokens > 40 tokens it holds for this request now; "
             + "send a smaller image, or restart the server with a larger --max-memory or a smaller --max-image-pixels"
@@ -2623,12 +2703,7 @@ struct ChatTests {
         #expect(ChatStore.firstLine("", attachments: [Showcase.pictureAttachment]) == "Image")
     }
 
-    /// What the model can't take stays in the draft, which says why: a kind it doesn't take, a PDF
-    /// over its bytes or pages, PDFs over their bytes together, an image over its bytes, more
-    /// images and pages than a request takes, PDFs over their pages together, which a request
-    /// takes fewer of than images, or more bytes than it takes once encoded; the PDFs' bytes, the
-    /// images and pages, the PDFs' pages, and the encoded bytes also with the attachments of the
-    /// chat's earlier messages, which each message sends again, as the chat's.
+    /// What the model can't take stays in the draft, which says why: a kind, or a count or size past what a request takes.
     @Test func attachmentsTheModelCannotTakeSayWhy() {
         let limits = Server.Limits(request_bytes: 800, images: 4, image_bytes: 300, pdf_bytes: 400, pdf_pages: 3)
         func pdf(_ name: String, bytes: Int = 100, pages: Int? = 1) -> Splash.Attachment {
@@ -2652,12 +2727,11 @@ struct ChatTests {
         #expect(problem([pdf("a.pdf", bytes: 250), pdf("b.pdf", bytes: 250)])
             == "These PDFs are larger together than the model’s \(Format.size(400)) limit")
         #expect(problem([Splash.Attachment(kind: .image, type: "image/png", bytes: 301)]) == "An image is larger than the model’s \(Format.size(300)) limit")
-        #expect(problem([image, image, pdf("a.pdf", pages: 3)]) == "The images and PDF pages are more than the model’s 4")
+        #expect(problem([image, image, pdf("a.pdf", pages: 3)]) == "These images and PDF pages are more than the model’s 4")
         #expect(problem([pdf("a.pdf", pages: 2), pdf("b.pdf", pages: 2)]) == "These PDFs have more pages together than the model’s 3")
         // Sent as base64, a third larger: 700 bytes are 936.
-        #expect(problem([image, image, image, pdf("a.pdf", bytes: 400)]) == "The attachments are larger than one message to the model takes")
-        // With the chat's earlier attachments, which a new chat leaves behind; the draft's own
-        // problem first, and none for a message that attaches nothing.
+        #expect(problem([image, image, image, pdf("a.pdf", bytes: 400)]) == "These attachments are larger than one message to the model takes")
+        // With the chat's earlier attachments; the draft's own problem first.
         #expect(problem([image], earlier: [image, pdf("a.pdf", pages: 2)]) == nil)
         #expect(problem([pdf("b.pdf", bytes: 200)], earlier: [pdf("a.pdf", bytes: 250)])
             == "This chat’s PDFs are larger together than the model’s \(Format.size(400)) limit. Start a new chat to attach more.")
@@ -2667,15 +2741,11 @@ struct ChatTests {
             == "This chat’s PDFs have more pages together than the model’s 3. Start a new chat to attach more.")
         #expect(problem([image, image, image], earlier: [pdf("a.pdf", bytes: 400)])
             == "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more.")
-        #expect(problem([image, image, pdf("a.pdf", pages: 3)], earlier: [image]) == "The images and PDF pages are more than the model’s 4")
+        #expect(problem([image, image, pdf("a.pdf", pages: 3)], earlier: [image]) == "These images and PDF pages are more than the model’s 4")
         #expect(problem([], earlier: [image, image, image, image, image]) == nil)
     }
 
-    /// A conversation keeps its attachments as files of their own: once the app adopts the files
-    /// (`adoptFiles`), the images an earlier app kept inside its messages move into files, in their
-    /// order, the conversation written again without them, and a file no conversation names goes,
-    /// unless a conversation that can't be read may name it; and a conversation deleted takes its
-    /// files.
+    /// Once the app adopts them (`adoptFiles`), images kept inside messages move into files, and files no chat names go.
     @MainActor @Test func keepsAttachmentsAsFilesOfTheirOwn() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -2688,8 +2758,7 @@ struct ChatTests {
         let stray = folder.appending(path: "Attachments/stray.png")
         try Data([1]).write(to: stray)
         let store = ChatStore(folder: folder)
-        // Nothing changes until the app adopts the files, once it is the one Splash that runs: a
-        // copy that gives way leaves them as the app that goes on running reads them.
+        // Nothing changes until the app is the one Splash that runs.
         store.flush()
         let file = folder.appending(path: "\(id).json")
         #expect(try String(contentsOf: file, encoding: .utf8).contains(png.base64EncodedString()))
@@ -2718,8 +2787,7 @@ struct ChatTests {
         #expect(attachments.allSatisfy { !FileManager.default.fileExists(atPath: store.attachments.appending(path: $0.file).path) })
     }
 
-    /// A launch that can't go on, as on a Mac Splash can't run on, leaves the chats as the app that
-    /// goes on running reads them: only the Splash that stays moves their images into files.
+    /// Only the Splash that stays moves the chats' images into files.
     @MainActor @Test func aBlockedLaunchLeavesTheChatsAsTheyAre() async throws {
         let fake = try FakeRuntime("splash-blocked", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -2741,9 +2809,7 @@ struct ChatTests {
         #expect(try String(contentsOf: file, encoding: .utf8) == old)
     }
 
-    /// A data folder the runtime refuses, a relative SPLASH_DATA_DIR, which moves with each
-    /// program's working directory, stops the launch and says so, as every program of the runtime
-    /// would refuse to start; the chats stay as they are.
+    /// As every program of the runtime would refuse to start; the chats stay as they are.
     @MainActor @Test func aDataFolderTheRuntimeRefusesBlocksTheLaunch() async throws {
         let fake = try FakeRuntime("splash-data-folder", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -2790,9 +2856,7 @@ struct ChatTests {
         #expect(ChatStore(folder: folder).conversations.isEmpty)
     }
 
-    /// The list's groups: the pinned chats, whenever they changed, the last pinned first; then today,
-    /// yesterday, the week before, the month before and older, by the day each changed last, each
-    /// in its chats' order; a group with no chat is left out.
+    /// The pinned chats, the last pinned first; then by the day each changed last; an empty group is left out.
     @Test func theChatListGroupsThePinnedChatsThenTheOthersByDay() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "UTC")!
@@ -2809,8 +2873,7 @@ struct ChatTests {
         #expect(ChatSection.of([chat("b", 1)], now: now, calendar: calendar).map(\.group) == [.yesterday])
     }
 
-    /// A pinned chat stays pinned on disk, and one unpinned stays so; a file from before pinning
-    /// reads as not pinned.
+    /// One unpinned stays so, and a file from before pinning reads as not pinned.
     @MainActor @Test func aChatPinnedStaysPinned() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -2828,8 +2891,7 @@ struct ChatTests {
         #expect(ChatStore(folder: folder).conversations.first?.pinned == nil)
     }
 
-    /// The list's search: the chats whose title or a message holds the query, whatever its case;
-    /// none for a query nothing holds; every chat, in the list's order, for an empty query.
+    /// By title or message, whatever its case; every chat, in the list's order, for an empty query.
     @MainActor @Test func theChatListSearchesTitlesAndMessages() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -2845,9 +2907,7 @@ struct ChatTests {
         #expect(store.matching("").map(\.id) == store.conversations.map(\.id))
     }
 
-    /// A title is the first line of the model's reply that holds any, without a Title: label,
-    /// quotes, Markdown's marks or a closing stop, in at most 80 characters; a reply with none
-    /// gives no title.
+    /// Without a Title: label, quotes, Markdown's marks or a closing stop, in at most 80 characters.
     @Test func aTitleIsTheReplysFirstLineTidied() {
         #expect(ChatClient.title(in: "Planning a Lisbon Trip") == "Planning a Lisbon Trip")
         #expect(ChatClient.title(in: "Title: \"Swift Concurrency Basics.\"") == "Swift Concurrency Basics")
@@ -2864,8 +2924,7 @@ struct ChatTests {
         #expect(ChatClient.title(in: "\"\"") == nil)
     }
 
-    /// A title is asked of the start of the first exchange, in the background, without thinking, in a
-    /// few tokens and not streamed.
+    /// Of the start of the first exchange, without thinking, in a few tokens and not streamed.
     @Test func aTitleIsAskedOfTheFirstExchangeWithoutThinking() throws {
         let body = try JSONSerialization.jsonObject(with: ChatClient.titleBody(question: "Hi", answer: String(repeating: "x", count: 3000))) as! [String: Any]
         #expect(body["reasoning_effort"] as? String == "none" && body["thinking_token_budget"] as? Int == 0)
@@ -2876,8 +2935,7 @@ struct ChatTests {
         #expect(content.contains("User: Hi\n\nAssistant: " + String(repeating: "x", count: 1000)) && !content.contains(String(repeating: "x", count: 1001)))
     }
 
-    /// Its first exchange answered, a chat takes the title the model sums it up in, tidied; until
-    /// then it has its first line.
+    /// Until its first exchange is answered it has its first line.
     @MainActor @Test func aChatTakesTheTitleTheModelSumsItUpIn() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -2932,9 +2990,7 @@ struct ChatTests {
         #expect(three.ids.count == 3 && three.title == "Delete 3 chats?" && three.message == "They will be deleted from this Mac.")
     }
 
-    /// Deleting chats deletes each with its file and stops the reply that streams in one, and the
-    /// open one deleted, a new chat opens; a file in the folder that is no chat stays, even under
-    /// the name of an id asked for.
+    /// The reply that streams in one stops; a file in the folder that is no chat stays.
     @MainActor @Test func deletingChatsDeletesThemWithTheirFiles() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -2984,8 +3040,7 @@ struct ChatTests {
             .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
         let store = ChatStore(folder: folder)
         store.send("Hi", attachments: [], to: ChatTarget(url: URL(string: "http://127.0.0.1:\(port)")!, model: "a/b", acceptsImages: false, effort: ""))
-        // While it streams, the reply holds what came, and the conversation, which the list and
-        // the composer read, holds it empty and changes no more.
+        // The conversation holds the reply empty meanwhile, and changes no more.
         try await waitFor(store.reply?.message.text.isEmpty == false)
         let first = store.reply?.message.text ?? ""
         #expect(store.current?.messages.last?.text == "")
@@ -3001,8 +3056,7 @@ struct ChatTests {
         #expect(ChatStore(folder: folder).conversations.first?.messages.last?.text == "One two three")
     }
 
-    /// What changed last is on disk by when the app has ended, though writes go to a queue. Large,
-    /// so that the queue is still writing it when the app goes on to end.
+    /// Though writes go to a queue. Large, so that the queue is still writing when the app goes on to end.
     @MainActor @Test func theAppEndsOnceTheChatsAreWritten() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splash-chat-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }

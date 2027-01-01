@@ -8,7 +8,13 @@ from unittest import mock
 from tokenizers import Tokenizer, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
-from dev.tests.server_fixtures import FOREVER, FakeRuntime, Harness, serve_context
+from dev.tests.server_fixtures import (
+    FOREVER,
+    FakeRuntime,
+    Harness,
+    function_tool,
+    serve_context,
+)
 from server.errors import APIError
 
 
@@ -73,8 +79,7 @@ class PromptToolsTests(unittest.TestCase):
         self.post("/apply-template", body)
 
     def setUp(self):
-        # Byte-level BPE, as the served families' tokenizers are, with a BOS
-        # the tokenizer adds itself.
+        # Byte-level BPE, with a BOS the tokenizer adds itself.
         tokenizer = Tokenizer(models.BPE())
         tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
         tokenizer.train_from_iterator(
@@ -142,18 +147,30 @@ class PromptToolsTests(unittest.TestCase):
                 rendered = self.post("/apply-template", body)["prompt"]
                 tokens = self.post("/tokenize", {"content": rendered})["tokens"]
                 job = self.harness.app.prepare(body, deadline=FOREVER)
-                self.assertEqual(tokens, job.prompt_tokens)
+                self.assertSequenceEqual(tokens, job.prompt_tokens)
                 self.assertEqual("<think>" in rendered, effort != "none")
         self.assertFalse(self.runtime.requests)
 
+    def test_the_tools_signature_follows_the_order_of_their_properties(self):
+        harness = Harness(self.runtime, tokenizer=self.tokenizer, max_context=512)
+        self.addCleanup(harness.close)
+        jobs = []
+        for order in ("xy", "yx"):
+            schema = {"type": "object", "properties": {name: {} for name in order}}
+            compare = {"name": "compare", "parameters": schema}
+            body = {
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"type": "function", "function": compare}],
+            }
+            jobs.append(harness.app.prepare(body, deadline=FOREVER))
+        self.assertNotEqual(jobs[0].prompt_tokens, jobs[1].prompt_tokens)
+        self.assertNotEqual(jobs[0].tools_signature, jobs[1].tools_signature)
+
     def test_message_tools_join_the_top_level_tools_where_none_render_in_place(self):
-        # This template declares tools after the conversation, where no
-        # declaration can follow the turns before a later one: its tools
-        # render with the top-level tools, as the count of the prompt's
-        # tokens does.
+        # The template declares tools after the conversation.
         ask = {"role": "user", "content": "hello"}
-        weather = {"type": "function", "function": {"name": "weather"}}
-        time = {"type": "function", "function": {"name": "time"}}
+        weather = function_tool("weather")
+        time = function_tool("time")
         late = {
             "messages": [ask, {"role": "system", "tools": [weather]}, ask],
             "tools": [time],
@@ -168,16 +185,13 @@ class PromptToolsTests(unittest.TestCase):
         body = {
             "messages": [{"role": "user", "content": "hello"}],
             "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "weather",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"city": {"type": "string"}},
-                        },
+                function_tool(
+                    "weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
                     },
-                }
+                )
             ],
             "reasoning_effort": "high",
             "add_generation_prompt": False,
@@ -193,7 +207,7 @@ class PromptToolsTests(unittest.TestCase):
         app.constraint_factory.create.return_value = None
         body = {
             "messages": [{"role": "user", "content": "hello"}],
-            "tools": [{"type": "function", "function": {"name": "note"}}],
+            "tools": [function_tool("note")],
             "tool_choice": "required",
         }
         for _ in range(2):

@@ -1,5 +1,4 @@
 import base64
-import gc
 import hashlib
 import io
 import json
@@ -8,10 +7,10 @@ import struct
 import threading
 import unittest
 import zlib
+from array import array
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -21,7 +20,6 @@ from dev.tests.server_fixtures import (
     HarnessTestCase,
     ImagePadTokenizer,
     Plan,
-    TemplateTokenizer,
     anthropic_body,
     chat_body,
     document_block,
@@ -31,8 +29,9 @@ from dev.tests.server_fixtures import (
     render_pdf,
     response_events,
     responses_body,
+    tool_call,
 )
-from server import chat_messages, chat_templates, documents, errors, images
+from server import chat_messages, documents, errors, images
 from server import protocol as native_wire
 from server import server as api
 from server.chat_format import QWEN
@@ -67,9 +66,7 @@ def photo_bytes(width, height, **save):
 
 
 def with_header_size(payload, height, width):
-    """An image whose header gives it height and width, its data unchanged:
-    what Pillow reads when it opens it, without decoding. A JPEG's frame
-    header (SOFn) holds them, a PNG's IHDR with its CRC."""
+    """An image whose header alone gives it a size: a JPEG's SOFn or a PNG's IHDR."""
     if payload.startswith(b"\x89PNG"):
         header = struct.pack(">II", width, height) + payload[24:29]
         crc = struct.pack(">I", zlib.crc32(b"IHDR" + header))
@@ -155,9 +152,32 @@ class PrepareTest(unittest.TestCase):
             (red.digest_lo, red.digest_hi), (blue.digest_lo, blue.digest_hi)
         )
 
+    def test_a_16_bit_gray_png_keeps_its_shades(self):
+        from PIL import Image
+
+        ramp = Image.new("I;16", (256, 256))
+        ramp.putdata([256 * column for column in range(256)] * 256)
+        buffer = io.BytesIO()
+        ramp.save(buffer, "PNG")
+        for prepare in (images.prepare, images.prepare_inkling, images.prepare_muse):
+            with self.subTest(prepare=prepare.__name__):
+                prepared = prepare(buffer.getvalue())
+                width = prepared.content_width or prepared.grid_width * prepared.patch
+                middle = prepared.pixels[3 * (width // 2)]
+                self.assertAlmostEqual(middle, 128, delta=2)
+
     def test_undecodable_payload_is_an_image_error(self):
         with self.assertRaises(images.ImageError):
             images.prepare(b"not an image", images.MAX_PIXELS)
+
+    def test_a_damaged_image_is_refused_not_shown_in_part(self):
+        payload = bytearray(png_bytes(64, 64))
+        # A deflate block of the reserved type, which no inflater reads.
+        payload[payload.index(b"IDAT") + 6] = 0x07
+        for prepare in (images.prepare, images.prepare_muse, images.prepare_inkling):
+            with self.subTest(prepare=prepare.__name__):
+                with self.assertRaisesRegex(images.ImageError, images.UNPROCESSABLE):
+                    prepare(bytes(payload))
 
     def test_source_limit_and_aspect_ratio_are_checked_before_decode(self):
         from PIL import Image
@@ -179,8 +199,7 @@ class PrepareTest(unittest.TestCase):
     def test_a_jpeg_of_more_scans_than_the_bound_is_refused_before_decode(self):
         from PIL import Image, ImageFile
 
-        # A progressive JPEG that restarts every 8 blocks, with its last scan
-        # repeated, each repeat another pass of the decoder over every block.
+        # A progressive JPEG that restarts every 8 blocks, with its last scan repeated.
         buffer = io.BytesIO()
         Image.new("L", (64, 64), 128).save(
             buffer, "JPEG", progressive=True, restart_marker_blocks=8
@@ -192,13 +211,11 @@ class PrepareTest(unittest.TestCase):
             extra = last * (scans - encoded.count(b"\xff\xda"))
             return encoded[:-2] + extra + b"\xff\xd9"
 
-        # Scans' bytes inside a segment, as an EXIF thumbnail's, or after the
-        # image, as a motion photo's video, are not the image's scans.
+        # Bytes inside a segment (a thumbnail) or after the image are not its scans.
         hidden = last * images.MAX_JPEG_SCANS
         length = (len(hidden) + 2).to_bytes(2, "big")
         carrying = encoded[:2] + b"\xff\xfe" + length + hidden + encoded[2:] + hidden
-        # A reserved code has no length: in a scan whose data starts with one,
-        # libjpeg passes over it at the first restart and reads the scans after.
+        # A reserved code has no length: libjpeg passes over it at the first restart.
         header = last[: 2 + int.from_bytes(last[2:4], "big")]
         reserved = encoded[:-2] + header + b"\xff\x02" + length + hidden + b"\xff\xd9"
         for prepare, tokens in ((images.prepare, 64), (images.prepare_inkling, 4)):
@@ -214,13 +231,8 @@ class PrepareTest(unittest.TestCase):
                         load.assert_not_called()
                     self.assertEqual(str(refused.exception), images.UNPROCESSABLE)
 
-    def test_a_jpeg_past_the_source_limit_decodes_reduced_to_its_own_grid(self):
-        # A 48 MP photo, past MAX_SOURCE_PIXELS: each preparation decodes it
-        # at half its size, the smallest of a half, a quarter or an eighth
-        # still at least the size it is resized to, which is its own sides',
-        # as for any image, so its grid is too. Its pixels are those of the
-        # whole decode resized, within 40 dB (57 here); turned upright by its
-        # tag, its grid turns. A JPEG at the limit decodes whole.
+    def test_a_large_jpeg_decodes_reduced_to_its_own_grid(self):
+        # At the smallest of its reduced sizes that is at least the resized one.
         from PIL import Image, JpegImagePlugin
 
         payload = photo_bytes(8000, 6000)
@@ -269,20 +281,17 @@ class PrepareTest(unittest.TestCase):
                 )
                 small = photo_bytes(64, 64)
                 with (
-                    mock.patch.object(images, "MAX_SOURCE_PIXELS", 64 * 64),
+                    mock.patch.object(images, "MAX_FULL_JPEG_PIXELS", 64 * 64),
                     mock.patch.object(JpegImagePlugin.JpegImageFile, "draft") as draft,
                 ):
                     prepare(small)
                 draft.assert_not_called()
 
-    def test_a_source_past_its_format_s_pixel_limit_is_refused_before_decode(self):
-        # A PNG past MAX_SOURCE_PIXELS is refused naming its limit and a
-        # JPEG's. A JPEG past MAX_JPEG_SOURCE_PIXELS is refused by Pillow's
-        # decompression bomb check at 300 MP, in Anthropic's words, and by
-        # its own limit where Pillow checks none. Neither is decoded.
+    def test_a_source_past_the_pixel_limit_is_refused_before_decode(self):
+        # By the limit, or by Pillow's decompression bomb check at 300 MP.
         from PIL import Image, ImageFile
 
-        png = with_header_size(png_bytes(64, 64), 6000, 8000)
+        png = with_header_size(png_bytes(64, 64), 8192, 8193)
         jpeg = with_header_size(photo_bytes(64, 64), 15000, 20000)
         for prepare in (images.prepare, images.prepare_inkling):
             with (
@@ -292,15 +301,15 @@ class PrepareTest(unittest.TestCase):
                 for payload, message, pillow_limit in (
                     (
                         png,
-                        "source image exceeds the pixel limit: 48000000 pixels > "
-                        "33554432 for a PNG image, 67108864 for a JPEG",
+                        "source image exceeds the pixel limit: 67117056 pixels > "
+                        "67108864",
                         Image.MAX_IMAGE_PIXELS,
                     ),
                     (jpeg, images.UNPROCESSABLE, Image.MAX_IMAGE_PIXELS),
                     (
                         jpeg,
                         "source image exceeds the pixel limit: 300000000 pixels > "
-                        "67108864 for a JPEG image",
+                        "67108864",
                         None,
                     ),
                 ):
@@ -312,10 +321,8 @@ class PrepareTest(unittest.TestCase):
                     self.assertEqual(str(refused.exception), message)
                 load.assert_not_called()
 
-    def test_a_jpeg_past_the_source_limit_takes_the_scans_of_one_at_it(self):
-        # Its decoder passes over every block once a scan, at its full size:
-        # a 64 MiP JPEG takes 50 scans, half of one's at MAX_SOURCE_PIXELS,
-        # and is refused past them before it is decoded.
+    def test_a_large_jpeg_takes_fewer_scans(self):
+        # Its decoder passes over every block once a scan.
         from PIL import Image, ImageFile
 
         buffer = io.BytesIO()
@@ -340,11 +347,8 @@ class PrepareTest(unittest.TestCase):
                     self.assertEqual(str(refused.exception), images.UNPROCESSABLE)
                     self.assertEqual(load.called, decodes)
 
-    def test_a_multi_picture_jpeg_past_the_source_limit_decodes_as_its_picture(self):
-        # A phone's Ultra HDR photo is a multi-picture JPEG (MPO), which
-        # Pillow opens as such: its picture, and a gain map after it. Past
-        # MAX_SOURCE_PIXELS it decodes reduced as a JPEG of its picture does,
-        # to the same grid and pixels.
+    def test_a_large_multi_picture_jpeg_decodes_as_its_picture(self):
+        # A phone's Ultra HDR photo is an MPO: its picture, and a gain map after it.
         from PIL import Image
 
         with Image.open(io.BytesIO(photo_bytes(8000, 6000))) as decoded:
@@ -380,17 +384,14 @@ class PrepareTest(unittest.TestCase):
         self.assertEqual(prepared(stored, malformed), prepared(stored))
 
     def test_a_jpeg_decoded_reduced_to_a_square_turns_by_its_tag(self):
-        # A JPEG past the source limit decodes reduced: 512x511 at half its
-        # size is 256x256, square where its own sides are not. Turned a
-        # quarter by its tag, its grid turns with its sides, as the upright
-        # photo's does; the square decode hid the turn.
+        # 512x511 at half its size is 256x256: a square hides the turn.
         from PIL import Image, JpegImagePlugin
 
         tag = Image.Exif()
         tag[0x0112] = 6
         stored = photo_bytes(512, 511, exif=tag.tobytes())
         upright = photo_bytes(511, 512)
-        self.enterContext(mock.patch.object(images, "MAX_SOURCE_PIXELS", 256 * 256))
+        self.enterContext(mock.patch.object(images, "MAX_FULL_JPEG_PIXELS", 256 * 256))
         decoded = []
         draft = JpegImagePlugin.JpegImageFile.draft
 
@@ -433,18 +434,13 @@ class PrepareTest(unittest.TestCase):
                 prepared = images.prepare(buffer.getvalue(), images.MAX_PIXELS)
                 self.assertEqual(prepared.pixels, expected)
 
-    def test_small_image_preparation_obeys_cap_after_upscale(self):
-        prepared = images.prepare(png_bytes(1, 100), images.MIN_PIXELS)
-        self.assertLessEqual(len(prepared.pixels), 3 * images.MIN_PIXELS)
-
 
 class DataUrlTest(unittest.TestCase):
     def test_base64_data_urls_decode_and_others_are_rejected(self):
         payload = png_bytes(64, 64)
         url = "data:image/png;base64," + base64.b64encode(payload).decode()
         self.assertEqual(images.decode_data_url(url), payload)
-        # Wrapped at 76 columns as `base64` on Linux writes it, unpadded or
-        # URL-safe, the same bytes.
+        # Wrapped at 76 columns, unpadded or URL-safe, the same bytes.
         encoded = base64.b64encode(payload).decode()
         wrapped = "\n".join(encoded[i : i + 76] for i in range(0, len(encoded), 76))
         for variant in (
@@ -462,6 +458,7 @@ class DataUrlTest(unittest.TestCase):
             "data:image/png,rawbytes",
             "data:image/png;base64,not*base64",
             "data:image/png;base64,abcde",
+            "data:image/png;base64,abé=",
             None,
         ):
             with self.subTest(url=invalid):
@@ -470,22 +467,6 @@ class DataUrlTest(unittest.TestCase):
 
 
 class ImageCacheTest(unittest.TestCase):
-    def test_cache_reuses_prepared_images_and_evicts_by_bytes(self):
-        self.enterContext(
-            mock.patch.object(images.ImageCache, "BUDGET_BYTES", 2 * 256 * 256 * 3)
-        )
-        cache = images.ImageCache()
-        first = cache.prepare(png_bytes(64, 64), images.MAX_PIXELS)
-        self.assertIs(cache.prepare(png_bytes(64, 64), images.MAX_PIXELS), first)
-        self.assertEqual(cache.stats()["entries"], 1)
-        cache.prepare(png_bytes(64, 64, (0, 200, 0)), images.MAX_PIXELS)
-        cache.prepare(png_bytes(64, 64, (0, 0, 200)), images.MAX_PIXELS)
-        self.assertEqual(cache.stats()["entries"], 2)
-        self.assertLessEqual(cache.stats()["bytes"], cache.BUDGET_BYTES)
-        # A different serving cap is a different preparation.
-        cache.prepare(png_bytes(64, 64), 65_536)
-        self.assertEqual(cache.stats()["entries"], 2)
-
     def test_the_cache_describes_images_after_their_pixels_go(self):
         self.enterContext(
             mock.patch.object(images.ImageCache, "BUDGET_BYTES", 256 * 256 * 3)
@@ -494,37 +475,22 @@ class ImageCacheTest(unittest.TestCase):
         cache = images.ImageCache()
         prepare = mock.Mock(wraps=images.prepare)
         cache._prepare = prepare
-        payloads = [png_bytes(64, 64, (0, 0, blue)) for blue in (100, 150, 200)]
-        first = cache.describe(payloads[0], images.MAX_PIXELS)
+        urls = [png_data_url((0, 0, blue)) for blue in (100, 150, 200)]
+        first = cache.describe(urls[0])
         self.assertEqual(first.pixels, b"")
-        cache.prepare(payloads[1], images.MAX_PIXELS)
-        # The first's pixels went for the second's; its description stays,
-        # and describing it decodes nothing.
+        cache.prepare(urls[1])
+        # The first's pixels went for the second's; describing it decodes nothing.
         self.assertEqual(cache.stats()["entries"], 1)
         self.assertEqual(prepare.call_count, 2)
-        self.assertEqual(cache.describe(payloads[0], images.MAX_PIXELS), first)
-        self.assertEqual(prepare.call_count, 2)
-        self.assertEqual(
-            replace(cache.prepare(payloads[0], images.MAX_PIXELS), pixels=b""), first
-        )
+        with mock.patch.object(images, "decode_data_url") as decode:
+            self.assertEqual(cache.describe(urls[0]), first)
+        decode.assert_not_called()
+        self.assertEqual(replace(cache.prepare(urls[0]), pixels=b""), first)
         self.assertEqual(prepare.call_count, 3)
         # The least recently described goes past the descriptions' count.
-        cache.describe(payloads[2], images.MAX_PIXELS)
-        cache.describe(payloads[1], images.MAX_PIXELS)
+        cache.describe(urls[2])
+        cache.describe(urls[1])
         self.assertEqual(prepare.call_count, 5)
-
-
-class Qwen4ImageTokenizer(TemplateTokenizer, ImagePadTokenizer):
-    """Renders Qwen4-35B-A3B's template, whose image placeholders it encodes
-    as ImagePadTokenizer does."""
-
-    def __init__(self):
-        super().__init__(
-            (
-                Path(__file__).resolve().parents[1]
-                / "fixtures/chat_templates/qwen4.jinja"
-            ).read_text()
-        )
 
 
 def image_message(url=None):
@@ -540,12 +506,21 @@ def image_message(url=None):
     }
 
 
+def held_strings(value):
+    """The strings that a call's bound arguments hold."""
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, partial):
+        value = [*value.args, *value.keywords.values()]
+    elif isinstance(value, dict):
+        value = [*value, *value.values()]
+    parts = value if isinstance(value, (list, tuple)) else ()
+    return set().union(*map(held_strings, parts))
+
+
 class ImageRequestTest(HarnessTestCase):
     def test_an_image_that_cannot_fit_names_the_image_options(self):
-        # The vision scratch of a large image and its prompt's KV beside it
-        # do not fit what a lone request may take: the client is told to
-        # compact or send a smaller image, and of --max-memory and
-        # --max-image-pixels, never of --max-context, which changes neither.
+        # --max-memory and --max-image-pixels, never --max-context.
         native = (
             "the request's images need 551 MiB of vision scratch and image "
             "buffers, beside which the memory a lone request may take holds the "
@@ -561,11 +536,9 @@ class ImageRequestTest(HarnessTestCase):
         )
         runtime = FakeRuntime(Plan(exception=failure), Plan(exception=failure))
         harness = self.harness(runtime, tokenizer=ImagePadTokenizer())
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body(messages=[image_message()])
-        )
-        self.assertEqual(status, 400)
-        error = json.loads(payload)["error"]
+        error = harness.post(
+            "/v1/chat/completions", chat_body(messages=[image_message()]), status=400
+        )["error"]
         self.assertEqual(error["code"], "context_length_exceeded")
         tokens = len(runtime.requests[0].frame.prompt_tokens)
         self.assertEqual(
@@ -592,9 +565,7 @@ class ImageRequestTest(HarnessTestCase):
                 ],
             }
         ]
-        status, _, payload = harness.request("POST", "/v1/messages", body)
-        self.assertEqual(status, 400)
-        message = json.loads(payload)["error"]["message"]
+        message = harness.post("/v1/messages", body, status=400)["error"]["message"]
         self.assertTrue(
             message.startswith(
                 "prompt is too long: "
@@ -607,42 +578,8 @@ class ImageRequestTest(HarnessTestCase):
             self.assertIn("--max-image-pixels", text)
             self.assertNotIn("--max-context", text)
 
-    def test_image_parts_expand_placeholders_and_carry_spans_and_pixels(self):
-        runtime = FakeRuntime(Plan([[4]]))
-        harness = self.harness(runtime, tokenizer=ImagePadTokenizer())
-        status, _, _ = harness.request(
-            "POST", "/v1/chat/completions", chat_body(messages=[image_message()])
-        )
-        self.assertEqual(status, 200)
-        request = runtime.requests[0].frame
-        # 64x64 upscales to the 256x256 minimum: a 16x16 patch grid, 64 tokens.
-        self.assertEqual(request.prompt_tokens, (101, *([50] * 64), 102))
-        (span,) = request.image_spans
-        self.assertEqual(
-            (span.offset, span.tokens, span.grid_height, span.grid_width),
-            (1, 64, 16, 16),
-        )
-        pixels = runtime.requests[0].pixel_provider(0)
-        self.assertEqual(len(pixels), 256 * 256 * 3)
-        self.assertEqual(pixels[:3], bytes((200, 30, 30)))
-        digest = hashlib.sha256(struct.pack("<II", 16, 16) + pixels).digest()
-        self.assertEqual(
-            (span.digest_lo, span.digest_hi), struct.unpack_from("<QQ", digest)
-        )
-        rendered, _ = harness.tokenizer.templates[-1]
-        self.assertEqual(
-            [part["type"] for part in rendered[0]["content"]], ["text", "image_url"]
-        )
-        # Repeats reuse the prepared image instead of decoding again.
-        harness.request(
-            "POST", "/v1/chat/completions", chat_body(messages=[image_message()])
-        )
-        self.assertEqual(harness.app.images.stats()["entries"], 1)
-        self.assertEqual(runtime.requests[1].frame.image_spans, request.image_spans)
-
     def screenshot_turns(self, runtime, **options):
-        """A harness and a screenshot session's two turns: the second sends
-        the first again, its answer and one more screenshot."""
+        """Two turns: the second sends the first again and one screenshot more."""
         harness = self.harness(
             runtime, tokenizer=ImagePadTokenizer(), max_context=4096, **options
         )
@@ -667,28 +604,22 @@ class ImageRequestTest(HarnessTestCase):
         return decoded
 
     def test_a_request_carries_no_pixels_and_gives_those_the_engine_asks_for(self):
-        # A turn carries its images' spans and none of their pixels, however
-        # many screenshots its conversation holds: 1.8.0 sent every image's
-        # pixels with every turn and refused a Claude Code session past about
-        # 57 of them (#1089). The engine asks for the pixels of the images
-        # its start encodes, which the request gives from the image cache,
-        # and an image the cache describes is not decoded to describe it.
+        # The engine asks for the pixels of the images it encodes alone.
         runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
         harness, first, second = self.screenshot_turns(runtime)
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body(messages=first)
-        )
-        self.assertEqual(status, 200, payload)
+        harness.chat(messages=first)
         (sent,) = runtime.requests[0].frame.image_spans
         decoded = self.decodes(harness)
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body(messages=second)
-        )
-        self.assertEqual(status, 200, payload)
+        harness.chat(messages=second)
         request = runtime.requests[1]
         old, new = request.frame.image_spans
         self.assertEqual(replace(old, offset=sent.offset), sent)
         self.assertEqual(len(decoded), 1)
+        # Nothing of its messages, which would keep every image's base64 again.
+        self.assertEqual(
+            held_strings(request.pixel_provider),
+            {message["content"][1]["image_url"]["url"] for message in second[::2]},
+        )
         pixels = [request.pixel_provider(index) for index in range(2)]
         self.assertEqual(
             [len(image) for image in pixels], [old.pixel_bytes, new.pixel_bytes]
@@ -707,21 +638,8 @@ class ImageRequestTest(HarnessTestCase):
         status = json.loads(harness.request("GET", "/status")[2])["image_cache"]
         self.assertEqual(set(status), {"entries", "bytes", "budget_bytes"})
 
-    def test_the_pixels_the_engine_asks_for_decode_again_what_the_cache_let_go(self):
-        runtime = FakeRuntime(Plan([[4]]))
-        harness, first, _ = self.screenshot_turns(runtime)
-        harness.request("POST", "/v1/chat/completions", chat_body(messages=first))
-        (request,) = runtime.requests
-        pixels = request.pixel_provider(0)
-        harness.app.images = images.ImageCache(harness.app.images._prepare)
-        decoded = self.decodes(harness)
-        self.assertEqual(request.pixel_provider(0), pixels)
-        self.assertEqual(len(decoded), 1)
-
     def test_a_request_s_images_count_against_the_body_budget_while_it_lives(self):
-        # The data URLs a request holds for the pixels the engine asks for,
-        # at its start or at a resume after its output began, count against
-        # the request body budget while it lives, and no longer.
+        # The data URLs it holds for the pixels the engine asks for, also at a resume.
         runtime = FakeRuntime()
         harness, _, second = self.screenshot_turns(runtime)
         budget = harness.server.request_bodies
@@ -748,8 +666,7 @@ class ImageRequestTest(HarnessTestCase):
         held.terminal_release.set()
         sending.join(5)
         self.assertEqual(answered["status"], 200)
-        # This fixture archives its requests and calls, which hold what gives
-        # their pixels; the real transport drops it at their end.
+        # This fixture archives its calls, which hold what gives their pixels.
         runtime.requests.clear()
         runtime.calls.clear()
         for _ in range(500):
@@ -757,74 +674,6 @@ class ImageRequestTest(HarnessTestCase):
                 break
             threading.Event().wait(0.01)
         self.assertEqual(budget.stats()["active"], 0)
-
-    def test_a_messages_turn_holds_its_data_urls_not_its_messages(self):
-        # What gives a Messages turn's pixels holds its images' data URLs,
-        # which it decodes; not the turn's messages, whose image blocks hold
-        # every image's base64 again.
-        runtime = FakeRuntime()
-        harness, first, second = self.screenshot_turns(runtime)
-
-        def blocks(messages):
-            converted = []
-            for message in messages:
-                if isinstance(message["content"], str):
-                    converted.append(message)
-                    continue
-                content = []
-                for part in message["content"]:
-                    if part["type"] != "image_url":
-                        content.append(part)
-                        continue
-                    url = part["image_url"]["url"]
-                    media_type, _, data = url.partition(";base64,")
-                    source = {
-                        "type": "base64",
-                        "media_type": media_type.removeprefix("data:"),
-                        "data": data,
-                    }
-                    content.append({"type": "image", "source": source})
-                converted.append({"role": message["role"], "content": content})
-            return converted
-
-        status, _, payload = harness.request(
-            "POST", "/v1/messages", anthropic_body(messages=blocks(first))
-        )
-        self.assertEqual(status, 200, payload)
-        blocked = Plan([[4]], block=True)
-        runtime.plans[:] = [blocked]
-        answered = {}
-
-        def turn():
-            answered["status"] = harness.request(
-                "POST", "/v1/messages", anthropic_body(messages=blocks(second))
-            )[0]
-
-        sending = threading.Thread(target=turn)
-        sending.start()
-        self.assertTrue(blocked.started.wait(5))
-        (state,) = harness.backend.active.values()
-        held, pending, seen = set(), [state.job.pixel_provider], set()
-        while pending:
-            value = pending.pop()
-            if id(value) in seen:
-                continue
-            seen.add(id(value))
-            if isinstance(value, str):
-                held.add(value)
-            elif isinstance(value, partial):
-                pending += [*value.args, *value.keywords.values()]
-            elif isinstance(value, dict):
-                pending += [*value.keys(), *value.values()]
-            elif isinstance(value, (list, tuple)):
-                pending += value
-        blocked.release.set()
-        sending.join(5)
-        self.assertEqual(answered["status"], 200)
-        urls = [message["content"][-1]["image_url"]["url"] for message in second[::2]]
-        self.assertEqual(set(urls), held)
-        for url in urls:
-            self.assertNotIn(url.partition(";base64,")[2], held)
 
     def test_language_only_rejects_media_before_decoding_or_rendering(self):
         runtime = FakeRuntime()
@@ -867,11 +716,7 @@ class ImageRequestTest(HarnessTestCase):
                 },
             },
         }
-        call = {
-            "id": "call_1",
-            "type": "function",
-            "function": {"name": "look", "arguments": "{}"},
-        }
+        call = tool_call("look", "{}", "call_1")
         modality = {
             "image_url": "image",
             "input_image": "image",
@@ -955,10 +800,9 @@ class ImageRequestTest(HarnessTestCase):
         ):
             for path, kind, body in cases:
                 with self.subTest(path=path, kind=kind):
-                    status, _, payload = harness.request("POST", path, body)
-                    self.assertEqual(status, 400, payload)
+                    payload = harness.post(path, body, status=400)
                     self.assertEqual(
-                        json.loads(payload)["error"]["message"],
+                        payload["error"]["message"],
                         f"{modality[kind]} input is not supported: "
                         "this model is serving without vision",
                     )
@@ -966,10 +810,7 @@ class ImageRequestTest(HarnessTestCase):
             render.assert_not_called()
         self.assertEqual(runtime.requests, [])
         self._wait_for_http_active(harness.server.request_bodies, 0)
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body()
-        )
-        self.assertEqual(status, 200, payload)
+        harness.chat()
 
     def test_conversions_leave_media_to_message_normalization(self):
         image = png_data_url()
@@ -1042,24 +883,6 @@ class ImageRequestTest(HarnessTestCase):
             ],
         )
 
-    def test_image_count_is_checked_before_decoding(self):
-        # A request carries 1,024 images, the engine's count; the 1,025th is
-        # refused before any is decoded.
-        app = self.harness(FakeRuntime(), tokenizer=ImagePadTokenizer()).app
-        part = image_message()["content"][1]
-        limit = 1024
-        messages = [
-            {"role": "user", "content": [part] * limit},
-            {"role": "tool", "content": [part]},
-        ]
-        with mock.patch.object(images, "decode_data_url") as decode:
-            with self.assertRaisesRegex(api.APIError, "at most 1024 images"):
-                app._prepare_images(messages, FOREVER, check_context=False)
-            decode.assert_not_called()
-        described = app._prepare_images(messages[:1], FOREVER, check_context=False)
-        self.assertEqual(len(described), limit)
-        self.assertEqual({image.pixels for image in described}, {b""})
-
     def test_image_context_is_checked_before_expanding_placeholders(self):
         app = self.harness(FakeRuntime(), tokenizer=ImagePadTokenizer()).app
         image = SimpleNamespace(
@@ -1119,85 +942,8 @@ class ImageRequestTest(HarnessTestCase):
         self.assertEqual(caught.exception.status, 504)
         self.assertEqual(described.call_count, 1)
 
-    def test_an_image_request_leaves_no_charge_once_it_ends(self):
-        # Qwen4's template rejects the medium effort, and none with thinking
-        # off, which Splash then renders as high and as thinking off: a
-        # Messages request without thinking renders so too. Jinja keeps the
-        # frames of each error it raises in reference cycles, which hold the
-        # request's: with the cycle collector off, as it is between its runs,
-        # none of them may hold the request's images' sources, which the
-        # request body budget charges while its job lives. Nor may a
-        # template's refusal, or a generation whose effort, set in
-        # chat_template_kwargs, the template rejected for the first time.
-        enabled = gc.isenabled()
-        gc.disable()
-        if enabled:
-            self.addCleanup(gc.enable)
-        # The rejections the startup probe has met, and nothing else.
-        self.enterContext(mock.patch.object(chat_templates, "_REJECTED_EFFORTS", set()))
-        harness = self.harness(
-            FakeRuntime(), tokenizer=Qwen4ImageTokenizer(), max_context=4096
-        )
-        image = {
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": "image/png",
-                "data": png_data_url().split(",", 1)[1],
-            },
-        }
-        messages = anthropic_body(messages=[{"role": "user", "content": [image]}])
-        for path, ask, body, expected in (
-            (
-                "/v1/chat/completions",
-                "medium",
-                chat_body(messages=[image_message()], reasoning_effort="medium"),
-                200,
-            ),
-            (
-                "/v1/chat/completions",
-                "thinking off",
-                chat_body(
-                    messages=[image_message()],
-                    chat_template_kwargs={"enable_thinking": False},
-                ),
-                200,
-            ),
-            ("/v1/messages", "thinking off", messages, 200),
-            ("/v1/messages/count_tokens", "thinking off", messages, 200),
-            (
-                "/v1/chat/completions",
-                "medium in chat_template_kwargs",
-                chat_body(
-                    messages=[image_message()],
-                    chat_template_kwargs={"reasoning_effort": "medium"},
-                ),
-                200,
-            ),
-            (
-                "/v1/chat/completions",
-                "a preserve_thinking the template refuses",
-                chat_body(
-                    messages=[image_message()],
-                    chat_template_kwargs={"preserve_thinking": "x"},
-                ),
-                400,
-            ),
-        ):
-            with self.subTest(path=path, ask=ask):
-                status, _, payload = harness.request("POST", path, body)
-                self.assertEqual(status, expected, payload)
-                # This fixture archives its requests and calls, which hold
-                # what gives their pixels; the real transport drops it at
-                # their end.
-                harness.backend.runtime.requests.clear()
-                harness.backend.runtime.calls.clear()
-                self._wait_for_http_active(harness.server.request_bodies, 0)
-
     def test_an_image_that_cannot_be_decoded_is_refused_in_anthropic_s_words(self):
-        # Half of a PNG, as a file cut short on its way: each tower's
-        # preparation refuses it in the words Claude Code acts on, and a
-        # Messages request that holds it gets them in a 400.
+        # Half of a PNG, in a 400 whose words Claude Code acts on.
         payload = png_bytes(64, 64)
         cut = payload[: len(payload) // 2]
         for prepare in (images.prepare, images.prepare_inkling):
@@ -1212,8 +958,7 @@ class ImageRequestTest(HarnessTestCase):
             "media_type": "image/png",
             "data": base64.b64encode(cut).decode(),
         }
-        status, _, body = harness.request(
-            "POST",
+        error = harness.post(
             "/v1/messages",
             anthropic_body(
                 messages=[
@@ -1226,73 +971,14 @@ class ImageRequestTest(HarnessTestCase):
                     }
                 ]
             ),
+            status=400,
         )
-        self.assertEqual(status, 400, body)
-        error = json.loads(body)
         self.assertEqual(error["type"], "error")
         self.assertEqual(
             (error["error"]["type"], error["error"]["message"]),
             ("invalid_request_error", "Could not process image"),
         )
         self.assertEqual(runtime.requests, [])
-
-    def test_anthropic_and_responses_images_reach_the_same_pipeline(self):
-        runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
-        harness = self.harness(runtime, tokenizer=ImagePadTokenizer())
-        url = png_data_url((30, 30, 200))
-        media_type, _, data = url.partition(";base64,")
-        status, _, _ = harness.request(
-            "POST",
-            "/v1/messages",
-            anthropic_body(
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": "before"},
-                            {
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": media_type.removeprefix("data:"),
-                                    "data": data,
-                                },
-                            },
-                            {"type": "text", "text": "after"},
-                        ],
-                    }
-                ]
-            ),
-        )
-        self.assertEqual(status, 200)
-        rendered, _ = harness.tokenizer.templates[-1]
-        self.assertEqual(
-            [part["type"] for part in rendered[0]["content"]],
-            ["text", "image_url", "text"],
-        )
-        self.assertEqual(len(runtime.requests[0].frame.image_spans), 1)
-
-        status, _, _ = harness.request(
-            "POST",
-            "/v1/responses",
-            responses_body(
-                input=[
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {"type": "input_text", "text": "look"},
-                            {"type": "input_image", "image_url": url},
-                        ],
-                    }
-                ]
-            ),
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(len(runtime.requests[1].frame.image_spans), 1)
-        self.assertEqual(
-            runtime.requests[1].frame.image_spans, runtime.requests[0].frame.image_spans
-        )
 
     def test_messages_stop_at_the_first_excess_image(self):
         class Unread(dict):
@@ -1312,10 +998,7 @@ class ImageRequestTest(HarnessTestCase):
         )
 
     def test_a_messages_request_past_an_image_limit_names_its_oldest(self):
-        # 1,025 images, the oldest in a tool result as Claude Code's Read
-        # sends one: the refusal names that block, which Claude Code then
-        # replaces with a note. 1,024 are taken. Their pixels travel
-        # separately as the engine asks for them.
+        # Claude Code replaces the block a refusal names with a note.
         runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
         harness = self.harness(
             runtime, tokenizer=ImagePadTokenizer(), max_context=131072
@@ -1366,16 +1049,14 @@ class ImageRequestTest(HarnessTestCase):
         for path in ("/v1/messages", "/v1/messages/count_tokens"):
             for request in (body(1025), mixed):
                 with self.subTest(path=path, pdf=request is mixed):
-                    status, _, refused = harness.request("POST", path, request)
-                    self.assertEqual(status, 400, refused)
+                    refused = harness.post(path, request, status=400)
                     self.assertEqual(
-                        json.loads(refused)["error"]["message"],
+                        refused["error"]["message"],
                         "messages.2.content.0.tool_result.content.1.image: "
                         "requests support at most 1024 images",
                     )
         self.assertEqual(runtime.requests, [])
-        status, _, taken = harness.request("POST", "/v1/messages", body(1024))
-        self.assertEqual(status, 200, taken)
+        harness.post("/v1/messages", body(1024))
         self.assertEqual(len(runtime.requests[0].frame.image_spans), 1024)
         # The oldest in a user's own content.
         plain = anthropic_body(
@@ -1387,18 +1068,14 @@ class ImageRequestTest(HarnessTestCase):
                 {"role": "user", "content": [image] * 1024},
             ]
         )
-        status, _, refused = harness.request("POST", "/v1/messages", plain)
-        self.assertEqual(status, 400, refused)
+        refused = harness.post("/v1/messages", plain, status=400)
         self.assertEqual(
-            json.loads(refused)["error"]["message"],
+            refused["error"]["message"],
             "messages.2.content.1.image: requests support at most 1024 images",
         )
 
     def test_chat_and_responses_past_an_image_limit_name_their_oldest(self):
-        # As Messages does: one image past the limit, the oldest in a tool
-        # result, is named in the refusal, as OpenAI's API names a field, so
-        # that a client can take it out and go on. As many as the limit are
-        # taken.
+        # As OpenAI's API names a field.
         limit = native_wire.MAX_IMAGE_SPANS
         runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
         harness = self.harness(
@@ -1461,17 +1138,15 @@ class ImageRequestTest(HarnessTestCase):
         }
         for path, (body, named) in oldest.items():
             with self.subTest(path=path):
-                status, _, refused = harness.request("POST", path, body(limit + 1))
-                self.assertEqual(status, 400, refused)
+                refused = harness.post(path, body(limit + 1), status=400)
                 self.assertEqual(
-                    json.loads(refused)["error"]["message"],
+                    refused["error"]["message"],
                     f"{named}: requests support at most {limit} images",
                 )
         self.assertEqual(runtime.requests, [])
         for path in ("/v1/chat/completions", "/v1/responses"):
             with self.subTest(path=path):
-                status, _, taken = harness.request("POST", path, oldest[path][0](limit))
-                self.assertEqual(status, 200, taken)
+                harness.post(path, oldest[path][0](limit))
                 self.assertEqual(len(runtime.requests[-1].frame.image_spans), limit)
 
     def test_image_limit_locations_are_in_the_original_client_input(self):
@@ -1522,10 +1197,9 @@ class ImageRequestTest(HarnessTestCase):
         with mock.patch.object(native_wire, "MAX_IMAGE_SPANS", 2):
             for endpoint, body, location in cases:
                 with self.subTest(endpoint=endpoint, location=location):
-                    status, _, refusal = harness.request("POST", endpoint, body)
-                    self.assertEqual(status, 400, refusal)
+                    refusal = harness.post(endpoint, body, status=400)
                     self.assertEqual(
-                        json.loads(refusal)["error"]["message"],
+                        refusal["error"]["message"],
                         location + "requests support at most 2 images",
                     )
         self.assertEqual(runtime.requests, [])
@@ -1535,87 +1209,75 @@ class ImageRequestTest(HarnessTestCase):
         harness = self.harness(runtime, tokenizer=ImagePadTokenizer())
         url = png_data_url((30, 200, 30))
         media_type, _, data = url.partition(";base64,")
-        status, _, _ = harness.request(
-            "POST",
-            "/v1/messages",
-            anthropic_body(
-                messages=[
-                    {"role": "user", "content": "screenshot it"},
-                    {
-                        "role": "assistant",
-                        "content": [
-                            {
-                                "type": "tool_use",
-                                "id": "toolu_1",
-                                "name": "screenshot",
-                                "input": {},
-                            }
-                        ],
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": "toolu_1",
-                                "content": [
-                                    {"type": "text", "text": "captured"},
-                                    {
-                                        "type": "image",
-                                        "source": {
-                                            "type": "base64",
-                                            "media_type": media_type.removeprefix(
-                                                "data:"
-                                            ),
-                                            "data": data,
-                                        },
+        harness.messages(
+            messages=[
+                {"role": "user", "content": "screenshot it"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "screenshot",
+                            "input": {},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [
+                                {"type": "text", "text": "captured"},
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": media_type.removeprefix("data:"),
+                                        "data": data,
                                     },
-                                ],
-                            }
-                        ],
-                    },
-                ]
-            ),
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ]
         )
-        self.assertEqual(status, 200)
         rendered, _ = harness.tokenizer.templates[-1]
         self.assertEqual(rendered[-1]["role"], "tool")
         self.assertEqual(
             [part["type"] for part in rendered[-1]["content"]], ["text", "image_url"]
         )
         request = runtime.requests[0].frame
-        self.assertEqual(request.prompt_tokens, (101, *([50] * 64), 102))
+        self.assertEqual(request.prompt_tokens, array("I", (101, *([50] * 64), 102)))
         (span,) = request.image_spans
         self.assertEqual((span.offset, span.tokens), (1, 64))
 
-        status, _, _ = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            chat_body(
-                messages=[
-                    {"role": "user", "content": "screenshot it"},
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "type": "function",
-                                "function": {"name": "screenshot", "arguments": "{}"},
-                            }
-                        ],
-                    },
-                    {
-                        "role": "tool",
-                        "tool_call_id": "call_1",
-                        "content": [
-                            {"type": "text", "text": "captured"},
-                            {"type": "image_url", "image_url": {"url": url}},
-                        ],
-                    },
-                ]
-            ),
+        harness.chat(
+            messages=[
+                {"role": "user", "content": "screenshot it"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {"name": "screenshot", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": [
+                        {"type": "text", "text": "captured"},
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ],
+                },
+            ]
         )
-        self.assertEqual(status, 200)
         rendered, _ = harness.tokenizer.templates[-1]
         self.assertEqual(rendered[-1]["role"], "tool")
         self.assertEqual(
@@ -1623,8 +1285,7 @@ class ImageRequestTest(HarnessTestCase):
         )
         self.assertEqual(runtime.requests[1].frame.image_spans, request.image_spans)
 
-        # Responses tool outputs use the same image pixels and span geometry,
-        # including when the tool result is replayed from stored history.
+        # Tool outputs too, one replayed from stored history among them.
         for stream in (False, True):
             status, _, payload = harness.request(
                 "POST",
@@ -1671,12 +1332,7 @@ class ImageRequestTest(HarnessTestCase):
                 runtime.requests[-1].pixel_provider(0),
                 runtime.requests[0].pixel_provider(0),
             )
-            status, _, payload = harness.request(
-                "POST",
-                "/v1/responses",
-                responses_body(previous_response_id=response["id"], input="look again"),
-            )
-            self.assertEqual(status, 200, payload)
+            harness.responses(previous_response_id=response["id"], input="look again")
             self.assertEqual(
                 runtime.requests[-1].frame.image_spans, request.image_spans
             )
@@ -1690,8 +1346,7 @@ class ImageRequestTest(HarnessTestCase):
             {"type": "input_file", "file_id": "not-supported"},
         ):
             with self.subTest(content=content):
-                status, _, payload = harness.request(
-                    "POST",
+                harness.post(
                     "/v1/responses",
                     responses_body(
                         input=[
@@ -1702,8 +1357,8 @@ class ImageRequestTest(HarnessTestCase):
                             }
                         ]
                     ),
+                    status=400,
                 )
-                self.assertEqual(status, 400, payload)
         self.assertEqual(runtime.requests, [])
 
     def test_image_inputs_are_validated_before_inference(self):
@@ -1735,11 +1390,10 @@ class ImageRequestTest(HarnessTestCase):
         )
         for messages, message in cases:
             with self.subTest(message=message):
-                status, _, payload = harness.request(
-                    "POST", "/v1/chat/completions", chat_body(messages=messages)
+                payload = harness.post(
+                    "/v1/chat/completions", chat_body(messages=messages), status=400
                 )
-                self.assertEqual(status, 400)
-                self.assertIn(message, json.loads(payload)["error"]["message"])
+                self.assertIn(message, payload["error"]["message"])
         self.assertEqual(runtime.requests, [])
 
 

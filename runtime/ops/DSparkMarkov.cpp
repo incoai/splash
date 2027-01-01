@@ -16,7 +16,7 @@ void DSparkMarkov::addTrees(metal::CommandGraph &graph, const DSparkTreeBuffers 
   graph.add("dspark_tree",
             {buffers.proposedTokens, buffers.confidence, buffers.chainTokens, buffers.chainRates, buffers.treeTokens,
              buffers.trees,
-             buffers.treeScores, buffers.treeSizes, buffers.treeDraws, buffers.treeCaps},
+             buffers.treeScores, buffers.treeSizes, buffers.treeCaps},
             params, {1, 1, 1}, {32, 1, 1});
 }
 

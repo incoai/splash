@@ -12,11 +12,11 @@ from server import serve_options
 
 ROOT = Path(__file__).resolve().parents[3]
 
-# The options of `splash serve` the models of each family cannot use, as the
-# engine's facts of its layout and the family's release give them.
+# The options of `splash serve` the models of each family cannot use.
 UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--route-prior",
         "--route-protect",
         "--ple-memory",
@@ -67,9 +67,7 @@ UNUSABLE = {
         "--max-image-pixels",
         "--loop-adapter",
     },
-    # Its effort reaches its template, which tells the model, but the model
-    # opens its reasoning itself, which a thinking budget caps from its
-    # opening tokens; it has no recurrent state.
+    # The template tells the model its effort, but the model opens its reasoning itself.
     "Inkling-2-Mini": {
         "--state-format",
         "--cached-states",
@@ -81,24 +79,43 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # Its template tells the model its effort too.
+    "NemoChonk-Nano-95B-A7B": {
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--strict-thinking",
+        "--loop-adapter",
+    },
+    # The same, in a message to itself.
+    "Muse-Glimmer-1.5-30B": {
+        "--expert-memory",
+        "--expert-file-cache",
+        "--route-prior",
+        "--route-protect",
+        "--state-format",
+        "--cached-states",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--strict-thinking",
+        "--loop-adapter",
+    },
 }
-# The context each family's models serve: their native window, and the most
-# past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
-# window, 1048576 tokens, is served up to the 1010000 it was validated at;
-# Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN, as
-# is DeepSeek-V4.1-Flash's.
+# The native window, and the most past it, with YaRN or as validated.
 CONTEXT = {
     "DeepSeek-V4.1-Flash": (1048576, 1048576),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
+    "Muse-Glimmer-1.5-30B": (1048576, 1048576),
+    "NemoChonk-Nano-95B-A7B": (1048576, 1048576),
 }
 
 
 class OptionReportTests(unittest.TestCase):
     def test_each_family_is_offered_the_options_its_models_can_use(self):
-        # The engine's own facts (its families command), as the app reads
-        # them through the script.
+        # The engine's own facts, as the app reads them through the script.
         engine_facts = json.loads(models.run_engine(["families"], "family report"))
         report = families.option_report(engine_facts)
         self.assertEqual(
@@ -112,8 +129,7 @@ class OptionReportTests(unittest.TestCase):
             },
             {name: CONTEXT.get(name, (262144, 1010000)) for name in UNUSABLE},
         )
-        # The drafts each family named before its own, which the app offers
-        # an installation of the update from.
+        # The drafts each family named before, whose installations the app updates.
         self.assertEqual(
             {name: family["former_drafts"] for name, family in report.items()},
             {
@@ -123,39 +139,37 @@ class OptionReportTests(unittest.TestCase):
                 for name in UNUSABLE
             },
         )
+        self.assertEqual(
+            {family["tower_sources"] for family in report.values()},
+            {families.TOWER_SOURCES},
+        )
         # Each family's default --activations, which the app's menu names.
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
-            {
-                name: "bf16" if name in {"Inkling-2-Mini", "Qwen4-35B-A3B"} else "auto"
-                for name in UNUSABLE
-            },
+            {name: "bf16" if name == "Inkling-2-Mini" else "auto" for name in UNUSABLE},
         )
-        # The --kv-format values each family's models take, which the app's
-        # menu offers: NVFP4 only for the family trained with it.
+        # The app offers each 4-bit KV format only to its own family.
+        formats = {name: ["int8", "bf16"] for name in UNUSABLE}
+        formats["Qwen4-35B-A3B"].append("nvfp4")
+        formats["Muse-Glimmer-1.5-30B"].append("q4_gs32_zpf16")
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
-            {
-                name: ["int8", "bf16", "nvfp4"]
-                if name == "Qwen4-35B-A3B"
-                else ["int8", "bf16"]
-                for name in UNUSABLE
-            },
+            formats,
         )
-        # The sampling a request gets unless it names its own, which the
-        # app's sampling fields show.
+        # The sampling a request gets, which the app's fields show.
         self.assertEqual(
             report["Inkling-2-Mini"]["sampling"],
-            {"temperature": 1.0, "top_p": 1.0, "top_k": 0},
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0},
         )
         self.assertEqual(
             report["Qwen3.6-35B-A3B"]["sampling"],
-            {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
         )
         self.assertEqual(
             report["Qwen3.5-122B-A10B"]["sampling"],
-            {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+            {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
         )
+        self.assertEqual(report["NemoChonk-Nano-95B-A7B"]["sampling"]["min_p"], 0.005)
         # --max-context takes at most the most context any family serves.
         self.assertEqual(
             serve_options.MAX_CONTEXT_TOKENS,

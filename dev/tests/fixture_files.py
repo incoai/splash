@@ -1,11 +1,10 @@
-"""Writers of the files the weight preparation and GGUF metadata tests read:
-safetensors checkpoints, GGUF files and weight files."""
+"""Writers of safetensors checkpoints, GGUF files and weight files."""
 
+import functools
 import json
 import struct
 
-# model::kWeightFileAlignment (runtime/model/WeightLayout.hpp): every section
-# of a weight file starts at a multiple of it.
+# model::kWeightFileAlignment: every section of a weight file starts at a multiple.
 WEIGHT_FILE_ALIGNMENT = 16384
 # The alignment of GGUF tensor data without a general.alignment key.
 GGUF_ALIGNMENT = 32
@@ -19,8 +18,7 @@ GGUF_TYPE_UINT64 = 10
 
 
 def weight_file(magic, layer, kind, sections):
-    """A weight file: its 16-byte header (the eight-byte magic, then
-    layer and type), then each section at the next alignment boundary."""
+    """A weight file: magic, layer and type, then each section at the next boundary."""
     data = bytearray(struct.pack("<8sII", magic.encode(), layer, kind))
     data.extend(bytes(WEIGHT_FILE_ALIGNMENT - len(data)))
     for section in sections:
@@ -67,9 +65,7 @@ SAFETENSORS_DTYPE_BYTES = {
 
 
 def write_safetensors_header(path, tensors):
-    """Writes a safetensors header of tensors, name: (dtype, shape), in
-    order, without their data, as the installer copies a shard's header
-    before any download."""
+    """A safetensors header of `tensors`, name: (dtype, shape), without their data."""
     header, offset = {}, 0
     for name, (dtype, shape) in tensors.items():
         size = SAFETENSORS_DTYPE_BYTES[dtype]
@@ -90,10 +86,14 @@ def _gguf_string(text):
     return struct.pack("<Q", len(data)) + data
 
 
+@functools.lru_cache(maxsize=8)
+def _gguf_strings(texts):
+    """The encoding of a whole vocabulary, which many fixtures share."""
+    return b"".join(map(_gguf_string, texts))
+
+
 def _gguf_value(value, wide=False):
-    """The GGUF value type and encoding of a string, bool, int (uint32, or
-    uint64 where it or, in a list, any of them is wide), float (float32) or
-    list of one of them."""
+    """The GGUF type and encoding of a string, bool, uint32, float32 or list of one."""
     if isinstance(value, str):
         return GGUF_TYPE_STRING, _gguf_string(value)
     if isinstance(value, bool):
@@ -107,16 +107,15 @@ def _gguf_value(value, wide=False):
     if isinstance(value, list):
         wide = any(type(x) is int and x > 0xFFFFFFFF for x in value)
         kind = _gguf_value(value[0], wide)[0] if value else GGUF_TYPE_UINT32
-        return GGUF_TYPE_ARRAY, struct.pack("<IQ", kind, len(value)) + b"".join(
-            _gguf_value(x, wide)[1] for x in value
-        )
+        head = struct.pack("<IQ", kind, len(value))
+        if kind == GGUF_TYPE_STRING:
+            return GGUF_TYPE_ARRAY, head + _gguf_strings(tuple(value))
+        return GGUF_TYPE_ARRAY, head + b"".join(_gguf_value(x, wide)[1] for x in value)
     raise AssertionError(value)
 
 
 def write_gguf(path, metadata, tensors=()):
-    """Writes a version 3 GGUF of the metadata and the tensors, each (name,
-    shape, GGML type, data), the data aligned after the tensor table. A file
-    whose tensors have no data ends at the tensor table."""
+    """A version 3 GGUF of `metadata` and `tensors` (name, shape, GGML type, data)."""
     header = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(metadata)))
     for key, value in metadata.items():
         kind, encoded = _gguf_value(value)

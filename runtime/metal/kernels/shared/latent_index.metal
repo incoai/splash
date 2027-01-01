@@ -1,5 +1,5 @@
 #include "metal/abi/LatentIndex.h"
-#include "metal/kernels/common/kv_extent.h"
+#include "metal/kernels/common/latent_store.h"
 
 #include <metal_stdlib>
 
@@ -66,7 +66,7 @@ struct PagedIndexKeys {
     // BF16 pages: a region's keys of every page, then their values.
     const ulong values = ulong(p.kv.extent_pages) * SplashKvPageTokens * LATENT_STORE_WIDTH * sizeof(bfloat);
     return reinterpret_cast<device const bfloat *>(splash_kv_extent(entry, page) + p.kv.offset + values) +
-           splash_kv_value_index<1, LATENT_STORE_WIDTH, true>(page, 0, position % SplashKvPageTokens, 0);
+           latent_store_place<LATENT_STORE_WIDTH>(page, position % SplashKvPageTokens);
   }
 };
 
@@ -122,7 +122,8 @@ kernel void latent_index_scores_paged(device const bfloat *q [[buffer(0)]], devi
 // A KV source's compressed groups into a sequence's pages (LatentStoreParams):
 // a threadgroup per group, each thread four values of its latent and one of
 // its index key.
-kernel void latent_index_store(device const bfloat *latents [[buffer(0)]], device const bfloat *index_keys [[buffer(1)]],
+kernel void latent_index_store(device const bfloat *latents [[buffer(0)]],
+                               device const bfloat *index_keys [[buffer(1)]],
                                device const SplashKvPage *pages [[buffer(2)]],
                                constant LatentStoreParams &p [[buffer(3)]],
                                uint i [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -133,9 +134,9 @@ kernel void latent_index_store(device const bfloat *latents [[buffer(0)]], devic
   device uchar *region = splash_kv_extent(entry, page) + p.kv.offset;
   const ulong values = ulong(p.kv.extent_pages) * SplashKvPageTokens * LATENT_STORE_WIDTH * sizeof(bfloat);
   device bfloat *key = reinterpret_cast<device bfloat *>(region) +
-                       splash_kv_key_index<1, LATENT_STORE_WIDTH>(page, 0, token, 0);
+                       latent_store_place<LATENT_STORE_WIDTH>(page, token);
   device bfloat *value = reinterpret_cast<device bfloat *>(region + values) +
-                         splash_kv_value_index<1, LATENT_STORE_WIDTH, true>(page, 0, token, 0);
+                         latent_store_place<LATENT_STORE_WIDTH>(page, token);
   const uint d = tid * 4;
   if (d < LATENT_STORE_WIDTH)
     *reinterpret_cast<device bfloat4 *>(key + d) =

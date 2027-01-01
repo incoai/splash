@@ -75,12 +75,19 @@ public:
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;
 
-  // The step scratch a target of `layout` keeps, whose prefill commands run
+  // Nothing: its pages hold compressed groups that a prefill and a commit write themselves, no K/V of accepted paths.
+  void addKvPathCommit(metal::CommandGraph &, kv::Layout, uint32_t, uint32_t, const ops::LaneTable &,
+                       std::span<const uint32_t>, uint32_t, const metal::MetalBuffer &) const override {}
+
+  [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
+  void writeScratchConstants() override;
+
+  // The step scratch a target of `layout` and `lanes` lanes keeps, whose prefill commands run
   // up to `prefillChunks` chunks and whose Engram rows stage rows of
   // `tableRowBytes` bytes.
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const DeepSeek41Layout &layout,
-                                                           const ops::ManifoldHyperShape &mhc, uint32_t prefillChunks,
-                                                           uint64_t tableRowBytes);
+                                                           const ops::ManifoldHyperShape &mhc, uint32_t lanes,
+                                                           uint32_t prefillChunks, uint64_t tableRowBytes);
 
 private:
   struct Scratch;
@@ -147,6 +154,8 @@ private:
   std::vector<uint32_t> pairedOf_;
   // The scratch of each prefill chunk and of the decode step, and the lanes'
   // positions a decode step was prepared for.
+  // Every buffer of the scratch, once.
+  std::vector<metal::MetalBuffer> buffers_;
   std::vector<Scratch> prefill_;
   std::unique_ptr<Scratch> verify_;
   std::array<uint64_t, ExecutionLimits::maximumBatchWidth> preparedPositions_{};

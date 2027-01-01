@@ -49,10 +49,10 @@ static_assert(sizeof(DSparkStepParams) == 28, "DSpark step parameters are 28 byt
 // proposals, each of draft probability its confidence q and a chance
 // sigmoid(slope[l] * logit(q) + intercept[l][p]) at proposal position p,
 // estimated at the product of the chances along its path, as the lane's
-// acceptance model estimates a draft row's (DraftTreeParams). A row draws no
-// children: its tokens are deterministic, so a sampled lane's verify row
-// draws from the target's distribution alone, and acceptance follows the
-// row's child where its token is that draw.
+// acceptance model estimates a draft row's (DraftTreeParams). A row has one
+// child, the next of its chain: its tokens are deterministic, so a sampled
+// lane's verify row draws from the target's distribution alone, and
+// acceptance follows the row's child where its token is that draw.
 struct DSparkTreeParams {
   uint32_t lanes;
   uint32_t block;

@@ -93,12 +93,12 @@ def prepare_local_model(
 
     The directory links the files and never changes. Preparing the same
     files again returns it again, reading only their metadata, sizes and
-    times, and a vision tower's weights, which the engine prepares each time
-    (under a second); the first preparation reads each file outside the
-    Hugging Face cache once, for its digest. Once a file changes, or a
-    download moves the draft's default branch, preparing again returns
-    another directory: serve that one. The server holds the directory it
-    serves until it exits, and takes models_dir's installation lock to hold
+    modification times, and a vision tower's weights, which the engine
+    prepares each time (under a second); the first preparation reads each
+    file outside the Hugging Face cache once, for its digest. Once a file
+    changes, or a download moves the draft's default branch, preparing again
+    returns another directory: serve that one. The server holds the directory
+    it serves until it exits, and takes models_dir's installation lock to hold
     it when it starts, so it needs write access there; a directory a later
     preparation no longer returns is removed only once no server holds it,
     with the files of its Hub snapshots no other installation links, unless
@@ -124,11 +124,6 @@ def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
     mmproj = None if mmproj is None else _path(mmproj)
     lora = None if lora is None else _path(lora)
     models_root = Path(models_dir).expanduser().resolve()
-    return _prepare(target, draft, mmproj, lora, language_only, models_root)
-
-
-def _prepare(target, draft, mmproj, lora, language_only, models_root):
-    """prepare_local_model, of its paths made absolute."""
     if mmproj and language_only:
         raise ModelError(
             f"{mmproj} is a vision projector, which a model that serves text "
@@ -167,10 +162,8 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
 
 
 def _prepared_tower(target, mmproj, source, inspected, scratch):
-    """inspected once the engine prepared its tower from source's files: a
-    GGUF's mmproj, named, is refused where it cannot (upstream.check_vision);
-    an MLX target of a family that serves text instead serves text
-    (upstream.prepared_tower)."""
+    """inspected once the engine prepared its tower; where it refuses, an mmproj is
+    refused, and a family that serves text instead serves text."""
     try:
         if mmproj:
             upstream.check_vision(inspected, source.paths, scratch)
@@ -203,30 +196,22 @@ def _lora_files(lora):
 
 
 def _from_installation(args):
-    """Serve the exact installed target with this start's local components.
-
-    Keep its tokenizer (including borrowed files), target shards and chosen
-    vision projector. Do not re-select a target from a cache that might now
-    contain different variants, or fall back to a draft the user replaced.
-    """
+    """Serve the exact installed target with this start's local components, never a
+    target selected again or a draft the user replaced."""
     root = args.models.resolve()
     link = Path(args.target)
-    resolved = link.resolve(strict=True)
+    resolved = assembly.selected(link)
     record = assembly.recorded(resolved)
     if (
         not record
         or not assembly.matches_hub_model(record, args.installed)
-        or resolved.parent != root / ".resolved"
+        or link.parent.parent.resolve() != root
     ):
         raise ModelError(f"{link} is not an installation of {args.installed}")
-    selected = {
-        name: entry
-        for name, entry in record["files"].items()
-        if not (args.language_only and name.startswith("vision/"))
-        and not (args.draft_model and name.startswith("draft/"))
-        and not name.startswith("lora/")
-    }
-    component = upstream.component_link(root, link)
+    selected = assembly.reused(
+        record, language_only=args.language_only, local_draft=args.draft_model
+    )
+    component = assembly.component_link(root, link)
     previous = assembly.recorded(component)
     # Only target shards always came from the verified base. A local draft
     # can name the very same path as an installed draft without checking it.
@@ -235,12 +220,13 @@ def _from_installation(args):
         cached = {n: e for n, e in previous["files"].items() if n.startswith("target/")}
     checked = assembly.verify_files(resolved, selected, previous=cached)
     files = {name: Path(entry["path"]) for name, entry in selected.items()}
-    if args.language_only:
+    if args.language_only and record["vision_format"] != "none":
         record["vision_format"] = "none"
+        record.pop("tower_sources", None)
     if args.lora:
         files.update(_lora_files(_path(args.lora)))
     if args.draft_model:
-        draft = hub.Repository.local_directory(args.draft_model)
+        draft = hub.Repository.local_draft(args.draft_model)
         family = families.named(record["family"])
         if family is None:
             raise ModelError(f"unknown installed family {record['family']}")
@@ -369,10 +355,8 @@ def _shared_part(directory, name):
 
 
 def _gguf_in(files, *, shared_last=False):
-    """The files of the GGUF target at the root of a directory of files that
-    the root targets' one name selects (upstream.named_target), in split
-    order, whatever vision projectors (named mmproj) lie beside it; with
-    shared_last, a split GGUF's but its last (upstream.split_order)."""
+    """The files of the one GGUF target at the root of a directory of files, in split
+    order; with shared_last, a split GGUF's but its last (upstream.split_order)."""
     targets = upstream.root_targets(files)
     if not targets:
         raise ModelError(
@@ -389,14 +373,9 @@ def _gguf_in(files, *, shared_last=False):
 
 
 def _split_parts(target, *, shared_last=False):
-    """The files of the GGUF target, in split order: every part of the split
-    GGUF it is one part of, the root target of the files beside it that
-    holds it (upstream.root_targets), as its directory names them, with
-    shared_last every part but the last (upstream.split_order); else target
-    alone. target is its directory entry (_entry), whatever spelling of the
-    entry's name it is given in. A whole file of the same model beside split
-    parts, such as their merge, is a target of its own; a vision projector's
-    part (named mmproj) is no target's and passes on alone."""
+    """The files of the GGUF target in split order; a whole file beside split parts,
+    such as their merge, is a target of its own. With shared_last, every part but the
+    last."""
     beside = [path.name for path in target.parent.iterdir() if path.is_file()]
     entry = _entry(target, beside)
     for found in upstream.root_targets(beside):
@@ -410,9 +389,8 @@ def _split_parts(target, *, shared_last=False):
 
 
 def _entry(target, names):
-    """The name of target among names, its directory's files: its own, or,
-    as a case- or normalization-insensitive file system (APFS) finds a file
-    by another spelling of its name, the name of the same file."""
+    """The name of target among names, by the file it is where the file system finds it
+    by another spelling."""
     if target.name in names:
         return target.name
     return next(
@@ -422,27 +400,22 @@ def _entry(target, names):
 
 
 def _projector(mmproj, repo, family):
-    """mmproj's name and header in repo, if it is a vision projector Splash
-    loads for family's tower (upstream.read_projector,
-    ModelFamily.projectors); a refusal names mmproj."""
+    """mmproj's name and header in repo, if it is a projector family's tower loads."""
     try:
         header, precision, kind = upstream.read_projector(repo, mmproj.name)
     except ModelError as error:
         raise models.VisionError(f"{mmproj}: {error}") from None
-    if precision not in family.projectors:
+    loads, description = upstream.projector_fit(header, precision, kind, family)
+    if not loads:
         raise models.VisionError(
-            f"{mmproj} ({kind}) is not a vision projector Splash loads for "
-            f"{family.name}, a clip model of {upstream.either(family.projectors)} "
-            "weights"
+            f"{mmproj} ({description}) is not a vision projector Splash loads "
+            f"for {family.name}, a {upstream.wanted_projector(family)}"
         )
     return mmproj.name, header
 
 
 def _release(release):
-    """The repository of release (families.TokenizerRelease), whose tokenizer
-    serves a target that holds only its tiktoken tokenizer, at its commit,
-    from the Hugging Face cache, with no request to the Hub: its snapshot must
-    hold the tokenizer files (upstream.release_tokenizer)."""
+    """The repository of a TokenizerRelease at its commit, from the Hub cache alone."""
     compat = upstream.TOKENIZER_COMPAT
     try:
         source = hub.Repository.resolve(
@@ -461,17 +434,15 @@ def _release(release):
 
 
 def _draft(family, draft):
-    """The draft's files: the directory draft, or else, without one, the
-    draft released for family at the commit the Hugging Face cache records
-    for its default branch, or where the cache lacks it or holds it in part
-    a draft the family named before that it holds (upstream.family_draft),
-    with no request to the Hub (hub.Repository.resolve). "none", and a
-    family no draft is released for without one, install none
-    (upstream.NO_DRAFT)."""
+    """The files of the directory draft, or without one of family's draft in the Hub
+    cache (upstream.family_draft). "none", and a family without a released draft
+    where none is given, install none (upstream.NO_DRAFT)."""
+    if draft == models.NO_DRAFT:
+        families.require_draftless(family)
     if draft == models.NO_DRAFT or (not draft and family.draft_repo is None):
         return upstream.NO_DRAFT
     if draft:
-        return hub.Repository.local_directory(draft)
+        return hub.Repository.local_draft(draft)
     # Splash ships no hf command: Hugging Face's own package installs it.
     download = (
         f"run 'hf download {family.draft_repo}' "
@@ -494,10 +465,8 @@ def _draft(family, draft):
 
 
 def _main(argv=None):
-    """The launcher's helper, run by Splash's Python after setup. Its stdout
-    is only prepare_local_model's result, or as it exits 1 its refusal, a
-    serve record failure the launcher reports, of the reason alone, without
-    the target the launcher was given. Preparation messages use stderr."""
+    """The launcher's helper: its stdout is only prepare_local_model's result, or its
+    refusal as a serve record failure."""
     import argparse
 
     from server import serve_record

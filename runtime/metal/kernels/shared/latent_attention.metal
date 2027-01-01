@@ -1,5 +1,5 @@
 #include "metal/abi/LatentAttention.h"
-#include "metal/kernels/common/kv_extent.h"
+#include "metal/kernels/common/latent_store.h"
 #include "metal/kernels/common/sgmatrix.h"
 
 #include <metal_stdlib>
@@ -39,7 +39,7 @@ struct PagedKeys {
     const SplashKvPage entry = pages[position / SplashKvPageTokens];
     const uint page = splash_kv_page_index(entry);
     return reinterpret_cast<device const bfloat *>(splash_kv_extent(entry, page) + p.kv.offset) +
-           splash_kv_key_index<1, kDim>(page, 0, position % SplashKvPageTokens, 0);
+           latent_store_place<kDim>(page, position % SplashKvPageTokens);
   }
 };
 
@@ -187,7 +187,8 @@ inline void latent_values(device const float *weights, device const bfloat *wind
   for (uint h = 0; h < kHeadBlock; ++h) sums[h] = 0.0f;
   for (uint k = begin; k < end; ++k) {
     const float4 value =
-        float4(*reinterpret_cast<device const bfloat4 *>(latent_key<Keys>(window, ring, compressed, p, row_indices[k]) + d));
+        float4(*reinterpret_cast<device const bfloat4 *>(latent_key<Keys>(window, ring, compressed, p,
+                                                                          row_indices[k]) + d));
     for (uint h = 0; h < kHeadBlock; ++h)
       if (h < heads) sums[h] = fma(float4(row_weights[ulong(h) * p.key_stride + k]), value, sums[h]);
   }
@@ -365,7 +366,8 @@ inline void latent_values_mma(device const float *weights, device const bfloat *
         w[i] = float2(h < p.heads && kw < count ? head[kw] : 0.0f, h < p.heads && kw + 1 < count ? head[kw + 1] : 0.0f);
       }
       for (uint b = 0; b < kMmaValues / 8; ++b) {
-        const float2 v = *reinterpret_cast<threadgroup const float2 *>(values + (step + m.fm) * kMmaValues + b * 8 + m.fn);
+        const float2 v =
+            *reinterpret_cast<threadgroup const float2 *>(values + (step + m.fm) * kMmaValues + b * 8 + m.fn);
         sgmatrix::mma_acc<float>(acc[0][b], w[0], v);
         sgmatrix::mma_acc<float>(acc[1][b], w[1], v);
       }

@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -19,12 +20,32 @@ from dev.tests.installer_fixtures import (
     blob_bytes,
     draft_dir,
     fake_hub,
+    link_by_path,
     mlx_target,
     prepared_towers,
     selection,
 )
 from dev.tests.server_fixtures import keep_stop_signals, server_arguments
 from install import assembly, components, hub, launcher, local, models, upstream
+
+
+def built_by_an_earlier_release(models_root, prepared):
+    """The assembly as 1.8.2 built it, its record with change times."""
+    record = assembly.verify(prepared)
+    for entry in record["files"].values():
+        entry["ctime_ns"] = Path(entry["path"]).stat().st_ctime_ns
+    files = {name: Path(entry["path"]) for name, entry in record["files"].items()}
+    with models.installation_lock(models_root):
+        former = assembly.build(models_root, record, files)
+        for link in models.selection_links(models_root):
+            if link.resolve() == prepared:
+                models.link_selection(link, former)
+    return former
+
+
+def whole_qwen4_gguf(root):
+    """For the engine's check in the installer's own process."""
+    qwen4_gguf(root, native=True)
 
 
 class InstalledComponentsTests(unittest.TestCase):
@@ -62,8 +83,8 @@ class InstalledComponentsTests(unittest.TestCase):
         for name in assembly.LORA_FILES:
             (self.lora / name).write_bytes(b"adapter")
 
-    def install(self, model=MODEL, *, text=True):
-        base = selection(self.root, model, language_only=text)
+    def install(self, model=MODEL, *, text=True, root=None):
+        base = selection(root or self.root, model, language_only=text)
         with contextlib.redirect_stdout(io.StringIO()):
             upstream.prepare(base)
         return base
@@ -104,6 +125,25 @@ class InstalledComponentsTests(unittest.TestCase):
         assembly.verify(self.serve(base, lora=folder), full=True)
         self.assertEqual(upstream.remove(base), installed)
 
+    def test_a_component_on_a_volume_not_mounted_stops_no_removal(self):
+        # An adapter's pin record names its own folder, no models root.
+        repo, commit = "owner/adapters", "c" * 40
+        self.fake.publish(repo, commit, lambda p: (adapter(p), adapter(p / "de/peft")))
+        base = self.install()
+        installed = blob_bytes(self.cache)
+        records = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            for source in (repo, repo + ":de/peft"):
+                folder = components.fetch("lora", source, base.models_root)
+                records.append(hub.PIN_OWNERS / hub.pin_owner(folder))
+        hub.folder(repo).rename(self.root / "not mounted")
+        another = "00000000-0000-0000-0000-000000000000"
+        for record in records:
+            written = json.loads(record.read_text())
+            record.write_text(json.dumps(written | {"volume": another}))
+        with mock.patch.object(hub, "VOLUMES", self.cache):
+            self.assertEqual(upstream.remove(base), installed)
+
     def test_replacing_a_component_before_server_hold_keeps_both_starts(self):
         base = self.install()
         original = base.link.resolve()
@@ -117,8 +157,7 @@ class InstalledComponentsTests(unittest.TestCase):
                     self.assertTrue(assembly.is_held(first))
                     second = self.serve(base, **b)
                     self.assertNotEqual(first, second)
-                    # A starts using its assembly only after B replaced the
-                    # component link and ran garbage collection.
+                    # A starts using its assembly only after B's update and collection.
                     path, held = assembly.hold(first)
                     active.enter_context(held)
                     self.assertEqual(path, first)
@@ -260,7 +299,7 @@ class InstalledComponentsTests(unittest.TestCase):
         link = models.selection_link(root, MODEL, **options)
         link.symlink_to(base.link.resolve())
         lookup = launcher._installed_base
-        self.assertEqual(lookup(MODEL.lower(), **options), link)
+        self.assertEqual(lookup(MODEL.lower(), **options).link, link)
         for name, value in options.items():
             with self.subTest(option=name):
                 self.assertIsNone(
@@ -298,11 +337,8 @@ class InstalledComponentsTests(unittest.TestCase):
         )
         self.assertEqual(base.link.resolve(), original)
 
-    def test_retimed_base_is_verified_once_and_cannot_change_during_publication(self):
-        base = self.install()
-        source = assembly.verify(base.link)["files"]["target/model.safetensors"]
-        target = Path(source["path"])
-        args = SimpleNamespace(
+    def lora_arguments(self, base):
+        return SimpleNamespace(
             installed=base.model,
             target=base.link,
             models=base.models_root,
@@ -311,6 +347,12 @@ class InstalledComponentsTests(unittest.TestCase):
             language_only=True,
             handoff=None,
         )
+
+    def test_retimed_base_is_verified_once_and_cannot_change_during_publication(self):
+        base = self.install()
+        source = assembly.verify(base.link)["files"]["target/model.safetensors"]
+        target = Path(source["path"])
+        args = self.lora_arguments(base)
         with mock.patch.object(
             assembly, "_digest_of", wraps=assembly._digest_of
         ) as check:
@@ -335,7 +377,7 @@ class InstalledComponentsTests(unittest.TestCase):
             ):
                 local._from_installation(args)
         self.assertEqual(
-            upstream.component_link(base.models_root, base.link).resolve(), first
+            assembly.component_link(base.models_root, base.link).resolve(), first
         )
         with self.assertRaisesRegex(models.ModelError, "hash mismatch"):
             local._from_installation(args)
@@ -349,8 +391,7 @@ class InstalledComponentsTests(unittest.TestCase):
         os.utime(target, (1234567890, 1234567890))
         first = self.serve(base, draft=self.draft)
         assembly.verify(first, full=True)
-        # The cache blob still has its old digest as its name, but its
-        # contents changed, keeping its size.
+        # The cache blob's contents changed, keeping its size and its name.
         target.write_bytes(b"!" * target.stat().st_size)
         with self.assertRaisesRegex(launcher.LauncherError, "hash mismatch"):
             self.serve(base, draft=self.draft)
@@ -380,9 +421,13 @@ class InstalledComponentsTests(unittest.TestCase):
 
     def test_full_gguf_can_serve_text_only_and_the_held_view_survives_a_switch(self):
         repo = "someone/Qwen4-35B-A3B-GGUF"
-        self.fake.publish(repo, "c" * 40, qwen4_gguf)
+        self.fake.publish(repo, "c" * 40, whole_qwen4_gguf)
         base = self.install(repo + ":Q2_0", text=False)
         draft = draft_dir(self.root / "Qwen4", QWEN4)
+        # As the record of an affine tower holds, and its text view must not.
+        written = json.loads((base.link / "model.json").read_text())
+        written["tower_sources"] = 2
+        (base.link / "model.json").write_text(json.dumps(written))
         original = assembly.verify(base.link)
         self.assertEqual(original["vision_format"], "gguf")
         first = self.serve(base, lora=self.lora, draft=draft)
@@ -402,12 +447,96 @@ class InstalledComponentsTests(unittest.TestCase):
         upstream.remove(base)
         self.assertFalse(models.selection_links(base.models_root))
 
-    def test_base_update_retires_the_old_component_selection(self):
+    def test_a_start_keeps_the_assembly_an_earlier_release_built(self):
+        # The persistent cache's namespace digests the served assembly's model.json.
         base = self.install()
-        first = self.serve(base, lora=self.lora)
+        snapshot = Path(assembly.verify(base.link)["files"]["config.json"]["path"])
+
+        def model_dir():
+            with contextlib.redirect_stdout(io.StringIO()):
+                return local.prepare_local_model(
+                    snapshot.parent,
+                    self.draft,
+                    language_only=True,
+                    models_dir=base.models_root,
+                )
+
+        for start, prepare in (
+            ("--lora", lambda: self.serve(base, lora=self.lora)),
+            ("--draft-model", lambda: self.serve(base, draft=self.draft)),
+            ("--model-dir", model_dir),
+        ):
+            with self.subTest(start=start):
+                former = built_by_an_earlier_release(base.models_root, prepare())
+                written = (former / "model.json").read_bytes()
+                self.assertEqual(prepare(), former)
+                self.assertEqual((former / "model.json").read_bytes(), written)
+
+    def test_a_renamed_folder_serves_the_installed_commit_without_the_hub(self):
+        repo, first, second = "someone/Qwen4-35B-A3B-GGUF", "b" * 40, "e" * 40
+        for commit in (first, second):
+            self.fake.publish(repo, commit, whole_qwen4_gguf)
+            self.fake.publish(MODEL, commit, lambda p: mlx_target(p, DENSE))
+        gguf, lora = repo + ":Q2_0", {"lora": self.lora}
+        draft = {"draft": draft_dir(self.root / "Qwen4", QWEN4)}
+        for name, model, spelled, text, own, installs in (
+            ("GGUF with a draft", gguf, gguf, True, draft, 1),
+            ("full GGUF by another spelling", gguf, gguf.lower(), False, lora, 1),
+            ("linked by path", MODEL, MODEL, True, lora, 0),
+            ("linked by path, as installed", MODEL, MODEL, True, {}, 1),
+        ):
+            with self.subTest(name):
+                root = Path(tempfile.mkdtemp(dir=self.root))
+                source = model.split(":")[0], "main"
+                self.fake.branches[source] = first
+                link = self.install(model, text=text, root=root / "data").link
+                if name.startswith("linked by path"):
+                    link_by_path(link)
+                # Another data directory takes the branch's next commit.
+                self.fake.branches[source] = second
+                self.install(model, text=text, root=root / "other")
+                data = (root / "data").rename(root / "renamed")
+                base = selection(data, spelled, language_only=text)
+                with (
+                    mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+                    mock.patch.object(launcher.paths, "MODELS", base.models_root),
+                    mock.patch.object(
+                        launcher, "_ensure_installed", side_effect=upstream.prepare
+                    ) as install,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    served = assembly.verify(self.serve(base, **own), full=True)
+                self.assertEqual(served["sources"]["target"]["revision"], first)
+                self.assertEqual(install.call_count, installs)
+                assembly.verify(base.link)
+
+    def test_an_update_after_a_rename_retires_the_component_selection_once_unheld(self):
+        data = self.root / "data"
+        local._from_installation(self.lora_arguments(self.install(root=data)))
+        data = data.rename(self.root / "renamed")
+        (component,) = data.glob("models/.selections/components-*")
+        self.fake.publish(MODEL, "c" * 40, lambda p: mlx_target(p, DENSE))
+        _, hold = assembly.hold(component)
+        with hold:
+            self.install(root=data)
+            self.assertTrue(component.is_symlink())
         self.fake.publish(MODEL, "d" * 40, lambda p: mlx_target(p, DENSE))
-        self.install()
-        self.assertFalse(first.exists())
+        base = self.install(root=data)
         self.assertEqual(models.selection_links(base.models_root), [base.link])
-        current = assembly.verify(self.serve(base, lora=self.lora))
+        self.assertFalse(self.fake.snapshot(MODEL, "a" * 40).exists())
+        current = assembly.verify(local._from_installation(self.lora_arguments(base)))
         self.assertEqual(current["sources"]["target"]["revision"], "d" * 40)
+
+    def test_a_component_goes_only_with_the_last_selection_of_its_assembly(self):
+        base = self.install()
+        component = self.serve(base, lora=self.lora)
+        pinned = selection(self.root, MODEL, revision="a" * 40, language_only=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            upstream.prepare(pinned)
+        _, hold = assembly.hold(component)
+        with hold:
+            upstream.remove(pinned)
+            with self.assertRaisesRegex(models.ModelError, "being served"):
+                upstream.remove(base)
+        link = assembly.component_link(base.models_root, base.link)
+        self.assertEqual(link.resolve(), component)

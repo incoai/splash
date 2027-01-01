@@ -13,8 +13,7 @@ SEQUENCES = [[5, 1, 2, 3], [7, 7, 0]]
 
 
 def dump(directory: Path, records, rows) -> Path:
-    """A logits dump of SEQUENCES with these records, (sequence, prefix), and
-    their logits rows."""
+    """A logits dump of SEQUENCES with these (sequence, prefix) records and rows."""
     directory.mkdir()
     (directory / "sequences.txt").write_text(
         "".join(" ".join(map(str, sequence)) + "\n" for sequence in SEQUENCES)
@@ -61,11 +60,45 @@ class LogitCompareTest(unittest.TestCase):
             summary = logit_compare.compare(reference, candidate)
             self.assertEqual(summary["kl_mean"], np.inf)
             self.assertEqual(summary["kl_p99"], np.inf)
+            output = root / "summary.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                status = logit_compare.main(
+                    [
+                        str(reference),
+                        str(candidate),
+                        "--max-mean-kl",
+                        "1",
+                        "--json",
+                        str(output),
+                    ]
+                )
+            self.assertEqual(status, 1)
+            report = json.loads(output.read_text())
+            self.assertIsNone(report["kl_mean"])
+            self.assertIsNone(report["kl_p99"])
+            self.assertEqual(report["records"], 2)
+            self.assertEqual(report["failures"], ["mean KL inf > 1"])
+
+    def test_repeated_prefixes_count_each_scored_row(self):
+        first, other, repeated = self.ROWS
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            records = [(0, 1), (1, 2), (0, 1)]
+            reference = dump(root / "ref", records, [first, other, repeated])
+            candidate = dump(
+                root / "candidate",
+                [records[1], records[0], records[2]],
+                [other, repeated, repeated],
+            )
+            summary = logit_compare.compare(reference, candidate)
+            self.assertEqual(summary["records"], 3)
+            self.assertAlmostEqual(summary["top1_agreement"], 2 / 3)
+            short = dump(root / "short", records[:2], [first, other])
+            with self.assertRaisesRegex(ValueError, "lacks 1"):
+                logit_compare.compare(reference, short)
 
     def test_records_match_by_prefix_in_any_order(self):
-        # The candidate holds the same prefixes reversed, the second with its
-        # two most likely tokens swapped; a constant added to a row changes
-        # nothing.
+        # The second prefix's two likeliest are swapped; a constant changes nothing.
         rows = [list(row) for row in self.ROWS]
         swapped = [rows[2], [3.0, 0.5, 0.0, 0.0], [r + 7.0 for r in rows[0]]]
         with TemporaryDirectory() as directory:

@@ -28,8 +28,8 @@
 //    their sum times 1.5 after a selection that adds a bias per expert,
 //    beside one ungated shared expert; every SwiGLU clamps at 10.
 //  - Engram on layers 1 and 14: each token's n-gram hashes gather rows of a
-//    table of their own in a GGUF of its own, which gate a value into each
-//    stream (ops::Engram).
+//    table of their own in one part of the target's GGUF, which gate a value
+//    into each stream (ops::Engram).
 // Its weights load from a GGUF only. Norms take its epsilon of 1e-20.
 
 #include "EngramHash.hpp"
@@ -137,7 +137,11 @@ struct DeepSeek41Layout final : QwenHybridLayout {
                                        .yarnOriginalContextTokens = 65'536,
                                        .yarnBetaFast = 32.0F,
                                        .yarnBetaSlow = 1.0F}},
-                         "DeepSeek-V4.1-Flash"} {}
+                         "DeepSeek-V4.1-Flash"} {
+    loraAdapters = false;
+    // A step computes each lane's whole cap of rows (deepSeek41LaneStride), and its most rows hold 32 lanes' so.
+    maximumLanes = SPLASH_MAXIMUM_STEP_ROWS / SPLASH_TARGET_VERIFY_ROWS;
+  }
   // A family of the architecture.
   constexpr explicit DeepSeek41Layout(const QwenHybridLayout &family) : QwenHybridLayout(family) {}
   bool operator==(const DeepSeek41Layout &) const = default;
@@ -197,7 +201,7 @@ struct DeepSeek41EngramWeights final {
   metal::MetalBuffer gate;
 };
 
-// A layer, in its image's order (GgufImage.cpp DeepSeek41Gguf::layer).
+// A layer, in its image's order (GgufImage.cpp deepSeek41Layer).
 struct DeepSeek41LayerWeights final {
   std::optional<DeepSeek41EngramWeights> engram;
   DeepSeek41MixWeights attentionMix;
@@ -270,19 +274,19 @@ struct BlockTargetFormat;
 struct MoeExperts;
 class WeightFile;
 
-// A layer of `layout` from its image (GgufImage.cpp DeepSeek41Gguf::layer):
+// A layer of `layout` from its image (GgufImage.cpp deepSeek41Layer):
 // the target's, or a DSpark draft's (model/DSpark.hpp), whose layers are the
 // family's of window attention alone.
 [[nodiscard]] DeepSeek41LayerWeights readDeepSeek41Layer(WeightFile &file, const BlockTargetFormat &format,
                                                          const DeepSeek41Layout &layout, const MoeExperts &experts,
                                                          uint32_t index);
-// Loads the target from its GGUF's images (GgufImage.cpp DeepSeek41Gguf), its
+// Loads the target from its GGUF's images (GgufImage.cpp planImages), its
 // routed experts through a store when they stream, and its Engram's tables
 // through a row store of the loader's table options where they give it memory
-// (GgufTargetLoader::tableOptions), from the file the target's metadata
-// names (deepSeek41EngramPath). Throws unless the layout is one the family's
-// kernels and blocks serve (requireDeepSeek41Layout).
-[[nodiscard]] DeepSeek41Weights loadDeepSeek41Weights(metal::MetalBackend &backend, DeepSeek41Layout layout,
+// (GgufTargetLoader::tableOptions), from the part of the target that holds
+// them (deepSeek41EngramTables). Throws unless the layout is one the family's
+// kernels and blocks serve (requireQwenLayout).
+[[nodiscard]] DeepSeek41Weights loadTargetWeights(metal::MetalBackend &backend, DeepSeek41Layout layout,
                                                       const QwenTargetFiles &files);
 // The family's target (model/DeepSeek41Target.hpp), whose prefill commands
 // run up to `prefillChunks` chunks; the step scratch it keeps itself, with
@@ -313,6 +317,12 @@ class WeightFile;
 // projections and MoE plans follow its rows). DSpark's commit reads the
 // target's captured rows so.
 [[nodiscard]] constexpr uint32_t deepSeek41LaneStride(const ops::StepRows &step) noexcept { return step.laneCap; }
+// The rows that the buffers of a decode step of `lanes` lanes hold: the most
+// that a plan of all its lanes' rows stores. A plan stores whole tiles, so
+// three lanes' 48 rows take 64.
+[[nodiscard]] constexpr uint32_t deepSeek41StepRows(uint32_t lanes) noexcept {
+  return ops::mostStorageRows(lanes * ExecutionLimits::targetVerifyRows);
+}
 // The Engram rows a step stages and the read-ahead may have queued
 // (SparseRowStoreOptions::stageRows and prefetchRows).
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const DeepSeek41Layout &layout);
@@ -322,7 +332,7 @@ class WeightFile;
 // MoE on every layer with one ungated shared expert, an Engram of 2-grams at
 // least, and each layer that attends compressed groups at or after a
 // compressor and an indexer layer, all of them among its layers.
-void requireDeepSeek41Layout(const DeepSeek41Layout &layout);
+void requireQwenLayout(const DeepSeek41Layout &layout);
 
 // RoPE's inverse frequencies of the layout's pairs: of a compressed layer,
 // base compress_rope_theta stretched by YaRN, else rope_theta (the

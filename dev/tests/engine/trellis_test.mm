@@ -1,5 +1,4 @@
-// FITQ 1.0 section 6.8 tile checks, the loader's reorder of oQh v2 words and dense oQh projections through
-// ops::Linear, each against the reference of OqhFixture.hpp.
+// FITQ 1.0 section 6.8 tile checks, the loader's reorder of oQh v2 words and dense oQh projections.
 // The checksum pairs are from Morrowmake, Copyright 2026, CC BY 4.0.
 // https://github.com/Morrowmake/fitq/blob/794c838a678cc720d5cd69ebc80cf7ae52c1b2d7/FORMAT.md
 // https://creativecommons.org/licenses/by/4.0/
@@ -61,9 +60,7 @@ struct Planes {
   std::vector<float> scales;
 };
 
-// One tensor through the checkpoint's loader: its FITQ tiles, written as the tq_words of an oQh v2 projection
-// (test::writeOqhProjection), are read by SafetensorsCheckpoint under a manifest of the code's name and written as
-// an image section by model::addOqhTasks, which restores every stripe to FITQ order (orderTiles).
+// One tensor through the checkpoint's loader, which restores every stripe of its tq_words to FITQ order.
 Planes load(uint32_t code, uint32_t k, uint32_t n, uint32_t rotation, const std::vector<uint32_t> &words,
             const std::vector<uint32_t> &signs, const std::vector<float> &scales) {
   const test::TemporaryDirectory directory("splash-trellis");
@@ -94,9 +91,8 @@ Planes load(uint32_t code, uint32_t k, uint32_t n, uint32_t rotation, const std:
   return planes;
 }
 
-// Generate tensors directly in FITQ order. The first tile is the specification's. `values` are their weights by
-// the reference's decode (test::fitqWeights). A `loaded` tensor's planes are the loader's (load), every word of
-// every tile the FITQ tile's in the image's order.
+// The first tile is the specification's. A `loaded` tensor's planes are the loader's, every word the FITQ tile's in the
+// image's order.
 struct Matrix {
   uint32_t code, k, n, rotation;
   std::vector<uint32_t> words, signs;
@@ -110,8 +106,7 @@ struct Matrix {
     for (auto &word : signs) word = next(seed);
     for (auto &scale : scales) scale = (8 + next(seed) % 32) / 16384.f;
     values = test::fitqWeights(words, code, n, k);
-    // Keep the CPU reference in FITQ order. Only the GPU view interleaves
-    // corresponding words of four adjacent K tiles, never across rows.
+    // Only the GPU view interleaves corresponding words of four adjacent K tiles, never across rows.
     const std::vector<uint32_t> image = k % 64 == 0 ? test::imageWords(words, code) : words;
     if (loaded) {
       const Planes planes = load(code, k, n, rotation, words, signs, scales);
@@ -132,7 +127,7 @@ struct Matrix {
   float sign(uint32_t i) const { return (signs[i / 32] >> (i % 32)) & 1u ? -1.f : 1.f; }
 };
 
-// Use the entries of the normalized Hadamard matrix directly, independently of the GPU butterflies.
+// From the matrix's entries, independently of the GPU butterflies.
 double h(uint32_t i, uint32_t j, uint32_t width) {
   return (std::popcount(i & j) % 2 ? -1.0 : 1.0) / std::sqrt(width);
 }
@@ -144,9 +139,7 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, bool rounded,
     for (uint32_t j = 0; j < w.rotation; ++j)
       x[i] += h(i % w.rotation, j, w.rotation) * w.sign(base + j) * bf16ToFloat(input[base + j]);
   }
-  // `rounded` rounds H(Dx) to BF16, as a bf16 destination's plan stores it:
-  // after the entire normalized rotation, before the dot, not its products or
-  // partial sums.
+  // `rounded` rounds the whole H (D x) to BF16, as a bf16 destination's plan stores it, not its products or sums.
   if (rounded)
     for (auto &value : x) value = bf16ToFloat(floatToBf16(float(value)));
   for (uint32_t i = 0; i < w.n; ++i) {
@@ -154,8 +147,7 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, bool rounded,
     for (uint32_t j = 0; j < w.k; ++j) y[i] += x[j] * row[j];
     y[i] *= w.scales[i];
   }
-  // Every row of H128 has the same absolute coefficients. Bound the
-  // final seven additions by their inputs, including when they cancel.
+  // Every row of H128 has the same absolute coefficients: bound the last seven additions by their inputs.
   if (blockMagnitude)
     for (uint32_t j = 0; j < w.n; ++j)
       blockMagnitude[j / 128] += std::abs(y[j]) / std::sqrt(128.0);
@@ -168,8 +160,7 @@ std::vector<float> project(const Matrix &w, const uint16_t *input, bool rounded,
   return result;
 }
 
-// The kernels' decode on the CPU (trellis_quad over trellis_bytes, the template the tiles instantiate) gives the
-// reference's value less its centre at every position of the specification's tile and of 63 tiles after it.
+// The template the tiles instantiate gives the reference's value less its centre at every position of 64 tiles.
 void decodes(const Vector &v) {
   uint32_t seed = 0x12345678;
   const float centre = test::fitqCode(v.code).centre;
@@ -178,15 +169,14 @@ void decodes(const Vector &v) {
     for (uint32_t i = 0; i < v.code; ++i) words[i] = next(seed);
     const auto values = test::fitqTile(words, v.code);
     for (uint32_t i = 0; i < 256; ++i)
-      require(trellis_quad(words, v.code, i / 16, i % 16 / 4)[i % 4] == float(values[i]) - centre,
+      require(float((trellis_bytes(words, v.code, i / 16, i % 16 / 4) >> 8 * (i % 4)) & 255u) -
+                      trellis_centre(v.code) == float(values[i]) - centre,
               std::string("trellis_bytes differs from the FITQ reference for ") + test::fitqCode(v.code).name);
   }
 }
 
-// One oQh tensor of `n` columns through ops::Linear (the matrix tile, the prefill tile past a decode tile's rows) at
-// `count` rows: fp32, bf16 and bf16 plus the residual against the reference, with no write past its rows. Its first
-// tile is the specification's (the FITQ checksum of the reference's values). A `loaded` tensor's planes come through
-// the checkpoint's loader (Matrix); returns the words of them that were compared.
+// On the matrix tile, or the prefill tile past a decode tile's rows: fp32, bf16 and bf16 plus the residual against the
+// reference, with no write past the rows. Returns the words of a `loaded` tensor that were compared.
 template <uint32_t n, uint32_t k = 192, uint32_t rotation = 64>
 uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool loaded = false) {
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On,
@@ -201,9 +191,8 @@ uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool load
   }
   require(sum == v.sum && check == v.check, "FITQ tile checksum mismatch");
 
-  // Long batches expose each column of the first tile with rotated unit
-  // vectors. In a short batch, one impulse per block makes the rotated row
-  // constant, so omitting the T2 through T3 centre correction is visible.
+  // Long batches expose each column of the first tile with rotated unit vectors; in a short one an impulse a block
+  // makes the rotated row constant, so that a missing centre correction shows.
   std::vector<uint16_t> x(count * k), residual(count * stride);
   const bool shortBatch = count <= 16;
   if (shortBatch) {
@@ -215,8 +204,7 @@ uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool load
   }
   for (uint32_t i = (shortBatch ? 1 : 16) * k; i < count * k; ++i)
     x[i] = floatToBf16((int(i * 3 % 127) - 63) / 64.f);
-  // A rotation above the FP16 range with an inexact BF16 mantissa.
-  // Powers of two make the input and its signed sums exact in FP32.
+  // A rotation above the FP16 range with an inexact BF16 mantissa, its input and signed sums exact in FP32.
   if constexpr (k == 128 && rotation == 128) {
     auto *last = x.data() + (count - 1) * k;
     std::fill_n(last, k, uint16_t{0});
@@ -229,7 +217,6 @@ uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool load
                     ops::BlockWeights{{ops::QuantizedSegment::trellis(w.code, rotation, 128, n, k, w.tiles, w.bits,
                                                                       w.rows)}});
   const uint32_t storage = linear.storageRows(count, p.shape());
-  // The residual of the plan's storage rows, as the runtime's buffers hold them.
   std::vector<uint16_t> stored(residual);
   stored.resize(uint64_t{storage} * stride);
   const auto input = upload(backend, x), aux = upload(backend, stored);
@@ -267,7 +254,6 @@ uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool load
   }
   for (uint32_t i = 0; i < count; ++i) {
     double magnitude[n / 128]{}, error2 = 0, norm2 = 0;
-    // An fp32 destination's plan keeps a bf16 low part beside its rotated bf16 rows, a bf16 one's rounds them once.
     const auto expected = project(w, &x[i * k], false, magnitude), rounded = project(w, &x[i * k], true);
     for (uint32_t j = 0; j < stride; ++j) {
       const auto at = uint64_t{i} * stride + j;
@@ -280,7 +266,6 @@ uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool load
       require(std::abs(error) <= 2e-6 * std::abs(y) + rounding, "trellis projection differs from reference");
       error2 += error * error;
       norm2 += double(y) * y;
-      // BF16 output rounding plus the FP32 tile sum error.
       const float value = rounded[j], sum = value + bf16ToFloat(residual[at]);
       const auto close = [&](uint16_t actual, float target) {
         return std::abs(bf16ToFloat(actual) - target) <= std::abs(target) / 256 + 2e-5f * (1 + std::abs(value));
@@ -292,8 +277,7 @@ uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool load
   return loaded ? w.words.size() : 0;
 }
 
-// An oQh tensor whose K is no whole number of the matrix tile's 64-input units, one for each of its simdgroups along
-// K, is refused where its segment is made.
+// K is no whole number of the matrix tile's 64-input units: refused where the segment is made.
 void refusesShapes(MetalBackend &backend) {
   for (const uint32_t k : {32u, 64u, 96u, 288u}) {
     const Matrix w(backend, TrellisT6, k, 128, k & -k);
@@ -307,12 +291,10 @@ void refusesShapes(MetalBackend &backend) {
   }
 }
 
-// As in GDN, put two trellis projections and a short FP32 alpha/beta
-// segment into one padded destination. Exercise the production planner.
+// As in GDN: two oQh projections and a short FP32 segment in one padded destination, on the production planner.
 void mixed(MetalBackend &backend) {
   constexpr uint32_t k = 128, n = 128, tail = 16, stride = 320, rows = 513;
   Matrix a(backend, TrellisT4, k, n, k), b(backend, TrellisT6, k, n, k, 0x78563412);
-  // The segments of one projection take the same input signs.
   std::copy_n(a.signs.begin(), k / 32, b.signs.begin());
   b.bits = upload(backend, b.signs);
   const auto tensor = [](const Matrix &m) {
@@ -380,9 +362,8 @@ int main(int argc, char **argv) {
     try {
       MetalBackend backend(argv[1]);
       refusesShapes(backend);
-      // Each code's tensors through the checkpoint's loader, every word of every tile: one stripe of 12 tiles a
-      // tile row, four whole stripes (2,048 inputs), and four with a fifth of four tiles (2,112). Their 16 rotated
-      // unit rows put every value of the first tile of each tile row in the outputs.
+      // Every word of every tile through the loader: one stripe of 12 tiles a tile row, four whole stripes, and four
+      // and a fifth of four tiles.
       uint64_t reordered = 0;
       for (const Vector &v : kTiles) {
         decodes(v);

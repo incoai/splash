@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from array import array
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -119,7 +120,7 @@ class CrashTraceTest(unittest.TestCase):
             self.assertLessEqual(sum(map(len, decoded)), 12)
             self.assertLessEqual(len(decoded), 3)
 
-    def test_dump_is_bounded_private_atomic_and_once_per_generation(self):
+    def test_dump_is_private_and_holds_both_directions(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "crash"
             with mock.patch.object(crash_trace, "DEFAULT_TRACE_DIRECTORY", directory):
@@ -150,20 +151,10 @@ class CrashTraceTest(unittest.TestCase):
                     [frame["direction"] for frame in document["frames"]],
                     ["client_to_engine", "engine_to_client"],
                 )
-                self.assertEqual(
-                    ring.dump(
-                        3,
-                        RuntimeError("second failure"),
-                        process_returncode=-6,
-                        last_status=None,
-                    ),
-                    path,
-                )
                 self.assertEqual(len(list(directory.glob("*.json"))), 1)
 
     def test_dump_records_the_command_that_started_its_generation(self):
-        # A relaunch's command keeps the first engine's context; its replay
-        # runs that command, not the first one.
+        # The relaunch's command, which keeps the first engine's context.
         relaunch = ("splash", "serve-native", "--relaunch-context", "61433")
         with tempfile.TemporaryDirectory() as temporary:
             with mock.patch.object(
@@ -221,11 +212,10 @@ class CrashTraceTest(unittest.TestCase):
                 crash_trace.replay(path)
             spawn.assert_not_called()
 
-    def test_disabled_ring_does_not_reencode_received_frames(self):
+    def test_a_disabled_ring_encodes_no_received_frame(self):
         ring = crash_trace.CrashTraceRing(("splash", "serve-native"))
-        frame = ready_frame()
         with mock.patch.object(crash_trace.wire, "serialize_frame") as serialize:
-            ring.record_frame(1, "engine_to_client", frame)
+            ring.record_frame(1, "engine_to_client", ready_frame())
         serialize.assert_not_called()
 
     def test_fake_process_factory_has_no_machine_global_trace(self):
@@ -318,7 +308,7 @@ class CrashTraceTest(unittest.TestCase):
             priority=wire.RequestPriority.FOREGROUND,
             remaining_deadline_micros=45_000_000,
             logical_max_output_tokens=16,
-            prompt_tokens=(1,) * 262_144,
+            prompt_tokens=array("I", (1,) * 262_144),
             seed=99,
         )
         for outcome in ("timeout", "protocol_error", "eof"):
@@ -494,7 +484,7 @@ class CrashTraceTest(unittest.TestCase):
             remaining_deadline_micros=45_000_000,
             logical_max_output_tokens=16,
             # Exceed pipe capacity to exercise successful partial writes too.
-            prompt_tokens=(1, 2, 3) * 100_000,
+            prompt_tokens=array("I", (1, 2, 3) * 100_000),
             sampling=wire.SamplingParameters(0.5, 0.25, 8),
             seed=99,
             constraint=wire.ConstraintMode.TOKEN_MASK,

@@ -17,7 +17,6 @@ enum ValueType : uint32_t {
   kFloat64 = 12,
 };
 
-// Reads the header sequentially through a buffer.
 class Reader {
 public:
   explicit Reader(const WeightSource &source) : source_(source) {}
@@ -81,15 +80,13 @@ uint64_t scalarBytes(uint32_t type) {
   }
 }
 
-// The longest metadata array kept: the vision metadata read from it has one
-// entry per block or channel, and tokenizer arrays are far longer.
+// Enough for the vision metadata, which has an entry per block or channel; tokenizer arrays are far longer.
 constexpr uint64_t kMaximumKeptArray = 1024;
-// DeepSeek-V4.1's Engram token map (deepseek41.engram.token_map), kept up to
-// its own bound: a compressed id for each token of the vocabulary.
+// DeepSeek-V4.1's Engram token map (deepseek41.engram.token_map), kept up to its own bound: a compressed id for each
+// token of the vocabulary.
 constexpr std::string_view kTokenMapSuffix = ".engram.token_map";
 constexpr uint64_t kMaximumTokenMap = uint64_t{1} << 20;
-// Prism ML's rotation keys (GgufRotation), whose arrays are kept whole: a
-// tensor name per rotated tensor and a sign per input of each width.
+// Rotation arrays are kept whole: a tensor name per rotated tensor and a sign per input of each width.
 constexpr std::string_view kRotationPrefix = "prism.hadamard.";
 constexpr uint64_t kMaximumRotationArray = uint64_t{1} << 20;
 
@@ -112,8 +109,6 @@ double numericValue(Reader &reader, uint32_t type) {
 
 void skipValue(Reader &reader, uint32_t type, unsigned depth);
 
-// Skips the count elements of an array whose contents are not kept (mostly
-// the tokenizer's).
 void skipArray(Reader &reader, uint32_t element, uint64_t count, unsigned depth) {
   if (element == kString || element == kArray) {
     for (uint64_t i = 0; i < count; ++i) skipValue(reader, element, depth + 1);
@@ -134,8 +129,7 @@ void skipValue(Reader &reader, uint32_t type, unsigned depth) {
   }
 }
 
-// Opens the files at paths into `sources`, in order: their addresses there,
-// which a deque keeps.
+// The returned addresses stay valid as `sources` grows, because a deque never moves its elements.
 std::vector<WeightSource *> openSources(std::deque<WeightSource> &sources,
                                         const std::vector<std::filesystem::path> &paths) {
   std::vector<WeightSource *> opened;
@@ -167,10 +161,14 @@ GgufFile::GgufFile(WeightSource &source) : GgufFile(std::array<WeightSource *, 1
 GgufFile::GgufFile(std::span<WeightSource *const> sources, SourceContents contents)
     : sources_(sources.begin(), sources.end()) {
   if (sources_.empty()) throw GgufError("a GGUF needs at least one file");
-  for (uint32_t file = 0; file < sources_.size(); ++file) parse(*sources_[file], file, contents);
-  // The first file's split.count and split.tensors.count, where it states
-  // them, describe the files read: a part of a split GGUF read alone is
-  // refused here rather than as the other parts' tensors missing.
+  for (uint32_t file = 0; file < sources_.size(); ++file) {
+    try {
+      parse(*sources_[file], file, contents);
+    } catch (const GgufError &error) {
+      throw GgufError(std::string(error.what()) + ": " + sources_[file]->path().string());
+    }
+  }
+  // One part of a split GGUF read alone is refused here instead of failing later on missing tensors.
   if (metadata_.unsignedValue("split.count").value_or(1) != sources_.size())
     throw GgufError("the GGUF's split.count does not match its " + std::to_string(sources_.size()) +
                     (sources_.size() == 1 ? " file" : " files"));
@@ -180,19 +178,17 @@ GgufFile::GgufFile(std::span<WeightSource *const> sources, SourceContents conten
 }
 
 void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents contents) {
-  // Only the first file's metadata is kept: a later split file repeats
-  // split.* alone, whose split.no must be its place.
+  // Only the first file's metadata is kept: later split files repeat split.* alone.
   const bool first = file == 0;
   Reader reader(source);
   char magic[4];
   reader.bytes(magic, 4);
-  if (std::memcmp(magic, "GGUF", 4) != 0) throw GgufError("not a GGUF file: " + source.path().string());
+  if (std::memcmp(magic, "GGUF", 4) != 0) throw GgufError("not a GGUF file");
   const uint32_t version = reader.scalar<uint32_t>();
   if (version != 3) throw GgufError("unsupported GGUF version " + std::to_string(version));
   const uint64_t tensorCount = reader.scalar<uint64_t>();
   const uint64_t keyCount = reader.scalar<uint64_t>();
   if (tensorCount > 16384 || keyCount > 16384) throw GgufError("implausible GGUF header counts");
-  // A key holds one value, as llama.cpp's reader requires.
   std::set<std::string, std::less<>> keys;
   for (uint64_t i = 0; i < keyCount; ++i) {
     const std::string key = reader.string();
@@ -202,7 +198,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
       if (key == "split.no") {
         if (type != kUint16 && type != kUint32) throw GgufError("invalid split.no");
         const uint64_t number = type == kUint16 ? reader.scalar<uint16_t>() : reader.scalar<uint32_t>();
-        if (number != file) throw GgufError("GGUF split file " + source.path().string() + " is out of order");
+        if (number != file) throw GgufError("GGUF split file is out of order");
       } else {
         skipValue(reader, type, 0);
       }
@@ -222,9 +218,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
     case kFloat32: metadata_.floats[key] = reader.scalar<float>(); break;
     case kFloat64: metadata_.floats[key] = reader.scalar<double>(); break;
     case kArray: {
-      // Small numeric arrays of any key are kept; strings and long arrays
-      // (vocabularies, merges, token types) are skipped without reading them,
-      // but for the rotation's and the Engram token map.
+      // Strings and long arrays (vocabularies, merges) are skipped, except the rotation's and the Engram token map.
       const uint32_t element = reader.scalar<uint32_t>();
       const uint64_t count = reader.scalar<uint64_t>();
       if (key.starts_with(kRotationPrefix)) {
@@ -253,8 +247,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
     default: skipValue(reader, type, 0); break;
     }
   }
-  // A power of two of 8 or more, as the GGUF spec requires: the GPU repack
-  // reads blocks as words (kernels/shared/gguf_repack.metal).
+  // At least 8, as the GGUF spec requires: the GPU repack reads blocks as words.
   const uint64_t alignment = metadata_.unsignedValue("general.alignment").value_or(32);
   if (alignment < 8 || alignment > 65536 || (alignment & (alignment - 1)))
     throw GgufError("invalid GGUF alignment");
@@ -286,12 +279,9 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
       throw GgufError("duplicate GGUF tensor: " + tensor.name);
     tensors_.push_back(std::move(tensor));
   }
-  // A header alone ends at its tensor table.
   if (contents == SourceContents::Headers) return;
   const uint64_t headerEnd = reader.position();
-  // A part of no tensors may end at its header, as the first part of a split
-  // GGUF that holds the metadata alone does: its data section is empty, and
-  // the padding before it is not written.
+  // A part without tensors may end right after its header, without padding.
   const uint64_t padding = tensors_.size() == firstTensor && headerEnd == source.bytes()
                                ? 0
                                : (alignment - headerEnd % alignment) % alignment;
@@ -306,8 +296,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
 }
 
 std::optional<GgufRotation> GgufFile::readRotation() const {
-  // Every rotation key, which must be one this parser knows: another one
-  // describes a rotation it cannot run.
+  // An unknown rotation key describes a rotation the kernels cannot run.
   std::set<std::string, std::less<>> keys;
   const auto collect = [&](const auto &values) {
     for (const auto &entry : values)

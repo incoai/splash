@@ -19,11 +19,9 @@
 namespace splash::model {
 namespace {
 
-constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
 // A lane's rows of a decode step's buffers: its block's, the rest unused.
 constexpr uint32_t kLaneRows = ExecutionLimits::draftQueryRows;
 // A commit's most rows: the target's step's, a verify block a lane at most.
-constexpr uint32_t kCommitRows = kLanes * ExecutionLimits::targetVerifyRows;
 constexpr uint32_t kLatent = LATENT_ATTENTION_DIM;
 
 template <class T> T *contents(const metal::MetalBuffer &buffer) { return static_cast<T *>(buffer.contents()); }
@@ -81,15 +79,17 @@ namespace {
 // The scratch of DSpark of `weights`, through `allocate(bytes, label)`.
 template <class Scratch, class Allocate>
 void layoutScratch(const DSparkWeights &weights, const ops::Projection &head, const ops::ExecutionPlans &operators,
-                   const ops::ManifoldHyperShape &mhc, const ops::MoeShape &moeShape, uint32_t moeRouterFormat, Scratch &s, Allocate allocate) {
+                   const ops::ManifoldHyperShape &mhc, const ops::MoeShape &moeShape, uint32_t moeRouterFormat, uint32_t lanes,
+                   Scratch &s, Allocate allocate) {
+  const uint32_t commitRows = lanes * ExecutionLimits::targetVerifyRows;
   const DeepSeek41Layout &layout = weights.layout.layers;
   const DeepSeek41Dimensions &d = layout.deepseek;
   const ops::Linear &linear = operators.linear();
-  uint32_t rows = kLanes * kLaneRows;
+  uint32_t rows = lanes * kLaneRows;
   ops::LinearScratchSize decode{}, prefill{};
   forEachDecodeProjection(weights, head, [&](const ops::Projection &p) {
-    rows = std::max(rows, linear.storageRows(kLanes * kLaneRows, p.shape()));
-    decode.include(linear.scratchSize(p.shape(), kCommitRows));
+    rows = std::max(rows, linear.storageRows(lanes * kLaneRows, p.shape()));
+    decode.include(linear.scratchSize(p.shape(), commitRows));
   });
   prefill.include(linear.scratchSize(weights.mainProjection.shape(), ExecutionLimits::prefillTokenBudget));
   for (const DeepSeek41LayerWeights &layer : weights.layers)
@@ -126,24 +126,24 @@ void layoutScratch(const DSparkWeights &weights, const ops::Projection &head, co
   s.branch = allocate(r * hidden * 2, "dspark/branch");
   s.zeros = allocate(r * hidden * 2, "dspark/zeros");
   s.ffnOut = allocate(r * hidden * 2, "dspark/ffn-out");
-  s.blocks = allocate(uint64_t{kLanes} * sizeof(SplashLaneRows), "dspark/blocks");
+  s.blocks = allocate(uint64_t{lanes} * sizeof(SplashLaneRows), "dspark/blocks");
   s.frequencies = allocate(uint64_t{layout.rotaryPairs} * 4, "dspark/rope");
   const ops::MoeWorkspace workspace =
-      operators.moeWorkspace(moeShape, moeRouterFormat, kLanes * kLaneRows, ops::StepKind::Decode);
+      operators.moeWorkspace(moeShape, moeRouterFormat, lanes * kLaneRows, ops::StepKind::Decode);
   for (const ops::MoeScratchField &field : ops::kMoeScratchFields)
     s.moe.*field.buffer = allocate(workspace.*field.bytes, field.name);
-  s.markov = allocate(uint64_t{kLanes} * weights.layout.markovRank * 2, "dspark/markov");
-  s.bias = allocate(uint64_t{kLanes} * layout.vocabularySize * 4, "dspark/markov-bias");
-  s.previous = allocate(uint64_t{kLanes} * 4, "dspark/previous");
-  s.proposals = allocate(uint64_t{kLanes} * SPLASH_DRAFT_PROPOSAL_TOKENS * 4, "dspark/proposals");
-  s.confidence = allocate(uint64_t{kLanes} * SPLASH_DRAFT_PROPOSAL_TOKENS * 4, "dspark/confidence");
-  s.commitRaw = allocate(uint64_t{kCommitRows} * kLatent * 2, "dspark/commit-kv");
-  s.commitLatents = allocate(uint64_t{kCommitRows} * kLatent * 2, "dspark/commit-latents");
+  s.markov = allocate(uint64_t{lanes} * weights.layout.markovRank * 2, "dspark/markov");
+  s.bias = allocate(uint64_t{lanes} * layout.vocabularySize * 4, "dspark/markov-bias");
+  s.previous = allocate(uint64_t{lanes} * 4, "dspark/previous");
+  s.proposals = allocate(uint64_t{lanes} * SPLASH_DRAFT_PROPOSAL_TOKENS * 4, "dspark/proposals");
+  s.confidence = allocate(uint64_t{lanes} * SPLASH_DRAFT_PROPOSAL_TOKENS * 4, "dspark/confidence");
+  s.commitRaw = allocate(uint64_t{deepSeek41StepRows(lanes)} * kLatent * 2, "dspark/commit-kv");
+  s.commitLatents = allocate(uint64_t{commitRows} * kLatent * 2, "dspark/commit-latents");
   s.positions = allocate(r * 4, "dspark/positions");
-  s.commitPositions = allocate(uint64_t{kCommitRows} * 4, "dspark/commit-positions");
+  s.commitPositions = allocate(uint64_t{commitRows} * 4, "dspark/commit-positions");
   s.latentsRaw = allocate(uint64_t{s.contextRows} * kLatent * 2, "dspark/context-kv");
   s.latents = allocate(uint64_t{s.contextRows} * kLatent * 2, "dspark/context-latents");
-  s.rebuildPositions = allocate(uint64_t{kLanes} * ExecutionLimits::draftContextTokens * 4, "dspark/rebuild");
+  s.rebuildPositions = allocate(uint64_t{lanes} * ExecutionLimits::draftContextTokens * 4, "dspark/rebuild");
   s.decodeLinear = {allocate(decode.input, "dspark/linear"), allocate(decode.sums, "dspark/linear"),
                     allocate(decode.partials, "dspark/linear"), allocate(decode.counters, "dspark/linear"),
                     allocate(decode.rotated, "dspark/linear")};
@@ -161,10 +161,11 @@ ops::ManifoldHyperShape mhcOf(const DSparkWeights &weights) {
 } // namespace
 
 uint64_t DSparkDraft::scratchBytes(const DSparkWeights &weights, const ops::Projection &head,
-                                   const ops::ExecutionPlans &operators) {
+                                   const ops::ExecutionPlans &operators, uint32_t lanes) {
   uint64_t total = 0;
   Scratch s;
-  layoutScratch(weights, head, operators, mhcOf(weights), moeShapeOf(weights), moeRouterFormatOf(weights), s, [&](uint64_t bytes, const char *) {
+  layoutScratch(weights, head, operators, mhcOf(weights), moeShapeOf(weights), moeRouterFormatOf(weights), lanes, s,
+                [&](uint64_t bytes, const char *) {
     total += std::max<uint64_t>(bytes, 16);
     return metal::MetalBuffer{};
   });
@@ -172,24 +173,30 @@ uint64_t DSparkDraft::scratchBytes(const DSparkWeights &weights, const ops::Proj
 }
 
 DSparkDraft::DSparkDraft(const DSparkWeights &weights, const ops::Projection &head, metal::MetalBackend &backend,
-                         const ops::ExecutionPlans &operators)
+                         const ops::ExecutionPlans &operators, uint32_t lanes)
     : weights_(weights), head_(head), backend_(backend), operators_(operators), mhc_(mhcOf(weights)),
-      moeShape_(moeShapeOf(weights)), moeRouterFormat_(moeRouterFormatOf(weights)), scratch_(std::make_unique<Scratch>()) {
+      moeShape_(moeShapeOf(weights)), moeRouterFormat_(moeRouterFormatOf(weights)), scratch_(std::make_unique<Scratch>()),
+      lanes_(lanes) {
   const DSparkLayout &dspark = weights.layout;
   const DeepSeek41Layout &layout = dspark.layers;
   if (weights.layers.size() != layout.layers || !dspark.blockSize || dspark.blockSize > kLaneRows - 1 ||
       layout.attentionHeadDimension != kLatent)
     throw std::invalid_argument("invalid DSpark weights");
-  // Every buffer starts zeroed: a lane's rows past its block are never
-  // written, and pass through the layers as zeros.
-  layoutScratch(weights, head, operators, mhc_, moeShape_, moeRouterFormat_, *scratch_, [&](uint64_t bytes, const char *label) {
+  layoutScratch(weights, head, operators, mhc_, moeShape_, moeRouterFormat_, lanes_, *scratch_,
+                [&](uint64_t bytes, const char *label) {
     bytes = std::max<uint64_t>(bytes, 16);
     allocated_ += bytes;
-    metal::MetalBuffer buffer = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
-    std::memset(buffer.contents(), 0, bytes);
-    return buffer;
+    return buffers_.emplace_back(backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label));
   });
+  writeScratchConstants();
+}
+
+void DSparkDraft::writeScratchConstants() {
+  const DSparkLayout &dspark = weights_.layout;
+  const DeepSeek41Layout &layout = dspark.layers;
   Scratch &s = *scratch_;
+  // Every buffer starts zeroed: a lane's rows past its block are never written, and pass through the layers as zeros.
+  for (const metal::MetalBuffer &buffer : buffers_) std::memset(buffer.contents(), 0, buffer.sizeBytes());
   const std::vector<float> frequencies = deepSeek41RopeFrequencies(layout, false);
   std::memcpy(s.frequencies.contents(), frequencies.data(), frequencies.size() * sizeof(float));
   // The first mix's weights of a step's rows: stream 0 alone.
@@ -197,7 +204,7 @@ DSparkDraft::DSparkDraft(const DSparkWeights &weights, const ops::Projection &he
   for (uint32_t row = 0; row < s.rows; ++row) first[uint64_t{row} * MHC_MIXES] = 1.0F;
   // Each lane routes its block's rows.
   auto *blocks = contents<SplashLaneRows>(s.blocks);
-  for (uint32_t lane = 0; lane < kLanes; ++lane) blocks[lane] = {lane * kLaneRows, dspark.blockSize};
+  for (uint32_t lane = 0; lane < lanes_; ++lane) blocks[lane] = {lane * kLaneRows, dspark.blockSize};
 }
 
 DSparkDraft::~DSparkDraft() = default;
@@ -211,16 +218,6 @@ metal::MetalBuffer DSparkDraft::ring(const metal::MetalBuffer &keys) const {
 void DSparkDraft::project(metal::CommandGraph &graph, const metal::MetalBuffer &input, const ops::Projection &projection,
                           const metal::MetalBuffer &output, uint32_t rows) const {
   operators_.linear().addProjection(graph, input, projection, output, rows, scratch_->decodeLinear);
-}
-
-uint32_t DSparkDraft::decodeStorageLanes(uint32_t lanes) const {
-  const ops::Linear &linear = operators_.linear();
-  const uint32_t rows = lanes * kLaneRows;
-  uint32_t storageRows = rows;
-  forEachDecodeProjection(weights_, head_, [&](const ops::Projection &p) {
-    storageRows = std::max(storageRows, linear.storageRows(rows, p.shape()));
-  });
-  return (storageRows + kLaneRows - 1) / kLaneRows;
 }
 
 void DSparkDraft::addContextLatents(metal::CommandGraph &graph, const metal::MetalBuffer &hidden,
@@ -274,7 +271,7 @@ void DSparkDraft::addContextRebuild(metal::CommandGraph &graph, const DFlashPref
                                     const metal::MetalBuffer &window, std::span<const DFlashDraftRingLayer> ring,
                                     uint32_t rows, uint32_t startPosition, uint32_t lane) const {
   const DeepSeek41Layout &layout = weights_.layout.layers;
-  if (!rows || rows > ExecutionLimits::draftContextTokens || ring.size() != layout.layers || lane >= kLanes)
+  if (!rows || rows > ExecutionLimits::draftContextTokens || ring.size() != layout.layers || lane >= lanes_)
     throw std::invalid_argument("invalid DSpark context rebuild");
   // The rings hold the last ring-slot positions alone.
   const uint32_t kept = std::min(rows, ringSlots()), first = startPosition + rows - kept;
@@ -419,7 +416,7 @@ void DSparkDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
   const DSparkLayout &dspark = weights_.layout;
   const DeepSeek41Layout &layout = dspark.layers;
   const auto count = static_cast<uint32_t>(lanes.size());
-  if (!count || count > kLanes) throw std::invalid_argument("invalid DSpark selection batch");
+  if (!count || count > lanes_) throw std::invalid_argument("invalid DSpark selection batch");
   DSparkTreeParams trees{.lanes = count, .block = dspark.blockSize};
   auto *previous = contents<uint32_t>(s.previous);
   for (uint32_t lane = 0; lane < count; ++lane) {
@@ -443,7 +440,7 @@ void DSparkDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
     params.position = position;
     ops::Embedding::add(graph, s.previous, weights_.markovEmbedding, markov, count);
     ops::addGgufFloat(graph, markov, weights_.markovHead.blocks().segments.front(), s.bias, count,
-                      layout.vocabularySize, 0, ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
+                      layout.vocabularySize, 0, ops::FloatOutput::Float32, {ops::FloatTile::Simdgroup});
     ops::DSparkMarkov::addStep(graph,
                                {tree.logits, s.bias, s.streams, s.ffnMixes, markov, weights_.confidence, s.proposals,
                                 s.confidence, s.previous},
@@ -451,7 +448,7 @@ void DSparkDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
   }
   ops::DSparkMarkov::addTrees(graph,
                               {s.proposals, s.confidence, tree.chainTokens, tree.chainRates, tree.treeTokens, tree.trees,
-                               tree.treeScores, tree.treeSizes, tree.treeDraws, tree.treeCaps},
+                               tree.treeScores, tree.treeSizes, tree.treeCaps},
                               trees);
 }
 

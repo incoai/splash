@@ -4,7 +4,7 @@ A comparison runs four rounds on one idle machine: R1 baseline, R2 candidate,
 R3 candidate, R4 baseline. Each round contributes the median of its samples of
 a metric where lower is better, such as GPU milliseconds. With b = (R1+R4)/2
 and c = (R2+R3)/2, the run's own spread is noise = max(|R1-R4|/b, |R2-R3|/c)
-and the candidate's regression is c/b - 1 (positive: slower).
+and the candidate's regression is (c - b)/b (positive: slower).
 
 A regression passes up to max(2%, 2 x noise): the M3's measured ABBA spread was
 at most 1.4%, so the floor passes real noise and still catches a 3% regression,
@@ -36,16 +36,20 @@ def positive(value) -> bool:
     )
 
 
-def compare(r1: float, r2: float, r3: float, r4: float) -> dict:
-    """The verdict on the round medians R1 baseline, R2 candidate, R3
-    candidate and R4 baseline of a lower-is-better metric."""
-    rounds = (r1, r2, r3, r4)
-    if not all(positive(value) for value in rounds):
-        raise ValueError(f"ABBA round medians must be positive numbers: {rounds!r}")
+def compare(rounds) -> dict:
+    """The verdict on four rounds' samples of a lower-is-better metric, in ABBA
+    order. Each sample must be a positive number: with a NaN among them, the
+    median is NaN or an arbitrary sample, by the position of the NaN."""
+    rounds = [list(samples) for samples in rounds]
+    if len(rounds) != 4 or not all(rounds):
+        raise ValueError("an ABBA comparison needs samples from four rounds")
+    if not all(positive(sample) for samples in rounds for sample in samples):
+        raise ValueError(f"ABBA samples must be positive numbers: {rounds!r}")
+    r1, r2, r3, r4 = medians = [statistics.median(samples) for samples in rounds]
     baseline = (r1 + r4) / 2
     candidate = (r2 + r3) / 2
     noise = max(abs(r1 - r4) / baseline, abs(r2 - r3) / candidate)
-    regression = candidate / baseline - 1
+    regression = (candidate - baseline) / baseline
     bound = max(REGRESSION_FLOOR, 2 * noise)
     if noise > NOISE_LIMIT:
         verdict = INCONCLUSIVE
@@ -54,7 +58,7 @@ def compare(r1: float, r2: float, r3: float, r4: float) -> dict:
     else:
         verdict = FAIL
     return {
-        "rounds": list(rounds),
+        "rounds": medians,
         "baseline": baseline,
         "candidate": candidate,
         "noise": noise,
@@ -63,18 +67,6 @@ def compare(r1: float, r2: float, r3: float, r4: float) -> dict:
         "verdict": verdict,
         "pass": verdict == PASS,
     }
-
-
-def compare_samples(rounds) -> dict:
-    """compare() of the medians of four rounds' samples, in ABBA order. Each
-    sample must be a positive number: with a NaN among them, the median is
-    NaN or an arbitrary sample, by the position of the NaN."""
-    rounds = [list(samples) for samples in rounds]
-    if len(rounds) != 4 or not all(rounds):
-        raise ValueError("an ABBA comparison needs samples from four rounds")
-    if not all(positive(sample) for samples in rounds for sample in samples):
-        raise ValueError(f"ABBA samples must be positive numbers: {rounds!r}")
-    return compare(*(statistics.median(samples) for samples in rounds))
 
 
 def describe(result: dict) -> str:

@@ -30,11 +30,11 @@ const metal::MetalBuffer &onlyPageTable(const QwenTargetPrefillSequence &sequenc
   return sequence.pageTables.front();
 }
 
-// The most rows of a lane of a decode step, a verify block, and the lanes.
+// The most rows of a lane of a decode step, a verify block, and the most lanes.
 constexpr uint32_t kVerifyRows = ExecutionLimits::targetVerifyRows;
 constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
 // The rows of a tile of a prefill chunk's layers' work: whole tiles of the
-// prefill projections (Linear::ggufBaseline), so that a tile's projections
+// prefill projections (ops::prefillStorageRows), so that a tile's projections
 // read and write inside the chunk's buffers.
 constexpr uint32_t kLayerTile = 256;
 static_assert(kPrefillRows % kLayerTile == 0, "a prefill chunk is whole tiles");
@@ -55,7 +55,7 @@ template <class T> T *contents(const metal::MetalBuffer &buffer) { return static
 void addFloatProjection(metal::CommandGraph &graph, const metal::MetalBuffer &input, const ops::Projection &projection,
                         const metal::MetalBuffer &output, uint32_t rows) {
   ops::addGgufFloat(graph, input, projection.blocks().segments.front(), output, rows, projection.outputSize, 0,
-                    ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
+                    ops::FloatOutput::Float32, {ops::FloatTile::Simdgroup});
 }
 
 } // namespace
@@ -105,7 +105,8 @@ namespace {
 // lives until a decode step's commit.
 template <class Scratch, class Allocate>
 void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape &mhc, uint64_t tableRowBytes,
-                   Scratch &s, uint32_t rows, uint32_t tile, bool own, bool work, bool verify, Allocate allocate) {
+                   Scratch &s, uint32_t lanes, uint32_t rows, uint32_t tile, bool own, bool work, bool verify,
+                   Allocate allocate) {
   const DeepSeek41Dimensions &d = layout.deepseek;
   const uint64_t hidden = layout.hiddenSize, width = layout.attentionWidth, heads = layout.attentionQueryHeads;
   const uint64_t keyStride = layout.slidingWindow + d.indexerTopGroups;
@@ -119,7 +120,7 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
     s.selected = allocate(uint64_t{rows} * d.indexerTopGroups * 4, "deepseek41/selected");
     s.kept = allocate(uint64_t{rows} * d.candidateTopBlocks * 4, "deepseek41/kept");
     s.positions = allocate(uint64_t{rows} * 4, "deepseek41/positions");
-    s.groupPositions = allocate(uint64_t{kLanes} * 2 * (rows + 1) * 4, "deepseek41/group-positions");
+    s.groupPositions = allocate(uint64_t{lanes} * 2 * (rows + 1) * 4, "deepseek41/group-positions");
     s.ffnOut = allocate(rows * hidden * 2, "deepseek41/ffn-out");
     s.engramIds = allocate(engramIds * 4, "deepseek41/engram-ids");
     s.engramSlots = allocate(engramIds * 4, "deepseek41/engram-slots");
@@ -166,12 +167,12 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
   if (verify) {
     const uint64_t paired = static_cast<uint64_t>(std::popcount(d.compressorLayers & d.pairedLayers));
     s.layerLatents = allocate(uint64_t{layout.layers} * rows * kLatent * 2, "deepseek41/layer-latents");
-    s.sourceKv = allocate(paired * kLanes * (kVerifyRows + 1) * kLatent * 4, "deepseek41/source-kv");
-    s.sourceGate = allocate(paired * kLanes * (kVerifyRows + 1) * kLatent * 4, "deepseek41/source-gate");
-    s.prior = allocate(uint64_t{kLanes} * (d.engramNgram - 1) * 4, "deepseek41/prior");
+    s.sourceKv = allocate(paired * lanes * (kVerifyRows + 1) * kLatent * 4, "deepseek41/source-kv");
+    s.sourceGate = allocate(paired * lanes * (kVerifyRows + 1) * kLatent * 4, "deepseek41/source-gate");
+    s.prior = allocate(uint64_t{lanes} * (d.engramNgram - 1) * 4, "deepseek41/prior");
     s.tokens = allocate(uint64_t{rows} * 4, "deepseek41/tokens");
-    s.laneCounts = allocate(uint64_t{kLanes} * 4, "deepseek41/lane-counts");
-    s.laneLayout = allocate(uint64_t{kLanes} * sizeof(SplashLaneRows), "deepseek41/lane-layout");
+    s.laneCounts = allocate(uint64_t{lanes} * 4, "deepseek41/lane-counts");
+    s.laneLayout = allocate(uint64_t{lanes} * sizeof(SplashLaneRows), "deepseek41/lane-layout");
   }
 }
 
@@ -185,8 +186,8 @@ uint64_t fixedBytes(const DeepSeek41Layout &layout) {
 } // namespace
 
 QwenTargetScratchBytes DeepSeek41Target::scratchBytes(const DeepSeek41Layout &layout,
-                                                      const ops::ManifoldHyperShape &mhc, uint32_t prefillChunks,
-                                                      uint64_t tableRowBytes) {
+                                                      const ops::ManifoldHyperShape &mhc, uint32_t lanes,
+                                                      uint32_t prefillChunks, uint64_t tableRowBytes) {
   QwenTargetScratchBytes bytes{.prefill = fixedBytes(layout)};
   const auto counter = [](uint64_t &total) {
     return [&total](uint64_t size, const char *) {
@@ -196,12 +197,12 @@ QwenTargetScratchBytes DeepSeek41Target::scratchBytes(const DeepSeek41Layout &la
   };
   for (uint32_t chunk = 0; chunk < std::max<uint32_t>(prefillChunks, 1); ++chunk) {
     Scratch s;
-    layoutScratch(layout, mhc, tableRowBytes, s, kPrefillRows, kLayerTile, true, chunk == 0, false,
+    layoutScratch(layout, mhc, tableRowBytes, s, lanes, kPrefillRows, kLayerTile, true, chunk == 0, false,
                   counter(bytes.prefill));
   }
   Scratch s;
-  layoutScratch(layout, mhc, tableRowBytes, s, kLanes * kVerifyRows, kLanes * kVerifyRows, true, true, true,
-                counter(bytes.decode));
+  layoutScratch(layout, mhc, tableRowBytes, s, lanes, deepSeek41StepRows(lanes), deepSeek41StepRows(lanes), true, true,
+                true, counter(bytes.decode));
   return bytes;
 }
 
@@ -231,32 +232,28 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
   const auto allocate = [&](uint64_t &total) {
     return [&](uint64_t bytes, const char *label) {
       total += std::max<uint64_t>(bytes, 16);
-      return backend_.allocateBuffer(std::max<uint64_t>(bytes, 16), metal::BufferStorage::Shared, label);
+      return buffers_.emplace_back(
+          backend_.allocateBuffer(std::max<uint64_t>(bytes, 16), metal::BufferStorage::Shared, label));
     };
   };
-  const auto upload = [&](const auto &values, const char *label) {
-    using T = typename std::decay_t<decltype(values)>::value_type;
-    metal::MetalBuffer buffer = allocate(allocatedPrefill_)(values.size() * sizeof(T), label);
-    std::memcpy(buffer.contents(), values.data(), values.size() * sizeof(T));
-    return buffer;
-  };
-  frequencies_ = {upload(deepSeek41RopeFrequencies(layout, false), "deepseek41/rope"),
-                  upload(deepSeek41RopeFrequencies(layout, true), "deepseek41/rope-yarn")};
-  std::vector<float> first(uint64_t{kPrefillRows} * MHC_MIXES, 0.0F);
-  for (uint32_t row = 0; row < kPrefillRows; ++row) first[uint64_t{row} * MHC_MIXES] = 1.0F;
-  firstMixes_ = upload(first, "deepseek41/first-mixes");
-  zeros_ = upload(std::vector<uint16_t>(uint64_t{kPrefillRows} * layout.hiddenSize, 0), "deepseek41/zeros");
+  const auto reserve = [&](uint64_t bytes, const char *label) { return allocate(allocatedPrefill_)(bytes, label); };
+  frequencies_ = {reserve(uint64_t{layout.rotaryPairs} * 4, "deepseek41/rope"),
+                  reserve(uint64_t{layout.rotaryPairs} * 4, "deepseek41/rope-yarn")};
+  firstMixes_ = reserve(uint64_t{kPrefillRows} * MHC_MIXES * 4, "deepseek41/first-mixes");
+  zeros_ = reserve(uint64_t{kPrefillRows} * layout.hiddenSize * 2, "deepseek41/zeros");
+  writeScratchConstants();
   for (const DeepSeek41LayerWeights &layer : weights.layers)
     if (layer.engram) engramGates_.push_back(layer.engram->gate);
   const uint64_t rowBytes = weights_.streamedTable->table().rowBytes;
   for (uint32_t chunk = 0; chunk < prefillChunks_; ++chunk) {
     Scratch &s = prefill_.emplace_back();
     if (chunk) s = prefill_.front();
-    layoutScratch(layout, mhc_, rowBytes, s, kPrefillRows, kLayerTile, true, chunk == 0, false,
+    layoutScratch(layout, mhc_, rowBytes, s, geometry_.lanes, kPrefillRows, kLayerTile, true, chunk == 0, false,
                   allocate(allocatedPrefill_));
   }
   verify_ = std::make_unique<Scratch>();
-  layoutScratch(layout, mhc_, rowBytes, *verify_, kLanes * kVerifyRows, kLanes * kVerifyRows, true, true, true,
+  const uint32_t stepRows = deepSeek41StepRows(geometry_.lanes);
+  layoutScratch(layout, mhc_, rowBytes, *verify_, geometry_.lanes, stepRows, stepRows, true, true, true,
                 allocate(allocatedDecode_));
 }
 
@@ -264,6 +261,21 @@ DeepSeek41Target::~DeepSeek41Target() = default;
 
 QwenTargetScratchBytes DeepSeek41Target::allocatedScratchBytes() const noexcept {
   return {allocatedPrefill_, allocatedDecode_};
+}
+
+// Every buffer may be released: a step writes what it reads of its scratch, and a lane's state lies in its cells.
+std::vector<metal::MetalBuffer> DeepSeek41Target::scratchBuffers() const { return buffers_; }
+
+void DeepSeek41Target::writeScratchConstants() {
+  const DeepSeek41Layout &layout = weights_.layout;
+  for (uint32_t yarn = 0; yarn < frequencies_.size(); ++yarn) {
+    const std::vector<float> values = deepSeek41RopeFrequencies(layout, yarn != 0);
+    std::memcpy(frequencies_[yarn].contents(), values.data(), values.size() * sizeof(float));
+  }
+  float *first = contents<float>(firstMixes_);
+  std::fill_n(first, uint64_t{kPrefillRows} * MHC_MIXES, 0.0F);
+  for (uint32_t row = 0; row < kPrefillRows; ++row) first[uint64_t{row} * MHC_MIXES] = 1.0F;
+  std::memset(zeros_.contents(), 0, uint64_t{kPrefillRows} * layout.hiddenSize * 2);
 }
 
 uint32_t DeepSeek41Target::sourceOf(uint32_t index) const {
@@ -340,7 +352,7 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
   metal::MetalBuffer kv = s.compressKv, gate = s.compressGate;
   if (verify && ratio > 1) {
     const uint64_t laneBytes = uint64_t{kVerifyRows + 1} * kLatent * sizeof(float);
-    const uint64_t at = (uint64_t{paired} * kLanes + sequence.lane) * laneBytes;
+    const uint64_t at = (uint64_t{paired} * geometry_.lanes + sequence.lane) * laneBytes;
     kv = backend_.view(s.sourceKv, at, laneBytes);
     gate = backend_.view(s.sourceGate, at, laneBytes);
   }
@@ -420,7 +432,7 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
     // tile alone, as a router's.
     ops::addGgufFloat(graph, rowsOf<uint16_t>(normalized, row, m, weights_.layout.hiddenSize),
                       indexer.weights.blocks().segments.front(), s.indexWeights, m, heads, 0,
-                      ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
+                      ops::FloatOutput::Float32, {ops::FloatTile::Simdgroup});
     ops::LatentIndex::addScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
                                 positions, s.indexScores, heads, groups, groups, ratio, scale, m);
     const metal::MetalBuffer kept = rowsOf<uint32_t>(s.kept, row, m, keptStride);
@@ -568,14 +580,14 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
   for (uint32_t c = 0; c < chunks.size(); ++c) {
     const QwenTargetPrefillChunk &chunk = chunks[c];
     const Scratch &s = prefill_[c];
-    if (chunk.decode || chunk.sequences.empty() || chunk.sequences.size() > kLanes || !chunk.rows ||
+    if (chunk.decode || chunk.sequences.empty() || chunk.sequences.size() > geometry_.lanes || !chunk.rows ||
         chunk.rows > s.rows)
       throw std::invalid_argument("invalid DeepSeek-V4.1 prefill chunk");
     plans.push_back(operators_.moe(moeShape_, geometry_.moeRouterFormat, chunk.rows, ops::StepKind::Prefill));
     ffn[c] = {.input = chunk.buffers.normalized, .residual = zeros_, .output = s.ffnOut, .scratch = chunk.buffers.moe};
     for (uint32_t index = 0; index < chunk.sequences.size(); ++index) {
       const QwenTargetPrefillSequence &sequence = chunk.sequences[index];
-      if (!sequence.auxiliaryIn || !sequence.auxiliaryOut || sequence.lane >= kLanes ||
+      if (!sequence.auxiliaryIn || !sequence.auxiliaryOut || sequence.lane >= geometry_.lanes ||
           sequence.rowBegin + sequence.rows > chunk.rows)
         throw std::invalid_argument("invalid DeepSeek-V4.1 prefill sequence");
       Rows rows{.rowBegin = sequence.rowBegin,
@@ -624,7 +636,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
         ids[at] += weights_.engramFirstRows[table];
     const uint64_t rowBytes = weights_.streamedTable->table().rowBytes;
     weights_.streamedTable->stage({ids, staged}, {contents<uint8_t>(s.engramStaging), staged * rowBytes},
-                                  {contents<uint32_t>(s.engramSlots), staged}, SparseRowUse::Prefill, true);
+                                  {contents<uint32_t>(s.engramSlots), staged}, SparseRowUse::Prefill);
     ops::ManifoldHyperConnection::addInit(graph, chunk.buffers.hidden[0], s.streams, mhc_, chunk.rows);
   }
   if (begins) readAhead(chunks);
@@ -640,8 +652,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
                   engramLayers * chunk.rows * perToken);
       if (const auto slot = geometry_.captureSlot(index))
         for (const QwenTargetPrefillSequence &sequence : chunk.sequences)
-          for (uint32_t i = 0; i < sequence.captureCount; ++i) {
-            const QwenTargetPrefillCapture &capture = sequence.captures[i];
+          for (const QwenTargetPrefillCapture &capture : sequence.captures) {
             addStreamCapture(graph,
                              rowsOf<float>(s.streams, capture.sourceStart, capture.rows,
                                            MHC_STREAMS * layout.hiddenSize),
@@ -659,9 +670,10 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
     // chunk's passes over those resident before it running beside it, each
     // later chunk's after the chunk before it's (QwenTarget::addPrefillLayers).
     const bool streams = layer.ffn.stream != nullptr;
-    if (streams)
-      layer.ffn.stream->addLoad(graph, parts, layer.ffn.streamBlock,
-                                [&] { ops::MoE::addResident(graph, ffn[0], layer.ffn, plans[0]); });
+    if (streams) {
+      const std::function<void()> beside = [&] { ops::MoE::addResident(graph, ffn[0], layer.ffn, plans[0]); };
+      layer.ffn.stream->addLoad(graph, parts, layer.ffn.streamBlock, std::span(&beside, 1));
+    }
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       const Scratch &s = prefill_[c];
       if (streams && c) ops::MoE::addResident(graph, ffn[c], layer.ffn, plans[c]);
@@ -708,7 +720,7 @@ void DeepSeek41Target::readAhead(std::span<const QwenTargetPrefillChunk> chunks)
 
 void DeepSeek41Target::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
                                          std::span<const uint32_t>) {
-  if (lane >= kLanes) throw std::invalid_argument("invalid DeepSeek-V4.1 verify lane");
+  if (lane >= geometry_.lanes) throw std::invalid_argument("invalid DeepSeek-V4.1 verify lane");
   if (request.tokens.size() < position) throw std::logic_error("DeepSeek-V4.1 verify history is shorter than its position");
   const uint32_t prior = d_.engramNgram - 1;
   auto *before = contents<uint32_t>(verify_->prior) + uint64_t{lane} * prior;
@@ -752,7 +764,7 @@ void DeepSeek41Target::addVerifyInput(metal::CommandGraph &graph, const QwenVeri
       [store = weights_.streamedTable, ids = s.engramIds, slots = s.engramSlots, staging = s.engramStaging, count] {
         const uint64_t rowBytes = store->table().rowBytes;
         store->stage({contents<const uint32_t>(ids), count}, {contents<uint8_t>(staging), count * rowBytes},
-                     {contents<uint32_t>(slots), count}, SparseRowUse::Decode, false);
+                     {contents<uint32_t>(slots), count}, SparseRowUse::Decode);
       },
       {}, metal::HostStepGpu::Awake);
 }
@@ -801,7 +813,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
                             .laneRows = s.laneLayout};
   const ops::LinearScratch &linear = chunk.buffers.linearScratch;
   const metal::MetalBuffer hidden = chunk.buffers.hidden[1];
-  addEmbedding(graph, s.tokens, hidden, rows);
+  addEmbedding(graph, s.tokens, hidden, rows, ops::StepKind::Decode);
   ops::ManifoldHyperConnection::addInit(graph, hidden, s.streams, mhc_, rows);
   for (uint32_t index = 0; index < layout.layers; ++index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
@@ -818,8 +830,8 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
     ops::MoE::addRouting(graph, ffn, layer.ffn, plan);
     if (layer.ffn.stream) {
       const ops::MoeLoadPart part{&ffn, &plan};
-      layer.ffn.stream->addLoad(graph, std::span(&part, 1), layer.ffn.streamBlock,
-                                [&] { ops::MoE::addResident(graph, ffn, layer.ffn, plan); });
+      const std::function<void()> beside = [&] { ops::MoE::addResident(graph, ffn, layer.ffn, plan); };
+      layer.ffn.stream->addLoad(graph, std::span(&part, 1), layer.ffn.streamBlock, std::span(&beside, 1));
     }
     ops::MoE::addRouted(graph, ffn, layer.ffn, plan);
     ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
@@ -859,7 +871,7 @@ void DeepSeek41Target::addStateCommit(metal::CommandGraph &graph, QwenTargetComm
       if (ratioOf(source) == 1) continue;
       const uint32_t paired = pairedOf_[source];
       const uint64_t laneBytes = uint64_t{kVerifyRows + 1} * kLatent * sizeof(float);
-      const uint64_t at = (uint64_t{paired} * kLanes + lane) * laneBytes;
+      const uint64_t at = (uint64_t{paired} * geometry_.lanes + lane) * laneBytes;
       ops::LatentAttention::addOpenCommit(graph, backend_.view(s.sourceKv, at, laneBytes),
                                           backend_.view(s.sourceGate, at, laneBytes),
                                           openGroup(buffers.auxiliaryOut[lane], paired), buffers.retainedRows,
@@ -890,11 +902,11 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const DeepSeek41Weights &weights, con
   return std::make_unique<DeepSeek41Target>(weights, geometry, backend, operators, prefillChunks);
 }
 
-QwenTargetScratchBytes qwenTargetScratchBytes(const DeepSeek41Layout &layout, const QwenTargetGeometry &,
+QwenTargetScratchBytes qwenTargetScratchBytes(const DeepSeek41Layout &layout, const QwenTargetGeometry &geometry,
                                               uint32_t prefillChunks, uint64_t tableRowBytes) {
   const DeepSeek41Dimensions &d = layout.deepseek;
   return DeepSeek41Target::scratchBytes(layout, {layout.hiddenSize, d.sinkhornIterations, d.hcEpsilon, d.normEpsilon},
-                                        prefillChunks, tableRowBytes);
+                                        geometry.lanes, prefillChunks, tableRowBytes);
 }
 
 // A step stages the Engram rows of its rows, every Engram layer's at once

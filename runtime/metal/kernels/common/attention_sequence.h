@@ -2,29 +2,27 @@
 
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/kv_paging.h"
+#include "metal/kernels/common/lane_table.h"
 #include <metal_stdlib>
 
 using namespace metal;
 
-// A dispatch's sequences (SplashAttentionParams) are in tile order: the one
-// that holds the dispatch's tile `tile` is the last whose first tile is at
-// most it. A sequence's place among them names its page table among the
-// dispatch's bindings (SPLASH_LANE_BINDING) and its entry of the command's
-// layout. The lookup is seven selects over every entry, not a loop to
-// params.sequences: a tile whose sequence such a loop found ran its page loop
-// up to a quarter slower (the 64-fused-row tiles of two KV heads).
+// One read at any width, as the host lists the tiles' sequences.
 inline uint splash_attention_sequence_of_tile(constant SplashAttentionParams &params, uint tile) {
-  uint sequence = 0;
-#pragma unroll
-  for (uint s = 1; s < SPLASH_MAXIMUM_BATCH_WIDTH; ++s)
-    sequence = s < params.sequences && tile >= params.sequence[s].first_tile ? s : sequence;
-  return sequence;
+  return params.tile_sequence[tile];
 }
 
-// Whether a sequence's row bound, staging and pages, and the layer the
-// dispatch's pages hold, are within the kernels' bounds, as the host checks
-// them (ops::PagedAttention): the store's contract, and with its split count
-// the page loop's.
+// Which of its part's history splits place `p` is; the float hides the byte's range, which slows the page loops.
+inline uint splash_attention_split_index(constant SplashAttentionSplits &splits, uint p) {
+  return uint(float(splits.index[p]) + 0.5f);
+}
+
+inline device const SplashKvPage *splash_attention_page_table(constant ulong *page_tables,
+                                                              constant SplashAttentionParams &params, uint s) {
+  return splash_lane_buffer<const SplashKvPage>(page_tables, params.first_sequence + s);
+}
+
+// The bounds the host checks too (ops::PagedAttention).
 inline bool splash_attention_rows_valid(constant SplashAttentionParams &params, constant SplashAttentionSequence &s) {
   return s.row_bound > 0 && s.row_bound <= SPLASH_PREFILL_TOKEN_BUDGET && s.chunk_stride >= s.row_bound &&
          s.chunk_stride <= SPLASH_PREFILL_TOKEN_BUDGET && s.chunk_stride % SPLASH_TARGET_KV_BLOCK_TOKENS == 0 &&
@@ -33,9 +31,7 @@ inline bool splash_attention_rows_valid(constant SplashAttentionParams &params, 
          params.kv.extent_pages > 0;
 }
 
-// Dispatch sequence s's rows of the command (ops::AttentionRows): its first
-// packed row and its rows, from its layout entry's row layout_row on. An
-// entry past the sequence's row bound or the command's rows holds none.
+// Its first packed row and its count, 0 past the bounds.
 struct SplashAttentionRows {
   uint first;
   uint rows;
@@ -51,12 +47,7 @@ inline SplashAttentionRows splash_attention_rows(device const SplashLaneRows *la
   return {entry.first + sequence.layout_row, rows};
 }
 
-// Where a reduce writes row `row` of dispatch sequence s (counted from its
-// rows' first, SplashAttentionRows): its packed row, the output row it
-// writes, its packed row or, with last_rows (SplashAttentionParams), its
-// sequence's place among the command's for the sequence's last row alone,
-// and whether it writes: a row the sequence holds, and with last_rows its
-// last.
+// With last_rows only the sequence's last row is written, at the sequence's place among the command's.
 struct SplashAttentionOutput {
   ulong packed;
   ulong output;

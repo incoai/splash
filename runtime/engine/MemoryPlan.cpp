@@ -25,18 +25,12 @@ BudgetValidationStatus failure(BudgetErrorCode code, std::string message,
   return {false, code, std::move(message), std::move(breakdown)};
 }
 
-// The bytes one request's KV capacity is planned in: the budget less a
-// lane's state, the cached states' room and a spill-capable target's hold.
 uint64_t oneRequestKvBytes(const EngineMemoryBreakdown &budget, const KvSpillPlan &spill) noexcept {
   return saturatingSubtract(budget.dynamicBudgetBytes,
                             budget.laneStateBytes + budget.cachedStatesBytes + spill.heldBytes());
 }
 
-// The pages `roomBytes` hold one request in whole extents of the pool a plan
-// of `budgetBytes` takes, and no more than the pool of any larger budget, of
-// extents that may leave more of the room over, holds with as many bytes
-// more: each page more of budget at its fewest bytes, until the room passes
-// the fewest held by the largest extent. The plan's pool holds an extent.
+// The pages `roomBytes` hold one request, no more than any larger budget's pool holds with as many bytes more.
 uint64_t kvPagesHeld(const kv::Layout &layout, uint64_t budgetBytes, uint64_t roomBytes,
                      uint32_t floorBlocks) noexcept {
   constexpr uint64_t most = std::numeric_limits<uint32_t>::max();
@@ -69,8 +63,6 @@ std::string_view budgetErrorCodeName(BudgetErrorCode code) {
   return "unknown";
 }
 
-// A spill-capable target's plan (KvSpillPlan), as /status reports it; null
-// for a target that keeps its KV in memory.
 void writeSpillPlan(json::Writer &w, const KvSpillPlan &spill) {
   if (!spill.enabled) {
     w.null();
@@ -139,31 +131,40 @@ void writeModel(json::Writer &w, const ModelMemoryProfile &model) {
   });
 }
 
+// Each calls `part` with the JSON key, the words and the bytes of the budget's parts, the counts of lanes between them.
+void eachWeightPart(const EngineMemoryBreakdown &budget, const auto &part) {
+  part("physical_memory_bytes", "physical memory", budget.physicalMemoryBytes);
+  part("recommended_working_set_bytes", "recommended working set", budget.recommendedWorkingSetBytes);
+  part("configured_memory_limit_bytes", "configured memory limit", budget.configuredMemoryLimitBytes);
+  part("working_set_margin_bytes", "working-set margin (max of 1 GiB or 2%)", budget.workingSetMarginBytes);
+  part("hard_budget_bytes", "hard budget", budget.hardBudgetBytes);
+  part("target_weights_bytes", "target weights", budget.targetWeightsBytes);
+  part("draft_weights_bytes", "draft weights", budget.draftWeightsBytes);
+  part("vision_weights_bytes", "vision weights", budget.visionWeightsBytes);
+}
+void eachRuntimePart(const EngineMemoryBreakdown &budget, const auto &part) {
+  part("lane_state_bytes", "lane state", budget.laneStateBytes);
+  part("shared_prefill_bytes", "shared prefill", budget.sharedPrefillBytes);
+  part("shared_decode_bytes", "shared decode", budget.sharedDecodeBytes);
+  part("pipeline_reserve_bytes", "pipeline reserve", budget.pipelineReserveBytes);
+  part("runtime_overhead_reserve_bytes", "allocator/runtime reserve", budget.runtimeOverheadReserveBytes);
+  part("streamed_table_bytes", "streamed table cache", budget.streamedTableBytes);
+  part("ane_ffn_bytes", "Neural Engine split", budget.aneFfnBytes);
+  part("state_staging_bytes", "SSD cache state staging", budget.stateStagingBytes);
+  part("host_held_back_bytes", "expert store above its floor at the start", budget.hostHeldBackBytes);
+  part("fixed_runtime_bytes", "fixed runtime", budget.fixedRuntimeBytes);
+  part("dynamic_budget_bytes", "elastic state/KV budget", budget.dynamicBudgetBytes);
+  part("cached_states_bytes", "of it, cached states beside the KV", budget.cachedStatesBytes);
+}
+
 void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
+  const auto part = [&](std::string_view key, std::string_view, uint64_t bytes) { w.field(key, bytes); };
   w.object([&] {
-    w.field("physical_memory_bytes", budget.physicalMemoryBytes)
-        .field("recommended_working_set_bytes", budget.recommendedWorkingSetBytes)
-        .field("configured_memory_limit_bytes", budget.configuredMemoryLimitBytes)
-        .field("working_set_margin_bytes", budget.workingSetMarginBytes)
-        .field("hard_budget_bytes", budget.hardBudgetBytes)
-        .field("target_weights_bytes", budget.targetWeightsBytes)
-        .field("draft_weights_bytes", budget.draftWeightsBytes)
-        .field("vision_weights_bytes", budget.visionWeightsBytes)
-        .field("maximum_batch_width", budget.maximumBatchWidth)
-        .field("default_lanes_context_tokens", budget.defaultLanesContextTokens)
-        .field("lane_state_bytes", budget.laneStateBytes)
-        .field("shared_prefill_bytes", budget.sharedPrefillBytes)
-        .field("shared_decode_bytes", budget.sharedDecodeBytes)
-        .field("pipeline_reserve_bytes", budget.pipelineReserveBytes)
-        .field("runtime_overhead_reserve_bytes", budget.runtimeOverheadReserveBytes)
-        .field("streamed_table_bytes", budget.streamedTableBytes)
-        .field("ane_ffn_bytes", budget.aneFfnBytes)
-        .field("state_staging_bytes", budget.stateStagingBytes)
-        .field("host_held_back_bytes", budget.hostHeldBackBytes)
-        .field("fixed_runtime_bytes", budget.fixedRuntimeBytes)
-        .field("dynamic_budget_bytes", budget.dynamicBudgetBytes)
-        .field("cached_states_bytes", budget.cachedStatesBytes)
-        .field("kv_page_tokens", budget.kvPageTokens)
+    eachWeightPart(budget, part);
+    w.field("maximum_batch_width", budget.maximumBatchWidth)
+        .field("default_lanes_context_tokens", budget.defaultLanesContextTokens);
+    eachRuntimePart(budget, part);
+    w.field("kv_page_tokens", budget.kvPageTokens)
         .field("kv_page_bytes", budget.kvPageBytes)
         .field("kv_extent_pages", budget.kvExtentPages)
         .field("kv_smallest_extent_pages", budget.kvSmallestExtentPages)
@@ -175,7 +176,13 @@ void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
         .field("concurrent_requests", budget.concurrentRequests)
         .field("more_requests_context_tokens", budget.moreRequestsContextTokens)
         .field("more_requests_bytes", budget.moreRequestsBytes);
-    // A windowed layout's lane floor, in window pages; nothing for another.
+    w.array("typical_requests", [&] {
+      for (size_t i = 0; i < kTypicalContextTokens.size(); ++i)
+        if (budget.typicalRequests[i])
+          w.object([&] {
+            w.field("context_tokens", kTypicalContextTokens[i]).field("requests", budget.typicalRequests[i]);
+          });
+    });
     if (budget.kvWindowFloorPages)
       w.object("kv_window", [&] { w.field("floor_pages", budget.kvWindowFloorPages); });
     w.key("kv_spill");
@@ -186,6 +193,7 @@ void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
           .field("resident", bounds.resident)
           .field("spilled", bounds.spilled)
           .field("disk", bounds.disk)
+          .field("asked", bounds.asked)
           .field("bound", bounds.bound());
     });
     w.field("minimum_dynamic_bytes", budget.minimumDynamicBytes)
@@ -199,7 +207,7 @@ void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
 std::optional<uint64_t> minimumRequiredBytes(uint64_t fixedBytes,
                                              uint64_t laneStateBytes,
                                              const kv::Layout &layout, uint32_t lanes) noexcept {
-  // The runway's pages, and its blocks' lookup index: a window unit's pages take none.
+  // A window unit's pages take no lookup index.
   const uint32_t blockPages = layout.blockPages();
   const uint64_t pages = model::ExecutionLimits::runwayPages(layout.minimumExtentPages(), lanes, blockPages);
   uint64_t runwayBytes = 0, dynamicBytes = 0, result = 0;
@@ -212,7 +220,7 @@ std::optional<uint64_t> minimumRequiredBytes(uint64_t fixedBytes,
 }
 
 uint64_t kvCapacityPagesFor(const kv::Layout &layout, uint64_t pages) noexcept {
-  return layout.capacityPages(pages);
+  return layout.capacityPages(pages, layout.extentPagesFor(pages));
 }
 
 uint64_t kvPageBlocks(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept {
@@ -241,8 +249,7 @@ uint64_t kvPagesCost(const kv::Layout &layout, uint64_t pages, uint32_t floorBlo
 uint64_t kvPagesWithin(const kv::Layout &layout, uint64_t bytes, uint32_t floorBlocks, uint32_t extentPages) noexcept {
   const uint64_t index = uint64_t{kv::kPageTokens} * model::kLookupIndexTokenBytes;
   const uint64_t page = layout.bytesPerModelPage(), unit = layout.windowUnitPages();
-  // Past the floor a page is a block and its index; within it a block is
-  // its base page, its unit and its index.
+  // Past the floor a page is a block and its index; within it a block is its base page, its unit and its index.
   const uint64_t past = (bytes + unit * floorBlocks * index) / (page + index);
   const uint64_t pages =
       past >= floorBlocks * (1 + unit) ? past : bytes * (1 + unit) / (page * (1 + unit) + index);
@@ -250,11 +257,12 @@ uint64_t kvPagesWithin(const kv::Layout &layout, uint64_t bytes, uint32_t floorB
 }
 
 uint32_t ContextBounds::maximum() const noexcept {
-  return std::min(window, std::max(resident, std::min(spilled, disk)));
+  return std::min(asked ? asked : window, std::max(resident, std::min(spilled, disk)));
 }
 
 std::string_view ContextBounds::bound() const noexcept {
   const uint32_t context = maximum();
+  if (asked && context == asked) return "asked";
   if (context == window) return "model";
   return context == resident || disk >= spilled ? "memory" : "disk";
 }
@@ -305,34 +313,14 @@ uint64_t ModelMemoryProfile::fixedRuntimeBytes() const {
 
 std::string EngineMemoryBreakdown::describe() const {
   std::ostringstream out;
-  out << "physical memory: " << bytesAndMiB(physicalMemoryBytes) << '\n'
-      << "recommended working set: " << bytesAndMiB(recommendedWorkingSetBytes)
-      << '\n'
-      << "configured memory limit: "
-      << (configuredMemoryLimitBytes ? bytesAndMiB(configuredMemoryLimitBytes)
-                                     : "automatic")
-      << '\n'
-      << "working-set margin (max of 1 GiB or 2%): "
-      << bytesAndMiB(workingSetMarginBytes) << '\n'
-      << "hard budget: " << bytesAndMiB(hardBudgetBytes) << '\n'
-      << "target weights: " << bytesAndMiB(targetWeightsBytes) << '\n'
-      << "draft weights: " << bytesAndMiB(draftWeightsBytes) << '\n'
-      << "vision weights: " << bytesAndMiB(visionWeightsBytes) << '\n'
-      << "maximum DFlash batch width: " << maximumBatchWidth << '\n'
-      << "lane state: " << bytesAndMiB(laneStateBytes) << '\n'
-      << "shared prefill: " << bytesAndMiB(sharedPrefillBytes) << '\n'
-      << "shared decode: " << bytesAndMiB(sharedDecodeBytes) << '\n'
-      << "pipeline reserve: " << bytesAndMiB(pipelineReserveBytes) << '\n'
-      << "allocator/runtime reserve: "
-      << bytesAndMiB(runtimeOverheadReserveBytes) << '\n'
-      << "streamed table cache: " << bytesAndMiB(streamedTableBytes) << '\n'
-      << "Neural Engine split: " << bytesAndMiB(aneFfnBytes) << '\n'
-      << "SSD cache state staging: " << bytesAndMiB(stateStagingBytes) << '\n'
-      << "expert store above its floor at the start: " << bytesAndMiB(hostHeldBackBytes) << '\n'
-      << "fixed runtime: " << bytesAndMiB(fixedRuntimeBytes) << '\n'
-      << "elastic state/KV budget: " << bytesAndMiB(dynamicBudgetBytes) << '\n'
-      << "of it, cached states beside the KV: " << bytesAndMiB(cachedStatesBytes) << '\n'
-      << "KV page: " << kvPageTokens << " tokens, "
+  const auto part = [&](std::string_view key, std::string_view words, uint64_t bytes) {
+    const bool automatic = !bytes && key == "configured_memory_limit_bytes";
+    out << words << ": " << (automatic ? "automatic" : bytesAndMiB(bytes)) << '\n';
+  };
+  eachWeightPart(*this, part);
+  out << "maximum DFlash batch width: " << maximumBatchWidth << '\n';
+  eachRuntimePart(*this, part);
+  out << "KV page: " << kvPageTokens << " tokens, "
       << bytesAndMiB(kvPageBytes) << '\n'
       << "KV extent: " << kvExtentPages << " pages, "
       << bytesAndMiB(kvExtentBytes) << '\n'
@@ -397,6 +385,13 @@ uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes, bool lone)
                             model::ExecutionLimits::speculativeScratchTokens);
 }
 
+uint64_t EngineMemoryPlan::residentRequestBytes(uint32_t tokens) const noexcept {
+  const kv::Layout &layout = model_.targetKvLayout;
+  const uint32_t floorBlocks = kvWindowFloorBlocks(layout, model_.commandPages);
+  const uint64_t blocks = kv::pagesOf(tokens + model::ExecutionLimits::speculativeScratchTokens);
+  return breakdown_.laneStateBytes + kvPagesCost(layout, kvBlockPages(layout, blocks, floorBlocks), floorBlocks);
+}
+
 EngineMemoryPlan::Warmup EngineMemoryPlan::warmup(uint32_t runwayPages) const noexcept {
   const uint64_t lane = breakdown_.laneStateBytes, restore = model_.footprint.restoreStateBytes;
   const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes,
@@ -408,15 +403,12 @@ EngineMemoryPlan::Warmup EngineMemoryPlan::warmup(uint32_t runwayPages) const no
 
 uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcept {
   EngineMemoryBreakdown &budget = breakdown_;
-  // The most context of one request beside `besideBytes` more. A start
-  // within the resident context keeps its KV in memory when it starts alone,
-  // and the starts after it wait for its lane where their states do not fit
-  // beside that KV, so a served context within it counts its KV in memory.
-  // Past it, on a target that spills, no start holds its KV in memory
-  // (Engine::placement), which holds then its floor, its tokens' lookup
-  // index and its readers, up to what the SSD cache's room holds.
+  // Past the resident context a request holds only its spill floor, index and readers in memory (Engine::placement).
   const KvSpillPlan &spill = model_.spill;
   const SpillGeometry geometry = spillGeometry();
+  const auto spilledBytes = [&](uint64_t kvTokens) {
+    return geometry.spillFloorBytes(kvTokens) + kvTokens * model::kLookupIndexTokenBytes + spill.readerBytes();
+  };
   const auto contextBeside = [&](uint64_t besideBytes) {
     const uint64_t resident = residentTokensBeside(besideBytes);
     if (!spill.enabled || servedTokens <= budget.contextBounds.resident)
@@ -426,8 +418,7 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
     uint64_t low = 0, high = std::min(model_.maximumContextTokens, spill.diskTokens);
     while (low < high) {
       const uint64_t middle = high - (high - low) / 2;
-      const uint64_t kvTokens = middle + model::ExecutionLimits::speculativeScratchTokens;
-      if (geometry.spillFloorBytes(kvTokens) + kvTokens * model::kLookupIndexTokenBytes + spill.readerBytes() <= room)
+      if (spilledBytes(middle + model::ExecutionLimits::speculativeScratchTokens) <= room)
         low = middle;
       else
         high = middle - 1;
@@ -435,6 +426,26 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
     return low > budget.contextBounds.resident ? low : resident;
   };
   const auto holds = [&](uint64_t besideBytes) { return contextBeside(besideBytes) >= servedTokens; };
+  // The requests that fit, each placed as Engine::placement does: KV in memory, or spilled where that takes less.
+  for (size_t i = 0; i < kTypicalContextTokens.size(); ++i) {
+    const uint32_t tokens = kTypicalContextTokens[i];
+    const uint64_t resident = residentRequestBytes(tokens);
+    const uint64_t spilled = spill.enabled && tokens > uint64_t{spill.densePages} * kv::kPageTokens
+                                 ? budget.laneStateBytes +
+                                       spilledBytes(tokens + model::ExecutionLimits::speculativeScratchTokens)
+                                 : resident;
+    uint32_t fit = 0;
+    for (uint64_t beside = 0; tokens <= servedTokens && fit < budget.maximumBatchWidth; ++fit) {
+      if (residentTokensBeside(beside) >= tokens)
+        beside += resident;
+      else if (spilled < resident && budget.cachedStatesBytes + spill.heldBytes() + beside + spilled <=
+                                         budget.dynamicBudgetBytes)
+        beside += spilled;
+      else
+        break;
+    }
+    budget.typicalRequests[i] = fit;
+  }
   uint32_t requests = 1;
   while (requests < budget.maximumBatchWidth && holds(uint64_t{requests} * budget.laneStateBytes))
     ++requests;
@@ -445,9 +456,7 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
     const uint64_t beside = uint64_t{requests} * budget.laneStateBytes;
     budget.moreRequestsContextTokens =
         static_cast<uint32_t>(std::min<uint64_t>(contextBeside(beside), std::numeric_limits<uint32_t>::max()));
-    // The fewest bytes more that hold one more lane's state beside the
-    // served context: beside its whole state, nothing more holds that
-    // context, as the plan does.
+    // The fewest bytes more that hold one more lane's state beside the served context.
     uint64_t low = 0, high = beside;
     while (low < high) {
       const uint64_t middle = low + (high - low) / 2;
@@ -461,10 +470,18 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
   return requests;
 }
 
-uint32_t EngineMemoryPlan::compareDefaultLanes(const EngineMemoryPlan &defaultLanes, uint32_t servedTokens,
-                                               uint32_t askedTokens) noexcept {
-  const uint32_t most = defaultLanes.maximumContextTokens();
-  const uint32_t tokens = askedTokens ? std::min(askedTokens, most) : most;
+bool EngineMemoryPlan::runsAsMany(EngineMemoryPlan other) const {
+  EngineMemoryPlan own = *this;
+  const uint32_t requests = own.noteConcurrentRequests(own.maximumContextTokens());
+  const KvSpillPlan &spill = breakdown_.kvSpill;
+  const bool holdsFloors =
+      !spill.enabled || breakdown_.minimumRequiredBytes + spill.floorBytes <= breakdown_.hardBudgetBytes;
+  return holdsFloors && requests >= other.noteConcurrentRequests(other.maximumContextTokens()) &&
+         std::ranges::equal(own.breakdown_.typicalRequests, other.breakdown_.typicalRequests, std::greater_equal{});
+}
+
+uint32_t EngineMemoryPlan::compareDefaultLanes(const EngineMemoryPlan &defaultLanes, uint32_t servedTokens) noexcept {
+  const uint32_t tokens = defaultLanes.maximumContextTokens();
   return breakdown_.defaultLanesContextTokens = tokens > servedTokens ? tokens : 0;
 }
 
@@ -483,27 +500,14 @@ EngineMemoryPlanResult
 evaluateEngineMemoryPlan(const DeviceCapabilities &device,
                          const ModelMemoryProfile &model,
                          uint64_t maximumMemoryBytes) {
-  EngineMemoryBreakdown breakdown;
+  EngineMemoryBreakdown breakdown{model.footprint};
   breakdown.physicalMemoryBytes = device.physicalMemoryBytes;
   breakdown.recommendedWorkingSetBytes = device.recommendedMaxWorkingSetBytes;
   breakdown.configuredMemoryLimitBytes = maximumMemoryBytes;
-  breakdown.targetWeightsBytes = model.footprint.targetWeightsBytes;
-  breakdown.draftWeightsBytes = model.footprint.draftWeightsBytes;
-  breakdown.visionWeightsBytes = model.footprint.visionWeightsBytes;
-  breakdown.laneStateBytes =
-      model.footprint.runtime.laneStatePlannedAllocatedBytes;
-  breakdown.sharedPrefillBytes =
-      model.footprint.runtime.sharedPrefillPlannedAllocatedBytes;
-  breakdown.sharedDecodeBytes =
-      model.footprint.runtime.sharedDecodePlannedAllocatedBytes;
+  breakdown.laneStateBytes = model.footprint.runtime.laneStatePlannedAllocatedBytes;
+  breakdown.sharedPrefillBytes = model.footprint.runtime.sharedPrefillPlannedAllocatedBytes;
+  breakdown.sharedDecodeBytes = model.footprint.runtime.sharedDecodePlannedAllocatedBytes;
   breakdown.maximumBatchWidth = model.footprint.runtime.lanes;
-  breakdown.pipelineReserveBytes = model::kPipelineReserveBytes;
-  breakdown.runtimeOverheadReserveBytes = model::kRuntimeOverheadReserveBytes;
-  breakdown.stateStagingBytes = model.footprint.stateStagingBytes;
-  breakdown.aneFfnBytes = model.footprint.aneFfnBytes;
-  breakdown.streamedTableBytes = model.footprint.streamedTableBytes;
-  breakdown.hostHeldBackBytes = model.footprint.hostHeldBackBytes;
-  breakdown.cachedStatesBytes = model.footprint.cachedStatesBytes;
   breakdown.kvPageTokens = kv::kPageTokens;
 
   if (auto error = device.validationError()) {
@@ -548,20 +552,9 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.kvIndexPageBytes = model.targetKvLayout.indexBytesPerModelPage();
   breakdown.kvSpill = model.spill;
   const kv::Layout &kvLayout = model.targetKvLayout;
-  // Page ids stay 32-bit. One request's KV capacity is the whole extents of
-  // the size that leaves the fewest of the budget's pages, priced one by one,
-  // unused (kvPagesWithin). They are what the budget leaves beside its lane's
-  // state and what a spill-capable target holds from its start
-  // (KvSpillPlan::heldBytes), as a lone start's claim counts them
-  // (Engine::residentRoom), so that the context advertised is one a lone
-  // start takes. Beside the state alone, a Qwen3.8-Flash-Next start that can
-  // spill advertised an extent more than a lone start could take wherever
-  // the room past its last extent was less than its 6,881,280 bytes of Index
-  // runway and tables. The room a streamed plan sets aside for cached states
-  // stays theirs: the K/V reaches its capacity with them held.
+  // Priced as a lone start's claim (Engine::residentRoom), so that it can take the context advertised.
   const uint64_t availableForOneRequestKv = oneRequestKvBytes(breakdown, model.spill);
-  // A windowed layout's request holds whole only its lane's window and the
-  // blocks its command writes; past them its blocks' base pages.
+  // A windowed layout's request holds whole only its lane's window and the blocks its command writes.
   const uint32_t floorBlocks = kvWindowFloorBlocks(kvLayout, model.commandPages);
   breakdown.kvWindowFloorPages = floorBlocks * kvLayout.windowUnitPages();
   const uint64_t budgetPages = std::min<uint64_t>(kvPagesWithin(kvLayout, availableForOneRequestKv, floorBlocks, 1),
@@ -580,7 +573,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
                                   std::move(breakdown))};
   }
   const KvSpillPlan &spill = model.spill;
-  // Arenas that gave sharded selection's scratch back serve 128K: memory bounds it (ContextBounds), not the window.
+  // The footprint's cap bounds the context memory holds, not the window.
   const uint32_t cap = model.footprint.runtime.contextCapTokens;
   breakdown.contextBounds = {
       .window = model.maximumContextTokens,
@@ -588,7 +581,8 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
           std::min(model.maximumContextTokens, cap),
           saturatingSubtract(breakdown.kvCapacityTokens, model::ExecutionLimits::speculativeScratchTokens))),
       .spilled = std::min(spill.memoryTokens, cap),
-      .disk = spill.diskTokens};
+      .disk = spill.diskTokens,
+      .asked = model.requestedContextTokens};
   if (!breakdown.kvExtentPages ||
       breakdown.dynamicBudgetBytes < breakdown.minimumDynamicBytes) {
     if (breakdown.minimumRequiredBytes > breakdown.hardBudgetBytes) {

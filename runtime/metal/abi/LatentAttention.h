@@ -143,4 +143,5 @@ struct LatentLaneRowsParams {
   uint32_t committed[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(LatentLaneRowsParams) == 20 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH, "latent lane rows parameters are 36 bytes on both sides");
+static_assert(sizeof(LatentLaneRowsParams) == 20 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "latent lane rows parameters are 36 bytes on both sides");

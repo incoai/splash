@@ -1,16 +1,12 @@
 #pragma once
+#include "metal/abi/Gguf.h"
 #include "metal/kernels/common/quant_formats.h"
 
-// Fused projections (qkv|z|ab, q|k|v; ops::Linear): up to three column segments of any formats in one dispatch, so
-// the small segments do not run as dispatches of their own, on the staged and prefill tiles
-// (kernels/shared/gguf_linear.metal) and the column tile (kernels/decode/linear_gguf_column.metal). The segments'
-// planes bind from buffer 1, three each (GGUF_SEGMENTS); the dispatch's threadgroups cover their columns in order,
-// `width` columns a threadgroup, and each threadgroup decodes its segment's planes and format.
+// Fused projections: up to three column segments of any formats in one dispatch, three planes each.
 #define GGUF_SEGMENT(i, w0, w1, m) device uchar *w0 [[buffer(i)]], device uchar *w1 [[buffer(i + 1)]], device uchar *m [[buffer(i + 2)]]
 #define GGUF_SEGMENTS GGUF_SEGMENT(1, w0a, w1a, ma), GGUF_SEGMENT(4, w0b, w1b, mb), GGUF_SEGMENT(7, w0c, w1c, mc)
-// The segment s of threadgroup `tile` among the segments' threadgroups of `width` columns (cols, 0 past the last) and
-// the threadgroup's index `local` within it; GGUF_SEGMENT_PLANE the segment's `plane` of x##a, x##b and x##c;
-// GGUF_SEGMENT_OF both, with the segment's planes w0, w1 and meta.
+// s: the segment of threadgroup `tile` among segments of `cols` columns (0 past the last), `width` a threadgroup;
+// local: the threadgroup's index within it.
 #define GGUF_SEGMENT_INDEX(tile, cols, width)                                                                      \
   const uint t0 = (cols)[0] / (width), t1 = t0 + (cols)[1] / (width);                                              \
   const uint s = (tile) < t0 ? 0 : (tile) < t1 ? 1 : 2, local = (tile) - (s == 0 ? 0 : s == 1 ? t0 : t1)
@@ -21,26 +17,27 @@
   GGUF_SEGMENT_PLANE(w1, w1);                                                                                      \
   GGUF_SEGMENT_PLANE(meta, m)
 
-// The formats a pipeline decodes, its function constants 0-2 (ops::Linear: each of its dispatch's formats once, in
-// ascending order, the last repeated past them): fused_formats runs body(F()) with the format type of `format`, one
-// body per distinct format; an id the pipeline does not decode decodes as its first, so every id runs one body. The
-// GPU compiler builds the code, and allocates the registers, of these formats alone.
-constant uint kFusedFormat0 [[function_constant(0)]];
-constant uint kFusedFormat1 [[function_constant(1)]];
-constant uint kFusedFormat2 [[function_constant(2)]];
-struct fused_formats {
-  template <class Body> void operator()(uint format, Body body) const {
-    if (kFusedFormat2 != kFusedFormat1 && format == kFusedFormat2) quant_format_switch(kFusedFormat2, body);
-    else if (kFusedFormat1 != kFusedFormat0 && format == kFusedFormat1) quant_format_switch(kFusedFormat1, body);
-    else quant_format_switch(kFusedFormat0, body);
+// The formats a pipeline decodes, ascending, the last repeated: only their code is compiled. An `id` equal to none runs
+// the first.
+constant uint kFusedFormat0 [[function_constant(GGUF_CONSTANT_FORMAT0)]];
+constant uint kFusedFormat1 [[function_constant(GGUF_CONSTANT_FORMAT1)]];
+constant uint kFusedFormat2 [[function_constant(GGUF_CONSTANT_FORMAT2)]];
+template <class Switch> struct fused_constants {
+  template <class Body> void operator()(uint id, Body body) const {
+    if (kFusedFormat2 != kFusedFormat1 && id == kFusedFormat2) Switch::run(kFusedFormat2, body);
+    else if (kFusedFormat1 != kFusedFormat0 && id == kFusedFormat1) Switch::run(kFusedFormat1, body);
+    else Switch::run(kFusedFormat0, body);
   }
 };
-// The oQh codes (metal/abi/Trellis.h) a pipeline decodes, in the same constants: body(code) with the constant
-// `code` equals, a code the pipeline does not decode as its first.
-struct trellis_codes {
-  template <class Body> void operator()(uint code, Body body) const {
-    if (kFusedFormat2 != kFusedFormat1 && code == kFusedFormat2) body(kFusedFormat2);
-    else if (kFusedFormat1 != kFusedFormat0 && code == kFusedFormat1) body(kFusedFormat1);
-    else body(kFusedFormat0);
+// For the oQh codes of metal/abi/Trellis.h.
+struct trellis_code_value {
+  template <class Body> __attribute__((always_inline)) static void run(uint code, thread const Body &body) {
+    body(code);
   }
 };
+using fused_formats = fused_constants<any_quant_format>;
+// A vocabulary head's sums are stored in fp32.
+template <class Out>
+using output_formats = fused_constants<conditional_t<is_same_v<Out, float>, head_quant_format, any_quant_format>>;
+using fused_register_formats = fused_constants<register_quant_format>;
+using trellis_codes = fused_constants<trellis_code_value>;

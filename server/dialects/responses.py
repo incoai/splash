@@ -1,6 +1,4 @@
-"""OpenAI's Responses API: its routes, the responses it stores, how its
-requests convert to Chat, and its answers, a response or its server-sent
-events."""
+"""OpenAI's Responses API: routes, stored responses, conversion to Chat, answers."""
 
 import re
 import threading
@@ -9,14 +7,33 @@ from functools import partial
 
 from .. import json_codec, request_fields
 from .. import protocol as wire
-from ..chat_messages import field_value, image_part, image_urls, media_content
+from ..chat_messages import field_value, media_content, media_part, media_urls
 from ..errors import APIError, oldest_image_named
 from ..lru import LRUCache
 from ..metrics import timings_dict
-from ..output import BlockSequencer
-from ..tool_schema import TAG_NAME_RULE, is_tag_name
+from ..output import Block, BlockSequencer
+from ..tool_schema import TAG_NAME_RULE, ResponsesTool, is_tag_name, redeclared
 
 RESPONSE_PATH = re.compile(r"/v1/responses/(resp_[A-Za-z0-9_]+)")
+
+# Opens the encrypted_content of Splash's compaction items: a summary, as plain text.
+SUMMARY_MARK = "splash-summary:"
+SUMMARY_REQUEST = (
+    "The conversation has grown too long and will be cut here. Do not go on with the "
+    "work and call no tool: answer with a summary for whoever takes the work over, who "
+    "will see your summary and some of the user's messages, but none of your messages "
+    "and no tool output. Write down, exactly and without repeating yourself:\n"
+    "- what the user wants, with every instruction, limit and preference they gave;\n"
+    "- what is done: files read or changed, commands run and what came of them;\n"
+    "- what was found out or decided, and why, with the paths, names, values and error "
+    "messages the work still needs;\n"
+    "- what is unfinished, what is known to fail, and the next step to take."
+)
+SUMMARY_LEAD = (
+    "The conversation was cut here. This summary of it, written before the cut, "
+    "replaces the messages and tool output you no longer see; go on from where it "
+    "leaves the work:\n\n"
+)
 
 
 def post(exchange, body, deadline):
@@ -52,21 +69,18 @@ def delete(exchange, response_id):
 
 @dataclass(slots=True)
 class Conversation:
-    """What a Responses request's answer needs of its conversation beside
-    the job: the response it continues, whether the answer is stored (until
-    the store refuses it), and the items stored with the answer's output,
-    None when it is not stored."""
+    """What an answer needs of its conversation; `items` is None when not stored. An
+    answer that `compacts` is a summary, which replaces all but its rules and tools."""
 
     previous_id: str | None
     store: bool
     items: list | None
+    compacts: bool = False
 
 
 def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
-    """The generation job of a Responses request, after the input of the
-    stored response it continues, and its Conversation. `reserve_input(size)`
-    reserves request body budget for that input; flags are the request's own
-    (request_fields.generation)."""
+    """The generation job of a Responses request and its Conversation;
+    `reserve_input(size)` reserves body budget for the response it continues."""
     store = body.get("store")
     if store is not None and not isinstance(store, bool):
         raise APIError(400, "store must be a boolean")
@@ -87,12 +101,11 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
                     "previous response not found",
                     "previous_response_not_found",
                 )
-            # The immutable record remains valid if the store evicts it.
-            # Reserve its input bytes before materializing the history.
+            # Reserved before the history is materialized.
             reserve_input(len(previous.history_json))
             previous_items = json_codec.loads(previous.history_json)
         items = [*previous_items, *canonical_input(body.get("input"))]
-        chat, namespaces = to_chat_body(body, items)
+        chat, named = to_chat_body(body, items)
         with oldest_image_named(_image_paths(body.get("input"))):
             job = app.chat_job(
                 chat,
@@ -100,25 +113,29 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
                 without_slot=without_slot,
                 flags=flags,
                 output_field="max_output_tokens",
-                tool_namespaces=namespaces,
+                responses_tools=named,
             )
-        conversation = Conversation(previous_id, store, items if store else None)
-        # The items stay charged to the request body budget until the job is
-        # released.
+        conversation = Conversation(
+            previous_id, store, items if store else None, _compacts(items)
+        )
+        # Charged to the request body budget until the job is released.
         job.retained_input = conversation.items
         if store and job.pixel_provider is not None:
-            # These URLs belong to the original input or its history. A PDF
-            # is still a file here. Only the provider holds its page URLs.
-            job.retained_image_bytes = sum(map(len, image_urls(chat["messages"])))
+            # A PDF is still a file here: only the provider holds its page URLs.
+            job.retained_image_bytes = sum(
+                map(len, media_urls(chat["messages"], "image_url"))
+            )
         return job, conversation
 
 
 def persist(app, conversation, response, output):
     if not conversation.store:
         return
-    # The store encodes the history at once, so later changes to the
-    # request's items or the output cannot reach it.
-    history = [*conversation.items, *output]
+    items = conversation.items
+    if conversation.compacts:
+        # Without a summary, the trigger alone goes.
+        items = _rules(items) if output else items[:-1]
+    history = [*items, *output]
     if not app.response_store.put(response, history):
         response["store"] = False
         conversation.store = False
@@ -215,7 +232,7 @@ def _content(content):
         if kind == "input_image":
             image_url = part.get("image_url")
             url = image_url.get("url") if isinstance(image_url, dict) else image_url
-            parts.append(image_part(url))
+            parts.append(media_part(url, "image_url"))
         elif kind == "input_file":
             parts.append(
                 {"type": "file", "file": {k: v for k, v in part.items() if k != "type"}}
@@ -231,7 +248,35 @@ def _content(content):
     return media_content(parts, apart=True)
 
 
+def _compacts(items):
+    return items[-1].get("type") == "compaction_trigger"
+
+
+def _rules(items):
+    """The items that a summary does not replace."""
+    return [
+        item
+        for item in items
+        if item.get("type") == "additional_tools"
+        or item.get("role") in ("system", "developer")
+    ]
+
+
+def _summary(item):
+    content = item.get("encrypted_content")
+    if not isinstance(content, str) or not content.startswith(SUMMARY_MARK):
+        raise APIError(
+            400,
+            "Splash reads only the compaction items it wrote; start a new session, or "
+            "continue this one with the provider that compacted it",
+        )
+    return content.removeprefix(SUMMARY_MARK)
+
+
 def normalize_input(instructions, items):
+    """The Chat messages of a Responses input, and the tools its additional_tools items
+    declare, by name (to_chat_tools)."""
+    named = {}
     instructions = "" if instructions is None else instructions
     if not isinstance(instructions, str):
         raise APIError(400, "instructions must be a string")
@@ -242,10 +287,7 @@ def normalize_input(instructions, items):
         messages.append({"role": "system", "content": instructions})
 
     def assistant():
-        """The assistant message consecutive items make, its content a list
-        of their text parts but empty ones and its reasoning one of their
-        texts, until flush makes each the message's once: adding each item's
-        text would copy the text so far again."""
+        """The assistant message consecutive items make, its texts lists until flush."""
         nonlocal pending
         pending = pending or {"role": "assistant", "content": []}
         return pending
@@ -258,6 +300,12 @@ def normalize_input(instructions, items):
                 pending["reasoning_content"] = "".join(pending["reasoning_content"])
             messages.append(pending)
             pending = None
+
+    def add_call(call_id, name, arguments):
+        function = {"name": name, "arguments": arguments}
+        assistant().setdefault("tool_calls", []).append(
+            {"id": call_id, "type": "function", "function": function}
+        )
 
     for item in items:
         if not isinstance(item, dict):
@@ -291,49 +339,36 @@ def normalize_input(instructions, items):
             text = text or _text(item.get("summary", []), ("summary_text",))
             if text:
                 assistant().setdefault("reasoning_content", []).append(text)
-        elif kind == "function_call":
-            call_id, name, arguments = (
-                item.get("call_id"),
-                item.get("name"),
-                item.get("arguments"),
-            )
+        elif kind in ("function_call", "custom_tool_call"):
+            custom = kind == "custom_tool_call"
+            field = "input" if custom else "arguments"
+            call_id, name, arguments = map(item.get, ("call_id", "name", field))
             if not all(isinstance(value, str) and value for value in (call_id, name)):
-                raise APIError(400, "function_call requires call_id and name")
+                raise APIError(400, f"{kind} requires call_id and name")
             if not isinstance(arguments, str):
-                raise APIError(400, "function_call arguments must be JSON text")
+                text = "a string" if custom else "JSON text"
+                raise APIError(400, f"{kind} {field} must be {text}")
             namespace = item.get("namespace")
             if namespace is not None:
                 name = _namespace_alias(namespace, name)
-            assistant().setdefault("tool_calls", []).append(
-                {
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": name, "arguments": arguments},
-                }
-            )
-        elif kind == "custom_tool_call":
-            call_id, name, text = (
-                item.get("call_id"),
-                item.get("name"),
-                item.get("input"),
-            )
-            if not all(isinstance(value, str) and value for value in (call_id, name)):
-                raise APIError(400, "custom_tool_call requires call_id and name")
-            if not isinstance(text, str):
-                raise APIError(400, "custom_tool_call input must be a string")
-            # The call as the function the model made it (_custom_function).
-            assistant().setdefault("tool_calls", []).append(
-                {
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": name, "arguments": {CUSTOM_INPUT: text}},
-                }
-            )
+            # A custom tool's call as the function the model made it (_custom_function).
+            add_call(call_id, name, {CUSTOM_INPUT: arguments} if custom else arguments)
+        elif kind == "tool_search_call":
+            call_id, arguments = item.get("call_id"), item.get("arguments")
+            if not (isinstance(call_id, str) and isinstance(arguments, (dict, str))):
+                raise APIError(400, "tool_search_call requires call_id and arguments")
+            add_call(call_id, TOOL_SEARCH, arguments)
         elif kind in ("function_call_output", "custom_tool_call_output"):
             call_id, output = item.get("call_id"), item.get("output")
             if not isinstance(call_id, str) or not call_id:
                 raise APIError(400, f"{kind} requires call_id")
-            output = output.get("content") if isinstance(output, dict) else output
+            if isinstance(output, dict):
+                # One without content is itself the result, not written as text.
+                output = (
+                    output["content"]
+                    if "content" in output
+                    else json_codec.dumps(output)
+                )
             flush()
             messages.append(
                 {
@@ -342,15 +377,39 @@ def normalize_input(instructions, items):
                     "content": _content(output),
                 }
             )
+        elif kind in ("additional_tools", "tool_search_output"):
+            tools, listed = to_chat_tools(item.get("tools"))
+            if kind == "tool_search_output":
+                call_id = item.get("call_id")
+                if not isinstance(call_id, str):
+                    raise APIError(400, "tool_search_output requires call_id")
+                flush()
+                found = "Tools found: " + (", ".join(listed) or "none")
+                messages.append(
+                    {"role": "tool", "tool_call_id": call_id, "content": found}
+                )
+            if tools:
+                named = _merged_names(named, listed)
+                flush()
+                messages.append({"role": "system", "tools": tools})
+        elif kind == "compaction":
+            flush()
+            messages.append({"role": "user", "content": SUMMARY_LEAD + _summary(item)})
+        elif kind == "compaction_trigger":
+            if item is not items[-1]:
+                raise APIError(400, "compaction_trigger must be the last input item")
+            flush()
+            messages.append({"role": "user", "content": SUMMARY_REQUEST})
         else:
             raise APIError(
                 400,
                 "only message, reasoning, function_call, function_call_output, "
-                "custom_tool_call and custom_tool_call_output input items are "
-                "supported",
+                "custom_tool_call, custom_tool_call_output, tool_search_call, "
+                "tool_search_output, additional_tools, compaction and "
+                "compaction_trigger input items are supported",
             )
     flush()
-    return messages
+    return messages, named
 
 
 def _image_paths(items):
@@ -372,7 +431,7 @@ def _image_paths(items):
 
 
 def canonical_input(items):
-    """A Responses input as its list of items, a string as one user message."""
+    """A Responses input as its list of items."""
     if isinstance(items, str):
         return [{"type": "message", "role": "user", "content": items}]
     if not isinstance(items, list):
@@ -380,25 +439,20 @@ def canonical_input(items):
     return items
 
 
-# A custom (freeform) Responses tool is the function of one string parameter
-# the model calls (_custom_function); the request's tool names map it to
-# CUSTOM_TOOL, where a namespaced function's alias maps to its namespace.
-CUSTOM_TOOL = None
+# The string parameter of the function that stands for a custom tool.
 CUSTOM_INPUT = "input"
+TOOL_SEARCH = "tool_search"
 
-# The tools OpenAI's servers run for a response, by type, dated versions too
-# (web_search_preview_2025_03_11). A request offering one is refused as any
-# tool but a function or a custom one is, and the refusal says why: Splash
-# runs no tool itself, and the client can offer a function it runs instead.
+# Tools OpenAI's servers run, dated versions too (web_search_preview_2025_03_11).
 HOSTED_TOOL = re.compile(
-    r"(web_search(_preview)?|file_search|code_interpreter|image_generation|mcp)"
+    r"(web_search(_preview)?|file_search|code_interpreter|image_generation|mcp"
+    r"|tool_search)"
     r"(_\d{4}_\d{2}_\d{2})?"
 )
 
 
 def _namespace_alias(namespace, name):
-    """The name a namespace's function goes by in the prompt and its calls,
-    which the tools' own name rule then applies to."""
+    """The name a namespace's tool goes by in the prompt and its calls."""
     if not (
         isinstance(namespace, str) and namespace and isinstance(name, str) and name
     ):
@@ -406,21 +460,17 @@ def _namespace_alias(namespace, name):
     return f"{namespace}__{name}"
 
 
-def _response_function(tool, name=None):
+def _response_function(tool):
     function = {
         key: tool[key]
         for key in ("name", "description", "parameters", "strict")
         if key in tool
     }
-    if name is not None:
-        function["name"] = name
     return {"type": "function", "function": function}
 
 
 def _custom_function(tool):
-    """A custom tool as the function the model calls: one string, its input,
-    which the tool's format, a grammar or plain text, describes. Its calls
-    return as custom_tool_call items (output_item)."""
+    """A custom tool as the function the model calls, of one string: its input."""
     name = tool.get("name")
     if not is_tag_name(name):
         raise APIError(400, f"custom tool name must be {TAG_NAME_RULE}")
@@ -461,35 +511,20 @@ def _custom_function(tool):
 
 
 def to_chat_tools(tools):
-    """The Chat function tools of a Responses request's tools, and how the
-    request names each one the model sees under another name or shape: a
-    namespaced function's alias maps to its namespace and name, and a custom
-    tool's name to CUSTOM_TOOL and that name."""
+    """The Chat function tools of `tools`, and each ResponsesTool by the name the model
+    sees."""
     if not isinstance(tools, list):
         raise APIError(400, "tools must be an array")
-    output, namespaces = [], {}
-    for tool in tools:
-        if isinstance(tool, dict) and tool.get("type") == "custom":
-            function = _custom_function(tool)
-            name = function["function"]["name"]
-            namespaces[name] = (CUSTOM_TOOL, name)
-            output.append(function)
-            continue
-        if isinstance(tool, dict) and tool.get("type") == "namespace":
-            namespace, children = tool.get("name"), tool.get("tools")
-            if not isinstance(children, list):
-                raise APIError(400, "namespace tools must be an array")
-            for child in children:
-                if not isinstance(child, dict) or child.get("type") != "function":
-                    raise APIError(400, "only function namespace tools are supported")
-                name = child.get("name")
-                alias = _namespace_alias(namespace, name)
-                namespaces[alias] = (namespace, name)
-                output.append(_response_function(child, alias))
-            continue
-        if not isinstance(tool, dict) or tool.get("type") != "function":
-            kind = tool.get("type") if isinstance(tool, dict) else type(tool).__name__
-            refusal = f"only function and custom tools are supported, not {kind!r}"
+    output, named = [], {}
+
+    def offer(tool, namespace=None):
+        kind = tool.get("type") if isinstance(tool, dict) else type(tool).__name__
+        searches = kind == TOOL_SEARCH and tool.get("execution") == "client"
+        if kind not in ("function", "custom") and not searches:
+            refusal = (
+                "only function, custom and client-run tool_search tools are "
+                f"supported, not {kind!r}"
+            )
             if isinstance(kind, str) and HOSTED_TOOL.fullmatch(kind):
                 refusal += (
                     f": OpenAI's servers run {kind!r} tools, and Splash runs no "
@@ -497,8 +532,40 @@ def to_chat_tools(tools):
                     "runs, or leave it out"
                 )
             raise APIError(400, refusal)
-        output.append(_response_function(tool))
-    return output or None, namespaces
+        if searches:
+            tool = {**tool, "name": TOOL_SEARCH}
+        name = tool.get("name")
+        alias = name if namespace is None else _namespace_alias(namespace, name)
+        custom = kind == "custom"
+        function = _custom_function(tool) if custom else _response_function(tool)
+        # `named` is keyed by the name, which normalize_tools checks only later.
+        if not is_tag_name(alias):
+            raise APIError(400, f"tool name must be {TAG_NAME_RULE}")
+        if namespace is not None:
+            function["function"]["name"] = alias
+        named[alias] = ResponsesTool(namespace, name, kind)
+        output.append(function)
+
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get("type") == "namespace":
+            namespace, children = tool.get("name"), tool.get("tools")
+            if not isinstance(children, list):
+                raise APIError(400, "namespace tools must be an array")
+            for child in children:
+                offer(child, namespace)
+        else:
+            offer(tool)
+    return output or None, named
+
+
+def _merged_names(names, later):
+    """`names` and `later`, whose tools replace those of the same namespace and name."""
+    for alias, tool in later.items():
+        known = names.get(alias, tool)
+        # Namespace a's `b__c` and namespace a__b's `c` are both `a__b__c`.
+        if (known.namespace, known.name) != (tool.namespace, tool.name):
+            raise APIError(400, f"duplicate tool name: {alias}")
+    return redeclared((names, later))
 
 
 def _response_format(text):
@@ -526,23 +593,24 @@ def _response_format(text):
 
 
 def to_chat_body(body, items):
-    """A Responses request as a Chat body, and how the request names each
-    tool the model sees under another name or shape (to_chat_tools).
-    `items` are the request's canonical input items after those of the
-    response it continues."""
+    """A Responses request as a Chat body, and its tools by name (to_chat_tools)."""
     if body.get("conversation") is not None:
         raise APIError(400, "conversation is not supported")
     if body.get("background") not in (None, False):
         raise APIError(400, "background responses are not supported")
     if body.get("truncation") not in (None, "disabled"):
         raise APIError(400, "only disabled truncation is supported")
+    messages, named = normalize_input(body.get("instructions"), items)
     chat = {
-        "messages": normalize_input(body.get("instructions"), items),
+        "messages": messages,
         "parallel_tool_calls": body.get("parallel_tool_calls"),
     }
-    namespaces = {}
     if body.get("tools") is not None:
-        chat["tools"], namespaces = to_chat_tools(body["tools"])
+        chat["tools"], top = to_chat_tools(body["tools"])
+        # The input declares its tools after these.
+        named = _merged_names(top, named)
+    if _compacts(items):
+        body = {**body, "tool_choice": "none", "text": None, "stop": None}
     choice = body.get("tool_choice")
     if isinstance(choice, dict):
         if choice.get("type") not in ("function", "custom") or not isinstance(
@@ -551,13 +619,10 @@ def to_chat_body(body, items):
             raise APIError(400, "invalid named tool_choice")
         name = choice["name"]
         namespace = choice.get("namespace")
-        if choice["type"] == "custom":
-            if namespace is not None or namespaces.get(name) != (CUSTOM_TOOL, name):
-                raise APIError(400, "invalid named tool_choice")
-        elif namespace is not None:
+        if namespace is not None:
             name = _namespace_alias(namespace, name)
-            if namespaces.get(name) != (namespace, choice["name"]):
-                raise APIError(400, "invalid named tool_choice")
+        if named.get(name) != ResponsesTool(namespace, choice["name"], choice["type"]):
+            raise APIError(400, "invalid named tool_choice")
         choice = {"type": "function", "function": {"name": name}}
     if choice is not None:
         chat["tool_choice"] = choice
@@ -570,8 +635,7 @@ def to_chat_body(body, items):
     if response_format is not None:
         chat["response_format"] = response_format
     aliases = {"max_output_tokens": "max_completion_tokens"}
-    # Chat validates what it receives, so a field Splash cannot honor, such
-    # as logit_bias, is refused rather than dropped.
+    # Chat refuses a field Splash cannot honor, such as logit_bias.
     for field_name in (
         "model",
         *request_fields.CHAT_GENERATION_FIELDS,
@@ -583,12 +647,12 @@ def to_chat_body(body, items):
     ):
         if field_name in body and body[field_name] is not None:
             chat[aliases.get(field_name, field_name)] = body[field_name]
-    return chat, namespaces
+    return chat, named
 
 
 def complete(exchange, job, *, conversation):
     app = exchange.app
-    sequencer = BlockSequencer()
+    sequencer = BlockSequencer(chat_format=job.chat_format)
     collected = exchange.collect(
         job,
         on_text=sequencer.text,
@@ -596,9 +660,10 @@ def complete(exchange, job, *, conversation):
     )
     result = collected.result
     incomplete = result.reason == "length"
-    output = output_items(
-        job, sequencer.finish(collected.cut, collected.reasoning_open)
-    )
+    blocks = sequencer.finish(collected.cut, collected.reasoning_open)
+    if conversation.compacts:
+        blocks = [] if incomplete else [_summary_block(blocks)]
+    output = output_items(job, blocks)
     response = response_object(
         app.response_model,
         job,
@@ -616,7 +681,6 @@ def stream(exchange, job, *, conversation):
     app = exchange.app
 
     def snapshot(status, items, **fields):
-        """The response as it stands (response_object)."""
         return response_object(
             app.response_model, job, conversation, status, items, **fields
         )
@@ -658,11 +722,10 @@ def stream(exchange, job, *, conversation):
             )
 
     def item_delta(index, block, text):
-        if is_custom_call(job, block):
-            # A custom tool's input is the string inside the arguments;
-            # it streams whole when the call closes.
-            return
         if block.kind == "tool":
+            if called_tool(job, block).kind != "function":
+                # The input, read out of the arguments, is sent when the call closes.
+                return
             event, extra = "response.function_call_arguments.delta", {}
         elif block.kind == "reasoning":
             event, extra = (
@@ -684,7 +747,7 @@ def stream(exchange, job, *, conversation):
 
     def close_item(index, block):
         item = output_item(job, block, index)
-        if is_custom_call(job, block):
+        if item["type"] == "custom_tool_call":
             for event, field in (("delta", "delta"), ("done", "input")):
                 send(
                     f"response.custom_tool_call_input.{event}",
@@ -692,7 +755,7 @@ def stream(exchange, job, *, conversation):
                     output_index=index,
                     **{field: item["input"]},
                 )
-        elif block.kind == "tool":
+        elif item["type"] == "function_call":
             send(
                 "response.function_call_arguments.done",
                 item_id=item["id"],
@@ -718,7 +781,7 @@ def stream(exchange, job, *, conversation):
             if block.status == "incomplete":
                 payload["status"] = "incomplete"
             send("response.reasoning_summary_part.done", **payload)
-        else:
+        elif block.kind == "text":
             part = item["content"][0]
             send(
                 "response.output_text.done",
@@ -738,17 +801,17 @@ def stream(exchange, job, *, conversation):
         send("response.output_item.done", output_index=index, item=item)
         output.append(item)
 
-    sequencer = BlockSequencer(open_item, item_delta, close_item)
+    compacts = conversation.compacts
+    callbacks = () if compacts else (open_item, item_delta, close_item)
+    sequencer = BlockSequencer(*callbacks, chat_format=job.chat_format)
 
     def keepalive():
         begin()
-        if not sequencer.blocks:
+        if compacts or not sequencer.blocks:
             send("response.in_progress", response=snapshot("in_progress", []))
         else:
-            # The data event that adds nothing, response.in_progress, carries
-            # a snapshot of the response, which would replace the output
-            # streamed so far. A comment keeps the stream alive instead,
-            # though clients that time out on missing data events ignore it.
+            # response.in_progress carries a snapshot, which would replace the output
+            # streamed so far.
             exchange.sse_keepalive()
 
     def run():
@@ -767,7 +830,11 @@ def stream(exchange, job, *, conversation):
         )
         result = collected.result
         incomplete = result.reason == "length"
-        sequencer.finish(collected.cut, collected.reasoning_open)
+        blocks = sequencer.finish(collected.cut, collected.reasoning_open)
+        if compacts and not incomplete:
+            summary = _summary_block(blocks)
+            open_item(0, summary)
+            close_item(0, summary)
         status = "incomplete" if incomplete else "completed"
         response = snapshot(status, output, result=result, called=collected.called)
         persist(app, conversation, response, output)
@@ -794,11 +861,7 @@ def response_object(
             "input_tokens": result.prompt_tokens,
             "input_tokens_details": {
                 "cached_tokens": cache.matched_tokens,
-                # Clients price these tokens apart from the rest of the
-                # uncached input. The prefix cache keeps a prompt as prefill
-                # computes it, at no cost of its own, so uncached input is
-                # input_tokens less cached_tokens, as in Messages, which
-                # reports no cache_creation_input_tokens.
+                # Prefix cache writes cost nothing, so none is priced apart.
                 "cache_write_tokens": 0,
                 **cache.reuse(),
             },
@@ -827,11 +890,7 @@ def response_object(
         "previous_response_id": conversation.previous_id,
         "text": {"format": text_format},
         "usage": usage,
-        # Once complete, Chat's timings (timings_dict).
         **({} if result is None else {"timings": timings_dict(result)}),
-        # The model ended its turn: it stopped, and the output's calls do not
-        # count as made (Collected.called), as Chat's finish_reason and
-        # Messages' stop_reason say.
         "end_turn": result is not None and result.reason == "stop" and not called,
     }
 
@@ -841,28 +900,34 @@ _ITEM_PREFIXES = {
     "text": "msg",
     "tool": "fc",
     "custom": "ctc",
+    TOOL_SEARCH: "tsc",
+    "compaction": "cmp",
 }
 
 
+def _summary_block(blocks):
+    """The one block a compaction returns of an output: its texts, a blank line apart."""
+    texts = (block.text for block in blocks if block.kind == "text")
+    text = "\n\n".join(texts).strip()
+    if not text:
+        raise APIError(500, "the model wrote no summary", "invalid_model_output")
+    return Block("compaction", [SUMMARY_MARK + text], status="completed")
+
+
 def output_item_id(job, kind, index):
-    """The id of the Responses item of a block of `kind` at `index`."""
     return f"{_ITEM_PREFIXES[kind]}_{job.public_id}_{index}"
 
 
-def is_custom_call(job, block):
-    """Whether `block` calls one of the request's custom tools."""
-    policy = job.tool_policy
-    return (
-        block.kind == "tool"
-        and policy is not None
-        and policy.namespaces.get(block.name) == (CUSTOM_TOOL, block.name)
-    )
+def called_tool(job, block):
+    """The tool that `block` calls, as the request named it, or None."""
+    if block.kind != "tool":
+        return None
+    tools = job.tool_policy.responses_tools if job.tool_policy else {}
+    return tools.get(block.name, ResponsesTool(None, block.name, "function"))
 
 
 def custom_input(arguments):
-    """A custom tool's input from the arguments of the function the model
-    called: their input string, or the arguments as written when they are
-    cut short or hold none."""
+    """A custom tool's input string, or the arguments as written when they hold none."""
     try:
         value = json_codec.loads(arguments)
     except ValueError:
@@ -873,20 +938,41 @@ def custom_input(arguments):
 
 
 def output_item(job, block, index):
-    """The Responses output item of `block` at `index`. An item in progress
-    carries no text or arguments yet."""
+    """The output item of `block`; one in progress carries no text or arguments yet."""
     status = block.status
     text = "" if status == "in_progress" else block.text
-    if is_custom_call(job, block):
+    tool = called_tool(job, block)
+    kind = block.kind if tool is None or tool.kind == "function" else tool.kind
+    item_id = output_item_id(job, kind, index)
+    if kind == TOOL_SEARCH:
+        try:
+            arguments = json_codec.loads(text or "{}")
+        except ValueError:
+            arguments = text
         return {
-            "id": output_item_id(job, "custom", index),
-            "type": "custom_tool_call",
+            "id": item_id,
+            "type": "tool_search_call",
             "status": status,
             "call_id": block.call_id,
-            "name": block.name,
-            "input": custom_input(text),
+            "execution": "client",
+            "arguments": arguments,
         }
-    item_id = output_item_id(job, block.kind, index)
+    if tool is not None:
+        custom = kind == "custom"
+        item = {
+            "id": item_id,
+            "type": "custom_tool_call" if custom else "function_call",
+            "status": status,
+            "call_id": block.call_id,
+            "name": tool.name,
+        }
+        if custom:
+            item["input"] = custom_input(text)
+        else:
+            item["arguments"] = text
+        if tool.namespace is not None:
+            item["namespace"] = tool.namespace
+        return item
     if block.kind == "reasoning":
         return {
             "id": item_id,
@@ -896,30 +982,19 @@ def output_item(job, block, index):
             "content": ([{"type": "reasoning_text", "text": text}] if text else []),
             "encrypted_content": None,
         }
-    if block.kind == "text":
-        return {
-            "id": item_id,
-            "type": "message",
-            "status": status,
-            "role": "assistant",
-            "content": (
-                []
-                if status == "in_progress"
-                else [{"type": "output_text", "text": text, "annotations": []}]
-            ),
-        }
-    namespaced = job.tool_policy.namespaces.get(block.name) if job.tool_policy else None
-    item = {
+    if block.kind == "compaction":
+        return {"id": item_id, "type": "compaction", "encrypted_content": text}
+    return {
         "id": item_id,
-        "type": "function_call",
+        "type": "message",
         "status": status,
-        "call_id": block.call_id,
-        "name": namespaced[1] if namespaced else block.name,
-        "arguments": text,
+        "role": "assistant",
+        "content": (
+            []
+            if status == "in_progress"
+            else [{"type": "output_text", "text": text, "annotations": []}]
+        ),
     }
-    if namespaced:
-        item["namespace"] = namespaced[0]
-    return item
 
 
 def output_items(job, blocks):

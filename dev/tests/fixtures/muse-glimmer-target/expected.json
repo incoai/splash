@@ -1,0 +1,37 @@
+{
+  "fixture_sha256": "15014590e6432b677750d05f0e0fd8ba8b3354bf2606d14f428b527cc0e17a3d",
+  "reference": "dev/tools/muse_glimmer_reference.py, fp32",
+  "layers": 8,
+  "rows": [
+    0,
+    1,
+    31,
+    32,
+    1023,
+    1024,
+    2046,
+    2047,
+    2048,
+    2049,
+    2080,
+    3071
+  ],
+  "hidden": 768,
+  "tokens": 1024,
+  "logit_rows": [
+    0,
+    1,
+    32,
+    999,
+    2047,
+    3071,
+    3072
+  ],
+  "first_token": 378,
+  "first_token_margin": 2.1322,
+  "layout": "fp32 [layers][rows][hidden] outputs, then fp32 [logit rows][tokens] logits",
+  "regenerate": [
+    "build/engine-tests/muse-glimmer-target build/splash.metallib --write-fixture DIR",
+    "python -m dev.tools.muse_glimmer_target_fixture DIR dev/tests/fixtures/muse-glimmer-target"
+  ]
+}

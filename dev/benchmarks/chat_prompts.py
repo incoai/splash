@@ -63,22 +63,22 @@ _CHAT = re.compile(r"const ChatTokens (k\w+Chat)\{(.*?)\};", re.DOTALL)
 _PART = re.compile(r"\.(\w+) = \{([^}]*)\}")
 
 
-def builtin(header: Path = HEADER) -> list[list[int]]:
+def builtin() -> list[list[int]]:
     """The built-in prompts, as the benchmark holds them: the decode
     throughput prompt, then the transcripts' requests."""
     arrays = {
         name: [int(token) for token in body.replace(",", " ").split()]
-        for name, body in _ARRAY.findall(header.read_text())
+        for name, body in _ARRAY.findall(HEADER.read_text())
     }
     names = ["kDecodeThroughputPrompt"] + [
         f"kTranscriptPrompt{index}" for index in range(len(TEXTS) - 1)
     ]
     if sorted(arrays) != sorted(names):
-        raise ValueError(f"{header} does not hold the benchmark's {len(TEXTS)} prompts")
+        raise ValueError(f"{HEADER} does not hold the benchmark's {len(TEXTS)} prompts")
     return [arrays[name] for name in names]
 
 
-def profile_builtin(source: Path = PROFILE) -> list[list[list[int]]]:
+def profile_builtin() -> list[list[list[int]]]:
     """decode-profile's built-in chat tokens, as it holds them: the Qwen
     families', then Flint's, each ChatTokens' PROFILE_PARTS."""
     chats = {
@@ -86,14 +86,14 @@ def profile_builtin(source: Path = PROFILE) -> list[list[list[int]]]:
             part: [int(token) for token in body.replace(",", " ").split()]
             for part, body in _PART.findall(re.sub(r"//[^\n]*", "", chat))
         }
-        for name, chat in _CHAT.findall(source.read_text())
+        for name, chat in _CHAT.findall(PROFILE.read_text())
     }
     names = ("kQwenChat", "kFlintChat")
     if sorted(chats) != sorted(names) or any(
         sorted(chats[name]) != sorted(PROFILE_PARTS) for name in names
     ):
         raise ValueError(
-            f"{source} does not hold decode-profile's Qwen and Flint chat tokens"
+            f"{PROFILE} does not hold decode-profile's Qwen and Flint chat tokens"
         )
     return [[chats[name][part] for part in PROFILE_PARTS] for name in names]
 
@@ -152,11 +152,9 @@ def profile_tokens(tokenizer) -> list[list[int]]:
 def model_tokenizer(model_root: Path):
     """The tokenizer and chat template a server of the model at model_root
     loads."""
-    from transformers import AutoTokenizer
+    from server.tokenization import load_tokenizer
 
-    return AutoTokenizer.from_pretrained(
-        model_root / "tokenizer", local_files_only=True, trust_remote_code=False
-    )
+    return load_tokenizer(model_root / "tokenizer")
 
 
 def model_prompts(model_root: Path) -> list[list[int]]:
