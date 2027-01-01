@@ -5,9 +5,12 @@
 #include "metal/abi/QuantFormat.h"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -23,7 +26,9 @@ public:
               TableFileCache fileCache)
       : table_(std::move(table)), planned_(std::move(planned)), checkpoint_(checkpoint),
         rowBytes_(quant_stored_row_bytes(table_.format, table_.columns)),
-        planes_(fileCache == TableFileCache::Off ? nullptr : std::make_unique<Planes>(table_, fileCache)) {}
+        planes_(fileCache == TableFileCache::Off ? nullptr : std::make_unique<Planes>(table_, fileCache)) {
+    initFastPlanes();
+  }
   WeightReads read(uint64_t offset, std::span<uint8_t> bytes) override {
     if (offset % rowBytes_ || bytes.size() % rowBytes_)
       throw SparseRowError("a streamed table is read by whole rows");
@@ -32,6 +37,50 @@ public:
                    SourceRead::Blocks);
     return cached ? WeightReads::Cached : WeightReads::Uncached;
   }
+  [[nodiscard]] uint32_t planesPerRow() const noexcept override { return fastPlanes_; }
+  WeightReads readPlane(uint64_t offset, uint32_t plane, std::span<uint8_t> rowScratch) override {
+    if (fastPlanes_ <= 1) return RowReader::readPlane(offset, plane, rowScratch);
+    if (offset % rowBytes_ || rowScratch.size() != rowBytes_)
+      throw SparseRowError("a streamed table is read by whole rows");
+    if (plane >= fastPlanes_) throw SparseRowError("invalid streamed table plane");
+    const uint64_t row = offset / rowBytes_;
+    if (row >= table_.rows) throw SparseRowError("streamed table row is out of bounds");
+    const bool cached = planes_ && planes_->cached();
+    const PlaneRows &p = (cached && cachedPlanes_) ? (*cachedPlanes_)[plane] : (*uncachedPlanes_)[plane];
+    p.file->readFile(p.offset + row * p.rowBytes, {rowScratch.data() + planeOffset_[plane], p.rowBytes},
+                     SourceRead::Blocks);
+    return cached ? WeightReads::Cached : WeightReads::Uncached;
+  }
+  void assembleRow(uint64_t offset, std::span<uint8_t> rowScratch) const override {
+    if (fastPlanes_ <= 1) return;
+    if (offset % rowBytes_ || rowScratch.size() != rowBytes_)
+      throw SparseRowError("a streamed table is read by whole rows");
+    std::vector<uint8_t> scratch(rowScratch.begin(), rowScratch.end());
+    const uint8_t *codes = scratch.data();
+    const uint8_t *scales = scratch.data() + planeOffset_[1];
+    const uint8_t *biases = fastPlanes_ == 3 ? scratch.data() + planeOffset_[2] : nullptr;
+    if (table_.format == GGUF_FMT_MXFP8) {
+      constexpr uint8_t kMaxMxfp8Exponent = 246;
+      for (uint64_t b = 0; b < groups_; ++b)
+        if (scales[b] > kMaxMxfp8Exponent) throw SparseRowError("non-finite MXFP8 coefficient in streamed table");
+    }
+    for (uint64_t b = 0; b < groups_; ++b) {
+      uint8_t *out = rowScratch.data() + b * blockBytes_;
+      const uint8_t *in = codes + b * codesPerBlock_;
+      if (biases) {
+        std::memcpy(out, scales + 2 * b, 2);
+        std::memcpy(out + 2, biases + 2 * b, 2);
+        std::memcpy(out + 4, in, codesPerBlock_);
+      } else if (table_.format == GGUF_FMT_MXFP8) {
+        out[0] = scales[b];
+        std::memcpy(out + 1, in, codesPerBlock_);
+      } else {
+        out[0] = scales[b];
+        for (uint64_t j = 0; j < 16; ++j)
+          out[1 + j] = uint8_t(((in[j / 2] >> (4 * (j % 2))) & 15) | ((in[8 + j / 2] >> (4 * (j % 2))) & 15) << 4);
+      }
+    }
+  }
   void checkUnchanged() override { checkpoint_.checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return table_.rows * rowBytes_; }
   [[nodiscard]] CachedSpans *cachedSpans() noexcept override {
@@ -39,6 +88,25 @@ public:
   }
 
 private:
+  void initFastPlanes() {
+    const std::optional<std::array<PlaneRows, 3>> uncached = storedPlanes(table_);
+    if (!uncached || !(*uncached)[0].file || !(*uncached)[1].file) return;
+    const uint32_t count = (*uncached)[2].file ? 3u : 2u;
+    const uint64_t total = (*uncached)[0].rowBytes + (*uncached)[1].rowBytes + (count == 3 ? (*uncached)[2].rowBytes : 0);
+    if (total != rowBytes_) return;
+    const QuantFormat &format = kQuantFormats[table_.format];
+    if (!format.block_bytes || rowBytes_ % format.block_bytes) return;
+    const uint64_t groups = rowBytes_ / format.block_bytes;
+    if (!groups || (*uncached)[0].rowBytes % groups) return;
+    uncachedPlanes_ = uncached;
+    if (planes_) cachedPlanes_ = storedPlanes(planes_->table);
+    fastPlanes_ = count;
+    groups_ = groups;
+    blockBytes_ = format.block_bytes;
+    codesPerBlock_ = (*uncached)[0].rowBytes / groups;
+    planeOffset_ = {0, (*uncached)[0].rowBytes, (*uncached)[0].rowBytes + (*uncached)[1].rowBytes};
+  }
+
   // The table on its shards opened again to read through the file cache; a shard that cannot be
   // opened so keeps its uncached reads.
   struct Planes final {
@@ -57,6 +125,13 @@ private:
   const SafetensorsCheckpoint &checkpoint_;
   uint64_t rowBytes_;
   std::unique_ptr<Planes> planes_;
+  std::optional<std::array<PlaneRows, 3>> uncachedPlanes_;
+  std::optional<std::array<PlaneRows, 3>> cachedPlanes_;
+  std::array<uint64_t, 3> planeOffset_{};
+  uint32_t fastPlanes_ = 1;
+  uint64_t groups_ = 0;
+  uint64_t blockBytes_ = 0;
+  uint64_t codesPerBlock_ = 0;
 };
 
 std::vector<CachedSpans::Span> TableReader::Planes::reopen() {

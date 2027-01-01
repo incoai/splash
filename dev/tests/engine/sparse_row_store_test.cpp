@@ -606,6 +606,98 @@ void readsRowsAcrossBlocks(const std::filesystem::path &directory) {
   require(!wrong.load(), "a row read across aligned blocks differs from the file's");
 }
 
+void stagesMultiPlaneRowsInPlaneMajorOrder() {
+  struct MultiPlaneReader final : RowReader {
+    uint64_t rows = 64;
+    uint32_t failPlane = 99;
+    std::atomic<uint32_t> failures{0};
+    std::mutex orderMutex;
+    std::vector<std::pair<uint32_t, uint64_t>> order;
+
+    WeightReads read(uint64_t offset, std::span<uint8_t> bytes) override {
+      const uint64_t id = offset / rowBytes;
+      for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t((id * 17 + i) & 0xff);
+      return WeightReads::Uncached;
+    }
+    uint32_t planesPerRow() const noexcept override { return 3; }
+    WeightReads readPlane(uint64_t offset, uint32_t plane, std::span<uint8_t> rowScratch) override {
+      const uint64_t id = offset / rowBytes;
+      {
+        const std::lock_guard lock(orderMutex);
+        order.emplace_back(plane, id);
+      }
+      if (plane == failPlane) {
+        failures.fetch_add(1, std::memory_order_relaxed);
+        throw SparseRowError("injected plane read failure");
+      }
+      const size_t p0 = rowBytes / 2;
+      const size_t p1 = rowBytes / 4;
+      const size_t p2 = rowBytes - p0 - p1;
+      const size_t start = plane == 0 ? 0 : (plane == 1 ? p0 : p0 + p1);
+      const size_t len = plane == 0 ? p0 : (plane == 1 ? p1 : p2);
+      for (size_t i = 0; i < len; ++i) rowScratch[start + i] = uint8_t((id * 17 + start + i) ^ (plane + 1));
+      return WeightReads::Cached;
+    }
+    void assembleRow(uint64_t /*offset*/, std::span<uint8_t> rowScratch) const override {
+      const size_t p0 = rowBytes / 2;
+      const size_t p1 = rowBytes / 4;
+      for (size_t i = 0; i < rowBytes; ++i) {
+        const uint32_t plane = i < p0 ? 0 : (i < p0 + p1 ? 1 : 2);
+        rowScratch[i] ^= uint8_t(plane + 1);
+      }
+    }
+    void checkUnchanged() override {}
+    uint64_t size() const override { return rows * rowBytes; }
+  };
+
+  // Single reader: verify strict plane-major order (all plane 0, then all plane 1, then all plane 2).
+  {
+    auto reader = std::make_unique<MultiPlaneReader>();
+    auto *raw = reader.get();
+    SparseRowStore store({.name = "ple-mp", .rows = 64, .rowBytes = rowBytes, .offset = 0}, std::move(reader),
+                         {.cacheBytes = SparseRowStore::cacheBytesFor(16, rowBytes) + SparseRowStore::workingBytes(rowBytes, 4, 8),
+                          .readers = std::make_shared<SsdReaders>(1),
+                          .prefetchRows = 4,
+                          .stageRows = 8});
+    const std::array<uint32_t, 4> ids{7, 2, 11, 5};
+    std::vector<uint8_t> staged(ids.size() * rowBytes);
+    std::vector<uint32_t> slots(ids.size());
+    const SparseRowStageResult result = store.stage(ids, staged, slots, SparseRowUse::Decode);
+    require(result.readRows == 4 && result.cachedRows == 4, "multi-plane cached row count mismatch");
+    require(store.stats().readBytes == 4 * rowBytes, "multi-plane readBytes should count each row once");
+    require(raw->order.size() == 12, "expected 4 rows * 3 planes");
+    for (size_t i = 0; i < 12; ++i)
+      require(raw->order[i].first == i / 4, "multi-plane stage did not dispatch in plane-major order");
+    for (size_t r = 0; r < ids.size(); ++r) {
+      for (size_t i = 0; i < rowBytes; ++i)
+        require(staged[slots[r] * rowBytes + i] == uint8_t((ids[r] * 17 + i) & 0xff),
+                "multi-plane assembled row mismatch");
+    }
+  }
+
+  // Concurrent readers + plane failure poisons cleanly.
+  {
+    auto reader = std::make_unique<MultiPlaneReader>();
+    reader->failPlane = 2;
+    SparseRowStore store({.name = "ple-mp-fail", .rows = 64, .rowBytes = rowBytes, .offset = 0}, std::move(reader),
+                         {.cacheBytes = SparseRowStore::cacheBytesFor(16, rowBytes) + SparseRowStore::workingBytes(rowBytes, 4, 8),
+                          .readers = std::make_shared<SsdReaders>(4),
+                          .prefetchRows = 4,
+                          .stageRows = 8});
+    const std::array<uint32_t, 3> ids{1, 2, 3};
+    std::vector<uint8_t> staged(ids.size() * rowBytes);
+    std::vector<uint32_t> slots(ids.size());
+    bool threw = false;
+    try {
+      static_cast<void>(store.stage(ids, staged, slots, SparseRowUse::Decode));
+    } catch (const SparseRowError &) {
+      threw = true;
+    }
+    require(threw, "multi-plane failure did not throw SparseRowError");
+    require(store.stats().cachedRows == 0, "failed multi-plane stage cached partial rows");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -637,6 +729,7 @@ int main() {
       readsRowsAcrossBlocks(directory.path());
       readsThroughTheFileCache(directory.path());
       keepsTheSourceIdentity(directory.path());
+      stagesMultiPlaneRowsInPlaneMajorOrder();
     }
   } catch (const std::exception &error) {
     std::cerr << "sparse row store test failed at " << rowBytes << "-byte rows: " << error.what() << '\n';
