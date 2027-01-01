@@ -1088,6 +1088,14 @@ uint32_t DeepSeek41Target::openVerify(const ops::StepRows &step) {
   return opening;
 }
 
+uint32_t DeepSeek41Target::openVerifyAhead(const ops::StepRows &step, uint64_t position) {
+  const uint32_t opening = openingLayers(step);
+  if (!opening) return 0;
+  preparedPositions_[0] = position;
+  opened_ = true;
+  return opening;
+}
+
 // Reads the rows the cache lacks in the background, once the cycle's first
 // part went to the GPU, while the host builds the second.
 void DeepSeek41Target::startVerifyReads() {

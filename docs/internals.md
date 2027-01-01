@@ -903,6 +903,11 @@ on kernels of their own, and so does the routing of its experts. A layer's subla
 hyper-connection mix and its input where nothing changes the streams between, in a second set of streams, so that no
 dispatch stands between them. Matrices whose sizes the model fixes have them in their code.
 
+A cycle of one row without a draft also foresees the next one (`StepAhead`): its tail runs the next step's opening
+layers on the token it selects, and the backend keeps the rest of that command, encoded and not committed. The next
+cycle submits it where the host planned that very step, and drops it otherwise. What runs ahead writes the step's
+scratch alone, so dropping it leaves no state behind.
+
 ## Delta product
 
 `ops::DeltaProduct` (Mistral 5) is a linear attention whose state S, 64 x 128 a head,

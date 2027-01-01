@@ -467,6 +467,12 @@ public:
   [[nodiscard]] virtual uint32_t openVerify(const ops::StepRows &step);
   // Whether a step of one row runs kernels that no other step runs, which a start then prepares it for.
   [[nodiscard]] virtual bool hasOneRowKernels() const noexcept { return false; }
+  // The same layers of the cycle after the one just built, of `step` with its one lane's first row at `position`,
+  // before the host knows its tokens (Runtime::Impl::encodeOpeningAhead): the GPU may run them behind this cycle, and
+  // what the host makes of that cycle's tokens only the layers after them read. 0 where the target's cycles start with
+  // the host's work. Where it opens, the forward added next is that cycle's: its inputs, its opening layers, then the
+  // others and its commit. Its own prepareVerifyLane and openVerify still come, once its tokens are known.
+  [[nodiscard]] virtual uint32_t openVerifyAhead(const ops::StepRows &step, uint64_t position);
   // Ends the reads of a cycle that openVerify opened: all that the layers after its opening ones read of the host is
   // written once this returns, which it must before their commands are committed. Throws where a read failed.
   virtual void finishVerifyReads();

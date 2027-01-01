@@ -517,6 +517,18 @@ void QwenStateStorage::swapDecodeParity(uint32_t index, uint32_t path) {
   current.metadata.pendingPath = path;
 }
 
+void QwenStateStorage::aheadOfSwap(uint32_t index, const std::function<void()> &encode) {
+  struct Restore final {
+    QwenLaneMetadata &metadata;
+    const QwenLaneMetadata before;
+    ~Restore() { metadata = before; }
+  };
+  QwenLaneMetadata &metadata = lane(index).metadata;
+  const Restore restore{metadata, metadata};
+  swapDecodeParity(index, 1);
+  encode();
+}
+
 std::shared_ptr<const QwenCompositeState>
 QwenStateStorage::snapshot(uint32_t index) {
   return keep(index, lane(index).metadata.lengths,

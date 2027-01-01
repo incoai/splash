@@ -15,6 +15,7 @@
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/SpilledKvReads.hpp"
+#include "model/StepAhead.hpp"
 #include "model/StepCosts.hpp"
 #include "model/StepScratch.hpp"
 #include "model/Thinking.hpp"
@@ -584,6 +585,9 @@ struct Runtime::Impl {
     bool derived = false;
   };
   std::optional<DraftAhead> draftAhead;
+  // The decode cycle the last one foresaw (StepAhead), whose opening layers its tail runs (encodeOpeningAhead), until
+  // the next one takes it up.
+  std::optional<StepAhead> stepAhead;
   // RanAhead: the last cycle's tail already ran the draft layers and wrote their inputs.
   enum class DraftLayers : uint8_t { Run, RanAhead };
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
@@ -888,6 +892,7 @@ struct Runtime::Impl {
       replyDraft.reset();
     if (entry.resultInvalid)
       states.clearDraftRings(entry.stateLane);
+    settleStepAhead();
     states.releaseLane(entry.stateLane, entry.id);
     pageTableBindings[entry.stateLane] = {};
     if (blockCache)
@@ -1310,7 +1315,14 @@ struct Runtime::Impl {
             entry.sampling.frequencyPenalty};
   }
 
-  static ops::SamplingPolicy samplingPolicy(const Request &entry) noexcept {
+  // The position in its text of the token a request's next cycle selects, by which its noise is drawn.
+  static uint64_t selectedPosition(const Request &entry) noexcept {
+    return entry.tokens.size() + entry.pendingToken.has_value();
+  }
+
+  // The policy of a request's next cycle, or of the one that selects the token at `selects`, encoded before the cycles
+  // ahead of it ended (encodeRestAhead).
+  static ops::SamplingPolicy samplingPolicy(const Request &entry, std::optional<uint64_t> selects = {}) noexcept {
     ops::SamplingPolicy policy{entry.sampling.topK,
                                entry.sampling.temperature,
                                entry.sampling.topP,
@@ -1320,7 +1332,7 @@ struct Runtime::Impl {
                                samplingPenalties(entry),
                                entry.sampling.minP};
     thinkingPolicy(policy, entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken);
-    policy.noise = ops::samplingNoise(entry.sampling.seed, entry.tokens.size() + entry.pendingToken.has_value());
+    policy.noise = ops::samplingNoise(entry.sampling.seed, selects.value_or(selectedPosition(entry)));
     return policy;
   }
 
@@ -2319,6 +2331,18 @@ struct Runtime::Impl {
     std::fill_n(contents<float>(d(DecodeTensor::DraftTreeCaps), "caps"), size, 1.0F);
   }
 
+  // The decode tensors a cycle's selector works in, of `lanes` lanes' rows.
+  ops::DraftSelectorBuffers selectorBuffers(uint32_t lanes) const {
+    auto d = [&](DecodeTensor tensor) { return decodeArena->batchSlice(tensor, lanes); };
+    return {d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
+            d(DecodeTensor::Candidates),      d(DecodeTensor::Unary),
+            draftRows(DecodeTensor::SelectorHidden, lanes),
+            d(DecodeTensor::ChainTokens),     d(DecodeTensor::ChainRates),      d(DecodeTensor::DraftTreeTokens),
+            d(DecodeTensor::DraftTrees),      d(DecodeTensor::DraftTreeScores), d(DecodeTensor::DraftTreeSizes),
+            d(DecodeTensor::DraftTreeCaps),   d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),
+            d(DecodeTensor::LaneLayout)};
+  }
+
   // Encodes a cycle's draft step, without the layers when the last cycle's tail ran them, or the host chains alone
   // where not `drafted`. Besides the anchors no row with a chance below `floor` is verified.
   void encodeDraftBatchGraph(CommandGraph &graph,
@@ -2333,9 +2357,6 @@ struct Runtime::Impl {
       throw std::invalid_argument("invalid draft decode batch");
     }
     const uint32_t lanes = static_cast<uint32_t>(entries.size());
-    auto d = [&](DecodeTensor tensor) {
-      return decodeArena->batchSlice(tensor, lanes);
-    };
     std::array<uint32_t, kLaneCount> cacheLengths{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
       cacheLengths[lane] = static_cast<uint32_t>(logicalPositions[lane]);
@@ -2362,14 +2383,7 @@ struct Runtime::Impl {
         tree.noise = policy.noise;
       }
     }
-    const ops::DraftSelectorBuffers selection{
-        d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
-        d(DecodeTensor::Candidates),      d(DecodeTensor::Unary),
-        draftRows(DecodeTensor::SelectorHidden, lanes),
-        d(DecodeTensor::ChainTokens),     d(DecodeTensor::ChainRates),      d(DecodeTensor::DraftTreeTokens),
-        d(DecodeTensor::DraftTrees),      d(DecodeTensor::DraftTreeScores), d(DecodeTensor::DraftTreeSizes),
-        d(DecodeTensor::DraftTreeCaps),   d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),
-        d(DecodeTensor::LaneLayout)};
+    const ops::DraftSelectorBuffers selection = selectorBuffers(lanes);
     // A model without a draft has its chains alone.
     if (!drafted || !drafts()) {
       if (layers == DraftLayers::Run)
@@ -2484,7 +2498,104 @@ struct Runtime::Impl {
   // Call before the host writes anything the last cycle's tail may still read.
   void dropDraftAhead() {
     draftAhead.reset();
+    stepAhead.reset();
     backend.settleTail();
+  }
+
+  // A decode cycle of `step` as a step ahead compares it (StepAhead): its first lane, whose host chain is `chain`
+  // tokens long, and whether its commands hang on nothing else a cycle changes.
+  PlannedCycle plannedCycle(std::span<Request *const> entries, std::span<const ModelBatchItem> items, uint32_t chain,
+                            const ops::StepRows &step, float floor) const {
+    const Request &entry = laneEntry(entries, 0);
+    const ModelBatchItem &item = items.front();
+    bool plain = !drafts() && !chain && !entry.thinking && entry.constraint != ConstraintMode::TokenMask &&
+                 item.stateCaptures.empty() && !readsSpilledKv(item) && !forcedStep;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    plain = plain && !capturingTargetLogits && treeTokens.empty();
+#endif
+    return {.lanes = static_cast<uint32_t>(entries.size()),
+            .request = entry.id,
+            .stateLane = entry.stateLane,
+            .position = item.logicalPosition,
+            .anchor = *entry.pendingToken,
+            .selects = selectedPosition(entry),
+            .step = step,
+            .floor = floor,
+            .remaining = entry.maxNewTokens - entry.generatedTokens,
+            .plain = plain};
+  }
+
+  // The cycle `cycle`, of `item`, foresees (StepAhead::foresee), where the pages of its request hold that cycle's rows
+  // too: one in a page's 32 comes before the engine added the page they reach.
+  static std::optional<PlannedCycle> foreseen(const PlannedCycle &cycle, const ModelBatchItem &item) noexcept {
+    const std::optional<PlannedCycle> next = StepAhead::foresee(cycle);
+    if (!next || next->position + next->step.laneCap > uint64_t{item.pageTable.size()} * kv::kPageTokens)
+      return std::nullopt;
+    return next;
+  }
+
+  // The tail of a decode cycle that foresees the next one, at `item`'s
+  // position (StepAhead): that cycle's `opening` layers
+  // (encodeVerifyOpening), from the token the cycle selects and the state
+  // its commit writes. They write the step's scratch alone, so the host may
+  // throw them away. The lane's rows are the last step's, one row, which the
+  // next step's selector lays out alike before the layers after these.
+  void encodeOpeningAhead(CommandGraph &graph, std::span<Request *const> entries, const ModelBatchItem &item,
+                          const ops::StepRows &step, uint32_t opening) {
+    if (targetModel->openVerifyAhead(step, item.logicalPosition) != opening)
+      throw std::logic_error("a step ahead opens with other layers than its cycle");
+    SpilledKvReads none;
+    states.aheadOfSwap(laneEntry(entries, 0).stateLane, [&] {
+      encodeVerifyOpening(graph, entries, std::span(&item, 1), step, none, opening, DecodeTensor::OutputTokens);
+    });
+  }
+
+  // The rest of that cycle's command, which the backend keeps until the host knows its token and planned it
+  // (MetalBackend::submitKeptAsync): what the parts of the cycle `next` hold beside those layers, over the buffers the
+  // host writes before it submits a cycle.
+  void encodeRestAhead(CommandGraph &graph, std::span<Request *const> entries, const ModelBatchItem &item,
+                       const PlannedCycle &next, uint32_t opening) {
+    const ops::StepRows &step = next.step;
+    ops::DraftSelector::addVerifyRows(graph, selectorBuffers(1), step, next.floor);
+    SpilledKvReads none;
+    const std::span<const ModelBatchItem> items(&item, 1);
+    const uint32_t retained = 1;
+    states.aheadOfSwap(laneEntry(entries, 0).stateLane, [&] {
+      encodeTargetDecodeForward(graph, entries, items, step, none,
+                                QwenPrefillLayers{opening, geometry.target.layers});
+      encodeVerifyCommit(graph, entries, items, std::span(&retained, 1), step, next.selects);
+    });
+  }
+
+  // The token the last command's first row selected.
+  [[nodiscard]] uint32_t selectedToken() const {
+    return *contents<uint32_t>(decodeArena->all(DecodeTensor::OutputTokens), "target output tokens");
+  }
+
+  // Submits a decode cycle's command of the parts `first` and `rest`, with its tail and the rest kept behind it, that
+  // continues the last one's tail where `continues`. Where the backend kept this cycle's own rest (encodeRestAhead),
+  // that goes in place of both parts, once the host's work for the target's layers past the opening ended.
+  CommandTicket submitCycle(const CommandGraph &first, const std::function<metal::Command()> &rest,
+                            metal::CommandCompletion completion, const std::function<metal::Command()> &tail,
+                            bool continues, std::function<void(bool, double)> firstEnded,
+                            const std::function<metal::Command()> &kept = {}) {
+    if (!continues || !backend.keepsRest())
+      return backend.submitCommandPartsAsync(first.command(), rest, std::move(completion), tail, continues,
+                                             std::move(firstEnded), kept);
+    targetModel->finishVerifyReads();
+    return backend.submitKeptAsync(std::move(completion), tail, kept);
+  }
+
+  // The tail of a request's last cycle may be the opening of one that never comes, which reads the lane's cells: it
+  // ends before the lane returns them. A tail that failed left the backend unhealthy, which the next command reports.
+  void settleStepAhead() noexcept {
+    stepAhead.reset();
+    if (drafts())
+      return;
+    try {
+      backend.settleTail();
+    } catch (const std::exception &) {
+    }
   }
 
   // A thinking cutoff's tokens come first, then the tokens the grammar forces, then a lookup chain.
@@ -2725,19 +2836,21 @@ struct Runtime::Impl {
   // The part of an opened cycle's forward (QwenTarget::openVerify) that runs before the host's work for it ended: the
   // target's own inputs of the verify rows the draft's selector wrote, and its layers before `opening`. Such a target
   // embeds its rows and rotates them itself, so the inputs the runtime makes for the others (encodeBatchVerifyInput's
-  // RoPE tables and embedded rows) are left out.
+  // RoPE tables and embedded rows) are left out. The rows' tokens are in `tokens`: a step ahead's one row takes the
+  // token the step before it selected (encodeOpeningAhead).
   void encodeVerifyOpening(CommandGraph &graph, std::span<Request *const> entries,
                            std::span<const ModelBatchItem> items, const ops::StepRows &step, SpilledKvReads &reads,
-                           uint32_t opening) {
-    targetModel->addVerifyInput(graph, {decodeArena->batchSlice(DecodeTensor::InputTokens, step.lanes),
+                           uint32_t opening, DecodeTensor tokens = DecodeTensor::InputTokens) {
+    targetModel->addVerifyInput(graph, {decodeArena->batchSlice(tokens, step.lanes),
                                         decodeArena->batchSlice(DecodeTensor::TreeRows, step.lanes),
                                         decodeArena->batchSlice(DecodeTensor::LaneLayout, step.lanes), step});
     encodeTargetDecodeForward(graph, entries, items, step, reads, QwenPrefillLayers{0, opening});
   }
 
-  void encodeTargetVerifyBatchPolicy(CommandGraph &graph,
-                                     std::span<Request *const> entries, const ops::StepRows &step) {
-    if (entries.empty() || entries.size() > kLaneCount)
+  // `selects` is the position a single lane's cycle selects where it is not its request's next one (samplingPolicy).
+  void encodeTargetVerifyBatchPolicy(CommandGraph &graph, std::span<Request *const> entries,
+                                     const ops::StepRows &step, std::optional<uint64_t> selects) {
+    if (entries.empty() || entries.size() > kLaneCount || (selects && entries.size() != 1))
       throw std::invalid_argument("invalid target policy batch");
     const uint32_t lanes = static_cast<uint32_t>(entries.size());
     std::array<ops::SamplingPolicy, kLaneCount> policies{};
@@ -2745,7 +2858,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       if (!entries[lane])
         throw std::invalid_argument("empty target policy lane");
-      policies[lane] = samplingPolicy(*entries[lane]);
+      policies[lane] = samplingPolicy(*entries[lane], selects);
       stateLanes[lane] = entries[lane]->stateLane;
     }
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
@@ -2909,8 +3022,9 @@ struct Runtime::Impl {
   // The end of a decode cycle's command.
   void encodeVerifyCommit(CommandGraph &graph, std::span<Request *const> entries,
                           std::span<const ModelBatchItem> items,
-                          std::span<const uint32_t> maximumRetained, const ops::StepRows &step) {
-    encodeTargetVerifyBatchPolicy(graph, entries, step);
+                          std::span<const uint32_t> maximumRetained, const ops::StepRows &step,
+                          std::optional<uint64_t> selects = {}) {
+    encodeTargetVerifyBatchPolicy(graph, entries, step, selects);
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
     encodeKvPathCommit(graph, entries, items, step);
     encodeTargetStateCommit(graph, entries, items, step);
@@ -3730,10 +3844,12 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->dropDraftAhead();
     return impl_->submitInitialSelection(items, std::move(completion));
   }
-  // Wait for a tail this cycle does not continue before writing what it reads.
+  // Wait for a tail this cycle does not continue before writing what it reads. A tail that opens the cycle the last one
+  // foresaw (StepAhead) waits for this one's rows to be known, before which the host writes nothing it reads.
   const Impl::DraftLayers layers =
       impl_->continuesDraftAhead(items) ? Impl::DraftLayers::RanAhead : Impl::DraftLayers::Run;
-  if (layers == Impl::DraftLayers::Run)
+  const std::optional<StepAhead> foreseenStep = std::exchange(impl_->stepAhead, std::nullopt);
+  if (layers == Impl::DraftLayers::Run && !foreseenStep)
     impl_->backend.settleTail();
 
   const uint32_t width = static_cast<uint32_t>(items.size());
@@ -3785,6 +3901,12 @@ Runtime::decodeAsync(const BatchPlan &plan,
                                                      std::span(logicalPositions).first(width), constrained,
                                                      plan.cycleBoundMilliseconds);
   const ops::StepRows step = choice.step;
+  // The cycle the last one foresaw finds its opening layers run, on the token that one selected.
+  const PlannedCycle cycle = impl_->plannedCycle(std::span<Impl::Request *const>(requests.data(), width), items,
+                                                 proposals.front().chain(), step, choice.floor);
+  const bool opened = foreseenStep && foreseenStep->is(cycle, impl_->backend.tailFollows(), impl_->selectedToken());
+  if (foreseenStep && !opened)
+    impl_->backend.settleTail();
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   if ((impl_->stepCosts || impl_->costLine) && !impl_->forcedStep) {
     uint32_t chances = 0;
@@ -3856,7 +3978,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
   if (impl_->treeTokens.empty())
 #endif
     opening = impl_->targetModel->openVerify(step);
-  if (opening) {
+  if (opened && !opening)
+    throw std::logic_error("a step ahead opened a cycle its target does not open");
+  if (opening && !opened) {
     impl_->encodeVerifyOpening(draft, entries, items, step, *reads, opening);
     impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
   }
@@ -3918,10 +4042,33 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->recordGraph(Impl::GraphSite::DecodeAhead, tail);
     return tail.command();
   };
-  CommandTicket command =
-      impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion),
-                                             ahead ? tailPart : nullptr, layers == Impl::DraftLayers::RanAhead,
-                                             std::move(draftEnded));
+  // A target that opens its cycles may open the next one in the tail: a cycle of one row without a draft foresees it
+  // but for its token, which the GPU has as this cycle ends (StepAhead). The host meanwhile builds the rest of that
+  // cycle's command, and once it saw the token and planned that very cycle, submits it.
+  if (opening)
+    if (const std::optional<PlannedCycle> next = Impl::foreseen(cycle, items.front())) {
+      ModelBatchItem following = items.front();
+      following.logicalPosition = next->position;
+      const auto openingPart = [&] {
+        impl_->encodeOpeningAhead(tail, entries, following, step, opening);
+        impl_->recordGraph(Impl::GraphSite::DecodeAhead, tail);
+        return tail.command();
+      };
+      CommandGraph kept = impl_->newGraph(Impl::GraphSite::DecodeTarget);
+      const auto keptPart = [&] {
+        impl_->encodeRestAhead(kept, entries, following, *next, opening);
+        impl_->recordGraph(Impl::GraphSite::DecodeTarget, kept);
+        return kept.command();
+      };
+      CommandTicket command = impl_->submitCycle(draft, targetPart, std::move(completion), openingPart, opened,
+                                                 std::move(draftEnded), keptPart);
+      if (const uint64_t follows = impl_->backend.tailFollows())
+        impl_->stepAhead = StepAhead{follows, *next};
+      return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
+    }
+  CommandTicket command = impl_->submitCycle(draft, targetPart, std::move(completion),
+                                             ahead ? tailPart : nullptr,
+                                             layers == Impl::DraftLayers::RanAhead || opened, std::move(draftEnded));
   if (const uint64_t follows = impl_->backend.tailFollows()) {
     Impl::DraftAhead next{.follows = follows};
     for (const Impl::Request *entry : entries)

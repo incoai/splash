@@ -35,7 +35,8 @@
 // goes, so it hashes the rows' Engram rows itself, and no command waits for a
 // host step in its middle. The layers before the first Engram layer run in the
 // command's first part, and the host stages the rows from the tables' file
-// meanwhile.
+// meanwhile. Those layers may also run behind the cycle before, on the token
+// that cycle left on the GPU (openVerifyAhead).
 //
 // Its step scratch beside the runtime's arenas: per prefill chunk what lives
 // across its layers (its streams, mixes, the indexers' selections and the
@@ -78,7 +79,7 @@ public:
   [[nodiscard]] uint32_t openVerify(const ops::StepRows &step) override;
   [[nodiscard]] bool hasOneRowKernels() const noexcept override { return stepKernels_; }
   // The same of the cycle after this one: those layers read no Engram row.
-
+  [[nodiscard]] uint32_t openVerifyAhead(const ops::StepRows &step, uint64_t position) override;
   void startVerifyReads() override;
   void finishVerifyReads() override;
   // The step's rows in the target's own layout, and, but for an opened cycle,
