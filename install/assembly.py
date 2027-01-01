@@ -410,15 +410,18 @@ def target(path: Path, weights):
     if record is None:
         return None
     repo, revision = (record["sources"]["target"][key] for key in ("repo", "revision"))
+    names = [name for name in sorted(record["files"]) if name.startswith("target/")]
+    quantization = None
+    if record["target_format"] == "gguf":
+        # A file the engine cannot read either is the engine's to refuse.
+        with suppress(models.ModelError, OSError):
+            quantization = gguf.type_shares(path / name for name in names)
     return {
         "repo": Path(repo).name if revision is None else repo,
         "revision": revision,
         "format": record["target_format"],
-        "files": [
-            Path(entry["path"]).name
-            for name, entry in sorted(record["files"].items())
-            if name.startswith("target/")
-        ],
+        "files": [Path(record["files"][name]["path"]).name for name in names],
+        "quantization": quantization,
         "weights": weights,
         # None where the record does not say whether auto loads any otherwise.
         "weights_converted": weights == "auto" and record.get("quantizable_weights"),

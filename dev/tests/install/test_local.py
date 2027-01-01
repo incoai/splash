@@ -39,7 +39,7 @@ from dev.tests.installer_fixtures import (
     write_gguf,
     write_target,
 )
-from install import assembly, families, hub, local, models, upstream
+from install import assembly, families, gguf, hub, local, models, upstream
 
 GGUF_REPO = "unsloth/Qwen3.6-35B-A3B-GGUF"
 
@@ -786,6 +786,7 @@ class LocalModelTest(unittest.TestCase):
         file = self.gguf(self.root / "mine" / "model-Q4_K_M.gguf")
         folder = self.root / "mlx-model"
         mlx_target(folder, DENSE)
+        shares = gguf.type_shares([file])
         for prepared, repo, revision, kind, files in (
             (chosen.link, GGUF_REPO, "a" * 40, "gguf", ["model-Q4_K_M.gguf"]),
             (self.prepare(file, draft), file.name, None, "gguf", [file.name]),
@@ -808,11 +809,29 @@ class LocalModelTest(unittest.TestCase):
                         "revision": revision,
                         "format": kind,
                         "files": files,
+                        "quantization": shares if kind == "gguf" else None,
                         "weights": "original",
                         "weights_converted": False,
                     },
                 )
                 self.assertNotIn(str(self.root), json.dumps(described))
+
+    def test_a_gguf_s_quantization_is_each_type_s_share_of_all_its_parts(self):
+        self.root.joinpath("parts").mkdir()
+        parts = [self.root / "parts" / f"{n}.gguf" for n in (1, 2)]
+        for path, tensors in zip(
+            parts,
+            (
+                [("a", [256, 6], GGML["Q4_K"]), ("b", [256, 1], GGML["F32"])],
+                [("c", [256, 3], GGML["Q6_K"])],
+            ),
+            strict=True,
+        ):
+            write_target(path, {}, tensors)
+        shares = gguf.type_shares(parts)
+        self.assertEqual(
+            list(shares.items()), [("Q4_K", 0.6), ("Q6_K", 0.3), ("F32", 0.1)]
+        )
 
     def test_a_target_s_weights_are_converted_where_auto_changes_any(self):
         prepared = self.prepare(
