@@ -71,18 +71,29 @@ struct AttentionGeometry final {
 }
 
 // ops::PagedAttention's rule, written out: one tile takes a split per 16 pages, between 32 and 128; each of more tiles
-// one per 32 pages, or its share of 32 to 256. A sparse sequence of several tiles takes the 32's shares alone.
-[[nodiscard]] constexpr uint32_t attentionSplits(uint32_t rows, uint32_t history, bool sparse,
-                                                 uint32_t windowTokens = 0) noexcept {
-  const uint32_t tiles = (rows + 7) / 8;
+// one per 32 pages, or its share of 32 to 256. More than 128 tiles run in two parts where the first 128 then take two
+// splits; `tail` is the second's.
+struct AttentionSplits final {
+  uint32_t splits = 0, tail = 0;
+};
+[[nodiscard]] constexpr AttentionSplits attentionParts(uint32_t rows, uint32_t history,
+                                                       uint32_t windowTokens = 0) noexcept {
   const uint32_t windowPages = (windowTokens + 7 + 31) / 32 + 1;
-  uint64_t pages = sparse && tiles > 1 ? 0 : (uint64_t{history} + rows + 31) / 32;
+  const uint32_t tiles = (rows + 7) / 8;
+  uint64_t pages = (uint64_t{history} + rows + 31) / 32;
   if (windowTokens) pages = std::min<uint64_t>(pages, windowPages);
-  const uint32_t fewest = std::clamp(32U / tiles, 1U, 32U);
-  const uint32_t most = std::clamp(256U / tiles, fewest, 32U);
-  const auto splits = static_cast<uint32_t>(tiles == 1 ? std::clamp<uint64_t>((pages + 15) / 16, 32, 128)
-                                                       : std::clamp<uint64_t>(pages / 32, fewest, most));
-  return windowTokens ? std::min(splits, windowPages) : splits;
+  const auto of = [&](uint32_t part) {
+    const uint32_t fewest = std::clamp(32U / part, 1U, 32U);
+    const uint32_t most = std::clamp(256U / part, fewest, 32U);
+    const auto splits = static_cast<uint32_t>(part == 1 ? std::clamp<uint64_t>((pages + 15) / 16, 32, 128)
+                                                        : std::clamp<uint64_t>(pages / 32, fewest, most));
+    return windowTokens ? std::min(splits, windowPages) : splits;
+  };
+  if (tiles <= 128 || of(128) < 2) return {of(tiles), 0};
+  return {of(128), of(tiles - 128)};
+}
+[[nodiscard]] constexpr uint32_t attentionSplits(uint32_t rows, uint32_t history, uint32_t windowTokens = 0) noexcept {
+  return attentionParts(rows, history, windowTokens).splits;
 }
 
 // Whether a family attends through ops::PagedAttention, not an operator of its own.

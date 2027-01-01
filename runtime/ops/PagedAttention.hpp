@@ -97,6 +97,8 @@ struct AttentionWorkspace final {
 // A workspace of this many holds any one sequence.
 inline constexpr uint32_t kAttentionSequenceSplits = 2 * kv::kAttentionMaximumSplits;
 static_assert(kAttentionSequenceSplits == SPLASH_ATTENTION_DISPATCH_SPLITS, "a dispatch lists any one sequence's splits");
+// The most tiles of a sequence that a dispatch can give two splits each.
+inline constexpr uint32_t kSplitTiles = kAttentionSequenceSplits / 2;
 
 // Only the variants of kCompiledAttention exist.
 struct AttentionVariant final {
@@ -159,6 +161,8 @@ public:
     uint32_t firstTile = 0;
     // At most, where the device picks them.
     uint32_t splits = 0;
+    // Of the tiles past kSplitTiles where those run in a dispatch of their own; `splits` are then the first tiles'.
+    uint32_t tailSplits = 0;
     // Splits of a chunk's last part when only that runs.
     uint32_t lastSplits = 0;
     // A chunk of one split may read its history in several passes; its parts keep their state between them.
@@ -174,6 +178,9 @@ public:
     // `splits`: the most of any sequence's tiles. `slots`: this dispatch's share of the workspace.
     uint32_t splits = 0;
     uint32_t slots = 0;
+    // A long sequence's dispatches follow one another: this one runs `tiles` of its only sequence from here on.
+    uint32_t firstTile = 0;
+    bool partial = false;
 
     void add(const Dispatch &share) noexcept {
       sequences += share.sequences;
@@ -235,7 +242,8 @@ private:
   }
   std::array<Sequence, SPLASH_MAXIMUM_BATCH_WIDTH> sequences_{};
   uint32_t sequenceCount_ = 0;
-  std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
+  // A sequence takes two at most.
+  std::array<Dispatch, 2 * SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
   uint32_t dispatchCount_ = 0;
   std::optional<SplashAttentionStepParams> stepSplits_;
   std::string splitPipeline_;

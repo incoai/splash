@@ -471,10 +471,12 @@ or part divides the history among splits, whose partial sums a reduce combines.
 The number of splits comes from costs fitted on each class
 (`AttentionPlanning.hpp`): enough to fill the threadgroups that the GPU keeps
 resident, without a short last wave. A prompt's sequences in tiles choose as if
-each ran alone. A decode step's lanes share the GPU, and the host does not know
-their rows, so the device chooses (`PagedAttention::addStepSplits`): against
-splits that each lane chose alone this took 15 to 34% off a layer. A lane's sums
-therefore follow its step's lanes.
+each ran alone. One of more than 1,024 rows runs them in two dispatches, as one
+lists too few splits for two a tile. A decode step's lanes share the GPU, and
+the host does not know their rows, so the device chooses
+(`PagedAttention::addStepSplits`): against splits that each lane chose alone
+this took 15 to 34% off a layer. A lane's sums therefore follow its step's
+lanes.
 
 Histories longer than the GPU's caches are read in passes of `chunkPassBytes`,
 so that all parts read a stretch while it is cached. INT8 pages are scored with
@@ -841,8 +843,9 @@ enters the index until acceptance:
 
 Four rows attend through one list, the union of their blocks in block order,
 with a mark for the rows that attend each (`PagedAttention::addBlockLists`). The
-splits divide the list and mask each row's product. On Apple10 and Apple11 a
-prompt chunk runs kernels of its own, in the form of a dense chunk's parts
+splits divide the list and mask each row's product. A prompt takes as many as a
+dense one over the same history. On Apple10 and Apple11 a prompt chunk runs
+kernels of its own, in the form of a dense chunk's parts
 (`kernels/common/sparse_chunk_tile.h`).
 
 The union of four rows grows with the history, from 1.2 times a row's 512 blocks
