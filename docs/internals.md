@@ -471,10 +471,12 @@ or part divides the history among splits, whose partial sums a reduce combines.
 The number of splits comes from costs fitted on each class
 (`AttentionPlanning.hpp`): enough to fill the threadgroups that the GPU keeps
 resident, without a short last wave. A prompt's sequences in tiles choose as if
-each ran alone. A decode step's lanes share the GPU, and the host does not know
-their rows, so the device chooses (`PagedAttention::addStepSplits`): against
-splits that each lane chose alone this took 15 to 34% off a layer. A lane's sums
-therefore follow its step's lanes.
+each ran alone. One of more than 1,024 rows runs them in two dispatches, as one
+lists too few splits for two a tile. A decode step's lanes share the GPU, and
+the host does not know their rows, so the device chooses
+(`PagedAttention::addStepSplits`): against splits that each lane chose alone
+this took 15 to 34% off a layer. A lane's sums therefore follow its step's
+lanes.
 
 Histories longer than the GPU's caches are read in passes of `chunkPassBytes`,
 so that all parts read a stretch while it is cached. INT8 pages are scored with

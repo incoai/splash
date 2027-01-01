@@ -268,19 +268,47 @@ void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
           "an Apple9 chunk attends in parts");
 }
 
+// The parts cover the tiles once and in order, and each part's splits, as a dispatch lists at most 256, read at most half
+// of the history.
+void checkTwoParts(const ops::AttentionPlan &plan, uint32_t rows, uint32_t splits, uint32_t tail) {
+  require(plan.dispatches().size() == 2, "a long chunk does not run in two parts");
+  const uint32_t partRows = kv::kAttentionTileRows / denseTileParts(plan.queryHeads, plan.layout);
+  uint32_t first = 0;
+  for (const ops::AttentionPlan::Dispatch &part : plan.dispatches()) {
+    const uint32_t own = first ? tail : splits, end = std::min((first + part.tiles) * 8, rows);
+    const auto groups = plan.splitGroups(part), reduced = plan.reduceGroups(part);
+    require(part.partial && !part.first && part.sequences == 1 && part.firstTile == first && part.splits == own &&
+                own >= 2 && part.slots == part.tiles * own && part.slots <= SPLASH_ATTENTION_DISPATCH_SPLITS &&
+                groups.x == plan.layout.kvHeads && groups.y == ((end - first * 8 - 1) / partRows + 1) * own &&
+                groups.z == 1 && reduced.z == part.tiles,
+            "a part of " + std::to_string(rows) + " rows is not its tiles' and splits'");
+    first += part.tiles;
+  }
+  require(first == kv::attentionTiles(rows) && plan.dispatches()[0].tiles == 128, "the parts are not the chunk's tiles");
+  const auto last = ops::PagedAttention::lastTiles(plan);
+  require(last.dispatches().size() == 1 && last.dispatches()[0].tiles == 1 && !last.dispatches()[0].partial &&
+              last.dispatches()[0].splits == tail,
+          "a long chunk's last tile does not keep the splits of its part");
+}
+
 void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
   const std::string reduce = pipelineName(false, queryHeads, layout);
   for (uint32_t rows = 1; rows <= 2048; ++rows)
     for (const uint32_t history : {0U, 4000U, 8192U, 32768U, 131072U, 1'000'000U}) {
       const auto plan = planOf(sequenceOf(history, rows), queryHeads, layout);
-      const uint32_t tiles = kv::attentionTiles(rows), splits = test::attentionSplits(rows, history, sparse);
+      const uint32_t tiles = kv::attentionTiles(rows);
+      const auto [splits, tail] = test::attentionParts(rows, history, sparse);
       const std::string split = pipelineName(true, queryHeads, layout);
       require(plan.sequences().size() == 1 && plan.sequences()[0].rows == rows &&
                   plan.sequences()[0].historyTokens == history && plan.sequences()[0].firstTile == 0 &&
-                  plan.sequences()[0].splits == splits,
+                  plan.sequences()[0].splits == splits && plan.sequences()[0].tailSplits == tail,
               "a sequence's splits do not follow its rows and history");
       require(plan.splitPipeline() == split && plan.reducePipeline() == reduce, "a plan runs the wrong pipelines");
+      if (tail) {
+        checkTwoParts(plan, rows, splits, tail);
+        continue;
+      }
       require(plan.dispatches().size() == 1, "a sequence alone took more than one dispatch");
       const ops::AttentionPlan::Dispatch &dispatch = plan.dispatches()[0];
       const auto groups = plan.splitGroups(dispatch), reduceGroups = plan.reduceGroups(dispatch);
@@ -311,7 +339,8 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
           std::array{64U, 0U, 4U}, std::array{256U, 1500U, 1U}, std::array{64U, 4096U, 4U},
           std::array{256U, 4096U, 4U}, std::array{64U, 8192U, 8U}, std::array{256U, 16'384U, 8U},
           std::array{64U, 65'536U, 32U}, std::array{256U, 131'072U, 8U}, std::array{512U, 65'536U, 4U},
-          std::array{300U, 65'536U, 6U}, std::array{2048U, 131'072U, 1U}, std::array{16U, 65'536U, 32U},
+          std::array{300U, 65'536U, 6U}, std::array{1024U, 65'536U, 2U},
+          std::array{1032U, 65'536U, 2U}, std::array{2048U, 131'072U, 2U}, std::array{1032U, 900U, 1U}, std::array{16U, 65'536U, 32U},
           std::array{40U, 131'072U, 32U}, std::array{16U, 1000U, 16U}})
       require(planOf(sequenceOf(history, rows), queryHeads, layout).sequences()[0].splits == splits,
               "a sequence's split count changed: " + std::to_string(rows) + " rows after " + std::to_string(history));
@@ -386,14 +415,18 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
   const std::array listed{sequences[2], sequences[2]};
   require(planOf(listed, kPrompt, queryHeads, layout).dispatches().size() == (sparse ? 1 : 2),
           "a dense dispatch takes more splits than it lists");
-  // Two chunks of the most rows fill a dispatch's tiles each.
+  // Two chunks of the most rows fill a dispatch's tiles each, or two dispatches of half of them.
   const kv::ChunkedPrefillParams longest = sequenceOf(0, kv::kChunkedPrefillMaximumRows);
   const std::array chunks{longest, longest};
   const auto filled = planOf(chunks, kPrompt, queryHeads, layout, kBf16, 4 * ops::kAttentionSequenceSplits, kTileRow);
-  require(filled.dispatches().size() == 2 && filled.dispatches()[0].tiles == SPLASH_ATTENTION_DISPATCH_TILES &&
-              filled.dispatches()[1].tiles == SPLASH_ATTENTION_DISPATCH_TILES &&
-              filled.dispatches()[0].slots + filled.dispatches()[1].slots <= 4 * ops::kAttentionSequenceSplits,
-          "two prompt chunks of the most rows do not take a dispatch each");
+  const uint32_t parts = sparse ? 1 : 2;
+  require(filled.dispatches().size() == 2 * parts &&
+              std::ranges::all_of(filled.dispatches(),
+                                  [&](const ops::AttentionPlan::Dispatch &dispatch) {
+                                    return dispatch.tiles == SPLASH_ATTENTION_DISPATCH_TILES / parts &&
+                                           dispatch.slots <= 2 * ops::kAttentionSequenceSplits;
+                                  }),
+          "two prompt chunks of the most rows share a dispatch");
   const auto tails = ops::PagedAttention::lastTiles(together);
   require(tails.dispatches().size() == 1 && tails.dispatches()[0].tiles == sequences.size() &&
               tails.splitPipeline() == together.splitPipeline() && tails.reducePipeline() == together.reducePipeline(),
@@ -1184,8 +1217,9 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
         checkChunk(first, past);
         continue;
       }
-      ops::AttentionPlan::Dispatch run = listed ? planned : ops::AttentionPlan::Dispatch{.first = first};
-      if (listed) past = end;
+      const bool whole = listed || planned.partial;
+      ops::AttentionPlan::Dispatch run = whole ? planned : ops::AttentionPlan::Dispatch{.first = first};
+      if (whole) past = end;
       for (; past < end && histories[past].kv.offset == layer.offset &&
              histories[past].kv.extent_pages == layer.extent_pages;
            ++past) {
@@ -1212,7 +1246,8 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
                 "a dispatch's parameters do not hold its sequences");
         uint32_t tile = 0, next = slot;
         for (uint32_t s = 0; s < run.sequences; ++s) {
-          const uint32_t lane = run.first + s, skipped = plan.sequences()[lane].firstTile * 8;
+          const uint32_t lane = run.first + s,
+                         skipped = (run.partial ? run.firstTile : plan.sequences()[lane].firstTile) * 8;
           const SplashAttentionSequence &sequence = params.sequence[s];
           require(sequence.committed_tokens == data.stores[lane].committed_tokens + skipped &&
                       sequence.row_bound == data.stores[lane].chunk_tokens - skipped &&
@@ -1220,14 +1255,15 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
                       sequence.stage_row == data.stageRow(lane) + skipped &&
                       sequence.chunk_stride == data.stores[lane].chunk_stride &&
                       sequence.page_table_entries == data.stores[lane].page_table_entries &&
-                      sequence.split_count == plan.sequences()[lane].splits && sequence.first_tile == tile &&
+                      sequence.split_count == (run.partial ? run.splits : plan.sequences()[lane].splits) &&
+                      sequence.first_tile == tile &&
                       sequence.first_slot == next && sequence.block_stride == blocks.stride &&
                       sequence.block_list ==
                           (blocks.stride ? data.firstList(lane, plan) +
                                                plan.sequences()[lane].firstTile * SPLASH_SPARSE_PARTS
                                          : 0),
                   "recorded attention ABI does not describe the actual plan");
-          const uint32_t tiles = kv::attentionTiles(sequence.row_bound);
+          const uint32_t tiles = run.partial ? run.tiles : kv::attentionTiles(sequence.row_bound);
           require(std::all_of(params.tile_sequence + tile, params.tile_sequence + tile + tiles,
                               [&](uint8_t named) { return named == s; }),
                   "a dispatch's tiles do not name their sequence");

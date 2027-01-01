@@ -191,7 +191,8 @@ inline uint32_t denseParts(uint32_t rows, uint32_t partsPerTile) noexcept {
 
 // Every part's first split comes first, then the second ones: a sequence at a time, short last splits would run amid
 // the others' whole ones and take longer.
-inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint32_t kvHeads, uint32_t parts) {
+inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint32_t kvHeads, uint32_t parts,
+                                        uint32_t mostTiles = SPLASH_ATTENTION_DISPATCH_TILES) {
   SplashAttentionSplits splits{};
   uint32_t most = 0;
   for (uint32_t s = 0; s < params.sequences; ++s) {
@@ -203,7 +204,7 @@ inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint3
   for (uint32_t split = 0; split < most; ++split) {
     for (uint32_t s = 0; s < params.sequences; ++s) {
       if (split >= splits.split_count[s]) continue;
-      const uint32_t count = denseParts(params.sequence[s].row_bound, parts);
+      const uint32_t count = std::min(denseParts(params.sequence[s].row_bound, parts), mostTiles * parts);
       if (count > SPLASH_ATTENTION_LISTED_SPLITS - listed)
         throw std::invalid_argument("a dense attention dispatch takes more splits than it lists");
       for (uint32_t part = 0; part < count; ++part) {
@@ -238,17 +239,27 @@ inline bool sameLayer(SplashKvLayer a, SplashKvLayer b) {
   return a.extent_pages == b.extent_pages && a.offset == b.offset;
 }
 
-// Never splits a sequence between dispatches, so that no sequence's partition depends on another's.
+// A sequence runs in one dispatch or, where its plan says so, in two: its partition never depends on another's.
 inline uint32_t groupDispatches(std::span<const AttentionPlan::Sequence> sequences, uint32_t workspaceSlots,
-                                std::array<AttentionPlan::Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> &dispatches) {
+                                std::array<AttentionPlan::Dispatch, 2 * SPLASH_MAXIMUM_BATCH_WIDTH> &dispatches) {
   uint32_t count = 0;
   for (uint32_t s = 0; s < sequences.size(); ++s) {
     const AttentionPlan::Sequence &sequence = sequences[s];
     const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
+    if (sequence.tailSplits) {
+      for (const auto &[first, part, splits] : {std::array{0U, kSplitTiles, sequence.splits},
+                                               std::array{kSplitTiles, tiles - kSplitTiles, sequence.tailSplits}}) {
+        if (part * splits > workspaceSlots)
+          throw std::invalid_argument("the attention workspace holds no sequence's splits");
+        dispatches[count++] = {.first = s, .sequences = 1, .tiles = part, .splits = splits, .slots = part * splits,
+                               .firstTile = first, .partial = true};
+      }
+      continue;
+    }
     const uint32_t slots = tiles * sequence.splits;
     if (slots > workspaceSlots)
       throw std::invalid_argument("the attention workspace holds no sequence's splits");
-    if (!count || dispatches[count - 1].slots + slots > workspaceSlots ||
+    if (!count || dispatches[count - 1].partial || dispatches[count - 1].slots + slots > workspaceSlots ||
         dispatches[count - 1].tiles + tiles > SPLASH_ATTENTION_DISPATCH_TILES)
       dispatches[count++] = {.first = s};
     AttentionPlan::Dispatch &dispatch = dispatches[count - 1];
