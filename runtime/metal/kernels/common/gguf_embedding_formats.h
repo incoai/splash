@@ -373,7 +373,7 @@ GGUF_EMBED_ZERO_POINT(4) GGUF_EMBED_ZERO_POINT(8)
   X(zp4g32, GgufEmbedZP4G32) X(zp4g64, GgufEmbedZP4G64) X(zp4g128, GgufEmbedZP4G128)                               \
   X(zp8g32, GgufEmbedZP8G32) X(zp8g64, GgufEmbedZP8G64) X(zp8g128, GgufEmbedZP8G128)
 #define GGUF_EMBEDDING_FORMATS(X)                                                                                  \
-  GGUF_QUANTIZED_EMBEDDING_FORMATS(X) X(bf16, GgufEmbedBF16) X(f16, GgufEmbedF16) X(bf1664, GgufEmbedBF16)         \
+  GGUF_QUANTIZED_EMBEDDING_FORMATS(X) X(bf16, GgufEmbedBF16) X(f16, GgufEmbedF16) X(bf1664, GgufEmbedBF16) X(bf12, GgufEmbedBF16)         \
   X(f1664, GgufEmbedF16)
 #define GGUF_EMBEDDING_ONE(f, F) +1
 static_assert(0 GGUF_EMBEDDING_FORMATS(GGUF_EMBEDDING_ONE) == GGUF_FMT_COUNT, "GGUF_EMBEDDING_FORMATS lists every format");

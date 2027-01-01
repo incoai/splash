@@ -407,6 +407,10 @@ bool int8PairTakes(const KernelCalibration &calibration, uint32_t rows, const Pr
          !gate.planeInputs() && !up.planeInputs();
 }
 
+bool projectionsReadBf12(const KernelCalibration &calibration) noexcept {
+  return calibration.matmulLanes != MatmulLanes::Quads;
+}
+
 FloatPlan selectFloatPlan(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize, uint32_t formatId,
                           uint32_t inputSize) noexcept {
   const FloatTileCalibration &f = calibration.floatTile;

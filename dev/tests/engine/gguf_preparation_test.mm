@@ -21,6 +21,7 @@
 #include "model/WeightImages.hpp"
 #include "model/WeightLayout.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/KernelSelection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -101,6 +102,13 @@ preparedImages(MetalBackend &backend, const std::filesystem::path &path, const m
   model::WeightImages images(backend, "fixture");
   loadImages(backend, images, path, geometry, weights);
   return bytesOf(images);
+}
+
+std::vector<uint8_t> written(MetalBackend &backend, const model::gguf::Image &plan) {
+  const auto image = backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "image");
+  model::writeGgufImage(backend, image, plan);
+  const auto *bytes = static_cast<const uint8_t *>(image.contents());
+  return {bytes, bytes + plan.bytes};
 }
 
 // Each image of a plan, as written, by its digest.
@@ -672,7 +680,7 @@ void checkFloatExperts(MetalBackend &backend, const std::filesystem::path &direc
           model::gguf::planImages(gguf, architecture(g), g, {.weights = weights, .exactlyMxfp8 = model::exactlyMxfp8});
       const std::vector<model::gguf::Image> headerOnly =
           model::gguf::planImages(gguf, architecture(g), g, {.weights = weights});
-      const std::vector<uint8_t> image = preparedImages(backend, path, g, weights).front();
+      const std::vector<uint8_t> image = written(backend, images[0]);
       for (const Expert &e : experts) {
         const model::gguf::Repack *planes = repackOf(images[0], e.name), *fallback = repackOf(headerOnly[0], e.name);
         const Fmt format = mxfp8 ? MXFP8 : q8 ? Q80 : e.columns == 256 ? c.wide : c.narrow;
@@ -686,6 +694,27 @@ void checkFloatExperts(MetalBackend &backend, const std::filesystem::path &direc
               std::string(fmtName(c.type)) + " experts of " + (mxfp8 ? "MXFP8's" : "other") + " values prepare into " +
                   fmtName(format) + " planes " + (q8 ? "under q8" : "as published") + ": " + e.name);
       }
+      // For a device whose projections read them, published BF16 rows of whole 256-value blocks take 12 bits.
+      const std::vector<model::gguf::Image> packed = model::gguf::planImages(
+          gguf, architecture(g), g,
+          {.weights = weights, .exactlyMxfp8 = model::exactlyMxfp8, .packBfloat16 = true});
+      const std::vector<uint8_t> packedImage = written(backend, packed[0]);
+      for (const Expert &e : experts) {
+        const model::gguf::Repack *planes = repackOf(packed[0], e.name);
+        const bool packs = !mxfp8 && !q8 && c.type == BF16 && e.columns == 256;
+        const Fmt format = packs ? BF12 : mxfp8 ? MXFP8 : q8 ? Q80 : e.columns == 256 ? c.wide : c.narrow;
+        const Packed want = packs ? repack(BF12, tensorNamed(target.tensors, e.name).data, e.rows, e.columns, nullptr)
+                                  : expected[e.name];
+        check(planes && Fmt(planes->format) == format &&
+                  slice(packedImage, planes->plane0, want.w0.size()) == want.w0 &&
+                  (!packs || slice(packedImage, planes->plane1, want.w1.size()) == want.w1) &&
+                  slice(packedImage, planes->meta, want.meta.size()) == want.meta,
+              kind + " experts for projections that read 12 bits prepare into " + fmtName(format) +
+                  " planes: " + e.name);
+      }
+      const bool reads = ops::projectionsReadBf12(ops::KernelCalibration::of(backend.capabilities()));
+      check(preparedImages(backend, path, g, weights).front() == (reads ? packedImage : image),
+            kind + " experts load in the form this device's projections read");
     }
   // Experts of 16-bit rows that are not whole 64-value blocks (a down
   // projection of 96 inputs) are refused, naming the tensor and its width.

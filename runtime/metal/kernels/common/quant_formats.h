@@ -608,6 +608,35 @@ typedef FmtFloat16<GGUF_FMT_F16, half> FmtF16;
 // In blocks of 64 elements.
 typedef FmtFloat16<GGUF_FMT_BF1664, bfloat> FmtBF1664;
 typedef FmtFloat16<GGUF_FMT_F1664, half> FmtF1664;
+// BF12: of a chunk of eight weights, pair f's words are bytes 4 (f / 2) + f % 2 and two on of plane0, and nibbles f and
+// f + 4 of plane1. Such a word is exact as a bf16 value.
+struct FmtBF12 {
+  QUANT_FORMAT(GGUF_FMT_BF12, QuantFloat16, 0, 32 * MetaGroups, false);
+  typedef bfloat Value;
+  struct Payload { uint4 a, b, low; }; typedef uint3 Chunk; typedef float Meta;
+  static Payload load(device uchar *p0, device uchar *p1) {
+    device const uint4 *w = (device const uint4 *)p0;
+    return {w[0], w[1], *((device const uint4 *)p1)};
+  }
+  static Meta loadMeta(device uchar *m) { return *((device float *)m); }
+  static Chunk chunk(Payload w, ushort c) {
+    const uint4 h = c < 2 ? w.a : w.b;
+    return uint3(c & 1 ? h.zw : h.xy, w.low[c]);
+  }
+  static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) {
+    return uint3(*((device uint2 *)(p0 + 8 * c)), *((device uint *)(p1 + 4 * c)));
+  }
+  // Pair f's fp16 words. Adding a sign bit to itself moves it over the word's upper exponent bit, which is 0.
+  static uint halves(Chunk q, uint f) {
+    const uint h = q[f / 2] >> (8 * (f % 2)) & 0x00FF00FFu, l = (f ? q.z >> (4 * f - 3) : q.z << 3) & 0x00780078u;
+    return (h + (h & 0x00800080u)) << 7 | l;
+  }
+  static uint4 values(Chunk q) {
+    return uint4(as_type<uint>(bfloat2(as_type<half2>(halves(q, 0)))), as_type<uint>(bfloat2(as_type<half2>(halves(q, 1)))),
+                 as_type<uint>(bfloat2(as_type<half2>(halves(q, 2)))), as_type<uint>(bfloat2(as_type<half2>(halves(q, 3)))));
+  }
+  static QuantCoef coef(Meta g, ushort) { return {float2(g)}; }
+};
 // PQ2_0 and Q2_0: plane0 2-bit codes as Q2_K's; meta half d per block of 128 or 64 elements. value = d * (q - 1).
 template <uint F> struct FmtTwoBit {
   QUANT_FORMAT(F, QuantLinear, 1, 32 * MetaGroups, false);
@@ -735,13 +764,13 @@ template <class F> using FmtSplitLeading = FmtSplit<F, false>;
   QUANT_AFFINE_FORMATS(X) X(FmtNVFP4, nvfp4) X(FmtFP8, fp8)                                                       \
   X(FmtQ50, q50) X(FmtQ51, q51) X(FmtBF16, bf16) X(FmtQ20, q20) X(FmtNVFP464, nvfp464) X(FmtMXFP8, mxfp8)      \
   X(FmtBF1664, bf1664) X(FmtFP8128, fp8128) X(FmtZP4G32, zp4g32) X(FmtZP4G64, zp4g64) X(FmtZP4G128, zp4g128)   \
-  X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)
+  X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128) X(FmtBF12, bf12)
 #define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664)
 // Those of 8 bits a weight and more.
 #define QUANT_WIDE_FORMATS(X)                                                                                       \
   X(FmtQ80, q80) X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtFP8, fp8) X(FmtMXFP8, mxfp8) \
   X(FmtFP8128, fp8128) X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128) X(FmtBF16, bf16)         \
-  X(FmtBF1664, bf1664) X(FmtF16, f16) X(FmtF1664, f1664)
+  X(FmtBF1664, bf1664) X(FmtF16, f16) X(FmtF1664, f1664) X(FmtBF12, bf12)
 // Those a dense projection's planes may have.
 #define QUANT_DENSE_FORMATS(X) X(FmtQ80, q80) X(FmtQ41, q41) QUANT_AFFINE_FORMATS(X)
 

@@ -197,6 +197,8 @@ struct PlanOptions {
   // Whether the images' Q4_K tensors seem to hold only uniform blocks, by reading a few; `uniformQ4K` plans them so.
   std::function<bool(std::span<const Image> images)> seemUniformQ4K{};
   bool uniformQ4K = false;
+  // Whether the device's projections read BF16 planes as GGUF_FMT_BF12's (ops::projectionsReadBf12).
+  bool packBfloat16 = false;
 };
 
 // `plan`(options)'s images, with uniform Q4_K planes where all their Q4_K tensors take them.
@@ -210,11 +212,12 @@ template <class Plan> [[nodiscard]] std::vector<Image> planUniformQ4K(PlanOption
 // The projection kernels read planes, a float kernel rows.
 enum class WeightReader : uint8_t { Planes, FloatKernel };
 
-enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
+enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16, Bf12 };
 
 // The form a weight loads in, for both planners: the exact forms lose nothing, so they hold under either `weights`.
+// Values stored as BF16 take 12 bits where `packs`: the change is below that of adding products in another order.
 [[nodiscard]] WeightForm weightForm(uint32_t type, WeightReader reader, Float16Weights weights, bool exactMxfp8,
-                                    bool exactBfloat16) noexcept;
+                                    bool exactBfloat16, bool packs = false) noexcept;
 
 // The planes of `stored`'s BF16 or F16 values, in the form weightForm gives them.
 [[nodiscard]] TensorRows float16Planes(TensorRows stored, uint64_t columns, bool experts, const PlanOptions &options);

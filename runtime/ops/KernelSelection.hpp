@@ -57,6 +57,9 @@ struct UnitFormats final {
                                                              Int8Activations int8Activations, StepKind step,
                                                              LinearWorkload workload, const UnitFormats &unit);
 
+// Whether the projections read BF16 values faster in 12 bits. A matrix tile reads BF16's own.
+[[nodiscard]] bool projectionsReadBf12(const KernelCalibration &calibration) noexcept;
+
 // A bf16 prefill dispatch's, past which its rows run in short groups. Every split of the rows writes the same bits.
 [[nodiscard]] uint32_t prefillWholeGroups(const KernelCalibration &calibration, uint32_t rows,
                                           uint32_t columns) noexcept;

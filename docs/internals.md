@@ -179,6 +179,11 @@ a reason as good:
   default, `original`, keeps them. Under both, 16-bit experts that MXFP8 holds
   exactly load as MXFP8, and F32 rows that BF16 holds exactly as BF16.
   `gguf::weightForm` is the one rule for all of this.
+- On GPUs without a matrix tile, BF16 projections, experts and heads whose rows
+  are whole blocks of 256 load in 12 bits (`GGUF_FMT_BF12`), which a reply reads
+  faster. A value under 2^-14 of its block's largest power of two rounds by at
+  most 2^-22 of it. In products of Mistral 5 Nano's matrices that changed 1 of
+  289,280 BF16 outputs; adding the products in the reverse order changed 46.
 - Values that a kernel reads unquantized (GDN alpha and beta of two formats, a
   quantized shared-expert gate) are decoded to F32 as GGML decodes them.
 - Some values are computed and rounded once: the GDN decay of a safetensors

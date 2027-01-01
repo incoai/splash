@@ -638,9 +638,12 @@ std::vector<StreamedExperts> streamedExperts(std::span<const Image> layers) {
 uint64_t loadedBytes(const Image &image) { return image.streamedRows ? 0 : image.bytes; }
 
 WeightForm weightForm(uint32_t type, WeightReader reader, Float16Weights weights, bool exactMxfp8,
-                      bool exactBfloat16) noexcept {
+                      bool exactBfloat16, bool packs) noexcept {
   if (reader == WeightReader::Planes && float16Type(type))
-    return exactMxfp8 ? WeightForm::Mxfp8 : weights == Float16Weights::Q8_0 ? WeightForm::Q8_0 : WeightForm::Stored;
+    return exactMxfp8                         ? WeightForm::Mxfp8
+           : weights == Float16Weights::Q8_0  ? WeightForm::Q8_0
+           : packs && type == ggml::kBF16     ? WeightForm::Bf12
+                                              : WeightForm::Stored;
   if (reader == WeightReader::FloatKernel && floatType(type) && exactBfloat16) return WeightForm::Bfloat16;
   return WeightForm::Stored;
 }
@@ -650,12 +653,13 @@ TensorRows float16Planes(TensorRows stored, uint64_t columns, bool experts, cons
   if (type != GGUF_FMT_BF16 && type != GGUF_FMT_F16) throw GgufError("not a tensor of 16-bit floats: " + stored.name);
   const bool mxfp8 = experts && !(columns % ggufColumnUnit(kQuantFormats[GGUF_FMT_MXFP8])) && options.exactlyMxfp8 &&
                      options.exactlyMxfp8(*stored.file, stored.offset, stored.rows * stored.rowBytes / 2, stored.type);
-  const uint32_t form = quant_float16_form(type, columns);
-  const WeightForm loaded = weightForm(stored.type, WeightReader::Planes, options.weights, mxfp8, false);
+  const bool packs = options.packBfloat16 && columns % kQuantFormats[GGUF_FMT_BF12].block_elements == 0;
+  const WeightForm loaded = weightForm(stored.type, WeightReader::Planes, options.weights, mxfp8, false, packs);
   const uint32_t format = loaded == WeightForm::Mxfp8  ? GGUF_FMT_MXFP8
                           : loaded == WeightForm::Q8_0 ? GGUF_FMT_Q80
-                                                       : form;
-  if (format != form) {
+                          : loaded == WeightForm::Bf12 ? GGUF_FMT_BF12
+                                                       : quant_float16_form(type, columns);
+  if (loaded == WeightForm::Mxfp8 || loaded == WeightForm::Q8_0) {
     stored.origin = RowOrigin::QuantizedFloat16;
     stored.fileType = stored.type;
     stored.fileRowBytes = stored.rowBytes;
