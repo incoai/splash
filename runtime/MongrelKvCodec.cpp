@@ -1652,9 +1652,15 @@ LoadedPageBundle loadBundle(const Policy &policy, const PageSpec &spec) {
         }
         anyRootMatchedPrefix = true;
       }
+      size_t maxBlobBytes = MK_MAX_PAGE_BYTES;
+#ifdef MK_MAX_DECODED_BYTES
+      if (mk_resolve_max_page_bytes(&maxBlobBytes) != MK_OK) {
+        throw Error(ErrorKind::Validation, "invalid MONGRELKV_MAX_BLOB_BYTES environment override");
+      }
+#endif
       mk_confined_bundle_t rawBundle{};
       const mk_status_t st = mk_read_confined_bundle(
-          rootStr.c_str(), spec.path.c_str(), MK_MAX_PAGE_BYTES, &rawBundle);
+          rootStr.c_str(), spec.path.c_str(), maxBlobBytes, &rawBundle);
       if (st == MK_OK) {
         LoadedPageBundle bundle;
         // Take zero-copy ownership of all malloc'd bundle buffers before any throwing work.
@@ -1692,8 +1698,14 @@ LoadedPageBundle loadBundle(const Policy &policy, const PageSpec &spec) {
     throwMkError(lastStatus, "failed to load confined MongrelKV bundle");
   }
 
+  size_t maxBlobBytes = MK_MAX_PAGE_BYTES;
+#ifdef MK_MAX_DECODED_BYTES
+  if (mk_resolve_max_page_bytes(&maxBlobBytes) != MK_OK) {
+    throw Error(ErrorKind::Validation, "invalid MONGRELKV_MAX_BLOB_BYTES environment override");
+  }
+#endif
   ConfinedReadResult pageRes =
-      readConfinedAcrossAllowedDirs(policy.allowedDirs, spec.path, MK_MAX_PAGE_BYTES, false);
+      readConfinedAcrossAllowedDirs(policy.allowedDirs, spec.path, maxBlobBytes, false);
   LoadedPageBundle bundle;
   bundle.blobSha256 = sha256HexOf(pageRes.bytes);
   bundle.blob = std::move(pageRes.bytes);
@@ -1722,7 +1734,7 @@ LoadedPageBundle loadBundle(const Policy &policy, const PageSpec &spec) {
 
   if (spec.rawPath) {
     auto rRes = readConfinedAcrossAllowedDirs(
-        policy.allowedDirs, *spec.rawPath, MK_MAX_PAGE_BYTES, false);
+        policy.allowedDirs, *spec.rawPath, maxBlobBytes, false);
     bundle.rawSidecar = std::move(rRes.bytes);
   } else if (bundle.manifest &&
              ((bundle.manifest->contentHash && !bundle.manifest->contentHash->empty()) ||
@@ -1731,7 +1743,7 @@ LoadedPageBundle loadBundle(const Policy &policy, const PageSpec &spec) {
     rawAlt.replace_extension(".raw");
     bool found = false;
     auto rRes = readConfinedAcrossAllowedDirs(
-        singleRoot, rawAlt.string(), MK_MAX_PAGE_BYTES, true, &found);
+        singleRoot, rawAlt.string(), maxBlobBytes, true, &found);
     if (found) bundle.rawSidecar = std::move(rRes.bytes);
   }
   return bundle;
@@ -1992,8 +2004,22 @@ struct ParsedMkkvPage final {
 };
 
 ParsedMkkvPage parseMkkvDescriptors(std::span<const uint8_t> data, bool strictBoltGeometry) {
-  if (data.size() > MK_MAX_PAGE_BYTES) {
-    throw Error(ErrorKind::Validation, "MKKV page exceeds 256 MiB ceiling");
+  size_t maxBlobBytes = static_cast<size_t>(1024ull * 1024ull * 1024ull);
+  uint64_t maxDecodedBytes = 4ull * 1024ull * 1024ull * 1024ull;
+#ifdef MK_MAX_DECODED_BYTES
+  {
+    size_t mb = 0u, md = 0u;
+    if (mk_resolve_max_page_bytes(&mb) != MK_OK || mk_resolve_max_decoded_bytes(&md) != MK_OK) {
+      throw Error(ErrorKind::Validation,
+                  "invalid MONGRELKV_MAX_BLOB_BYTES or MONGRELKV_MAX_DECODED_BYTES environment override");
+    }
+    maxBlobBytes = mb;
+    maxDecodedBytes = static_cast<uint64_t>(md);
+  }
+#endif
+  if (data.size() > maxBlobBytes) {
+    throw Error(ErrorKind::Validation,
+                "MKKV page exceeds max_blob_bytes ceiling (set MONGRELKV_MAX_BLOB_BYTES to override)");
   }
   if (data.size() < MK_MKKV_HEADER_BYTES) {
     throw Error(ErrorKind::Validation, "MKKV header truncated");
@@ -2128,20 +2154,20 @@ ParsedMkkvPage parseMkkvDescriptors(std::span<const uint8_t> data, bool strictBo
     }
     size_t expDLen = 0u, expSLen = 0u;
     if (lq == MK_MKKV_QUANT_BF16) {
-      expDLen = checkedByteLen({nEl, 2u}, MK_MAX_PAGE_BYTES, "MKKV BF16 tensor");
+      expDLen = checkedByteLen({nEl, 2u}, maxBlobBytes, "MKKV BF16 tensor");
       expSLen = 0u;
     } else {
       if ((headDim % MK_MKKV_GROUP_SIZE) != 0u) {
         throw Error(ErrorKind::Validation, "MKKV quantized head_dim must be a multiple of 32");
       }
-      expSLen = checkedByteLen({nEl / MK_MKKV_GROUP_SIZE, 2u}, MK_MAX_PAGE_BYTES, "MKKV scales");
+      expSLen = checkedByteLen({nEl / MK_MKKV_GROUP_SIZE, 2u}, maxBlobBytes, "MKKV scales");
       if (lq == MK_MKKV_QUANT_INT8_G32) {
-        expDLen = checkedByteLen({nEl}, MK_MAX_PAGE_BYTES, "MKKV int8_g32 tensor");
+        expDLen = checkedByteLen({nEl}, maxBlobBytes, "MKKV int8_g32 tensor");
       } else {
         if ((nEl % 2u) != 0u) {
           throw Error(ErrorKind::Validation, "MKKV int4_g32 element count must be even");
         }
-        expDLen = checkedByteLen({nEl / 2u}, MK_MAX_PAGE_BYTES, "MKKV int4_g32 tensor");
+        expDLen = checkedByteLen({nEl / 2u}, maxBlobBytes, "MKKV int4_g32 tensor");
       }
     }
     if (kLen != expDLen || vLen != expDLen || ksLen != expSLen || vsLen != expSLen) {
@@ -2151,8 +2177,9 @@ ParsedMkkvPage parseMkkvDescriptors(std::span<const uint8_t> data, bool strictBo
     uint64_t layerFp32 = 0u;
     if (!mulU64Checked(nEl, 8u, layerFp32) ||
         !addU64Checked(expandedFp32Bytes, layerFp32, expandedFp32Bytes) ||
-        expandedFp32Bytes > static_cast<uint64_t>(MK_MAX_PAGE_BYTES)) {
-      throw Error(ErrorKind::Validation, "MKKV expanded FP32 K+V bytes exceed 256 MiB ceiling");
+        expandedFp32Bytes > maxDecodedBytes) {
+      throw Error(ErrorKind::Validation,
+                  "MKKV expanded FP32 K+V bytes exceed max_decoded_bytes ceiling (set MONGRELKV_MAX_DECODED_BYTES to override)");
     }
 
     mk_mkkv_layer_view_t &lv = out.layers[i];

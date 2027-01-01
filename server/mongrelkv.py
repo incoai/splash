@@ -1251,9 +1251,14 @@ def _validate_mkkv_no_fp32_unpack(
     np = importlib.import_module("numpy")
 
     n_bytes = len(raw_blob)
-    if n_bytes > mk.MAX_MONGREL_KV_BLOB_BYTES:
+    resolve_blob = getattr(mk, "resolve_max_blob_bytes", None)
+    max_blob = int(resolve_blob()) if callable(resolve_blob) else int(mk.MAX_MONGREL_KV_BLOB_BYTES)
+    resolve_decoded = getattr(mk, "resolve_max_decoded_bytes", None)
+    max_decoded = int(resolve_decoded()) if callable(resolve_decoded) else int(mk.MAX_DECODED_BYTES)
+    if n_bytes > max_blob:
         raise mk.MongrelKVValidationError(
-            f"MKKV blob length {n_bytes} exceeds {mk.MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            f"MKKV blob length {n_bytes} exceeds {max_blob} bytes "
+            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
         )
     if n_bytes < mk.MKKV_HEADER_BYTES:
         raise mk.MongrelKVValidationError(
@@ -1458,9 +1463,10 @@ def _validate_mkkv_no_fp32_unpack(
                 f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
             )
         total_decoded_bytes += n_el * 2 * 4
-        if total_decoded_bytes > mk.MAX_DECODED_BYTES:
+        if total_decoded_bytes > max_decoded:
             raise mk.MongrelKVValidationError(
-                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {mk.MAX_DECODED_BYTES} bytes"
+                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes "
+                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
             )
         k_start = pos
         v_start = k_start + k_len
@@ -1586,11 +1592,13 @@ def _load_and_verify_single(
         except FileNotFoundError:
             continue
         try:
+            resolve_blob = getattr(mk, "resolve_max_blob_bytes", None)
+            max_blob = int(resolve_blob()) if callable(resolve_blob) else int(mk.MAX_MONGREL_KV_BLOB_BYTES)
             try:
                 raw_blob = _read_confined_leaf(
                     parent_fd,
                     leaf,
-                    mk.MAX_MONGREL_KV_BLOB_BYTES,
+                    max_blob,
                     spec.path,
                     optional=False,
                 )
@@ -1619,7 +1627,7 @@ def _load_and_verify_single(
                 raw_sidecar_bytes = _read_confined_leaf(
                     parent_fd,
                     f"{stem}.raw",
-                    mk.MAX_MONGREL_KV_BLOB_BYTES,
+                    max_blob,
                     f"{stem}.raw",
                     optional=True,
                 )
@@ -1641,8 +1649,10 @@ def _load_and_verify_single(
         manifest_label = spec.manifest_path
 
     if spec.raw_path is not None:
+        resolve_blob = getattr(mk, "resolve_max_blob_bytes", None)
+        max_blob = int(resolve_blob()) if callable(resolve_blob) else int(mk.MAX_MONGREL_KV_BLOB_BYTES)
         raw_sidecar_bytes = _read_confined_across_allowed_dirs(
-            config.allowed_dirs, spec.raw_path, mk.MAX_MONGREL_KV_BLOB_BYTES
+            config.allowed_dirs, spec.raw_path, max_blob
         )
 
     manifest: dict[str, Any] | None = None
@@ -1966,10 +1976,13 @@ def prepare_mongrel_kv_prefix(
             2 * total_tokens * common_heads * layer.head_dim * 4
             for layer in first_page.layers
         )
-        if agg_expanded_bytes > mk.MAX_MONGREL_KV_BLOB_BYTES:
+        resolve_decoded = getattr(mk, "resolve_max_decoded_bytes", None)
+        max_decoded = int(resolve_decoded()) if callable(resolve_decoded) else int(mk.MAX_DECODED_BYTES)
+        if agg_expanded_bytes > max_decoded:
             raise APIError(
                 400,
-                "composed MKKV expanded FP32 K+V bytes exceed 256 MiB ceiling",
+                f"composed MKKV expanded FP32 K+V bytes ({agg_expanded_bytes}) exceed {max_decoded}-byte ceiling "
+                f"(set MONGRELKV_MAX_DECODED_BYTES to override)",
                 "invalid_mongrel_kv_page",
             )
 
