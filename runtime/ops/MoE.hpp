@@ -253,9 +253,12 @@ struct MoeLoadPart final {
 // round of reads, as a round's staging empties only after its dispatches, and any others for the last.
 class MoeExpertStream {
 public:
+  static constexpr uint32_t kDefaultNextBlock = ~uint32_t{0};
+  static constexpr uint32_t kNoNextBlock = ~uint32_t{0} - 1;
   virtual ~MoeExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, std::span<const MoeLoadPart> parts, uint32_t block,
-                       std::span<const std::function<void()>> beside = {}) const = 0;
+                       std::span<const std::function<void()>> beside = {},
+                       uint32_t nextBlock = kDefaultNextBlock) const = 0;
   // Every block's experts are resident, until memory goes back between commands: one encoded now takes no loads.
   [[nodiscard]] virtual bool whole() const = 0;
 };

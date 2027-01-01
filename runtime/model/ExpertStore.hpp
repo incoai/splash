@@ -58,7 +58,8 @@ public:
   // Points `weights` at the block's slots; its router, shared gate and selection bias, set before, predict routes.
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
-               std::span<const std::function<void()>> beside = {}) const override;
+               std::span<const std::function<void()>> beside = {},
+               uint32_t nextBlock = ops::MoeExpertStream::kDefaultNextBlock) const override;
   [[nodiscard]] bool whole() const override;
   // Reads a few absent experts into free slots; false once neither is left, and for good once a read failed, which a
   // load that routes the expert repeats and reports.
