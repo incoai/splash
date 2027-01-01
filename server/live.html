@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Splash live view</title>
+<link rel="icon" href="favicon.ico" type="image/svg+xml">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#f4f5f7,#111315);--panel:light-dark(#fff,#1a1d20);--side:light-dark(#f2f4f6,#22262a);--ink:light-dark(#14171a,#eceef0);--mut:light-dark(#6b7280,#9aa1a9);--faint:light-dark(#9ca3af,#6b7280);--bd:light-dark(#e6e8eb,#2b3035);
+--aqua:light-dark(#0E9A96,#58E6E0);--navy:#0D3550;--navy2:#061B2A;--wt:light-dark(#0D3550,#5B93B8);--draft:light-dark(#2F5F7F,#4D87A8);--vis:light-dark(#5B87A3,#7DB0CC);--scr:light-dark(#A9B4BC,#5E6A73);--st:light-dark(#7FA9B3,#3F7A86);--kv:var(--aqua);--gpu:var(--wt);--ane:var(--aqua);--cache:light-dark(#cdd5da,#3c454b);--other:light-dark(#8fa1ab,#6b7b84);--warn:light-dark(#c62828,#ff8a80);
+--r:14px;--shadow:light-dark(0 1px 2px rgb(16 24 40/.04),0 1px 2px rgb(0 0 0/.3))}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:clip}
+b,.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1400px;margin:0 auto;padding:0 max(3vw,16px)}
+/* Hero */
+header{position:relative;color:#fff;background:radial-gradient(900px 360px at 85% -10%,rgb(88 230 224/.22),transparent 60%),radial-gradient(700px 300px at 0% 120%,rgb(88 230 224/.10),transparent 60%),linear-gradient(160deg,var(--navy),var(--navy2));padding:22px 0 26px;overflow:hidden}
+header::after{content:"";position:absolute;inset:auto 0 0;height:1px;background:linear-gradient(90deg,transparent,rgb(88 230 224/.5),transparent)}
+.top{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;justify-content:space-between}
+.brand{display:flex;align-items:center;gap:14px}.brand svg{width:44px;height:44px;flex:none;filter:drop-shadow(0 0 12px rgb(88 230 224/.35))}
+h1{font-size:26px;line-height:1.05;margin:0;font-weight:700;letter-spacing:-.02em;display:flex;align-items:center;gap:10px}
+.live{font-size:11px;font-weight:600;letter-spacing:.02em;color:#58E6E0;background:rgb(88 230 224/.12);border:1px solid rgb(88 230 224/.35);border-radius:99px;padding:2px 9px 2px 8px;display:inline-flex;align-items:center;gap:6px}
+.live::before{content:"";width:6px;height:6px;border-radius:50%;background:#58E6E0;box-shadow:0 0 0 0 rgb(88 230 224/.6);animation:beat 2s infinite}
+.paused .live::before{animation:none;background:#9aa1a9}.paused .live{color:#c5ccd3;border-color:rgb(255 255 255/.25);background:rgb(255 255 255/.06)}
+@keyframes beat{0%{box-shadow:0 0 0 0 rgb(88 230 224/.55)}70%{box-shadow:0 0 0 7px rgb(88 230 224/0)}100%{box-shadow:0 0 0 0 rgb(88 230 224/0)}}
+@media(prefers-reduced-motion:reduce){.live::before{animation:none}}
+.meta{margin-top:6px;display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;color:#b9cbd6;font-size:13px}
+.pill{font-size:12px;padding:2px 9px;border-radius:99px;border:1px solid rgb(255 255 255/.18);color:#d3e2ea;white-space:nowrap;background:rgb(255 255 255/.04)}
+.pill.ok{border-color:rgb(88 230 224/.5);color:#58E6E0}.pill.bad{border-color:#ff8a80;color:#ff8a80}.pill.why{cursor:help;text-decoration:underline dotted rgb(255 255 255/.35);text-underline-offset:3px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,input{font:inherit;font-size:14px;min-height:38px;padding:0 16px;border-radius:10px;border:1px solid rgb(255 255 255/.22);background:rgb(255 255 255/.07);color:#fff}
+button{cursor:pointer;font-weight:500}button:hover{background:rgb(255 255 255/.14)}input::placeholder{color:#b9cbd6}
+:focus-visible{outline:2px solid #58E6E0;outline-offset:2px}
+.kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;margin-top:26px;border-top:1px solid rgb(255 255 255/.1)}
+@media(max-width:900px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.kpi{padding:16px 18px 2px 0}.kpi+.kpi{padding-left:18px;border-left:1px solid rgb(255 255 255/.1)}
+@media(max-width:900px){.kpi+.kpi{border-left:0;padding-left:0}}
+.kpi span{display:block;font-size:13px;color:#9fb6c4}
+.kpi b{display:block;font-size:clamp(28px,3.2vw,40px);font-weight:650;letter-spacing:-.03em;line-height:1.1;margin-top:2px}
+.kpi b small{font-size:14px;font-weight:500;color:#9fb6c4;letter-spacing:0;margin-left:4px}
+.kpi svg{display:block;width:100%;height:30px;margin-top:8px;overflow:visible}
+#banner{display:none;background:var(--panel);border:1px solid var(--warn);color:var(--ink);border-radius:12px;padding:10px 14px;margin:16px auto 0;max-width:1400px}
+#auth{display:none;gap:8px;align-items:center;flex-wrap:wrap}
+/* Panels */
+main.wrap{padding-top:22px}
+main{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:16px;padding-top:20px;padding-bottom:40px}
+.panel{grid-column:span 12;background:var(--panel);border:1px solid var(--bd);border-radius:var(--r);box-shadow:var(--shadow);padding:18px 20px 20px}
+.s8{grid-column:span 8}.s6{grid-column:span 6}.s4{grid-column:span 4}
+@media(max-width:1100px){.s8,.s4{grid-column:span 12}.s4.half{grid-column:span 6}}
+@media(max-width:800px){.s6,.s4.half{grid-column:span 12}}
+.ph{display:flex;align-items:baseline;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;margin-bottom:14px}
+h2{font-size:15px;margin:0;font-weight:600;letter-spacing:-.01em;display:flex;align-items:center;gap:8px}
+.hint{font-size:13px;font-weight:400;color:var(--mut)}
+.info{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;background:var(--side);color:var(--mut);font:600 10px/1 Georgia,serif;font-style:italic;cursor:help}
+h4{font-size:13px;margin:0 0 8px;font-weight:600;color:var(--mut)}
+.mut{color:var(--mut)}small{font-size:13px}
+.big{font-variant-numeric:tabular-nums;font-size:34px;font-weight:650;letter-spacing:-.03em;line-height:1.05}.big small{font-size:14px;font-weight:500;letter-spacing:0;color:var(--mut);margin-left:2px}
+.sub2{font-size:13px;color:var(--mut);margin-top:4px}
+.note{margin:12px 0 0;font-size:12.5px;line-height:1.45;color:var(--mut);background:var(--side);border-radius:10px;padding:10px 12px}.note b{color:var(--ink);font-weight:600}
+.state{font-size:11px;font-weight:600;padding:2px 8px;border-radius:99px;background:var(--side);color:var(--mut);cursor:default}.state.on{background:color-mix(in srgb,var(--aqua) 14%,transparent);color:var(--aqua)}
+.est{font-size:11px;font-weight:600;color:var(--mut);background:var(--side);border-radius:99px;padding:2px 8px;cursor:help}
+/* Request pipeline */
+.flow{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+@media(max-width:1000px){.flow{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:560px){.flow{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.col{background:var(--side);border-radius:12px;padding:12px 10px 10px;height:196px;display:flex;flex-direction:column}
+.col h3{font-size:13px;margin:0 2px 8px;font-weight:500;color:var(--mut);display:flex;justify-content:space-between;align-items:baseline;flex:none}
+.col h3 .mut{font-size:22px;font-weight:650;color:var(--ink);letter-spacing:-.02em;min-width:2ch;text-align:right}
+.col p{margin:0 2px 6px;font-size:12px;color:var(--mut);line-height:1.3;flex:none}
+.list{flex:1;overflow-y:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:4px}
+.card{flex:none;display:flex;align-items:center;gap:6px;height:26px;padding:0 8px;background:var(--panel);border:1px solid var(--bd);border-radius:7px;font-size:12px;position:relative;overflow:hidden;white-space:nowrap;cursor:default}
+.card::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--c);flex:none}
+.card b{font-size:12px;font-weight:600}.card .mut{overflow:hidden;text-overflow:ellipsis;margin-left:auto}
+.card.on{outline:2px solid var(--c);outline-offset:-1px}
+.card.wait{border-style:dashed}
+.card .pg{position:absolute;left:0;bottom:0;height:2px;background:var(--c)}
+.more{font-size:12px;color:var(--mut);padding:2px 4px}
+/* Lanes */
+.gantt{display:grid;grid-template-columns:48px minmax(0,1fr);gap:6px 10px;align-items:center}
+.ln{font-size:12px;color:var(--mut)}
+.lane{position:relative;height:28px;background:var(--side);border-radius:8px;overflow:hidden;background-image:linear-gradient(90deg,var(--bd) 1px,transparent 1px);background-size:25% 100%;background-position:-1px 0}
+.lane .blk{position:absolute;top:3px;bottom:3px;border-radius:6px;background:var(--c);overflow:hidden;box-shadow:0 1px 2px rgb(0 0 0/.15)}
+.lane .blk i{position:absolute;top:0;bottom:0}
+.lane .blk i.prefill{background:rgb(0 0 0/.22)}
+.lane .blk i.waiting{background:repeating-linear-gradient(45deg,rgb(255 255 255/.5) 0 2px,transparent 2px 5px)}
+.lane .hold{position:absolute;top:0;bottom:0;z-index:2;pointer-events:none;background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--panel) 70%,transparent) 0 3px,transparent 3px 6px)}
+.ln.gpu{font-weight:600;color:var(--ink)}
+.lane.gpu{margin-top:6px;height:28px}
+.lane.gpu i{position:absolute;top:3px;bottom:3px;display:flex;flex-direction:column-reverse}
+.lane.gpu i s{display:block;width:100%;text-decoration:none}
+.lane.gpu i s.p{background:linear-gradient(rgb(0 0 0/.24),rgb(0 0 0/.24)),var(--c)}
+.lane.gpu i s.g{background:color-mix(in srgb,var(--aqua) 45%,var(--panel))}
+.lane.gpu em{position:absolute;top:0;font-style:normal;font-size:10.5px;font-weight:600;line-height:28px;color:#fff;white-space:nowrap;pointer-events:none;padding-left:5px;z-index:1}
+.lane .blk em{position:absolute;left:8px;right:4px;top:0;font-style:normal;font-size:11px;font-weight:500;line-height:22px;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.focus .lane .blk:not(.on){opacity:.15}
+.axis{display:flex;justify-content:space-between;font-size:11px;color:var(--faint);margin:6px 0 0 58px}
+.key{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:12px;color:var(--mut)}
+.key span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:10px;height:10px;border-radius:3px;display:inline-block;flex:none}
+.zoom{display:inline-flex;background:var(--side);border-radius:8px;padding:2px;margin-left:6px}
+.zoom button{border:0;background:none;color:var(--mut);font-family:inherit;font-size:11.5px;font-weight:500;line-height:1;padding:4px 9px;border-radius:6px}
+.zoom button:hover{background:none;color:var(--ink)}.zoom button.on{background:var(--panel);color:var(--ink);box-shadow:0 1px 2px rgb(0 0 0/.12)}
+#pauses{font-size:13px;color:var(--mut);margin:14px 0 0}#pauses b{color:var(--ink)}
+#widths{font-size:13px;color:var(--mut);margin:14px 0 0}#widths b{color:var(--ink)}
+/* Charts */
+.lc{position:relative;height:150px;margin:16px 0 0 34px}
+.lc svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.lc .yl{position:absolute;left:-34px;font-size:11px;color:var(--faint);transform:translateY(-50%)}
+.xl{display:flex;justify-content:space-between;font-size:11px;color:var(--faint);margin:6px 0 0 34px}
+.meter{height:10px;border-radius:5px;background:var(--side);overflow:hidden;display:flex;gap:2px;margin:16px 0 10px}.meter i{display:block;height:100%;border-radius:5px}
+.fig{font-size:13px;color:var(--mut)}.fig b{color:var(--ink);font-weight:600}
+.empty{font-size:13px;color:var(--mut);margin:8px 0 0}
+.split{display:flex;height:12px;border-radius:6px;overflow:hidden;margin:6px 0 16px;gap:2px;background:var(--side)}
+.split div{height:100%}
+.rows{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px 12px;align-items:center;font-size:13px}
+.rows .v{color:var(--mut);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.track{height:8px;border-radius:4px;background:var(--side);overflow:hidden}.track i{display:block;height:100%;background:var(--aqua);border-radius:4px}
+/* Memory */
+.mem{display:flex;gap:2px;height:40px;border-radius:10px;overflow:hidden;margin:4px 0 12px;background:repeating-linear-gradient(45deg,var(--side) 0 6px,transparent 6px 12px)}
+.mem div{height:100%;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:500;color:#fff;white-space:nowrap;overflow:hidden}
+.grid2{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:28px;margin-top:22px;padding-top:20px;border-top:1px solid var(--bd)}
+@media(max-width:800px){.grid2{grid-template-columns:minmax(0,1fr)}}
+#kvmap{width:100%;display:block;margin:4px 0 10px}
+.fig.per,.fig.ends{margin-top:8px}
+.adapter{background:var(--side);border-radius:12px;padding:12px 16px;margin-top:16px;font-size:13px}
+.adapter dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 16px;margin:8px 0 0}.adapter dt{color:var(--mut)}.adapter dd{margin:0}
+.disk{display:flex;gap:2px;height:12px;border-radius:6px;overflow:hidden;margin:6px 0 16px;background:var(--side)}
+.disk div{height:100%}
+.moves{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 16px}
+.moves div b{display:block;font-size:22px;font-weight:650;letter-spacing:-.02em;line-height:1.1}
+.moves div span{font-size:12px;color:var(--mut)}
+.log{list-style:none;margin:0;padding:0;font-size:12px}
+.log li{padding:6px 0;border-bottom:1px solid var(--bd)}
+header .segs{display:flex;gap:4px;margin-top:12px}header .segs i{flex:1;height:8px;border-radius:4px;background:rgb(255 255 255/.12)}header .segs i.on{background:#58E6E0;box-shadow:0 0 10px rgb(88 230 224/.5)}
+.kfoot{font-size:12px;color:#9fb6c4;margin-top:12px}
+.kvfig{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--bd)}.kvfig:last-child{border:0}.kvfig .sw{margin-top:8px;box-shadow:inset 0 0 0 1px var(--bd)}
+.kvfig b{display:block;font-size:24px;font-weight:650;letter-spacing:-.02em;line-height:1.1}.kvfig span{font-size:12px;color:var(--mut)}
+#tip{position:fixed;pointer-events:none;background:#0b1620;color:#eef3f6;font-size:12px;padding:8px 10px;border-radius:9px;max-width:320px;line-height:1.45;display:none;z-index:9;box-shadow:0 8px 24px rgb(0 0 0/.25)}
+#tip .mut{color:#9fb6c4}
+</style>
+</head>
+<body>
+<header>
+ <div class="wrap">
+  <div class="top">
+   <div class="brand">
+    <svg viewBox="162 172 700 700" aria-hidden="true"><path fill="none" stroke="#58E6E0" stroke-width="76" stroke-linecap="round" d="M200 717.2C270 699.2 340 699.2 398 717.2C444 733.2 560 733.2 606 717.2C670 699.2 744 699.2 824 717.2M502 711.2C500 593.2 534 471.2 604 399.2M516 711.2C544 633.2 606 567.2 700 547.2M490 711.2C466 653.2 424 621.2 364 609.2"/><circle fill="#58E6E0" cx="684.3" cy="312.8" r="36"/><circle fill="#58E6E0" cx="805.2" cy="522.6" r="30"/><circle fill="#58E6E0" cx="267.2" cy="588.4" r="25"/></svg>
+    <div>
+     <h1>Splash <span class="live" id="livetag">Live</span></h1>
+     <div class="meta"><span id="model">Connecting…</span><span id="pills"></span></div>
+    </div>
+   </div>
+   <div class="ctl">
+    <form id="auth"><input id="key" type="password" placeholder="API key" aria-label="API key" autocomplete="off"><button type="submit">Connect</button></form>
+    <button id="pause" type="button">Pause</button>
+   </div>
+  </div>
+  <div class="kpis" id="stats"></div>
+ </div>
+</header>
+<div id="banner" role="status"></div>
+
+<main class="wrap">
+ <section class="panel">
+  <div class="ph"><h2>Requests <span class="info" data-tip="Every request the engine has right now, sorted into columns by what it is doing. Each line is one request: hover it for details and to light up its block in Continuous batching below.">i</span></h2></div>
+  <div class="flow" id="flow"></div>
+ </section>
+
+ <section class="panel s8">
+  <div class="ph"><h2>Continuous batching <span class="info" data-tip="Each row is a lane, the most requests one forward pass carries; time runs left to right. Each block is one request holding a lane, in its colour: the darker start is its prompt being processed (prefill), the plain rest is its answer being generated (decode), and stripes mark time it held the lane but waited. Light diagonal stripes across a lane mark a pause for another request&#x27;s prompt chunk, which the GPU row below shows. Blocks start and end on their own: a new request takes a lane as soon as one frees, while the others keep generating. The label shows prompt tokens in and output tokens out; hover a block for the split. Times come from the server&#x27;s snapshots, to within a quarter second.">i</span></h2><div class="key"><span><i class="sw" style="background:linear-gradient(90deg,color-mix(in srgb,#0E9A96,#000 24%) 0 40%,#0E9A96 40%)"></i>Prompt</span><span><i class="sw" style="background:#0E9A96"></i>Generating</span><span><i class="sw" style="background:repeating-linear-gradient(45deg,rgb(255 255 255/.6) 0 2px,#0E9A96 2px 5px)"></i>Waiting</span><span><i class="sw" style="background:repeating-linear-gradient(135deg,var(--panel) 0 3px,#0E9A96 3px 6px)"></i>Paused</span><span class="zoom" id="zoom"><button data-w="60" class="on">1 min</button><button data-w="10">10 s</button></span></div></div>
+  <div class="gantt" id="gantt"></div>
+  <div class="axis" id="axis"></div>
+  <p id="pauses" data-tip="Times a generating request waited longer than this between two tokens, since the engine started, and what ran instead."></p>
+  <p id="widths" data-tip="Each generating step makes one new token for every request in it. Running several requests in one step is continuous batching at work: they share the cost of reading the model's weights.&lt;br&gt;Counted since the engine started."></p>
+ </section>
+
+ <section class="panel s4">
+  <div class="ph"><h2>GPU and Neural Engine <span class="info" data-tip="How busy the GPU and the Neural Engine were, how much of the prompts came from the prefix cache instead of being computed, and how many tokens guessed by the draft model the main model kept. Sampled once a second while this page is open.">i</span></h2><span class="state" id="anestate"></span></div>
+  <div id="busy"></div>
+ </section>
+
+ <section class="panel s4 half">
+  <div class="ph"><h2>Prompt cache</h2><span class="hint">last minute</span></div>
+  <div id="reuse"></div>
+ </section>
+
+ <section class="panel s4 half">
+  <div class="ph"><h2>Draft model guesses</h2><span class="hint">last minute</span></div>
+  <div id="drafts"></div>
+ </section>
+
+ <section class="panel s4">
+  <div class="ph"><h2>SSD cache</h2><span class="hint" id="ssdsum"></span></div>
+  <div class="disk" id="disk"></div>
+  <div class="moves" id="moves"></div>
+  <div id="logbox" style="display:none"><h4 style="margin-top:16px">Recent moves</h4><ul class="log" id="log"></ul></div>
+ </section>
+
+ <section class="panel">
+  <div class="ph"><h2>Time to first token <span class="info" data-tip="Since the engine started. Each request waits for its first token, then for each next one; these show where that time went.">i</span></h2><span class="hint" id="ttftsum"></span></div>
+  <div class="split" id="ttftbar"></div>
+  <div class="rows" id="ttftrows"></div>
+ </section>
+
+
+ <section class="panel">
+  <div class="ph"><h2>Memory <span class="info" data-tip="All of the Mac&#x27;s memory, which the CPU and GPU share. The engine&#x27;s parts come from its memory plan; the rest is macOS, other apps and free memory.">i</span></h2></div>
+  <div class="mem" id="mem"></div>
+  <div class="key" id="memkey"></div>
+  <div id="adapter"></div>
+  <div class="grid2">
+   <div>
+    <div class="ph" style="margin-bottom:8px"><h2>KV cache pages <span class="est" data-tip="The counts of pages held, cached and free are the engine&#x27;s. Pages stay allocated when requests end: they become prefix cache until memory is needed elsewhere. Which request holds which page is not reported yet, so each request&#x27;s share is estimated from its tokens and the pages are drawn in order, extent by extent.">Estimated layout</span></h2><span class="hint" id="kvsum"></span></div>
+    <canvas id="kvmap" height="220" aria-label="KV cache page map"></canvas>
+    <div class="key"><span><i class="sw" style="background:var(--kv)"></i>Requests</span><span data-tip="In use, but not matched to a running request"><i class="sw" style="background:var(--other)"></i>Other</span><span><i class="sw" style="background:var(--cache)"></i>Prefix cache</span><span><i class="sw" style="background:var(--side);box-shadow:inset 0 0 0 1px var(--bd)"></i>Free</span></div>
+   </div>
+   <div id="kvside"></div>
+  </div>
+ </section>
+</main>
+
+<div id="tip"></div>
+
+<script>
+{
+// Splash's aqua and navy first, then hues of the same weight.
+const REQUEST_COLOURS=['#0E9A96','#2F6FA3','#D9774B','#7A62B8','#C9A227','#3E8E5A','#C2557F','#4A90B8','#8A6E4B','#5C6BC0'];
+const PHASE_COLUMNS=[['queued','Queued','Not started yet. Hover a request for why it waits'],['waiting_resources','Waiting for memory','Its pages are not free yet'],['waiting_prefix','Waiting for its prefix','Read from SSD or computed by another request'],['prefill','Prefill','Prompt in chunks'],['decode','Decode','Generating until its end token or its limit. Each cycle the draft model guesses ahead and the main model checks the guesses in one pass.'],['done','Finished','Seen leaving the engine']];
+const SSD_EVENTS=[['kv_copies','prefix blocks copied to SSD'],['kv_demotions','prefix blocks moved out of memory to SSD'],['kv_restores','prefixes read back from SSD'],['spilled_pages','pages of running requests spilled to SSD'],['resource_suspensions','requests suspended for memory'],['resource_resumptions','suspended requests resumed']];
+const $=id=>document.getElementById(id);
+const esc=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+const fmt=number=>Math.round(+number||0).toLocaleString('en-US');
+const gigabytes=bytes=>(bytes/1073741824).toFixed(bytes>=10737418240?0:1)+' GB';
+const byteSize=bytes=>bytes>=1073741824?gigabytes(bytes):fmt(bytes/1048576)+' MB';
+const requestColour=id=>REQUEST_COLOURS[Math.abs(+id||0)%REQUEST_COLOURS.length];
+// markup(element).html=… rewrites only changed markup, and never under a text selection.
+const written=new WeakMap();
+const markup=element=>({set html(html){
+  if(written.get(element)===html)return;
+  const selection=getSelection();
+  if(selection&&!selection.isCollapsed&&(element.contains(selection.anchorNode)||element.contains(selection.focusNode)))return;
+  element.innerHTML=html;written.set(element,html);
+}});
+let latest=null,focus=null,paused=false,timer=0,previous=null,ssdLog=[],apiKey='',windowSeconds=60;
+
+async function poll(){
+  clearTimeout(timer);
+  if(!paused){
+    try{
+      const response=await fetch('live.json',{headers:apiKey?{Authorization:`Bearer ${apiKey}`}:{},cache:'no-store'});
+      if(response.status===401){$('auth').style.display='flex';banner('This server needs its API key.');}
+      else if(!response.ok)banner(`The server answered ${response.status}.`);
+      else{$('auth').style.display='none';banner('');show(await response.json());}
+    }catch{banner('Can’t reach the server. Retrying…')}
+  }
+  timer=setTimeout(poll,document.hidden?1000:500);
+}
+function banner(message){const box=$('banner');box.textContent=message;box.style.display=message?'block':'none'}
+
+function show(snapshot){
+  if(previous)logSsdMoves(previous.ssd,snapshot.ssd);
+  noteDenials(snapshot);previous=snapshot;latest=snapshot;render();
+}
+function logSsdMoves(before,after){
+  const time=new Date().toLocaleTimeString();
+  for(const [field,label] of SSD_EVENTS){const change=after[field]-before[field];if(change>0)ssdLog.unshift(`${time} · +${fmt(change)} ${label}`)}
+  ssdLog.length=Math.min(ssdLog.length,8);
+}
+
+// One rate over the window, scaled to its own peak.
+function sparkline(points,field){
+  // Idle all window: no line, so a flat zero does not look like activity.
+  if(points.length<2||!points.some(point=>point[field]>0))return '<svg></svg>';
+  const windowStart=latest.now-latest.window_s,peak=Math.max(1,...points.map(point=>point[field]));
+  const xAt=time=>Math.max(0,(time-windowStart)/latest.window_s*100),yAt=value=>30-value/peak*28;
+  const path=points.map((point,index)=>`${index?'L':'M'}${xAt(point.end).toFixed(2)},${yAt(point[field]).toFixed(2)}`).join('');
+  return `<svg viewBox="0 0 100 30" preserveAspectRatio="none"><defs><linearGradient id="g${field}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#58E6E0" stop-opacity=".35"/><stop offset="1" stop-color="#58E6E0" stop-opacity="0"/></linearGradient></defs><path d="${path}L${xAt(points[points.length-1].end)},30L${xAt(points[0].end)},30Z" fill="url(#g${field})"/><path d="${path}" fill="none" stroke="#58E6E0" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
+}
+// Refusals the page saw rise, for how many came in the last minute and when the last one was.
+let denials=[];
+function noteDenials(snapshot){
+  const count=(snapshot.governor||{}).denied_reservations??(snapshot.health||{}).denied_reservations??0,last=denials.at(-1);
+  if(last&&count<last.count)denials=[];
+  if(!last||count!==last.count||snapshot.now-last.now>=1)denials.push({now:snapshot.now,count});
+  denials=denials.filter(entry=>snapshot.now-entry.now<=600);
+}
+function deniedPill(snapshot){
+  const health=snapshot.health||{},governor=snapshot.governor||{},total=health.denied_reservations;
+  const minuteAgo=denials.find(entry=>snapshot.now-entry.now<=60),recent=minuteAgo?total-minuteAgo.count:0;
+  let lastRise=null;for(let index=denials.length-1;index>0;index--)if(denials[index].count>denials[index-1].count){lastRise=denials[index].now;break}
+  const memoryFailures=(health.capacity_failures||0);
+  const budgetTight=governor.limit_bytes&&governor.headroom_bytes<governor.limit_bytes*.1;
+  const hostTight=governor.host_measured&&(governor.host_headroom_bytes<=0||(governor.system_pressure&&governor.system_pressure!=='normal'));
+  const now=budgetTight&&hostTight?'Both are tight right now.':budgetTight?'Right now Splash’s own budget is nearly full, so new refusals come from that rule.':hostTight?'Right now macOS has little memory to spare, so new refusals come from that rule.':'Neither is tight right now: the refusals came at busier moments, such as a long prompt or several requests starting together.';
+  const tip=[`<b>${fmt(total)} times the engine asked for memory and was told “not yet”</b>, since it started${recent?` · <b>${fmt(recent)}</b> in the last minute`:' · none in the last minute'}${lastRise!=null?` · the last one ${durationText(snapshot.now-lastRise)} ago`:''}.`,
+    'Before it takes memory (KV pages for a request, a state buffer, a pool that grows) the engine asks its memory governor. The governor refuses when:',
+    `• <b>Splash’s own budget</b> would be exceeded. Now: ${byteSize(governor.charged_bytes||0)} of ${byteSize(governor.limit_bytes||0)} in use, ${byteSize(governor.headroom_bytes||0)} free.`,
+    `• <b>macOS has too little to spare</b> for other apps. Now: ${governor.host_measured?`${byteSize(governor.host_spare_bytes||0)} spare against a reserve of ${byteSize(governor.host_spare_reserve_bytes||0)}, ${byteSize(Math.max(0,governor.host_headroom_bytes||0))} left for Splash`:'not measured'}; memory pressure ${esc(governor.system_pressure||snapshot.memory_pressure||'unknown')}.`,
+    now,
+    'A refused request is not lost: it waits, the engine frees prefix cache or moves pages to the SSD, and it asks again. It fails only if it waits past its time limit.',
+    `So far: <b>${fmt(memoryFailures)}</b> out of memory · <b>${fmt(health.timed_out||0)}</b> timed out · <b>${fmt(snapshot.ssd?.resource_suspensions||0)}</b> suspended for memory · <b>${fmt(health.completed||0)}</b> completed.`,
+    governor.claims_waiting?`<b>${fmt(governor.claims_waiting)}</b> asking now for ${byteSize(governor.claims_bytes)}, the oldest for ${msText(governor.claims_oldest_ms)}.`:'',
+    '<span class="mut">The engine counts refusals but does not say which rule refused each one; “right now” is read from its current figures.</span>'].filter(Boolean).join('<br>');
+  return [`${fmt(total)} memory requests refused${recent?` · ${fmt(recent)} in the last minute`:''}`,memoryFailures>0,tip];
+}
+function render(){
+  const snapshot=latest;if(!snapshot)return;
+  $('model').textContent=snapshot.model||'Unknown model';
+  const pills=[[snapshot.ready?'Ready':'Not ready',!snapshot.ready],[`Memory ${snapshot.memory_pressure||'unknown'}`,snapshot.memory_pressure&&snapshot.memory_pressure!=='normal'],[`Thermal ${snapshot.thermal_state||'unknown'}`,false],[`${snapshot.lanes} lanes`,false]];
+  if(snapshot.memory.weights_released)pills.push(['Weights released while idle',false]);
+  const health=snapshot.health||{};
+  if(health.weights_restoring)pills.push(['Restoring weights…',false]);
+  if(health.failed)pills.push([`${fmt(health.failed)} failed`,true]);
+  if(health.timed_out)pills.push([`${fmt(health.timed_out)} timed out`,true]);
+  if(health.cancelled)pills.push([`${fmt(health.cancelled)} cancelled`,false]);
+  if(health.metal_healthy===false||health.metal_failures)pills.push([`GPU error${health.metal_failure?': '+health.metal_failure:''}`,true]);
+  if(health.capacity_failures)pills.push([`${fmt(health.capacity_failures)} out of memory`,true]);
+  if(health.gpu_share_percent!=null&&health.gpu_share_percent<100)pills.push([`GPU capped at ${fmt(health.gpu_share_percent)}%`,false]);
+  if(health.denied_reservations)pills.push(deniedPill(snapshot));
+  if(health.ssd_writes_gated&&health.ssd_writes_gated!=='no')pills.push([`SSD writes paused (${String(health.ssd_writes_gated).replace(/_/g,' ')})`,false]);
+  if(health.weights_restore_failures)pills.push([`${fmt(health.weights_restore_failures)} weight restores failed`,true]);
+  markup($('pills')).html=pills.map(([text,bad,tip],index)=>`<span class="pill${bad?' bad':index===0?' ok':''}${tip?' why':''}"${tip?` data-tip="${esc(tip)}"`:''}>${esc(text)}</span>`).join(' ');
+  const scheduler=snapshot.scheduler,metrics=snapshot.metrics,kv=snapshot.kv,busyLanes=scheduler.prefilling+scheduler.decoding,points=(snapshot.rates&&snapshot.rates.series)||[];
+  const laneDots=`<div class="segs">${Array.from({length:snapshot.lanes},(_,lane)=>`<i class="${lane<busyLanes?'on':''}"></i>`).join('')}</div>`;
+  const kpis=[['Generating',fmt(metrics.decode_tokens_per_second),'tok/s',sparkline(points,'generated')+(metrics.itl_p50_ms?`<div class="kfoot">a token every ${msText(metrics.itl_p50_ms)} · 1 in 20 over ${msText(metrics.itl_p95_ms)}</div>`:'')],
+    ['Reading prompts',fmt(metrics.prefill_tokens_per_second),'tok/s',sparkline(points,'computed')],
+    ['Lanes busy',busyLanes,`of ${snapshot.lanes}`,laneDots],
+    ['Waiting',fmt(snapshot.admission.waiting),snapshot.admission.waiting_memory?`${fmt(snapshot.admission.waiting_memory)} for memory`:'requests',''],
+    ['Time to first token',metrics.ttft_p50_ms?(metrics.ttft_p50_ms/1000).toFixed(1):'–',metrics.ttft_p50_ms?'s':'',metrics.ttft_p95_ms?`<div class="kfoot">median · 1 in 20 over ${msText(metrics.ttft_p95_ms)}</div>`:'']];
+  markup($('stats')).html=kpis.map(([label,value,unit,extra])=>`<div class="kpi"><span>${label}</span><b>${esc(value)}<small>${esc(unit)}</small></b>${extra}</div>`).join('');
+  markup($('kvside')).html=[[fmt(kv.pages_active),'held by requests','var(--kv)'],[fmt(kv.pages_cache),'prefix cache','var(--cache)'],[fmt(unallocatedPages(kv)),'free','var(--side)']].map(([value,label,colour])=>`<div class="kvfig"><i class="sw" style="background:${colour}"></i><div><b>${value}</b><span>${label}</span></div></div>`).join('');
+  phaseColumns(snapshot);timeline(snapshot);batchWidths(snapshot);firstTokenTime(snapshot);chips(snapshot);memory(snapshot);adapter(snapshot);kvMap(snapshot);ssd(snapshot);
+  document.body.classList.toggle('focus',focus!=null);
+}
+// Built once and updated in place, so each list keeps its scroll position.
+function phaseColumns(snapshot){
+  const flow=$('flow');
+  if(!flow.children.length)flow.innerHTML=PHASE_COLUMNS.map(([,name,description])=>`<div class="col"><h3><span data-tip="${esc(description)}">${name}</span><span class="mut"></span></h3><p hidden></p><div class="list"></div></div>`).join('');
+  const pagesAvailable=unallocatedPages(snapshot.kv)+snapshot.kv.pages_cache;
+  const health=snapshot.health||{};
+  const finishedTotal=(health.completed||0)+(health.cancelled||0)+(health.timed_out||0)+(health.failed||0);
+  PHASE_COLUMNS.forEach(([phase],index)=>{
+    const column=flow.children[index],count=column.querySelector('h3 .mut'),note=column.querySelector('p');
+    const shown=phase==='done'?snapshot.finished:snapshot.requests.filter(request=>phase==='decode'?request.decoding:request.phase===phase);
+    const card=request=>phase==='done'?finishedCard(request):phase==='waiting_resources'?waitingCard(request,pagesAvailable,snapshot):phase==='queued'?queuedCard(request,snapshot):activeCard(request);
+    count.textContent=fmt(phase==='done'?Math.max(finishedTotal,shown.length):shown.length);
+    if(phase==='done')count.dataset.tip=`${fmt(Math.max(finishedTotal,shown.length))} since the engine started; the last ${shown.length} are listed`;
+    note.hidden=!((phase==='waiting_resources'||phase==='queued')&&shown.length);
+    if(phase==='waiting_resources')note.textContent=`Pool can give ~${fmt(pagesAvailable)} pages · ${memoryWait(snapshot).short}`;
+    if(phase==='queued'&&shown.length){const reasons=[...new Set(shown.map(request=>queueReasons(request,snapshot)[0].short))];note.textContent='Why: '+reasons.join(', ');note.dataset.tip=esc('Worked out from the engine’s totals: it does not report each request’s reason. Hover a request for more.')}
+    markup(column.querySelector('.list')).html=shown.map(card).join('');
+  });
+}
+// One line a request: its colour, id and one figure; the rest shows on hover.
+function requestLine(request,extraClass,summary,details,progress){
+  const tooltip=[`<b>#${esc(request.id)}</b>${request.priority?' · '+esc(request.priority):''}${request.kv_mode==='spill'?' · spills to SSD':''}`,...details].join('<br>');
+  return `<div class="card${extraClass}${request.id===focus?' on':''}" data-r="${esc(request.id)}" style="--c:${requestColour(request.id)}" data-tip="${esc(tooltip)}"><b>#${esc(request.id)}</b><span class="mut">${summary}</span>${progress!=null?`<i class="pg" style="width:${Math.min(100,progress*100)}%"></i>`:''}</div>`;
+}
+const unallocatedPages=kv=>kv.pages_free+Math.max(0,kv.capacity_pages-kv.pages_allocated);
+const ageText=request=>(request.age_ms/1000).toFixed(1)+' s old';
+const durationText=seconds=>seconds<60?Math.round(seconds)+' s':seconds<3600?Math.round(seconds/60)+' min':(seconds/3600).toFixed(1)+' h';
+const laneText=request=>request.lane!=null?`lane ${request.lane}`:'';
+function activeCard(request){
+  const where=[ageText(request),laneText(request)].filter(Boolean).join(' · ');
+  if(request.decoding){
+    const speed=request.tokens_per_second?`${fmt(request.tokens_per_second)} tok/s${request.limit_in_s!=null?` · reaches its limit in ~${durationText(request.limit_in_s)} if it does not end first`:''}`:'';
+    return requestLine(request,'',`${fmt(request.generated_tokens)} out`,[`${fmt(request.generated_tokens)} generated of up to ${fmt(request.max_new_tokens)}`,speed,request.phase==='waiting_mask'?'Waiting for its grammar':'',where].filter(Boolean),null);
+  }
+  const promptTokens=request.prompt_tokens||1;
+  return requestLine(request,'',`${Math.round(Math.min(1,request.prompt_processed/promptTokens)*100)}%`,[`${fmt(request.prompt_processed)} of ${fmt(request.prompt_tokens)} prompt tokens`,where],request.prompt_processed/promptTokens);
+}
+const PRIORITY_RANK={foreground:0,normal:1,background:2};
+// Why a request is still queued, from what the engine reports (runtime/engine/Engine.cpp admitQueued):
+// it reports each request's phase and priority, and only totals for the rest. Most likely first.
+function queueReasons(request,snapshot){
+  const reasons=[],admission=snapshot.admission||{},health=snapshot.health||{},scheduler=snapshot.scheduler||{};
+  const busyLanes=(scheduler.prefilling||0)+(scheduler.decoding||0),rank=PRIORITY_RANK[request.priority]??1;
+  const ahead=snapshot.requests.filter(other=>other.id!==request.id&&other.role!=='awaiting'&&(PRIORITY_RANK[other.priority]??1)<rank);
+  if(health.weights_restoring||snapshot.memory?.weights_released)reasons.push({short:'weights loading',long:'The model’s weights are being loaded back into memory after the server sat idle; every request waits for them.'});
+  if(admission.draining)reasons.push({short:'engine recovering',long:'The engine is recovering from a problem and starts no new work until running requests finish.'});
+  if(ahead.length)reasons.push({short:`behind ${ahead[0].priority} work`,long:`A request of higher priority runs (${ahead.slice(0,3).map(other=>'#'+esc(other.id)+' '+esc(other.priority)).join(', ')}); ${esc(request.priority||'normal')} requests start after it.`});
+  if(admission.held_behind_refusal)reasons.push({short:'held for memory',long:`Held back so that the memory freed next goes to an earlier request that was refused memory (${fmt(admission.held_behind_refusal)} held this way), and not to a newer one.`});
+  if(busyLanes>=snapshot.lanes)reasons.push({short:'all lanes busy',long:`All ${fmt(snapshot.lanes)} lanes are busy; it starts when a running request finishes.`});
+  if(!reasons.length)reasons.push({short:'next pass',long:'Lanes are free and nothing holds it back: the scheduler groups prompts that start together and takes it in one of its next passes, usually within moments. If it stays here, an image another request is encoding, or memory being freed, may be ahead of it.'});
+  return reasons;
+}
+function queuedCard(request,snapshot){
+  const reasons=queueReasons(request,snapshot),where=[ageText(request),`${fmt(request.prompt_tokens)} prompt tokens`].join(' · ');
+  return requestLine(request,'',esc(reasons[0].short),['<b>Why it waits</b>',...reasons.map(reason=>'• '+reason.long),where,'<span class="mut">Worked out from the engine’s totals.</span>'],null);
+}
+// The engine counts why requests wait for resources, but not for each request.
+function memoryWait(snapshot){
+  const admission=snapshot.admission||{},governor=snapshot.governor||{};
+  const lanes=admission.waiting_concurrency||0,memory=admission.waiting_memory||0;
+  const tight=governor.limit_bytes&&governor.headroom_bytes<governor.limit_bytes*.1?'Splash’s memory budget is nearly full':governor.host_measured&&governor.host_headroom_bytes<=0?'macOS has no memory to spare':'memory was refused at its last try';
+  if(lanes&&!memory)return{short:'no free lane',long:'It needs a lane and none is free; it starts when one is.'};
+  if(memory&&!lanes)return{short:'memory refused',long:`Its memory was refused: ${tight}. It tries again as the engine frees prefix cache or moves pages to the SSD.`};
+  if(memory&&lanes)return{short:`${fmt(memory)} for memory, ${fmt(lanes)} for a lane`,long:`${fmt(memory)} wait for memory (${tight}) and ${fmt(lanes)} for a free lane.`};
+  return{short:'waiting',long:'It waits for memory or a lane.'};
+}
+function waitingCard(request,pagesAvailable,snapshot){
+  const needed=Math.max(request.pages_needed_estimate,request.pages_estimate),held=request.pages_estimate,missing=Math.max(0,needed-held-pagesAvailable);
+  return requestLine(request,' wait',missing?`short ${fmt(missing)}`:ageText(request),['<b>Why it waits</b>','• '+memoryWait(snapshot).long+(request.priority&&request.priority!=='normal'?` It is a ${esc(request.priority)} request.`:''),`Needs ~${fmt(needed)} pages (${byteSize(needed*latest.kv.page_bytes)})`,`Holds ~${fmt(held)} · short by ~${fmt(missing)}`,'Estimated from its tokens',ageText(request)],held/(needed||1));
+}
+function finishedCard(request){
+  const hitLimit=request.max_new_tokens&&request.generated_tokens>=request.max_new_tokens;
+  const ended=`${Math.max(0,latest.now-request.ended_at).toFixed(0)} s ago`;
+  return requestLine(request,'',ended,[`${fmt(request.generated_tokens)} generated · ${hitLimit?'hit the limit':'ended'}`,ended],null);
+}
+function timeline(snapshot){
+  const span=Math.min(windowSeconds,snapshot.window_s),now=snapshot.now,xPercent=time=>Math.max(0,Math.min(100,(time-(now-span))/span*100));
+  // One block for each stay of a request in a lane; its phases are shades inside it.
+  const blocks=[];
+  for(const segment of [...snapshot.timeline].sort((a,b)=>a.start-b.start)){
+    const block=blocks.findLast(block=>block.id===segment.id&&block.lane===segment.lane);
+    if(block&&segment.start<=block.end+.5){block.parts.push(segment);block.end=Math.max(block.end,segment.end)}
+    else blocks.push({id:segment.id,lane:segment.lane,start:segment.start,end:segment.end,parts:[segment]});
+  }
+  const thousands=count=>count>=1000?(count/1000).toFixed(count>=10000?0:1)+'k':fmt(count);
+  const secondsText=seconds=>seconds.toFixed(1)+' s';
+  const gpuSlices=(snapshot.gpu_track||[]).filter(slice=>slice.end>slice.start);
+  // Mostly-prompt slices pause every lane but the prompt's own.
+  const holds=[];
+  for(const slice of gpuSlices){
+    if(slice.prompt_ms/1000/(slice.end-slice.start)<.5)continue;
+    const last=holds.at(-1);
+    if(last&&slice.start<=last.end+.01&&last.prompts.join()===slice.prompts.join())last.end=slice.end;
+    else holds.push({start:slice.start,end:slice.end,prompts:slice.prompts});
+  }
+  const overlaps=(block,hold)=>block.start<hold.end&&block.end>hold.start;
+  const holdsInLane=lane=>holds.filter(hold=>!blocks.some(block=>block.lane===lane&&hold.prompts.includes(block.id)&&overlaps(block,hold))&&blocks.some(block=>block.lane===lane&&overlaps(block,hold)))
+    .map(hold=>`<b class="hold" style="left:${xPercent(hold.start)}%;width:${xPercent(hold.end)-xPercent(hold.start)}%"></b>`).join('');
+  const gpuBars=gpuSlices.map(slice=>{
+    const spanMs=(slice.end-slice.start)*1000,left=xPercent(slice.start),width=xPercent(slice.end)-left;if(width<=0)return'';
+    const promptShare=Math.min(1,slice.prompt_ms/spanMs),decodeShare=Math.min(1-promptShare,slice.decode_ms/spanMs);
+    const promptIds=slice.prompts.map(id=>'#'+esc(id)).join(', ');
+    const tooltip=[`${secondsText(spanMs/1000)} of GPU time, ${Math.round((promptShare+decodeShare)*100)}% busy`,
+      slice.prompt_ms?`Prompt ${slice.chunks>1?fmt(slice.chunks)+' chunks':'chunk'}${promptIds?' for '+promptIds:''} · ${msText(slice.prompt_ms)}`:'',
+      slice.decode_ms?`Generating · ${fmt(slice.steps)} step${slice.steps===1?'':'s'} · ${msText(slice.decode_ms)}`:''].filter(Boolean).join('<br>');
+    return `<i style="left:${left}%;width:calc(${width}% + .5px);--c:${slice.prompts.length?requestColour(slice.prompts[0]):'var(--wt)'}" data-tip="${tooltip}"><s class="p" style="height:${promptShare*100}%"></s><s class="g" style="height:${decodeShare*100}%"></s></i>`}).join('');
+  const holdLabels=holds.filter(hold=>xPercent(hold.end)-xPercent(hold.start)>5&&hold.prompts.length).map(hold=>`<em style="left:${xPercent(hold.start)}%">#${esc(hold.prompts[0])}</em>`).join('');
+  const blockHtml=(block,lane)=>{
+    const left=xPercent(block.start),width=Math.max(.4,xPercent(block.end)-left),duration=Math.max(.001,block.end-block.start);
+    let prefillSeconds=0,decodeSeconds=0,waitSeconds=0,promptTokens=0,outputTokens=0;
+    for(const part of block.parts){
+      const length=part.end-part.start;
+      promptTokens=Math.max(promptTokens,part.prompt_to);outputTokens=Math.max(outputTokens,part.generated_to);
+      if(part.role==='prefill')prefillSeconds+=length;else if(part.role==='decode')decodeSeconds+=length;else waitSeconds+=length;
+    }
+    const shades=block.parts.filter(part=>part.role!=='decode'&&part.end>part.start).map(part=>`<i class="${part.role}" style="left:${(part.start-block.start)/duration*100}%;width:${(part.end-part.start)/duration*100}%"></i>`).join('');
+    const label=width>16?`#${esc(block.id)} · ${thousands(promptTokens)} in → ${thousands(outputTokens)} out`:width>4?`#${esc(block.id)}`:'';
+    const tooltip=[`#${esc(block.id)} · lane ${lane} · ${secondsText(duration)}`,`Prompt: ${fmt(promptTokens)} tokens${prefillSeconds?` · prefill ${secondsText(prefillSeconds)}`:''}`,
+      `Output: ${fmt(outputTokens)} tokens${decodeSeconds?` · decode ${secondsText(decodeSeconds)} · about ${fmt(outputTokens/decodeSeconds)} tok/s`:''}`,waitSeconds?`Waited ${secondsText(waitSeconds)}`:''].filter(Boolean).join('<br>');
+    return `<span class="blk${block.id===focus?' on':''}" style="left:${left}%;width:${width}%;--c:${requestColour(block.id)}" data-tip="${tooltip}">${shades}<em>${label}</em></span>`;
+  };
+  markup($('gantt')).html=Array.from({length:snapshot.lanes},(_,lane)=>`<div class="ln">Lane ${lane}</div><div class="lane">${holdsInLane(lane)}${blocks.filter(block=>block.lane===lane).map(block=>blockHtml(block,lane)).join('')}</div>`).join('')
+    +(gpuSlices.length?`<div class="ln gpu">GPU</div><div class="lane gpu" data-tip="What the GPU ran: dark is a chunk of a prompt, in that request&#x27;s colour; light is generating steps for every lane. The height is how busy the GPU was; empty is idle. While a prompt chunk runs, the other lanes pause: their tokens wait for it. Estimated from the server&#x27;s snapshots, to within a quarter second.">${gpuBars}${holdLabels}</div>`:'');
+  markup($('axis')).html=[span,span*3/4,span/2,span/4].map(seconds=>`<span>${+seconds.toFixed(1)} s ago</span>`).join('')+'<span>now</span>';
+  pauses(snapshot);
+}
+// A whole percent, never 0 for some or 100 for not all.
+const percentText=value=>value<1?'<1':value>99&&value<100?'>99':Math.round(value);
+function batchWidths(snapshot){
+  const byWidth=Object.entries(snapshot.batch_widths||{}).map(([name,count])=>[+name.replace(/\D/g,''),count]).filter(([width,count])=>width&&count>0).sort((a,b)=>a[0]-b[0]);
+  const totalPasses=byWidth.reduce((sum,[,count])=>sum+count,0);
+  const requestsText=width=>width===1?'1 request at a time':`${width} requests together`;
+  markup($('widths')).html=!totalPasses?'':byWidth.length===1?`Last minute: every generating step ran <b>${requestsText(byWidth[0][0])}</b>`
+    :'Last minute: '+byWidth.map(([width,count])=>`<b>${requestsText(width)}</b> ${percentText(count/totalPasses*100)}%`).join(' · ');
+}
+const TTFT_PARTS={own_prefill:'Its own prompt',other_prefill:"Other requests' prompts",unit_wait:'Waiting for a prompt turn',claim_wait:'Waiting for memory',decode:"Other requests' decode steps",rest:'Everything else'};
+const GAP_CAUSES={prefill_unit:'for prompt chunks',claim_wait:'waiting for memory',ssd_read:'reading from the SSD',pool_release:'freeing KV pages',replan:'replanning the batch',other:'other'};
+const SHADES=['var(--aqua)','var(--wt)','var(--draft)','var(--vis)','var(--st)','var(--scr)'];
+const msText=value=>value>=1000?(value/1000).toFixed(1)+' s':value>=10?fmt(value)+' ms':(+value||0).toFixed(1)+' ms';
+const readable=name=>esc(String(name).replace(/_/g,' '));
+function firstTokenTime(snapshot){
+  const metrics=snapshot.metrics,parts=Object.entries(metrics.ttft_parts||{}).map(([name,part],index)=>[name,part,index]);
+  const totalMs=parts.reduce((sum,[,part])=>sum+part.total,0);
+  const label=name=>TTFT_PARTS[name]||readable(name);
+  $('ttftsum').textContent=metrics.ttft_p50_ms?`median ${msText(metrics.ttft_p50_ms)} · 1 in 20 over ${msText(metrics.ttft_p95_ms)}`:'';
+  markup($('ttftbar')).html=totalMs?parts.map(([name,part,index])=>`<div style="width:${part.total/totalMs*100}%;background:${SHADES[index%SHADES.length]}" data-tip="${label(name)} · ${Math.round(part.total/totalMs*100)}% of first-token time"></div>`).join(''):'';
+  const shownParts=parts.filter(([,part])=>part.total/totalMs>=.005);
+  markup($('ttftrows')).html=totalMs?shownParts.map(([name,part,index])=>`<i class="sw" style="background:${SHADES[index%SHADES.length]}"></i><span>${label(name)}</span><span class="v">${percentText(part.total/totalMs*100)}% · ${msText(part.samples?part.total/part.samples:0)} avg</span>`).join(''):'<span class="mut" style="grid-column:1/-1">No first tokens yet.</span>';
+}
+// Long pauses between tokens since the engine started, by what ran instead.
+function pauses(snapshot){
+  const causes=Object.entries(snapshot.metrics.decode_gaps||{}).filter(([,cause])=>cause.gaps).sort((a,b)=>b[1].gaps-a[1].gaps);
+  const total=causes.reduce((sum,[,cause])=>sum+cause.gaps,0),threshold=msText(snapshot.scheduler.decode_gap_target_ms||500);
+  const causeText=name=>GAP_CAUSES[name]||readable(name);
+  markup($('pauses')).html=!total?`No pauses over ${threshold} between tokens since the engine started`
+    :`<b>${fmt(total)}</b> pause${total===1?'':'s'} over ${threshold} between tokens since the engine started · `
+     +(causes.length===1?`all ${causeText(causes[0][0])}`:causes.map(([name,cause])=>`${fmt(cause.gaps)} ${causeText(name)}`).join(' · '));
+}
+const agoText=time=>Math.round(latest.now-time)+' s ago';
+// Busy share over the window on a fixed 0–100% axis, one line per chip.
+function busyChart(snapshot,series){
+  const points=snapshot.rates.series,windowStart=snapshot.now-snapshot.window_s;
+  const xAt=time=>Math.max(0,(time-windowStart)/snapshot.window_s*100),yAt=share=>100-Math.min(1,Math.max(0,share))*100;
+  let svg='<line x1="0" x2="100" y1="0" y2="0" stroke="var(--bd)" vector-effect="non-scaling-stroke"/><line x1="0" x2="100" y1="50" y2="50" stroke="var(--bd)" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/><line x1="0" x2="100" y1="100" y2="100" stroke="var(--bd)" vector-effect="non-scaling-stroke"/>';
+  for(const [,shareOf,colour] of series){
+    let path='',lastTo=null;
+    // A gap of over 3 s between samples breaks the line.
+    for(const point of points){path+=(lastTo===null||point.start-lastTo>3?'M':'L')+xAt(point.end)+','+yAt(shareOf(point));lastTo=point.end}
+    svg+=`<path d="${path}" fill="none" stroke="${colour}" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`;
+  }
+  for(const point of points){
+    const tooltip=`${agoText(point.end)}<br>`+series.map(([name,shareOf])=>`${name}: ${Math.round(Math.min(1,shareOf(point))*100)}% busy`).join('<br>')+(point.gpu_prefill||point.gpu_decode?`<br><span class="mut">GPU on prompts ${Math.round(point.gpu_prefill*100)}%, generating ${Math.round(point.gpu_decode*100)}%</span>`:'');
+    svg+=`<rect x="${xAt(point.start)}" width="${Math.max(.3,xAt(point.end)-xAt(point.start))}" y="0" height="100" fill="transparent" data-tip="${esc(tooltip)}"/>`;
+  }
+  return `<div class="lc"><svg viewBox="0 0 100 100" preserveAspectRatio="none">${svg}</svg><span class="yl" style="top:0">100%</span><span class="yl" style="top:50%">50%</span><span class="yl" style="top:100%">0%</span></div><div class="xl"><span>1 min ago</span><span>now</span></div><div class="key" style="margin-top:12px">${series.map(([name,,colour])=>`<span><i class="sw" style="background:${colour}"></i>${name}</span>`).join('')}</div>`;
+}
+const REUSE_ENDS={prefix_end:'end of cached part',kv_without_state:'no saved state',nothing_matched:'no match',disk_read_failed:'SSD read failed'};
+function reuseEnds(counts){
+  const sorted=Object.entries(counts||{}).filter(([,count])=>count>0).sort((a,b)=>b[1]-a[1]);
+  if(!sorted.length)return'';
+  return `<div class="fig ends" data-tip="Where each request stopped reusing the cache, since the engine started: at the end of the part that was cached; where cached KV had no saved state to resume from; with nothing matching; or where reading it from the SSD failed.">Reuse stopped at: ${sorted.map(([name,count])=>`<b>${fmt(count)}</b> ${REUSE_ENDS[name]||readable(name)}`).join(' · ')}</div>`;
+}
+const ANE_STATES={split:'Splitting',off:'Off',stopped:'Stopped'};
+// The engine's reason for a stopped split (runtime/ops/AneFfn.cpp), told plainly.
+function aneWhy(ane){
+  const reason=String(ane.reason||'');
+  if(ane.state==='split'||!ANE_STATES[ane.state])return'';
+  const restart='It stays off until the model is restarted from the Splash app.';
+  let what;
+  const losing=reason.match(/([\d.]+) ms on the Neural Engine per (\d+)-row layer against ([\d.]+) ms on the GPU alone/);
+  if(ane.state==='off')what=/lora/i.test(reason)?'The split was never turned on: a LoRA adapter changes the FFN the Neural Engine would run.':reason?`The split was never turned on: ${esc(reason)}.`:'The split was never turned on for this model.';
+  else if(losing){
+    const [,ane_ms,rows,gpu_ms]=losing,slower=Math.round((ane_ms/gpu_ms-1)*100);
+    what=`<b>The engine stopped it by itself</b>: sharing the work with the Neural Engine was slower than the GPU alone (${esc(ane_ms)} ms against ${esc(gpu_ms)} ms per ${esc(rows)}-row layer, ${slower}% slower). The first time this happens the engine pauses the split for a few minutes and then tries again; when the retry is still slower, it stops. Another app using the GPU at the same time is the usual cause: the server log then shows “the GPU was busy with another process’s work”.`;
+  }
+  else if(/not finite/.test(reason))what='<b>The engine stopped it by itself</b>: the Neural Engine returned numbers that were not valid, so its results could not be trusted.';
+  else if(/did not finish|not submitted/.test(reason))what=`<b>The engine stopped it by itself</b>: a GPU command that the split was part of failed (${esc(reason)}).`;
+  else if(/unload|load again/.test(reason))what=`<b>The engine stopped it by itself</b>: its Neural Engine program could not be unloaded or loaded back after the server was idle (${esc(reason)}).`;
+  else what=`<b>The engine stopped it by itself</b>${reason?`: ${esc(reason)}`:''}.`;
+  return `<p class="note">${what}${ane.state==='stopped'?` The GPU now runs the whole prompt step alone. ${restart}`:''}</p>`;
+}
+function chips(snapshot){
+  const ane=snapshot.ane||{},rates=snapshot.rates||{series:[],totals:{}},totals=rates.totals,seconds=totals.seconds||0;
+  const stateTag=$('anestate');
+  stateTag.textContent=ANE_STATES[ane.state]||'';stateTag.style.display=ANE_STATES[ane.state]?'':'none';stateTag.className='state'+(ane.state==='split'?' on':'');stateTag.dataset.tip=esc(ane.reason||'');stateTag.style.cursor=ane.reason?'help':'default';
+  const aneOff=ane.state==='off'||ane.state==='stopped',busyShare=ms=>seconds?Math.min(1,ms/1000/seconds):0,percent=share=>Math.round(share*100)+'%';
+  const series=[['GPU',point=>point.gpu_prefill+point.gpu_decode,'var(--wt)']];if(!aneOff)series.push(['Neural Engine',point=>point.ane,'var(--aqua)']);
+  markup($('busy')).html=(rates.series.length<2?'<p class="empty">Collecting a few seconds…</p>'
+    :`<div class="big">${percent(busyShare((totals.gpu_prefill||0)+(totals.gpu_decode||0)))} <small>GPU</small>${aneOff?` <small>· Neural Engine ${ANE_STATES[ane.state].toLowerCase()}</small>`:` · ${percent(busyShare(totals.ane||0))} <small>Neural Engine</small>`}</div>`+busyChart(snapshot,series))+aneWhy(ane);
+  const promptTokens=(totals.reused||0)+(totals.computed||0);
+  markup($('reuse')).html=promptTokens?`<div class="big">${percent(totals.reused/promptTokens)} <small>came from the cache</small></div><div class="meter"><i style="width:${totals.reused/promptTokens*100}%;background:var(--aqua)" data-tip="Reused from the cache"></i><i style="flex:1;background:var(--wt)" data-tip="Computed"></i></div><div class="fig"><b>${fmt(totals.reused)}</b> reused · <b>${fmt(totals.computed)}</b> computed</div>${reuseEnds(snapshot.reuse_ends)}`
+    :'<p class="empty">No prompts in the last minute.</p>';
+  const tokensPerPass=totals.lane_passes?totals.generated/totals.lane_passes:0;
+  markup($('drafts')).html=totals.drafted?`<div class="big">${percent(totals.accepted/totals.drafted)} <small>kept</small></div><div class="meter"><i style="width:${totals.accepted/totals.drafted*100}%;background:var(--aqua)"></i></div><div class="fig"><b>${fmt(totals.accepted)}</b> of <b>${fmt(totals.drafted)}</b> guessed tokens were kept</div>`
+    +(tokensPerPass?`<div class="fig per" data-tip="Without the draft model, each pass of the main model makes 1 token. The draft guesses ahead; the main model checks the guesses in one pass and keeps those it agrees with, plus one token of its own. Counted for each request in a pass, over the last minute."><b>${tokensPerPass.toFixed(1)}</b> tokens per main-model pass</div>`:'')
+    :'<p class="empty">No drafting in the last minute.</p>';
+}
+function adapter(snapshot){
+  const lora=snapshot.adapter;
+  if(!lora){markup($('adapter')).html='';return}
+  const scale=lora.rank?(lora.rslora?lora.alpha/Math.sqrt(lora.rank):lora.alpha/lora.rank):0;
+  const aneText=snapshot.ane&&snapshot.ane.state==='off'&&/lora/i.test(snapshot.ane.reason||'')?'Off: the adapter changes the FFN':esc(snapshot.ane?.state||'unknown');
+  const acceptance=snapshot.metrics.draft_acceptance_rate;
+  markup($('adapter')).html=`<div class="adapter"><b>LoRA adapter</b> <span class="mut">${esc(lora.name)}</span><dl>
+    <dt>Rank</dt><dd>${fmt(lora.rank)} · alpha ${fmt(lora.alpha)} · scale ${scale.toFixed(2)}${lora.rslora?' (rsLoRA)':''}</dd>
+    <dt>Changes</dt><dd>${lora.targets.map(esc).join(', ')||'–'}</dd>
+    <dt>Trained on</dt><dd>${esc(lora.base_model||'–')}</dd>
+    <dt>File</dt><dd data-tip="The memory plan counts the adapter in the target weights">${byteSize(lora.file_bytes)}</dd>
+    <dt>Neural Engine</dt><dd>${aneText}</dd>
+    ${acceptance?`<dt>Draft</dt><dd>${Math.round(acceptance*100)}% accepted</dd>`:''}
+  </dl></div>`;
+}
+function memory(snapshot){
+  const plan=snapshot.memory,physical=plan.physical_bytes||1;
+  const parts=[[snapshot.adapter?'Target weights and LoRA adapter':'Target weights',plan.target_weights_bytes,'var(--wt)'],['Draft weights',plan.draft_weights_bytes,'var(--draft)'],['Vision weights',plan.vision_weights_bytes,'var(--vis)'],['Activations and reserves',plan.scratch_bytes,'var(--scr)'],['Recurrent state',plan.state_bytes,'var(--st)'],['Neural Engine split',plan.ane_bytes||0,'var(--ane)'],['KV cache',snapshot.kv.allocated_bytes,'var(--kv)']].filter(([,bytes])=>bytes>0);
+  const used=parts.reduce((sum,[,bytes])=>sum+bytes,0);
+  markup($('mem')).html=parts.map(([label,bytes,colour])=>`<div style="flex:0 0 ${bytes/physical*100}%;background:${colour}" data-tip="${label} · ${byteSize(bytes)}">${bytes/physical>.12?label:''}</div>`).join('');
+  markup($('memkey')).html=parts.map(([label,bytes,colour])=>`<span><i class="sw" style="background:${colour}"></i>${label} ${byteSize(bytes)}</span>`).join('')+`<span><i class="sw" style="background:repeating-linear-gradient(45deg,var(--side) 0 3px,var(--bd) 3px 6px)"></i>Rest of memory ${byteSize(Math.max(0,physical-used))}</span><span>of ${gigabytes(physical)}</span>`;
+}
+// The estimated page map: the engine's counts, each request's share from its tokens.
+let kvCells=[];
+function kvMap(snapshot){
+  const kv=snapshot.kv,canvas=$('kvmap'),context=canvas.getContext('2d');
+  const holders=snapshot.requests.filter(request=>request.pages_estimate>0&&request.role!=='awaiting');
+  const estimated=holders.reduce((sum,request)=>sum+request.pages_estimate,0),active=kv.pages_active;
+  // Shared prefix pages make the estimates add up to more than the active pages.
+  const scale=estimated>active&&estimated?active/estimated:1;
+  kvCells=holders.map(request=>({count:Math.round(request.pages_estimate*scale),kind:'request',id:request.id}));
+  const attributed=kvCells.reduce((sum,cell)=>sum+cell.count,0);
+  if(active>attributed)kvCells.push({count:active-attributed,kind:'other'});
+  kvCells.push({count:kv.pages_cache,kind:'cache'},{count:Math.max(0,kv.pages_allocated-active-kv.pages_cache),kind:'free'});
+  const allocated=Math.max(1,kv.pages_allocated),extentPages=kv.extent_pages||allocated;
+  $('kvsum').textContent=`${fmt(Math.ceil(allocated/extentPages))} extent${Math.ceil(allocated/extentPages)===1?'':'s'} of ${fmt(extentPages)} pages · ${byteSize(kv.allocated_bytes)}${scale<1?` · requests share about ${fmt(estimated-active)} pages of prefix`:''}`;
+  const width=canvas.clientWidth,pixelRatio=devicePixelRatio||1;
+  // The largest cell, 3 to 12 px, that keeps the map within 320 px.
+  let cellSize=12;while(cellSize>3&&Math.ceil(allocated/Math.floor(width/cellSize))*cellSize>320)cellSize--;
+  const perRow=Math.max(1,Math.floor(width/cellSize)),height=Math.ceil(allocated/perRow)*cellSize;
+  canvas.width=width*pixelRatio;canvas.height=height*pixelRatio;canvas.style.height=height+'px';context.scale(pixelRatio,pixelRatio);
+  const css=getComputedStyle(document.body),probe=document.createElement('i');document.body.append(probe);
+  // Turns a CSS colour such as light-dark() into one the canvas can paint.
+  const resolve=name=>{probe.style.color=css.getPropertyValue(name).trim();return getComputedStyle(probe).color};
+  const colours={other:resolve('--other'),cache:resolve('--cache'),free:resolve('--side'),background:resolve('--bg')};probe.remove();
+  const dimmed={request:id=>focus==null||focus===id?1:.15,other:()=>focus==null?1:.15,cache:()=>focus==null?1:.4,free:()=>1};
+  context.clearRect(0,0,width,height);
+  let page=0;
+  for(const cell of kvCells)for(let n=0;n<cell.count&&page<allocated;n++,page++){
+    const x=(page%perRow)*cellSize,y=Math.floor(page/perRow)*cellSize,side=cellSize-(cellSize>5?2:1);
+    context.globalAlpha=dimmed[cell.kind](cell.id);
+    context.fillStyle=cell.kind==='request'?requestColour(cell.id):colours[cell.kind];
+    context.fillRect(x,y,side,side);context.globalAlpha=1;
+    // A wider gap after each extent's last page.
+    if(extentPages&&page%extentPages===extentPages-1&&cellSize>4){context.fillStyle=colours.background;context.fillRect(x+side,y,cellSize-side,cellSize)}
+  }
+  canvas.dataset.perRow=perRow;canvas.dataset.cellSize=cellSize;
+}
+function cellAt(page){let start=0;for(const cell of kvCells){if(page<start+cell.count)return cell;start+=cell.count}return null}
+function ssd(snapshot){
+  const disk=snapshot.ssd;
+  if(!disk.limit_bytes){$('ssdsum').textContent=disk.off_reason?`off: ${disk.off_reason}`:'off';markup($('disk')).html='';markup($('moves')).html='';return}
+  $('ssdsum').textContent=`${byteSize(disk.used_bytes)} of ${byteSize(disk.limit_bytes)}${disk.persistent?' · kept across restarts':''}`;
+  const other=Math.max(0,disk.used_bytes-disk.kv_bytes-disk.spilled_bytes);
+  markup($('disk')).html=[['Prefix KV',disk.kv_bytes,'var(--aqua)'],['Spilled history',disk.spilled_bytes,'var(--wt)'],['States and other',other,'var(--st)']].map(([label,bytes,colour])=>`<div style="width:${bytes/disk.limit_bytes*100}%;background:${colour}" data-tip="${label} · ${byteSize(bytes)}"></div>`).join('');
+  const figures=[
+    [fmt(disk.kv_blocks),'Prefix pages stored now','Pages of prompt KV on the SSD right now, including those kept from earlier runs'],
+    [fmt(disk.kv_copies),'Backed up, still in RAM','Since start: pages written to the SSD while they also stay in memory'],
+    [fmt(disk.kv_demotions),'Moved to SSD to free RAM','Since start: pages written to the SSD and then dropped from memory'],
+    [fmt(disk.kv_restores),'Read back into RAM','Since start: pages loaded from the SSD into memory for a request'],
+    [disk.token_hit_rate?Math.round(disk.token_hit_rate*100)+'%':'–','Prompt tokens from cache','Share of prompt tokens served from the cache instead of computed'],
+    [fmt(disk.resource_suspensions),'Suspended for memory','Since start: times a request was paused until memory was free']];
+  markup($('moves')).html=figures.map(([value,label,tip])=>`<div data-tip="${esc(tip)}"><b>${esc(value)}</b><span>${label}</span></div>`).join('');
+  if(ssdLog.length){$('logbox').style.display='';markup($('log')).html=ssdLog.map(entry=>`<li>${esc(entry)}</li>`).join('')}
+}
+const KV_CELL_TEXT={request:id=>`#${esc(id)} (estimated)`,other:()=>'Other pages in use',cache:()=>'Prefix cache',free:()=>'Free'};
+const tipBox=$('tip');
+document.addEventListener('pointermove',event=>{
+  const target=event.target;let text='';
+  if(target.id==='kvmap'&&latest){
+    const rect=target.getBoundingClientRect(),cellSize=+target.dataset.cellSize,perRow=+target.dataset.perRow;
+    const page=Math.floor((event.clientY-rect.top)/cellSize)*perRow+Math.floor((event.clientX-rect.left)/cellSize);
+    const cell=cellAt(page);
+    if(cell&&page<latest.kv.pages_allocated)text=`Page ${fmt(page)} · extent ${fmt(Math.floor(page/(latest.kv.extent_pages||1)))}<br>`+KV_CELL_TEXT[cell.kind](cell.id);
+  }
+  else{const tipped=target.closest?.('[data-tip]');if(tipped)text=tipped.dataset.tip}
+  const card=target.closest?.('.card'),hovered=card?+card.dataset.r:null;
+  if(hovered!==focus){focus=hovered;render()}
+  if(text){tipBox.innerHTML=text;tipBox.style.display='block';tipBox.style.left=Math.min(event.clientX+14,innerWidth-tipBox.offsetWidth-8)+'px';tipBox.style.top=Math.min(event.clientY+16,innerHeight-tipBox.offsetHeight-8)+'px'}
+  else tipBox.style.display='none';
+});
+$('auth').addEventListener('submit',event=>{event.preventDefault();apiKey=$('key').value;poll()});
+$('pause').addEventListener('click',()=>{paused=!paused;$('pause').textContent=paused?'Resume':'Pause';document.body.classList.toggle('paused',paused);$('livetag').textContent=paused?'Paused':'Live';poll()});
+$('zoom').addEventListener('click',event=>{
+  const button=event.target.closest('button');if(!button)return;
+  windowSeconds=+button.dataset.w;
+  for(const choice of $('zoom').children)choice.classList.toggle('on',choice===button);
+  if(latest)timeline(latest);
+});
+new ResizeObserver(()=>latest&&kvMap(latest)).observe($('kvmap'));
+poll();
+}
+</script>
+</body>
+</html>
