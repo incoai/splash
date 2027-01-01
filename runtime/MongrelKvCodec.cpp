@@ -1963,7 +1963,9 @@ size_t checkedByteLen(std::initializer_list<uint64_t> factors, size_t limit, std
     }
   }
   if (acc > static_cast<uint64_t>(limit)) {
-    throw Error(ErrorKind::Validation, std::string(label) + " exceeds 256 MiB ceiling");
+    throw Error(ErrorKind::Validation,
+                std::string(label) + " byte size " + std::to_string(acc) + " exceeds " +
+                    std::to_string(limit) + " bytes");
   }
   return static_cast<size_t>(acc);
 }
@@ -2006,6 +2008,14 @@ struct ParsedMkkvPage final {
 ParsedMkkvPage parseMkkvDescriptors(std::span<const uint8_t> data, bool strictBoltGeometry) {
   size_t maxBlobBytes = static_cast<size_t>(1024ull * 1024ull * 1024ull);
   uint64_t maxDecodedBytes = 4ull * 1024ull * 1024ull * 1024ull;
+  uint64_t hardMaxBlobBytes = 4ull * 1024ull * 1024ull * 1024ull;
+  uint64_t hardMaxDecodedBytes = 16ull * 1024ull * 1024ull * 1024ull;
+#ifdef MK_HARD_MAX_PAGE_BYTES
+  hardMaxBlobBytes = static_cast<uint64_t>(MK_HARD_MAX_PAGE_BYTES);
+#endif
+#ifdef MK_HARD_MAX_DECODED_BYTES
+  hardMaxDecodedBytes = static_cast<uint64_t>(MK_HARD_MAX_DECODED_BYTES);
+#endif
 #ifdef MK_MAX_DECODED_BYTES
   {
     size_t mb = 0u, md = 0u;
@@ -2017,9 +2027,19 @@ ParsedMkkvPage parseMkkvDescriptors(std::span<const uint8_t> data, bool strictBo
     maxDecodedBytes = static_cast<uint64_t>(md);
   }
 #endif
+  auto formatCapHint = [](const char *varName, uint64_t requiredBytes, uint64_t hardMax) -> std::string {
+    if (requiredBytes > hardMax) {
+      return "exceeds hard maximum " + std::to_string(hardMax) + " bytes";
+    }
+    return std::string("set ") + varName + " to at least " + std::to_string(requiredBytes) +
+           " to override";
+  };
   if (data.size() > maxBlobBytes) {
+    const uint64_t req = static_cast<uint64_t>(data.size());
     throw Error(ErrorKind::Validation,
-                "MKKV page exceeds max_blob_bytes ceiling (set MONGRELKV_MAX_BLOB_BYTES to override)");
+                "MKKV page length " + std::to_string(req) + " exceeds " +
+                    std::to_string(maxBlobBytes) + " bytes (" +
+                    formatCapHint("MONGRELKV_MAX_BLOB_BYTES", req, hardMaxBlobBytes) + ")");
   }
   if (data.size() < MK_MKKV_HEADER_BYTES) {
     throw Error(ErrorKind::Validation, "MKKV header truncated");
@@ -2176,10 +2196,8 @@ ParsedMkkvPage parseMkkvDescriptors(std::span<const uint8_t> data, bool strictBo
 
     uint64_t layerFp32 = 0u;
     if (!mulU64Checked(nEl, 8u, layerFp32) ||
-        !addU64Checked(expandedFp32Bytes, layerFp32, expandedFp32Bytes) ||
-        expandedFp32Bytes > maxDecodedBytes) {
-      throw Error(ErrorKind::Validation,
-                  "MKKV expanded FP32 K+V bytes exceed max_decoded_bytes ceiling (set MONGRELKV_MAX_DECODED_BYTES to override)");
+        !addU64Checked(expandedFp32Bytes, layerFp32, expandedFp32Bytes)) {
+      throw Error(ErrorKind::Validation, "MKKV expanded FP32 K+V byte size overflow");
     }
 
     mk_mkkv_layer_view_t &lv = out.layers[i];
@@ -2220,6 +2238,13 @@ ParsedMkkvPage parseMkkvDescriptors(std::span<const uint8_t> data, bool strictBo
 
   if (pos != data.size()) {
     throw Error(ErrorKind::Validation, "MKKV trailing bytes after payload");
+  }
+  if (expandedFp32Bytes > maxDecodedBytes) {
+    throw Error(ErrorKind::Validation,
+                "MKKV expanded FP32 K+V size " + std::to_string(expandedFp32Bytes) + " exceeds " +
+                    std::to_string(maxDecodedBytes) + " bytes (" +
+                    formatCapHint("MONGRELKV_MAX_DECODED_BYTES", expandedFp32Bytes, hardMaxDecodedBytes) +
+                    ")");
   }
   return out;
 }

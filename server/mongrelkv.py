@@ -1256,9 +1256,14 @@ def _validate_mkkv_no_fp32_unpack(
     resolve_decoded = getattr(mk, "resolve_max_decoded_bytes", None)
     max_decoded = int(resolve_decoded()) if callable(resolve_decoded) else int(mk.MAX_DECODED_BYTES)
     if n_bytes > max_blob:
+        hard_max = int(getattr(mk, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if n_bytes > hard_max
+            else f"set MONGRELKV_MAX_BLOB_BYTES to at least {n_bytes} to override"
+        )
         raise mk.MongrelKVValidationError(
-            f"MKKV blob length {n_bytes} exceeds {max_blob} bytes "
-            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
+            f"MKKV blob length {n_bytes} exceeds {max_blob} bytes ({hint})"
         )
     if n_bytes < mk.MKKV_HEADER_BYTES:
         raise mk.MongrelKVValidationError(
@@ -1463,27 +1468,36 @@ def _validate_mkkv_no_fp32_unpack(
                 f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
             )
         total_decoded_bytes += n_el * 2 * 4
-        if total_decoded_bytes > max_decoded:
-            raise mk.MongrelKVValidationError(
-                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes "
-                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
-            )
         k_start = pos
         v_start = k_start + k_len
         ks_start = v_start + v_len
         vs_start = ks_start + ks_len
         pos = vs_start + vs_len
 
-        _validate_tensor_view(k_start, k_len, ks_start, ks_len, lq)
-        _validate_tensor_view(v_start, v_len, vs_start, vs_len, lq)
-        layers.append(
-            ValidatedMkkvLayer(layer_id=lid, head_dim=hd, is_global=exp_glob, quant=lq)
-        )
+        layers.append((lid, hd, exp_glob, lq, k_start, k_len, v_start, v_len, ks_start, ks_len, vs_start, vs_len))
 
     if pos != n_bytes:
         raise mk.MongrelKVValidationError(
             f"MKKV trailing bytes after payload: {n_bytes - pos} unexpected byte(s)"
         )
+    if total_decoded_bytes > max_decoded:
+        hard_max = int(getattr(mk, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if total_decoded_bytes > hard_max
+            else f"set MONGRELKV_MAX_DECODED_BYTES to at least {total_decoded_bytes} to override"
+        )
+        raise mk.MongrelKVValidationError(
+            f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes ({hint})"
+        )
+    validated_layers: list[ValidatedMkkvLayer] = []
+    for lid, hd, exp_glob, lq, k_start, k_len, v_start, v_len, ks_start, ks_len, vs_start, vs_len in layers:
+        _validate_tensor_view(k_start, k_len, ks_start, ks_len, lq)
+        _validate_tensor_view(v_start, v_len, vs_start, vs_len, lq)
+        validated_layers.append(
+            ValidatedMkkvLayer(layer_id=lid, head_dim=hd, is_global=exp_glob, quant=lq)
+        )
+    layers = validated_layers
 
     return ValidatedMkkvPage(
         version=version,
@@ -1979,10 +1993,15 @@ def prepare_mongrel_kv_prefix(
         resolve_decoded = getattr(mk, "resolve_max_decoded_bytes", None)
         max_decoded = int(resolve_decoded()) if callable(resolve_decoded) else int(mk.MAX_DECODED_BYTES)
         if agg_expanded_bytes > max_decoded:
+            hard_max = int(getattr(mk, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+            hint = (
+                f"exceeds hard maximum {hard_max} bytes"
+                if agg_expanded_bytes > hard_max
+                else f"set MONGRELKV_MAX_DECODED_BYTES to at least {agg_expanded_bytes} to override"
+            )
             raise APIError(
                 400,
-                f"composed MKKV expanded FP32 K+V bytes ({agg_expanded_bytes}) exceed {max_decoded}-byte ceiling "
-                f"(set MONGRELKV_MAX_DECODED_BYTES to override)",
+                f"composed MKKV expanded FP32 K+V bytes ({agg_expanded_bytes}) exceed {max_decoded}-byte ceiling ({hint})",
                 "invalid_mongrel_kv_page",
             )
 
