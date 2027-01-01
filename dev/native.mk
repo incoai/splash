@@ -79,6 +79,7 @@ $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
 $(METAL_TEST_ENV) $T/qwen4-kernels $(LIB)
 $T/qwen4-kernels $(LIB) bitwise
 $(METAL_TEST_ENV) $T/deepseek41-kernels $(LIB)
+$(METAL_TEST_ENV) $T/deepseek41-step $(LIB)
 $(METAL_TEST_ENV) $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target
 $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target bitwise
 $(METAL_TEST_ENV) $T/muse-glimmer-target $(LIB) dev/tests/fixtures/muse-glimmer-target
@@ -270,6 +271,7 @@ $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)
 $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)
 $T/deepseek41-kernels: dev/tests/engine/deepseek41_kernels_test.mm $(LIB)
+$T/deepseek41-step: dev/tests/engine/deepseek41_step_test.mm $(LIB)
 $T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/muse-glimmer-target: dev/tests/engine/muse_glimmer_target_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
 	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)

@@ -1,5 +1,8 @@
 #include "ops/LatentAttention.hpp"
 
+#include "metal/abi/LatentStepValues.h"
+#include "ops/FixedShapes.hpp"
+
 #include "ops/BufferExtent.hpp"
 
 #include <algorithm>
@@ -171,6 +174,81 @@ void LatentAttention::addLaneRows(metal::CommandGraph &graph, metal::MetalBuffer
   }
   graph.add("latent_lane_rows", std::move(bindings), params,
             {static_cast<uint32_t>((words + 63) / 64), static_cast<uint32_t>(rows), 1}, {64, 1, 1});
+}
+
+void LatentAttention::addStepScores(metal::CommandGraph &graph, metal::MetalBuffer q, const WindowLatents &window,
+                                    const CompressedKeys &compressed, metal::MetalBuffer indices,
+                                    metal::MetalBuffer counts, metal::MetalBuffer scores, uint32_t heads,
+                                    uint32_t keyStride, float scale, uint32_t rows, FixedShapes *fixed) {
+  // The kernels load 16 bytes at a time, so a layer's keys start on such a
+  // place in their extent.
+  if (!fitsStep(compressed.verify, compressed.planRows, heads, keyStride, rows) || !window.step ||
+      (window.ringSlots && !window.ring) || !compressed.pageTable || compressed.kv.offset % 16)
+    throw std::invalid_argument("invalid tiled latent attention scores");
+  requireBytes(q, uint64_t{rows} * heads * LATENT_ATTENTION_DIM * sizeof(uint16_t), "latent attention queries");
+  // A slot without a key reads the first step latent.
+  requireBytes(window.step, uint64_t{LATENT_ATTENTION_DIM} * sizeof(uint16_t), "latent attention window");
+  requireBytes(indices, uint64_t{rows} * keyStride * sizeof(uint32_t), "latent attention key indices");
+  requireBytes(counts, uint64_t{rows} * sizeof(uint32_t), "latent attention key counts");
+  requireBytes(scores, uint64_t{rows} * heads * keyStride * sizeof(float), "latent attention scores");
+  const metal::DispatchSize groups{rows, keyStride / 8, heads / 32}, threads{128, 1, 1};
+  if (const metal::MetalBuffer *record =
+          fixed && rows == 1 ? fixed->find({FixedShapes::word(scale), window.ringSlots, compressed.kv.offset})
+                             : nullptr) {
+    graph.add("latent_attention_step_scores_fixed",
+              {std::move(q), window.step, compressed.pageTable, std::move(indices), std::move(counts),
+               std::move(scores), window.ringSlots ? window.ring : window.step, *record},
+              groups, threads);
+    return;
+  }
+  const LatentScoresTiledParams params{{rows, heads, keyStride, scale, LATENT_STEP_SPLITS, window.ringSlots,
+                                        compressed.kv},
+                                       0};
+  graph.add("latent_attention_step_scores",
+            {std::move(q), window.step, compressed.pageTable, std::move(indices), std::move(counts), std::move(scores),
+             window.ringSlots ? window.ring : window.step},
+            params, groups, threads);
+}
+
+void LatentAttention::addStepValues(metal::CommandGraph &graph, metal::MetalBuffer scores, const WindowLatents &window,
+                                    const CompressedKeys &compressed, metal::MetalBuffer indices,
+                                    metal::MetalBuffer counts, metal::MetalBuffer sinks,
+                                    metal::MetalBuffer frequencies, metal::MetalBuffer positions,
+                                    metal::MetalBuffer rotated, uint32_t heads, uint32_t keyStride, uint32_t pairs,
+                                    uint32_t rows, FixedShapes *fixed) {
+  if (!fitsStep(compressed.verify, compressed.planRows, heads, keyStride, rows) || !window.step ||
+      (window.ringSlots && !window.ring) || !compressed.pageTable || splits(8) != LATENT_STEP_SPLITS)
+    throw std::invalid_argument("invalid latent attention values of a step");
+  if (!pairs || 2 * pairs > LATENT_ATTENTION_DIM)
+    throw std::invalid_argument("invalid latent attention rotation of a step");
+  // A slot without a key reads the first of the step's latents.
+  requireBytes(window.step, uint64_t{LATENT_ATTENTION_DIM} * sizeof(uint16_t), "latent attention window");
+  requireBytes(indices, uint64_t{rows} * keyStride * sizeof(uint32_t), "latent attention key indices");
+  requireBytes(counts, uint64_t{rows} * sizeof(uint32_t), "latent attention key counts");
+  requireBytes(scores, uint64_t{rows} * heads * keyStride * sizeof(float), "latent attention scores");
+  requireBytes(sinks, uint64_t{heads} * sizeof(float), "latent attention sinks");
+  requireBytes(frequencies, uint64_t{pairs} * sizeof(float), "latent rotation frequencies");
+  requireBytes(positions, uint64_t{rows} * sizeof(uint32_t), "latent rotation positions");
+  requireBytes(rotated, uint64_t{rows} * heads * LATENT_ATTENTION_DIM * sizeof(uint16_t), "latent rotation output");
+  const LatentStepParams params{rows, heads, keyStride, LATENT_STEP_SPLITS, window.ringSlots, pairs, 1,
+                                  compressed.kv};
+  // Eight heads a threadgroup, each two heads of one split by fused steps.
+  const metal::DispatchSize groups{rows, heads / 8, LATENT_ATTENTION_DIM / LATENT_STEP_VALUES}, threads{256, 1, 1};
+  if (const metal::MetalBuffer *record = fixed && rows == 1 && heads == 64 && pairs == 32
+                                             ? fixed->find({0, window.ringSlots, compressed.kv.offset})
+                                             : nullptr) {
+    graph.add("latent_attention_step_values_fixed",
+              {std::move(scores), window.step, compressed.pageTable, std::move(indices), std::move(counts),
+               std::move(sinks), window.ringSlots ? window.ring : window.step, std::move(frequencies),
+               std::move(positions), std::move(rotated), *record},
+              groups, threads);
+    return;
+  }
+  graph.add("latent_attention_step_values",
+            {std::move(scores), window.step, compressed.pageTable, std::move(indices), std::move(counts),
+             std::move(sinks), window.ringSlots ? window.ring : window.step, std::move(frequencies),
+             std::move(positions), std::move(rotated)},
+            params, groups, threads);
 }
 
 } // namespace splash::ops

@@ -5,6 +5,7 @@
 #include "metal/abi/MoE.h"
 #include "metal/abi/TrellisMoe.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/FixedShapes.hpp"
 #include "ops/Trellis.hpp"
 
 #include <algorithm>
@@ -367,6 +368,19 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
   return group;
 }
 
+// Whether a step's routing may take MoE::addFewRoutes: the step names its live rows and a counter, fits its kernels and
+// one tile an expert, and the block is a resident one of DeepSeek-V4.1's routing with a BF16 router of their size.
+bool fewRoutes(const MoePlan &plan, const BlockMoeWeights &weights, const MoeBuffers &buffers) {
+  const MoeShape shape = plan.shape();
+  const QuantizedSegment &router = weights.router;
+  return buffers.lanes && buffers.liveRows && buffers.liveRows <= plan.rows() && buffers.arrivals &&
+         plan.rows() <= MOE_FEW_ROWS && plan.rows() <= plan.tileRows() && !weights.stream &&
+         !weights.gate.routed.isTrellis() && router.isFloat() && router.formatId == GGUF_FMT_BF16 &&
+         shape.hiddenSize == MOE_FEW_INPUTS && shape.experts == MOE_FEW_EXPERTS &&
+         shape.expertsPerToken <= MOE_FEW_TOP_K && shape.router == MoeRouter::SqrtSoftplusNormalized &&
+         shape.selectionBias && shape.sharedSlices == 1 && !shape.sharedGate;
+}
+
 void addGather(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan) {
   if (plan.readsInPlace()) return;
   const MoeShape shape = plan.shape();
@@ -488,6 +502,25 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const uint32_t lanes = group.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
+  if (fewRoutes(plan, weights, buffers)) {
+    // The parts' sums take the intermediate, which the gate/up pass writes later.
+    MoE::addFewRoutes(graph, {.input = buffers.input,
+                              .router = weights.router.plane0,
+                              .selectionBias = weights.selectionBias,
+                              .laneRows = buffers.laneRows,
+                              .partials = scratch.expertIntermediate,
+                              .arrivals = buffers.arrivals,
+                              .scores = scratch.groupedInput,
+                              .selectedExperts = scratch.selectedExperts,
+                              .routingWeights = scratch.routingWeights,
+                              .tileDescriptors = scratch.tileDescriptors,
+                              .tileCount = scratch.tileCount,
+                              .groupedRoutes = scratch.groupedRoutes,
+                              .routeRows = scratch.routeRows,
+                              .params = {group, buffers.liveRows, shape.routedScale}},
+                      buffers.fixed);
+    return;
+  }
   // A decode step's selection of a streamed block takes its prior; a prompt chunk's stays exact.
   const MoeRoutePrior prior = lanes && weights.stream ? weights.routePrior : MoeRoutePrior{};
   MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
@@ -596,6 +629,58 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   if (shape.sharedGate) bindings.insert(bindings.end(), {input, sharedScalarGate.plane0});
   bindings.insert(bindings.end(), {selected, routingWeights});
   graph.add(select, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});
+}
+
+namespace {
+// The simdgroups of a threadgroup of the few rows' routing, each a tile of 8 of the router's columns. A lane's weights
+// load in two halves: at one row a layer takes 8.8 us on an M5 Ultra, 13.6 with all at once.
+constexpr uint32_t kFewRoutesSimdgroups = 4;
+} // namespace
+
+void MoE::addFewRoutes(metal::CommandGraph &graph, const MoeFewRoutes &routes, FixedShapes *fixed) {
+  const MoeFewRoutes &r = routes;
+  const MoeGroupParams &group = r.params.group;
+  const uint32_t live = r.params.live;
+  if (!live || live > group.rows || group.rows > MOE_FEW_ROWS || group.rows > group.tile_rows || !group.top_k ||
+      group.top_k > MOE_FEW_TOP_K || group.experts != MOE_FEW_EXPERTS || !group.lanes ||
+      group.lanes > SPLASH_MAXIMUM_BATCH_WIDTH || group.streamed || group.shared_apart)
+    throw std::invalid_argument("invalid MoE routing of a few rows");
+  const uint64_t routed = uint64_t{group.rows} * (group.top_k + 1) * sizeof(uint32_t);
+  const uint64_t tiles = uint64_t{live} * group.top_k + 1;
+  requireBytes(r.input, uint64_t{live} * MOE_FEW_INPUTS * sizeof(uint16_t), "MoE few routes input");
+  requireBytes(r.router, uint64_t{MOE_FEW_EXPERTS} * MOE_FEW_INPUTS * sizeof(uint16_t), "MoE few routes router");
+  requireBytes(r.selectionBias, uint64_t{MOE_FEW_EXPERTS} * sizeof(float), "MoE few routes bias");
+  requireBytes(r.laneRows, uint64_t{group.lanes} * sizeof(SplashLaneRows), "MoE few routes lane rows");
+  requireBytes(r.partials, uint64_t{moe_few_partials(live)} * sizeof(float), "MoE few routes partial");
+  requireBytes(r.arrivals, sizeof(uint32_t), "MoE few routes counter");
+  requireBytes(r.scores, rowBytes(live, SPLASH_MOE_WIDE_EXPERT_SLOTS, MOE_FEW_EXPERTS, sizeof(float)),
+               "MoE few routes score");
+  requireBytes(r.selectedExperts, routed, "MoE few routes expert");
+  requireBytes(r.routingWeights, routed, "MoE few routes weight");
+  requireBytes(r.tileDescriptors, tiles * sizeof(MoeTileDescriptor), "MoE few routes tile");
+  requireBytes(r.tileCount,
+               sizeof(MoeTileCount) +
+                   (group.chained ? tiles * moe_chained_tile_words(group.down_columns) * sizeof(uint32_t) : 0),
+               "MoE few routes tile count");
+  requireBytes(r.groupedRoutes, routed, "MoE few routes grouped route");
+  requireBytes(r.routeRows, routed, "MoE few routes route row");
+  const metal::DispatchSize threads{32 * kFewRoutesSimdgroups, 1, 1};
+  const metal::DispatchSize parts{MOE_FEW_EXPERTS / MOE_FEW_COLUMNS / kFewRoutesSimdgroups, MOE_FEW_PARTS, 1};
+  if (const metal::MetalBuffer *record =
+          fixed && live == 1 && group.lanes == 1
+              ? fixed->find({group.rows, group.top_k, group.experts, group.gate_up_columns, group.down_columns,
+                             group.lanes, group.chained, FixedShapes::word(r.params.scale)})
+              : nullptr) {
+    graph.add("moe_few_routes_fixed",
+              {r.input, r.router, r.partials, r.arrivals, r.selectionBias, r.scores, r.selectedExperts,
+               r.routingWeights, r.tileDescriptors, r.tileCount, r.groupedRoutes, r.routeRows, r.laneRows, *record},
+              parts, threads);
+    return;
+  }
+  graph.add("moe_few_routes_rows",
+            {r.input, r.router, r.partials, r.arrivals, r.selectionBias, r.scores, r.selectedExperts,
+             r.routingWeights, r.tileDescriptors, r.tileCount, r.groupedRoutes, r.routeRows, r.laneRows},
+            r.params, parts, threads);
 }
 
 uint32_t MoE::expertLoadGroups(const MoeExpertLoadParams &params) noexcept {

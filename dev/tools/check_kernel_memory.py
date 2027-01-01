@@ -52,7 +52,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread adds to or multiplies its own elements",
     ),
     (
-        "engram_gate hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* mhc_post"
+        "engram_gate* hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* mhc_post"
         " ngram_embedding_conv* stream_mix stream_mix_f32",
         "streams",
         "each thread rewrites its own elements",
@@ -61,6 +61,16 @@ OWN: tuple[tuple[str, str, str], ...] = (
     (
         "muse_glimmer_vision_rope",
         "qk",
+        "each thread rewrites the two values of its own pair",
+    ),
+    (
+        "latent_index_lists* latent_index_scores_tiles*",
+        "unknown",
+        "a lane hands its simdgroup the address of a page's keys, which this kernel only reads",
+    ),
+    (
+        "latent_query_rotate",
+        "q",
         "each thread rewrites the two values of its own pair",
     ),
     (

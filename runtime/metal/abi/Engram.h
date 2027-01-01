@@ -14,6 +14,8 @@
 #include "metal/abi/ManifoldHyperConnection.h"
 
 #define ENGRAM_THREADS 256u
+// The width engram_gate_wide is compiled for, DeepSeek-V4.1-Flash's.
+#define ENGRAM_WIDE_HIDDEN 5120u
 
 struct EngramParams {
   uint32_t rows;

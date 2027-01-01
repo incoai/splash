@@ -21,7 +21,7 @@ constant constexpr ushort kMatrixRuns = GGUF_COLUMN_COLUMNS / MatmulLaneQuads::S
 
 // Sums groups g_begin, g_begin + stride, ... of K for the 32 columns from `column0`. For each fragment f it calls
 // fold(f, elements), and elements(write) hands write(row, column, sum) the lane's sums, row within the fragment.
-template <class F, ushort Rows, class Fold>
+template <class F, ushort Rows, ushort InputGroups = 1, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
@@ -36,9 +36,10 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   matmul2d<descriptor, execution_simdgroup> op;
   // Static extents: no bounds to check.
   device bfloat *rows = const_cast<device bfloat *>(x);
-  const array<int, 2> strides{1, int(input_size)};
+  const array<int, 2> strides{1, int(input_size * InputGroups)};
   const auto step = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size, extents<int, depth, height>(), strides);
+    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size * InputGroups,
+                  extents<int, depth, height>(), strides);
   };
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();

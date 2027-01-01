@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/MoeFewRoutes.h"
 #include "metal/abi/Trellis.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -19,6 +20,8 @@
 #include <vector>
 
 namespace splash::ops {
+
+class FixedShapes;
 
 // Both select by score, the lower expert id among equals. SigmoidNormalized weighs by sigmoid(score)
 // over the selected experts' sum plus 1e-20, in fp32. SqrtSoftplusNormalized (DeepSeek-V4.1's) is always biased: it
@@ -447,6 +450,12 @@ struct MoeBuffers final {
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
   metal::MetalBuffer routerInput{}; // none: input
+  // A decode step whose lanes' rows all lie in its first `liveRows`, and a counter, zero before and after each
+  // dispatch: its routing may then take MoE::addFewRoutes. 0 and none for any other step.
+  uint32_t liveRows = 0;
+  metal::MetalBuffer arrivals{};
+  // The records of the kernels with their shapes in their code, for a step that runs them.
+  FixedShapes *fixed = nullptr;
 };
 
 // What moe_combine reads (kernels/shared/moe.metal).
@@ -458,6 +467,16 @@ struct MoeCombine final {
   MoeCombineParams params{};
 };
 
+// What MoE::addFewRoutes reads, a step's rows and lane rows (MoeBuffers) with its block's BF16 router and selection
+// bias; the scratch it takes, the parts' sums (moe_few_partials fp32 values) and a counter, zero before and after; and
+// what it writes, the scores in rows of SPLASH_MOE_WIDE_EXPERT_SLOTS and the selection's and the grouping's outputs
+// (MoeScratch).
+struct MoeFewRoutes final {
+  metal::MetalBuffer input, router, selectionBias, laneRows;
+  metal::MetalBuffer partials, arrivals;
+  metal::MetalBuffer scores, selectedExperts, routingWeights, tileDescriptors, tileCount, groupedRoutes, routeRows;
+  MoeFewRoutesParams params{};
+};
 struct MoE final {
   // 1 to SPLASH_PREFILL_EXPERT_ROWS rows.
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
@@ -467,6 +486,15 @@ struct MoE final {
                          const BlockMoeWeights &weights, const MoePlan &plan);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
+  // The routing of a decode step of at most MOE_FEW_ROWS rows by a router of
+  // MOE_FEW_EXPERTS experts over MOE_FEW_INPUTS inputs
+  // (SqrtSoftplusNormalized, one ungated shared slice), in one dispatch: the
+  // bits addRoutes and the verified grouping write for every row in a lane
+  // and every row's shared expert. Only the first params.live rows may lie in
+  // a lane; the selected experts and weights of the other rows' routed
+  // routes, which no pass reads, stay unwritten. With `fixed`, one lane's one
+  // row runs by moe_few_routes_fixed, which has it in its code.
+  static void addFewRoutes(metal::CommandGraph &graph, const MoeFewRoutes &routes, FixedShapes *fixed = nullptr);
   // Separate steps for callers that supply a computed expert result before combining.
   static void addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers,
                                const BlockMoeWeights &weights, const MoePlan &plan);

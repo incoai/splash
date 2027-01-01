@@ -4,6 +4,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/GgufInputs.h"
 #include "metal/abi/Trellis.h"
 #include "ops/KernelCalibration.hpp"
 #include "ops/Weights.hpp"
@@ -14,6 +15,7 @@
 #include <compare>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -52,6 +54,12 @@ struct FloatProjection final {
 // Consecutive projections of one value type and plan share a dispatch, up to GGUF_FLOAT_PROJECTIONS of them.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
                   uint32_t rows, FloatOutput type);
+// Two projections of BF16 rows into fp32 on the Simdgroup tile in one dispatch, each of `rows` rows of its own input,
+// whose outputs are those of their own dispatches: DeepSeek-V4.1's indexer's head weights and queries. Neither may read
+// what the other writes. False, and no graph node added, where either is of another format or tile.
+[[nodiscard]] bool addGgufFloatPair(metal::CommandGraph &graph, const std::array<metal::MetalBuffer,
+                                    GGUF_INPUTS> &inputs,
+                                    const std::array<FloatProjection, GGUF_INPUTS> &projections, uint32_t rows);
 
 struct LinearMatrix final {
   uint32_t outputSize = 0;
@@ -357,6 +365,17 @@ struct Int8PathsTaken final {
   }
 };
 
+// The records of the kernels with their shapes in their code (FixedShapes.hpp).
+class FixedShapes;
+
+// How a projection's outputs turn (Linear::addProjectionTurned): its rows are vectors of `width` values, and of each
+// the last `pairs` pairs of values turn by the row's position (u32 [rows]) times the pair's frequency (fp32 [pairs]),
+// as LatentRotation::addQuery turns them.
+struct QueryTurn final {
+  metal::MetalBuffer frequencies, positions;
+  uint32_t width = 0, pairs = 0;
+};
+
 // Plans and dispatches projections for one device, precision choice and kind of step.
 class Linear final {
 public:
@@ -374,6 +393,55 @@ public:
   [[nodiscard]] LinearPlan plan(const Projection &projection, uint32_t rows,
                                 LinearEpilogue epilogue = LinearEpilogue::None, const Projection *gate = nullptr,
                                 uint32_t chunkRows = 0) const;
+  // Use one matrix dispatch when every group has the same unmodified plan. On a mismatch no graph nodes are added.
+  [[nodiscard]] bool addGroupedOutput(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                                      std::span<const Projection> groups, const metal::MetalBuffer &output,
+                                      uint32_t rows, const LinearScratch &scratch, uint32_t planRows = 0) const;
+  // Two projections of the same input rows in one dispatch, each on its own plan at `rows` rows of a chunk of
+  // `planRows` (0: `rows`), whose bits it computes: DeepSeek-V4.1's kv and first query projection. False, and no graph
+  // node added, where either has no plain unmodified matrix plan of one fragment or the rows are more than a decode
+  // lane's (addProjection then runs each).
+  [[nodiscard]] bool addInputs(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                               std::array<const Projection *, GGUF_INPUTS> projections,
+                               const std::array<metal::MetalBuffer, GGUF_INPUTS> &outputs, uint32_t rows,
+                               uint32_t planRows = 0) const;
+  // The matrix of a projection whose dispatch at `rows` rows of a chunk of `planRows` (0: `rows`) would be a
+  // gguf_matrix_a_m16 of whole K, for a kernel that computes its tiles beside other work (ops::LatentIndexLists); none
+  // where its plan is another. The dispatch then needs specializeMatrix.
+  struct MatrixTile final {
+    metal::MetalBuffer plane0, plane1, meta;
+    GgufColumnParams params{};
+  };
+  [[nodiscard]] std::optional<MatrixTile> matrixTile(const Projection &projection, const metal::MetalBuffer &input,
+                                                     const metal::MetalBuffer &output, uint32_t rows,
+                                                     uint32_t planRows = 0) const;
+  static void specializeMatrix(metal::CommandGraph &graph, const GgufColumnParams &params);
+  // addProjection's bits for one live row of a plan of `planRows` (0: one row), from a kernel with the matrix's sizes
+  // in its code (gguf_matrix_a_fixed_*). False, and no graph node added, for any other rows, sizes or plan.
+  [[nodiscard]] bool addProjectionFixed(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                                        const Projection &projection, const metal::MetalBuffer &output, uint32_t rows,
+                                        uint32_t planRows = 0) const;
+  // addGroupedOutput's bits where its plan is DeepSeek-V4.1's, Q5_K matrices in four K partitions, from a threadgroup
+  // a column tile, which walks the tile's partitions itself (kernels/decode/linear_gguf_output8.metal). Only the tiles
+  // of which some cores would get one more than others are split as in addGroupedOutput, and meet in the scratch's
+  // partials and counters. False, and no graph node added, for any other plan, which addGroupedOutput then runs.
+  // `fixed` runs one live row by the kernel
+  // with the parameters in its code, other rows as ever.
+  [[nodiscard]] bool addGroupedOutputFold(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                                          std::span<const Projection> groups, const metal::MetalBuffer &output,
+                                          uint32_t rows, const LinearScratch &scratch, uint32_t planRows = 0,
+                                          bool fixed = false) const;
+  // addProjection's bits and then LatentRotation::addQuery's over its output, of `rows` live rows of a plan of
+  // `planRows` (0: `rows`), in one dispatch whose threadgroups turn their columns before they store them:
+  // DeepSeek-V4.1's second query projection (kernels/decode/linear_gguf_query_turned.metal). False, and no graph node
+  // added, where the plan is not a plain unmodified matrix plan of one fragment, a head or its turned columns are not
+  // whole column tiles, or a buffer is short; the caller then adds the two. With `fixed`, one live row of the model's
+  // sizes runs the same by
+  // gguf_matrix_query_turned_fixed, which has them in its code.
+  [[nodiscard]] bool addProjectionTurned(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                                         const Projection &projection, const metal::MetalBuffer &output,
+                                         const QueryTurn &turn, uint32_t rows, const LinearScratch &scratch,
+                                         uint32_t planRows = 0, FixedShapes *fixed = nullptr) const;
   // The rows a step of `rows` rows must bind: the most any of its plans for the shape stores.
   [[nodiscard]] uint32_t storageRows(uint32_t rows, ProjectionShape shape) const;
   // The gate scratch of any gate/up of up to `maximumRows` rows: one buffer for the whole command, not one a lane.

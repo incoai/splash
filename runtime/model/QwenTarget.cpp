@@ -119,6 +119,10 @@ void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &
 
 void QwenTarget::startVerifyReads() {}
 
+uint32_t QwenTarget::openVerify(const ops::StepRows &) { return 0; }
+
+void QwenTarget::finishVerifyReads() {}
+
 std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const { return {}; }
 
 void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) const {}

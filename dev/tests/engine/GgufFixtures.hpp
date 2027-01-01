@@ -715,6 +715,22 @@ inline std::vector<Tensor> deepseekTensors(const model::QwenTargetDimensions &g,
   return tensors;
 }
 
+// deepseekTensors with random values, the quantized ones of a model's magnitudes, so that a forward stays finite.
+inline std::vector<Tensor> deepseekRandomTensors(const model::QwenTargetDimensions &g, uint32_t seed) {
+  std::vector<Tensor> tensors = deepseekTensors(g);
+  std::mt19937 rng(seed);
+  for (Tensor &tensor : tensors) {
+    const uint64_t columns = tensor.dims.front();
+    uint64_t rows = 1;
+    for (size_t i = 1; i < tensor.dims.size(); ++i) rows *= tensor.dims[i];
+    const uint32_t format = gguf_format_of(tensor.type);
+    tensor.data = format == GGUF_FMT_COUNT
+                      ? floatValues(columns * rows, ++seed)
+                      : gguf_reference::makeNative(Fmt(format), uint32_t(rows), uint32_t(columns), rng);
+  }
+  return tensors;
+}
+
 // The metadata of a GGUF of the DeepSeek-V4.1 geometry: the sizes every architecture's states, the family's
 // own, the layers of each role as ids, each layer's compress ratio (and,
 // after them, its draft layers'), each layer's SwiGLU clamps, its RoPE's YaRN

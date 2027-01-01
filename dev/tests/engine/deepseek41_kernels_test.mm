@@ -33,7 +33,8 @@
 //   fewer are above -inf) and the candidate blocks: each block's highest
 //   score, the last reached block forced, the top blocks, and a later layer's
 //   scores kept to them, also at the model's shape past 65,536 groups in the
-//   block scratch of a piece of the indexer's rows;
+//   block scratch of a piece of the indexer's rows. Compact selection through
+//   the page table returns the dense reference's group IDs, none on padding;
 // - DSpark's Markov step (kernels/decode/dspark.metal): each lane's token,
 //   the argmax of its logits plus its Markov bias, the lower id among ties,
 //   and its confidence; and its trees, each lane's chain of its proposals or
@@ -236,7 +237,14 @@ void manifoldHyperTest(MetalBackend &backend, uint32_t rows) {
   MetalBuffer mixes = scratch(backend, uint64_t{rows} * kMixes * sizeof(float));
   MetalBuffer chunks = scratch(backend, ops::ManifoldHyperConnection::mixScratchBytes(kShape, rows));
   MetalBuffer input = scratch(backend, uint64_t{rows} * kHidden * sizeof(uint16_t));
+  // Use unrelated previous weights so reading the new mix cannot pass.
+  MetalBuffer previous = upload(backend, randoms(rng, size_t(rows) * kMixes, 0.5f));
+  MetalBuffer reference = scratch(backend, input.sizeBytes()), combined = scratch(backend, input.sizeBytes());
+  MetalBuffer next = scratch(backend, mixes.sizeBytes());
   CommandGraph graph;
+  ops::ManifoldHyperConnection::addPreNorm(graph, streamBuffer, previous, normBuffer, reference, kShape, rows);
+  ops::ManifoldHyperConnection::addMixAndPreNormAhead(graph, streamBuffer, fnBuffer, scaleBuffer, baseBuffer, chunks,
+                                                 next, previous, normBuffer, combined, kShape, rows);
   ops::ManifoldHyperConnection::addMix(graph, streamBuffer, fnBuffer, scaleBuffer, baseBuffer, chunks, mixes, kShape,
                                        rows);
   ops::ManifoldHyperConnection::addPreNorm(graph, streamBuffer, mixes, normBuffer, input, kShape, rows);
@@ -282,6 +290,9 @@ void manifoldHyperTest(MetalBackend &backend, uint32_t rows) {
       }
   }
   const std::string at = "manifold hyper-connection, " + std::to_string(rows) + " rows: ";
+  check(std::memcmp(next.contents(), mixes.contents(), size_t(rows) * kMixes * sizeof(float)) == 0 &&
+            std::memcmp(combined.contents(), reference.contents(), size_t(rows) * kHidden * sizeof(uint16_t)) == 0,
+        at + "combined mix and previous pre-norm match separate dispatches bitwise");
   check(mixError < 2e-5, at + "pre, post and Sinkhorn comb within 2e-5 of fp64 (" + scientific(mixError) + ")");
   check(balanced, at + "every comb column sums to 1");
   check(inputMisses == 0, at + "pre sum, RMS norm and weights within a bf16 step");
@@ -854,6 +865,26 @@ void latentRotationTest(MetalBackend &backend, const std::string &name, const op
                            rows);
   run(backend, graph);
   const std::vector<uint16_t> got = download<uint16_t>(output, values);
+  if (floatInput && shape.normalize && shape.rounding == ops::LatentRounding::Fp4E4m3Scale) {
+    MetalBuffer expected = scratch(backend, values * sizeof(uint16_t));
+    MetalBuffer normalized = scratch(backend, values * sizeof(uint16_t));
+    CommandGraph fused;
+    ops::LatentRotation::add(fused, inputBuffer, true, normBuffer, freqBuffer, positionBuffer, expected,
+                             {1, width, 0, false, ops::LatentRounding::None, true, shape.normEpsilon}, rows);
+    ops::LatentRotation::add(fused, inputBuffer, true, normBuffer, freqBuffer, positionBuffer, output, shape,
+                             rows, normalized);
+    run(backend, fused);
+    check(download<uint16_t>(normalized, values) == download<uint16_t>(expected, values),
+          "fused normalized values match every bf16 bit");
+    check(download<uint16_t>(output, values) == got, "fused compression matches every bf16 bit");
+  }
+  if (!floatInput && !shape.normalize && !shape.inverse && shape.rounding == ops::LatentRounding::None) {
+    CommandGraph inPlace;
+    ops::LatentRotation::addQuery(inPlace, inputBuffer, freqBuffer, positionBuffer, shape.vectors, width,
+                                  shape.ropePairs, rows);
+    run(backend, inPlace);
+    check(download<uint16_t>(inputBuffer, values) == got, "query rotation in place matches every bf16 bit");
+  }
   size_t exact = 0, beyondStep = 0;
   for (uint32_t r = 0; r < rows; ++r)
     for (uint32_t vector = 0; vector < shape.vectors; ++vector) {
@@ -967,12 +998,13 @@ void indexScoresTest(MetalBackend &backend, uint32_t ratio) {
 // verify's few rows or a prefill's many, whose attention multiplies in
 // simdgroup matrices; its pages spread over extents in a pool of two layers,
 // the second the source's.
+template <uint32_t committed = 301, uint32_t topK = 100>
 void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
-  constexpr uint32_t committed = 301, ratio = 2;
+  constexpr uint32_t ratio = 2;
   const uint32_t end = committed + rows, groups = end / ratio;
   constexpr uint32_t pageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
   const uint32_t pages = (end + pageTokens - 1) / pageTokens;
-  constexpr uint32_t indexHeads = 32, indexDim = LATENT_INDEX_DIM, topK = 100, keyStride = kWindow + topK;
+  constexpr uint32_t indexHeads = 32, indexDim = LATENT_INDEX_DIM, keyStride = kWindow + topK;
   const kv::Layout layout{.attentionLayers = 2, .kvHeads = 1, .headDimension = kLatent,
                           .format = kv::Format::BFloat16, .valuesTokenMajor = true};
   const auto spread = test::HostKvExtents::spread(pages);
@@ -1107,21 +1139,41 @@ void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
               sinkBuffer = upload(backend, sinks);
   const uint64_t outBytes = uint64_t{rows} * kHeads * kLatent * 4;
   MetalBuffer fromPages = scratch(backend, outBytes), fromPools = scratch(backend, outBytes);
-  {
+  // Check the full shape and a lone anchor. The pool uses the original
+  // eight-head kernel and also checks that padded rows stay zero.
+  std::vector<std::vector<uint32_t>> cases;
+  for (uint32_t live : rows == 8 ? std::vector<uint32_t>{1, 3, rows} : std::vector<uint32_t>{rows}) {
+    auto liveCounts = gotCounts;
+    std::fill(liveCounts.begin() + live, liveCounts.end(), 0u);
+    cases.push_back(liveCounts);
+  }
+  if (rows == 8 && keyStride == 640) {
+    // Short prefixes exercise empty splits, incomplete score pairs and
+    // gather tails around four and 32 keys per split. Only row zero has
+    // all 640 indices. Cross the window into paged keys in the last case.
+    cases.push_back({1, 2, 3, 4, 7, 8, 9, 0});
+    cases.push_back({640, 31, 32, 33, 63, 64, 65, 0});
+    cases.push_back({639, 127, 128, 129, 130, 131, 0, 0});
+  }
+  for (const auto &liveCounts : cases) {
+    std::string suffix = " with key counts";
+    for (uint32_t count : liveCounts) suffix += " " + std::to_string(count);
+    MetalBuffer active = upload(backend, liveCounts);
     const float scale = 1.0f / std::sqrt(float(kLatent));
     const uint64_t partBytes = ops::LatentAttention::partBytes(kHeads, rows);
     const auto parts = [&] { return partBytes ? scratch(backend, partBytes) : MetalBuffer{}; };
+    MetalBuffer scores = scratch(backend, uint64_t{rows} * kHeads * keyStride * 4);
     CommandGraph graph;
-    ops::LatentAttention::add(graph, qBuffer, {stepBuffer, ringBuffer, kWindow}, {{}, table, extents.layer(1)},
-                              indices, counts, sinkBuffer, scratch(backend, uint64_t{rows} * kHeads * keyStride * 4),
-                              parts(), fromPages, kHeads, keyStride, scale, rows);
-    ops::LatentAttention::add(graph, qBuffer, windowBuffer, poolBuffer, indices, counts, sinkBuffer,
+    ops::LatentAttention::add(graph, qBuffer, {stepBuffer, ringBuffer, kWindow},
+        {{}, table, extents.layer(1), rows == 8},
+                              indices, active, sinkBuffer, scores, parts(), fromPages, kHeads, keyStride, scale, rows);
+    ops::LatentAttention::add(graph, qBuffer, windowBuffer, poolBuffer, indices, active, sinkBuffer,
                               scratch(backend, uint64_t{rows} * kHeads * keyStride * 4), parts(), fromPools, kHeads,
                               keyStride, scale, rows);
     run(backend, graph);
+    check(std::memcmp(fromPages.contents(), fromPools.contents(), outBytes) == 0,
+          at + "latent attention bitwise the pooled attention" + suffix);
   }
-  check(std::memcmp(fromPages.contents(), fromPools.contents(), outBytes) == 0,
-        at + "latent attention bitwise the pooled attention over the same keys");
 
   // The ring after the step: all its rows (a prefill's), a decode lane's
   // three retained ones (its chain's row mask), and a prefill's 300 rows from
@@ -1153,8 +1205,8 @@ void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
             download<uint16_t>(fresh, size_t(kWindow) * kLatent) == ringAfter(ring, longStep, 0, 300),
         at + "ring after a step, each slot's last latent of the retained rows, the ring's before them");
 
-  // The open group after a verify: lane 1's two retained rows leave position
-  // 302 open, the row of its projections after the open one before the
+  // The open group after a verify: lane 1's two retained rows leave the last
+  // position open, the row of its projections after the open one before the
   // step; three retained rows leave none, and the group stays as it was.
   const std::vector<float> kv = randoms(rng, size_t(rows + 1) * kLatent, 1.0f),
                            gate = randoms(rng, size_t(rows + 1) * kLatent, 1.0f);
@@ -1193,6 +1245,93 @@ std::vector<uint32_t> topReference(const std::vector<float> &scores, uint32_t st
   return order;
 }
 
+// Keep alternate blocks, including the last reachable one. Each key has
+// only its first component set so the scores are exact, with ties across
+// blocks and a high score in the last, partial block.
+void filteredIndexTest(MetalBackend &backend) {
+  constexpr uint32_t block = 8, keep = 2048, capacity = 2 * keep * block - 3, k = 512;
+  constexpr uint32_t pageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS, pages = (capacity + pageTokens - 1) / pageTokens;
+  const kv::Layout layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = kLatent,
+                          .format = kv::Format::BFloat16, .valuesTokenMajor = true};
+  const auto spread = test::HostKvExtents::spread(pages);
+  const test::HostKvExtents extents(backend, layout, spread.extentPages, spread.extents);
+  const std::vector<uint32_t> ids = test::HostKvExtents::mixedPages(spread, pages, 67);
+  MetalBuffer table = scratch(backend, uint64_t{pages} * sizeof(SplashKvPage));
+  extents.writeTable(ids, table);
+  const ops::LatentIndex::PagedKeys paged{table, extents.layer(0)};
+  const auto score = [](uint32_t g) { return g == capacity - 1 ? 16.0f : float(g % 7); };
+  for (uint32_t g = 0; g < capacity; ++g) {
+    auto *values = extents.slab<uint16_t>(0, SPLASH_KV_VALUES, ids[g / pageTokens]);
+    values[extents.valueElement(0, g % pageTokens, 0)] = bf16(score(g));
+  }
+  const std::vector<uint32_t> positions{0, 12, capacity - 2, capacity - 1, capacity - 1, capacity - 1};
+  const uint32_t allRows = uint32_t(positions.size());
+  std::vector<uint32_t> kept(size_t(allRows) * keep, LATENT_INDEX_NONE);
+  for (uint32_t r = 0; r < allRows; ++r) {
+    const uint32_t last = positions[r] / block;
+    for (uint32_t b = last % 2; b <= last; b += 2) kept[size_t(r) * keep + b / 2] = b;
+  }
+  MetalBuffer keptBuffer = upload(backend, kept), positionBuffer = upload(backend, positions);
+  MetalBuffer q = upload(backend, std::vector<uint16_t>(size_t(allRows) * LATENT_INDEX_DIM, bf16(1.0f)));
+  MetalBuffer weights = upload(backend, std::vector<float>(allRows, 1.0f));
+  // A piece starting two rows into the second lane, with six live rows.
+  constexpr uint32_t first = 2, live = 6;
+  MetalBuffer counts = upload(backend, std::vector<uint32_t>{1, live, 2});
+  MetalBuffer laneCount = backend.view(counts, sizeof(uint32_t), sizeof(uint32_t));
+  const auto verify = [&](bool compact, bool decode, uint32_t rows, const char *label) {
+    const uint32_t groups = positions[rows - 1] + 1;
+    const uint32_t stride = compact ? std::min(keep * block, groups) : groups;
+    const ops::LatentIndex::Filter filter{decode ? laneCount : MetalBuffer{}, decode ? first : 0u,
+                                          compact ? keptBuffer : MetalBuffer{}, compact ? block : 0u,
+                                          compact ? keep : 0u};
+    MetalBuffer scores = upload(backend, std::vector<float>(size_t(rows) * stride, 42.0f));
+    MetalBuffer selected = upload(backend, std::vector<uint32_t>(size_t(rows) * k, 0u));
+    CommandGraph graph;
+    ops::LatentIndex::addScores(graph, q, weights, paged, positionBuffer, scores, 1, groups, stride, 1, 1.0f,
+                                rows, filter);
+    ops::LatentIndex::addSelect(graph, scores, selected, stride, k, stride, k, rows, filter);
+    run(backend, graph);
+    const auto gotScores = download<float>(scores, size_t(rows) * stride);
+    const auto got = download<uint32_t>(selected, size_t(rows) * k);
+    std::vector<float> dense(size_t(rows) * groups, -INFINITY);
+    bool scoresRight = true, same = true;
+    for (uint32_t r = 0; r < rows; ++r) {
+      if (!decode || first + r < live) {
+        uint32_t j = 0;
+        for (uint32_t g = 0; g <= positions[r]; ++g)
+          if (!compact || (positions[r] / block - g / block) % 2 == 0) {
+            dense[size_t(r) * groups + g] = score(g);
+            if (gotScores[size_t(r) * stride + j++] != score(g)) scoresRight = false;
+          }
+        for (; j < stride; ++j) scoresRight = scoresRight && gotScores[size_t(r) * stride + j] == -INFINITY;
+      }
+      const auto want = topReference(dense, groups, groups, k, r);
+      same = same && std::equal(want.begin(), want.end(), got.begin() + size_t(r) * k);
+    }
+    check(scoresRight, std::string(label) + ": exact paged scores and -inf past reachable groups");
+    check(same, std::string(label) + ": paged top-512 matches full scoring with ties and partial blocks");
+  };
+  verify(true, false, 2, "compact prefill of 13 groups");
+  verify(true, false, allRows, "compact prefill");
+  verify(false, true, allRows, "padded decode");
+  verify(true, true, allRows, "compact padded decode");
+
+  const auto rejects = [&](ops::LatentIndex::Filter filter) {
+    CommandGraph graph;
+    try {
+      ops::LatentIndex::addSelect(graph, scratch(backend, 2 * 16 * sizeof(float)), scratch(backend, 16),
+                                  16, 1, 16, 1, 2, filter);
+    } catch (const std::invalid_argument &) {
+      return true;
+    }
+    return false;
+  };
+  check(rejects({laneCount, UINT32_MAX, {}, 0, 0}), "reject a piece whose row offset wraps");
+  check(rejects({{}, 0, {}, block, 2}), "reject a missing candidate list");
+  check(rejects({{}, 0, keptBuffer, block, 1}), "reject too few candidate blocks per row");
+  check(rejects({{}, 0, laneCount, block, 2}), "reject a short candidate buffer");
+}
+
 void selectTest(MetalBackend &backend) {
   // Scores of few values, so the k-th often has equals; some rows mostly
   // -inf, one with fewer live scores than k; negative scores too.
@@ -1223,7 +1362,7 @@ void selectTest(MetalBackend &backend) {
 // `keep` blocks and its scores kept to them, the block scores in the scratch
 // of pieces of up to `tile` rows (ops::LatentIndex::blockBytes).
 void candidateTest(MetalBackend &backend, uint32_t groups, uint32_t stride, uint32_t block, uint32_t keep,
-                   uint32_t ratio, const std::vector<uint32_t> &positions, uint32_t tile) {
+                   uint32_t ratio, const std::vector<uint32_t> &positions, uint32_t tile, uint32_t padding = 0) {
   const uint32_t blocks = (groups + block - 1) / block;
   const uint32_t rows = uint32_t(positions.size());
   std::mt19937 rng(47);
@@ -1235,9 +1374,12 @@ void candidateTest(MetalBackend &backend, uint32_t groups, uint32_t stride, uint
   MetalBuffer scoreBuffer = upload(backend, scores), positionBuffer = upload(backend, positions);
   MetalBuffer blockScores = scratch(backend, ops::LatentIndex::blockBytes(block, tile));
   MetalBuffer kept = scratch(backend, uint64_t{rows} * keep * sizeof(uint32_t));
+  ops::LatentIndex::Filter filter{};
+  if (padding) filter.live = upload(backend, std::vector<uint32_t>{rows - padding});
   CommandGraph graph;
-  ops::LatentIndex::addBlocks(graph, scoreBuffer, positionBuffer, blockScores, groups, stride, block, ratio, rows);
-  ops::LatentIndex::addSelect(graph, blockScores, kept, blocks, keep, blocks, keep, rows);
+  ops::LatentIndex::addBlocks(graph, scoreBuffer, positionBuffer, blockScores, groups, stride, block, ratio, rows,
+                              filter);
+  ops::LatentIndex::addSelect(graph, blockScores, kept, blocks, keep, blocks, keep, rows, filter);
   ops::LatentIndex::addMask(graph, scoreBuffer, kept, groups, stride, block, keep, rows);
   run(backend, graph);
   const std::vector<float> gotBlocks = download<float>(blockScores, size_t(rows) * blocks);
@@ -1246,6 +1388,11 @@ void candidateTest(MetalBackend &backend, uint32_t groups, uint32_t stride, uint
   bool blocksRight = true, keptRight = true, maskRight = true;
   std::vector<float> wantBlocks(size_t(rows) * blocks, -INFINITY);
   for (uint32_t r = 0; r < rows; ++r) {
+    if (r >= rows - padding) {
+      for (uint32_t b = 0; b < keep; ++b)
+        keptRight = keptRight && gotKept[size_t(r) * keep + b] == LATENT_INDEX_NONE;
+      continue;
+    }
     const uint32_t reachable = std::min(groups, (positions[r] + 1) / ratio);
     for (uint32_t g = 0; g < reachable; ++g)
       wantBlocks[size_t(r) * blocks + g / block] =
@@ -1459,6 +1606,14 @@ void bench(MetalBackend &backend) {
       ops::ManifoldHyperConnection::addMix(g, streams, fn, scale, base, chunks, mixes, kShape, rows);
     }) << " us\n";
     // The mix's passes alone.
+    MetalBuffer next = scratch(backend, mixes.sizeBytes());
+    std::cout << "mhc mix and pre norm, " << at << ", separate: " << microseconds(backend, [&](CommandGraph &g) {
+      ops::ManifoldHyperConnection::addMix(g, streams, fn, scale, base, chunks, next, kShape, rows);
+      ops::ManifoldHyperConnection::addPreNorm(g, streams, mixes, norm, input, kShape, rows);
+    }) << " us, combined: " << microseconds(backend, [&](CommandGraph &g) {
+      ops::ManifoldHyperConnection::addMixAndPreNormAhead(g, streams, fn, scale, base, chunks, next, mixes, norm,
+                                                     input, kShape, rows);
+    }) << " us\n";
     const ManifoldHyperParams mixParams{rows, kHidden, kShape.iterations, kShape.hcEpsilon, kShape.normEpsilon};
     std::cout << "  partial pass: " << microseconds(backend, [&](CommandGraph &g) {
       g.add("mhc_mix_partial", {streams, fn, chunks}, mixParams,
@@ -1544,7 +1699,8 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     try {
       const bool timing = argc == 3 && std::string(argv[2]) == "bench";
-      if (argc != 2 && !timing) throw std::runtime_error("usage: deepseek41-kernels METALLIB [bench]");
+      if (argc != 2 && !timing)
+        throw std::runtime_error("usage: deepseek41-kernels METALLIB [bench]");
       MetalBackend backend(argv[1]);
       if (timing) {
         bench(backend);
@@ -1579,11 +1735,15 @@ int main(int argc, const char *argv[]) {
       // A verify step's rows, and a prefill's, whose attention multiplies in
       // simdgroup matrices.
       pagedLatentTest(backend, 5);
+      pagedLatentTest<5067, 512>(backend, 8);
       pagedLatentTest(backend, 24);
+      filteredIndexTest(backend);
       selectTest(backend);
       // Blocks of 8 groups; keep the top 16 blocks; rows reaching 0, 9, 1000
       // and every group.
       candidateTest(backend, 1500, 1536, 8, 16, 2, {0, 19, 2001, 2999}, 4);
+      // An anchor alone in a decode lane. No candidate block survives for padding.
+      candidateTest(backend, 4099, 4099, 8, 16, 1, {4091, 4092, 4093, 4094, 4095, 4096, 4097, 4098}, 8, 7);
       // DeepSeek-V4.1-Flash's candidate layer (blocks of 8 groups of a token,
       // the top 2048) at a fresh 65,793-token prompt's last chunk: the first
       // piece of its first tile of 256 rows, as many as the indexer's scores
@@ -1602,12 +1762,16 @@ int main(int argc, const char *argv[]) {
       latentRotationTest(backend, "compressed latents",
                          {1, 512, 32, false, ops::LatentRounding::Fp4E4m3Scale, true, 1e-20f}, false, true,
                          {0, 2, 254, 65534, 1'048'574});
+      latentRotationTest(backend, "pooled latent",
+                         {1, 512, 32, false, ops::LatentRounding::Fp4E4m3Scale, true, 1e-20f}, true, true, {262142});
       latentRotationTest(backend, "indexer keys", {1, 128, 32, false, ops::LatentRounding::Fp4Pow2Scale, true, 1e-20f},
                          false, true, positions);
       latentRotationTest(backend, "indexer queries",
                          {32, 128, 32, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0f}, false, true, positions);
       latentRotationTest(backend, "queries", {64, 512, 32, false, ops::LatentRounding::None, false, 0.0f}, false, true,
                          positions);
+      latentRotationTest(backend, "single query row", {64, 512, 32, false, ops::LatentRounding::None, false, 0.0f},
+                         false, false, {262143});
       latentRotationTest(backend, "attention output, back", {64, 512, 32, true, ops::LatentRounding::Fp8, false, 0.0f},
                          true, true, positions);
       latentRotationTest(backend, "query latent, normalized alone",

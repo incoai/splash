@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace splash::model {
 
@@ -51,6 +52,25 @@ inline void engramRows(const EngramHashTables &t, std::span<const uint32_t> toke
         out[at] = uint32_t(row + t.offsets[at]);
       }
     }
+  }
+}
+
+// The rows of a verify step's lane as the GPU's engram_hash writes them
+// (metal/abi/Engram.h): out[(layer * rows + row) * rowsPerLayer() + i], each
+// plus its layer's first row in the store of their tables, `firstRows`.
+// tokens holds the last `prior` tokens before the lane's first row, ngram - 1
+// or all the sequence has, then the tokens of its `rows` rows.
+inline void engramVerifyRows(const EngramHashTables &t, std::span<const uint32_t> firstRows,
+                             std::span<const uint32_t> tokens, uint32_t prior, uint32_t rows,
+                             std::vector<uint32_t> &out) {
+  const uint32_t perLayer = t.rowsPerLayer();
+  out.resize(uint64_t{t.layers} * rows * perLayer);
+  std::vector<uint32_t> own(uint64_t{t.layers} * perLayer);
+  for (uint32_t row = 0; row < rows; ++row) {
+    engramRows(t, tokens, uint64_t{prior} + row, own.data());
+    for (uint32_t layer = 0; layer < t.layers; ++layer)
+      for (uint32_t i = 0; i < perLayer; ++i)
+        out[(uint64_t{layer} * rows + row) * perLayer + i] = own[uint64_t{layer} * perLayer + i] + firstRows[layer];
   }
 }
 

@@ -27,15 +27,35 @@ void Engram::addHash(metal::CommandGraph &graph, metal::MetalBuffer tokens, meta
             params, {params.rows, params.layers, 1}, {1, 1, 1});
 }
 
-void Engram::addGate(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer kv,
-                     metal::MetalBuffer weights, uint32_t hidden, float normEpsilon, uint32_t rows) {
+namespace {
+
+// A gate's parameters, its buffers' bytes checked.
+EngramParams gateParams(const metal::MetalBuffer &streams, const metal::MetalBuffer &kv,
+                        const metal::MetalBuffer &weights, uint32_t hidden, float normEpsilon, uint32_t rows) {
   if (!rows || !hidden) throw std::invalid_argument("invalid Engram shape");
   requireBytes(streams, uint64_t{rows} * MHC_STREAMS * hidden * sizeof(float), "Engram streams");
   requireBytes(kv, uint64_t{rows} * (MHC_STREAMS + 1) * hidden * sizeof(uint16_t), "Engram keys and value");
   requireBytes(weights, uint64_t{MHC_STREAMS} * hidden * sizeof(float), "Engram weights");
   // engram.py's floor of |dot| under the square root.
-  graph.add("engram_gate", {std::move(streams), std::move(kv), std::move(weights)},
-            EngramParams{rows, hidden, normEpsilon, 1e-6f}, {rows, 1, 1}, {ENGRAM_THREADS, 1, 1});
+  return {rows, hidden, normEpsilon, 1e-6f};
+}
+
+} // namespace
+
+void Engram::addGate(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer kv,
+                     metal::MetalBuffer weights, uint32_t hidden, float normEpsilon, uint32_t rows) {
+  const EngramParams params = gateParams(streams, kv, weights, hidden, normEpsilon, rows);
+  graph.add("engram_gate", {std::move(streams), std::move(kv), std::move(weights)}, params, {rows, 1, 1},
+            {ENGRAM_THREADS, 1, 1});
+}
+
+void Engram::addWideGate(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer kv,
+                         metal::MetalBuffer weights, uint32_t hidden, float normEpsilon, uint32_t rows) {
+  const EngramParams params = gateParams(streams, kv, weights, hidden, normEpsilon, rows);
+  if (hidden != ENGRAM_WIDE_HIDDEN)
+    return addGate(graph, std::move(streams), std::move(kv), std::move(weights), hidden, normEpsilon, rows);
+  graph.add("engram_gate_wide", {std::move(streams), std::move(kv), std::move(weights)}, params,
+            {MHC_STREAMS, rows, 1}, {ENGRAM_THREADS, 1, 1});
 }
 
 } // namespace splash::ops

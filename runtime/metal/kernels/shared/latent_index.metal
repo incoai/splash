@@ -70,18 +70,28 @@ struct PagedIndexKeys {
   }
 };
 
+// Kept blocks are sorted by ID. Compact columns are therefore in the same
+// order as the original groups, including ties at the top-k threshold.
+inline uint latent_group(device const uint *kept, constant LatentFilterParams &filter, uint row, uint column) {
+  if (!filter.block) return column;
+  const uint b = kept[ulong(row) * filter.list_stride + column / filter.block];
+  if (b == LATENT_INDEX_NONE) return LATENT_INDEX_NONE;
+  return b * filter.block + column % filter.block;
+}
+
 template <class Keys>
 inline void latent_index_row_scores(device const bfloat *q, device const float *weights,
                                     typename Keys::Source keys, device const uint *positions, device float *scores,
-                                    constant LatentIndexParams &p, uint2 group, uint tid,
+                                    device const uint *kept, constant LatentIndexParams &p, uint2 group, uint tid,
                                     threadgroup float *row_q, threadgroup float *row_weights) {
   const uint row = group.x;
   if (row >= p.rows) return;
   for (uint i = tid; i < p.heads * kDim; i += kThreads) row_q[i] = float(q[ulong(row) * p.heads * kDim + i]);
   for (uint h = tid; h < p.heads; h += kThreads) row_weights[h] = weights[ulong(row) * p.heads + h] * p.weight_scale;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint g = group.y * kThreads + tid;
-  if (g >= p.stride) return;
+  const uint column = group.y * kThreads + tid;
+  if (column >= p.stride) return;
+  const uint g = latent_group(kept, p.filter, row, column);
   const uint reachable = min(p.groups, (positions[row] + 1) / p.ratio);
   float score = -numeric_limits<float>::infinity();
   if (g < reachable) {
@@ -97,7 +107,7 @@ inline void latent_index_row_scores(device const bfloat *q, device const float *
     for (uint h = 0; h < kMaxHeads; ++h)
       if (h < p.heads) score += max(dots[h], 0.0f) * row_weights[h];
   }
-  scores[ulong(row) * p.stride + g] = score;
+  scores[ulong(row) * p.stride + column] = score;
 }
 kernel void latent_index_scores(device const bfloat *q [[buffer(0)]], device const float *weights [[buffer(1)]],
                                 device const bfloat *keys [[buffer(2)]], device const uint *positions [[buffer(3)]],
@@ -106,7 +116,8 @@ kernel void latent_index_scores(device const bfloat *q [[buffer(0)]], device con
                                 uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float row_q[kMaxHeads * kDim];
   threadgroup float row_weights[kMaxHeads];
-  latent_index_row_scores<PooledIndexKeys>(q, weights, keys, positions, scores, p, group, tid, row_q, row_weights);
+  latent_index_row_scores<PooledIndexKeys>(q, weights, keys, positions, scores, nullptr, p, group, tid, row_q,
+                                           row_weights);
 }
 kernel void latent_index_scores_paged(device const bfloat *q [[buffer(0)]], device const float *weights [[buffer(1)]],
                                       device const SplashKvPage *pages [[buffer(2)]],
@@ -116,7 +127,23 @@ kernel void latent_index_scores_paged(device const bfloat *q [[buffer(0)]], devi
                                       uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float row_q[kMaxHeads * kDim];
   threadgroup float row_weights[kMaxHeads];
-  latent_index_row_scores<PagedIndexKeys>(q, weights, pages, positions, scores, p, group, tid, row_q, row_weights);
+  latent_index_row_scores<PagedIndexKeys>(q, weights, pages, positions, scores, nullptr, p, group, tid, row_q,
+                                          row_weights);
+}
+// The same of the live rows alone, over the blocks kept for each (LatentFilterParams).
+kernel void latent_index_scores_paged_filtered(device const bfloat *q [[buffer(0)]],
+                                               device const float *weights [[buffer(1)]],
+                                      device const SplashKvPage *pages [[buffer(2)]],
+                                      device const uint *positions [[buffer(3)]], device float *scores [[buffer(4)]],
+                                      device const uint *counts [[buffer(5)]], device const uint *kept [[buffer(6)]],
+                                      constant LatentIndexParams &p [[buffer(7)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float row_q[kMaxHeads * kDim];
+  threadgroup float row_weights[kMaxHeads];
+  if (p.filter.limited && p.filter.first + group.x >= counts[0]) return;
+  latent_index_row_scores<PagedIndexKeys>(q, weights, pages, positions, scores, kept, p, group, tid, row_q,
+                                          row_weights);
 }
 
 // A KV source's compressed groups into a sequence's pages (LatentStoreParams):
@@ -177,19 +204,18 @@ inline uint latent_select_scan(uint value, threadgroup uint *partials, uint lane
 // k-th highest key by an 8-bit radix select over the keys of the scores
 // above -inf, then the scores above it and as many equal to it as k leaves,
 // the lowest first, written in ascending order.
-kernel void latent_index_select(device const float *scores [[buffer(0)]],
-                                device uint *selected [[buffer(1)]],
-                                constant LatentSelectParams &p [[buffer(2)]],
-                                uint row [[threadgroup_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]],
-                                uint lane [[thread_index_in_simdgroup]],
-                                uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup atomic_uint histogram[256];
-  threadgroup uint partials[2 * kSelectSimdgroups + 1];
-  threadgroup uint state[3];
+template <bool Filtered>
+inline void latent_select_row(device const float *scores, device uint *selected, device const uint *counts,
+                              device const uint *kept, constant LatentSelectParams &p, uint row, uint tid, uint lane,
+                              uint sg, threadgroup atomic_uint *histogram, threadgroup uint *partials,
+                              threadgroup uint *state) {
   if (row >= p.rows) return;
   device const float *line = scores + ulong(row) * p.stride;
   device uint *out = selected + ulong(row) * p.out_stride;
+  if (Filtered && p.filter.limited && p.filter.first + row >= counts[0]) {
+    for (uint i = tid; i < p.k; i += kSelectThreads) out[i] = LATENT_INDEX_NONE;
+    return;
+  }
   const float none = -numeric_limits<float>::infinity();
   // The scores above -inf.
   uint live = 0;
@@ -241,16 +267,53 @@ kernel void latent_index_select(device const float *scores [[buffer(0)]],
     const bool take = alive && (all || key > prefix || (equal && tieRank < remaining));
     uint chunkTaken;
     const uint at = written + latent_select_scan(take ? 1u : 0u, partials, lane, sg, chunkTaken);
-    if (take && at < p.k) out[at] = i;
+    if (take && at < p.k) out[at] = Filtered ? latent_group(kept, p.filter, row, i) : i;
     ties += chunkTies;
     written += chunkTaken;
   }
   for (uint at = min(written, p.k) + tid; at < p.k; at += kSelectThreads) out[at] = LATENT_INDEX_NONE;
 }
+kernel void latent_index_select(device const float *scores [[buffer(0)]],
+                                device uint *selected [[buffer(1)]],
+                                constant LatentSelectParams &p [[buffer(2)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint histogram[256];
+  threadgroup uint partials[2 * kSelectSimdgroups + 1];
+  threadgroup uint state[3];
+  latent_select_row<false>(scores, selected, nullptr, nullptr, p, row, tid, lane, sg, histogram, partials,
+                                state);
+}
+// The same with the rows past the live ones given no groups, and columns of kept blocks (LatentFilterParams).
+kernel void latent_index_select_filtered(device const float *scores [[buffer(0)]],
+                                device uint *selected [[buffer(1)]],
+                                device const uint *counts [[buffer(2)]], device const uint *kept [[buffer(3)]],
+                                constant LatentSelectParams &p [[buffer(4)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint histogram[256];
+  threadgroup uint partials[2 * kSelectSimdgroups + 1];
+  threadgroup uint state[3];
+  latent_select_row<true>(scores, selected, counts, kept, p, row, tid, lane, sg, histogram, partials,
+                               state);
+}
 
 // Each row's block scores: the highest score of each block of `block` groups,
 // -inf past the groups the row reaches, and +inf for the block of the last
 // group it reaches. A thread per row and block.
+inline void latent_block_score(device const float *scores, device const uint *positions, device float *blocks,
+                               constant LatentBlockParams &p, uint row, uint b) {
+  const uint reachable = min(p.groups, (positions[row] + 1) / p.ratio);
+  float best = -numeric_limits<float>::infinity();
+  for (uint g = b * p.block; g < min(reachable, (b + 1) * p.block); ++g)
+    best = max(best, scores[ulong(row) * p.stride + g]);
+  if (reachable && b == (reachable - 1) / p.block) best = numeric_limits<float>::infinity();
+  blocks[ulong(row) * p.blocks + b] = best;
+}
 kernel void latent_index_blocks(device const float *scores [[buffer(0)]],
                                 device const uint *positions [[buffer(1)]],
                                 device float *blocks [[buffer(2)]],
@@ -259,12 +322,19 @@ kernel void latent_index_blocks(device const float *scores [[buffer(0)]],
                                 uint tid [[thread_index_in_threadgroup]]) {
   const uint row = group.x, b = group.y * kThreads + tid;
   if (row >= p.rows || b >= p.blocks) return;
-  const uint reachable = min(p.groups, (positions[row] + 1) / p.ratio);
-  float best = -numeric_limits<float>::infinity();
-  for (uint g = b * p.block; g < min(reachable, (b + 1) * p.block); ++g)
-    best = max(best, scores[ulong(row) * p.stride + g]);
-  if (reachable && b == (reachable - 1) / p.block) best = numeric_limits<float>::infinity();
-  blocks[ulong(row) * p.blocks + b] = best;
+  latent_block_score(scores, positions, blocks, p, row, b);
+}
+// The same of the live rows alone.
+kernel void latent_index_blocks_filtered(device const float *scores [[buffer(0)]],
+                                device const uint *positions [[buffer(1)]],
+                                device float *blocks [[buffer(2)]],
+                                device const uint *counts [[buffer(3)]],
+                                constant LatentBlockParams &p [[buffer(4)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x, b = group.y * kThreads + tid;
+  if (row >= p.rows || b >= p.blocks || (p.limited && p.first + row >= counts[0])) return;
+  latent_block_score(scores, positions, blocks, p, row, b);
 }
 
 // A later layer's scores in place, -inf outside the row's selected blocks

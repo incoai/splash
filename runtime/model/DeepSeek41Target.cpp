@@ -4,18 +4,24 @@
 #include "metal/abi/LatentIndex.h"
 #include "model/EngramHash.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "ops/FixedShapes.hpp"
+#include "ops/MatrixNorms.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/Engram.hpp"
 #include "ops/LatentAttention.hpp"
 #include "ops/LatentIndex.hpp"
+#include "ops/LatentIndexLists.hpp"
 #include "ops/LatentRotation.hpp"
+#include "ops/MoE.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
+#include "ops/StepEnd.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -47,8 +53,32 @@ static_assert(kPrefillRows % kLayerTile == 0, "a prefill chunk is whole tiles");
 constexpr uint32_t kIndexerStepRows = 2 * kLayerTile;
 static_assert(kPrefillRows % kIndexerStepRows == 0, "a prefill chunk is whole indexer steps");
 constexpr uint32_t kLatent = LATENT_ATTENTION_DIM;
-
 template <class T> T *contents(const metal::MetalBuffer &buffer) { return static_cast<T *>(buffer.contents()); }
+
+// LatentRotation::add of fp32 vectors and LatentAttention::addKeys. A decode
+// step's (`ahead`) run with their loads in flight before their arithmetic, the
+// same bits; `selected` then holds the rows' groups also where selectedStride
+// is 0.
+void addRotation(metal::CommandGraph &graph, bool ahead, const metal::MetalBuffer &input,
+                 const metal::MetalBuffer &norm, const metal::MetalBuffer &frequencies,
+                 const metal::MetalBuffer &positions, const metal::MetalBuffer &output,
+                 const ops::LatentRotationShape &shape, uint32_t rows, const metal::MetalBuffer &normalized = {}) {
+  if (ahead &&
+      ops::LatentRotation::addAhead(graph, input, true, norm, frequencies, positions, output, shape, rows, normalized))
+    return;
+  ops::LatentRotation::add(graph, input, true, norm, frequencies, positions, output, shape, rows, normalized);
+}
+void addKeys(metal::CommandGraph &graph, bool ahead, const metal::MetalBuffer &positions,
+             const metal::MetalBuffer &selected, const metal::MetalBuffer &indices, const metal::MetalBuffer &counts,
+             const ops::LatentAttention::SplitKeys &keys, uint32_t selectedStride, uint32_t keyStride, uint32_t rows) {
+  if (ahead) {
+    const ops::LatentNorms::KeyLists lists{positions, selected,       indices,   counts,
+                                           keys,      selectedStride, keyStride, rows};
+    ops::LatentNorms::add(graph, nullptr, &lists);
+  } else {
+    ops::LatentAttention::addKeys(graph, positions, selected, indices, counts, keys, selectedStride, keyStride, rows);
+  }
+}
 
 // A float projection (F32, BF16 or a quantized type's rows as the GGUF
 // stores it) into fp32 rows, on the float tile a router runs on.
@@ -57,6 +87,11 @@ void addFloatProjection(metal::CommandGraph &graph, const metal::MetalBuffer &in
   ops::addGgufFloat(graph, input, projection.blocks().segments.front(), output, rows, projection.outputSize, 0,
                     ops::FloatOutput::Float32, {ops::FloatTile::Simdgroup});
 }
+
+// Whether `rows` rows of a decode step run by the kernels that have their
+// shapes in their code and wait for no parameters: a single live row's. Every
+// other step keeps its kernels.
+bool fixesShapes(bool decode, uint32_t rows) noexcept { return decode && rows == 1; }
 
 } // namespace
 
@@ -95,6 +130,17 @@ struct DeepSeek41Target::Scratch {
   metal::MetalBuffer keyIndices, keyCounts, scores, parts, out, rotatedBack, groupInput, groupOutput, joined;
   metal::MetalBuffer engramRows, engramKv;
   metal::MetalBuffer layerLatents, sourceKv, sourceGate, prior, tokens, laneCounts, laneLayout;
+  // The arrival counters of the commands in turn (ops::MatrixNorms)
+  // and the commands so far.
+  metal::MetalBuffer arrivals;
+  uint32_t commands = 0;
+  // A decode step's inputs before their norms and the arrival counts of the
+  // passes that make them.
+  metal::MetalBuffer inputs, inputCounts;
+  // The numbers that the kernels of a single row do not have in their code, and
+  // their memory.
+  metal::MetalBuffer records;
+  std::shared_ptr<ops::FixedShapes> fixed;
 };
 
 namespace {
@@ -114,7 +160,9 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
       uint64_t{static_cast<uint32_t>(std::popcount(d.engramLayers))} * rows * (d.engramNgram - 1) * d.engramHeads;
   s.rows = rows;
   if (own) {
-    s.streams = allocate(rows * MHC_STREAMS * hidden * 4, "deepseek41/streams");
+    // A decode step's two sets of streams (otherStreams) take twice the rows of a lane, however few lanes are served.
+    const uint64_t streamRows = verify ? std::max<uint32_t>(rows, 2 * kVerifyRows) : rows;
+    s.streams = allocate(streamRows * MHC_STREAMS * hidden * 4, "deepseek41/streams");
     s.attentionMixes = allocate(uint64_t{rows} * MHC_MIXES * 4, "deepseek41/mixes");
     s.ffnMixes = allocate(uint64_t{rows} * MHC_MIXES * 4, "deepseek41/mixes");
     s.selected = allocate(uint64_t{rows} * d.indexerTopGroups * 4, "deepseek41/selected");
@@ -173,6 +221,11 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
     s.tokens = allocate(uint64_t{rows} * 4, "deepseek41/tokens");
     s.laneCounts = allocate(uint64_t{lanes} * 4, "deepseek41/lane-counts");
     s.laneLayout = allocate(uint64_t{lanes} * sizeof(SplashLaneRows), "deepseek41/lane-layout");
+    s.arrivals = allocate(ops::MatrixNorms::kArrivalCommands * ops::MatrixNorms::kArrivalBytes,
+                          "deepseek41/arrivals");
+    s.inputs = allocate(ops::ManifoldHyperConnection::inputScratchBytes(rows), "deepseek41/inputs");
+    s.inputCounts = allocate(ops::ManifoldHyperConnection::kInputCountBytes, "deepseek41/input-counts");
+    s.records = allocate(ops::FixedShapes::kBytes, "deepseek41/records");
   }
 }
 
@@ -241,7 +294,6 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
                   reserve(uint64_t{layout.rotaryPairs} * 4, "deepseek41/rope-yarn")};
   firstMixes_ = reserve(uint64_t{kPrefillRows} * MHC_MIXES * 4, "deepseek41/first-mixes");
   zeros_ = reserve(uint64_t{kPrefillRows} * layout.hiddenSize * 2, "deepseek41/zeros");
-  writeScratchConstants();
   for (const DeepSeek41LayerWeights &layer : weights.layers)
     if (layer.engram) engramGates_.push_back(layer.engram->gate);
   const uint64_t rowBytes = weights_.streamedTable->table().rowBytes;
@@ -251,10 +303,13 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
     layoutScratch(layout, mhc_, rowBytes, s, geometry_.lanes, kPrefillRows, kLayerTile, true, chunk == 0, false,
                   allocate(allocatedPrefill_));
   }
+  stepKernels_ = operators_.calibration().matmulLanes == ops::MatmulLanes::Quads;
   verify_ = std::make_unique<Scratch>();
   const uint32_t stepRows = deepSeek41StepRows(geometry_.lanes);
   layoutScratch(layout, mhc_, rowBytes, *verify_, geometry_.lanes, stepRows, stepRows, true, true, true,
                 allocate(allocatedDecode_));
+  verify_->fixed = std::make_shared<ops::FixedShapes>(backend_, verify_->records);
+  writeScratchConstants();
 }
 
 DeepSeek41Target::~DeepSeek41Target() = default;
@@ -263,7 +318,8 @@ QwenTargetScratchBytes DeepSeek41Target::allocatedScratchBytes() const noexcept 
   return {allocatedPrefill_, allocatedDecode_};
 }
 
-// Every buffer may be released: a step writes what it reads of its scratch, and a lane's state lies in its cells.
+// Every buffer may be released: a step writes what it reads of its scratch but for writeScratchConstants' part, and a
+// lane's state lies in its cells.
 std::vector<metal::MetalBuffer> DeepSeek41Target::scratchBuffers() const { return buffers_; }
 
 void DeepSeek41Target::writeScratchConstants() {
@@ -276,6 +332,10 @@ void DeepSeek41Target::writeScratchConstants() {
   std::fill_n(first, uint64_t{kPrefillRows} * MHC_MIXES, 0.0F);
   for (uint32_t row = 0; row < kPrefillRows; ++row) first[uint64_t{row} * MHC_MIXES] = 1.0F;
   std::memset(zeros_.contents(), 0, uint64_t{kPrefillRows} * layout.hiddenSize * 2);
+  // Every pass returns its counts to zero; they start there.
+  std::memset(verify_->inputCounts.contents(), 0, verify_->inputCounts.sizeBytes());
+  // The records went with their memory: the next step that asks for one writes it again.
+  verify_->fixed->clear();
 }
 
 uint32_t DeepSeek41Target::sourceOf(uint32_t index) const {
@@ -306,8 +366,9 @@ metal::MetalBuffer DeepSeek41Target::fromRow(const metal::MetalBuffer &buffer, u
 }
 
 void DeepSeek41Target::project(metal::CommandGraph &graph, metal::MetalBuffer input, const ops::Projection &projection,
-                               metal::MetalBuffer output, uint32_t rows, const ops::LinearScratch &linear) const {
-  operators_.linear().addProjection(graph, std::move(input), projection, std::move(output), rows, linear);
+                               metal::MetalBuffer output, uint32_t rows, const ops::LinearScratch &linear,
+                               uint32_t planRows) const {
+  operators_.linear().addProjection(graph, std::move(input), projection, std::move(output), rows, linear, planRows);
 }
 
 // Each tile of the step's rows: its Engram rows of the layer, gathered from
@@ -315,7 +376,7 @@ void DeepSeek41Target::project(metal::CommandGraph &graph, metal::MetalBuffer in
 // (Qwen4ExpTarget::addPleGather), projected into a key per stream and a
 // value, which the gate adds to the streams.
 void DeepSeek41Target::addEngram(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear,
-                                 bool decode, uint32_t index, uint32_t rows, uint32_t staged) const {
+                                 bool decode, uint32_t index, uint32_t rows, uint32_t staged, uint32_t planRows) const {
   const DeepSeek41LayerWeights &layer = weights_.layers[index];
   const uint32_t table = static_cast<uint32_t>(std::popcount(d_.engramLayers & ((uint64_t{1} << index) - 1)));
   const uint32_t hidden = weights_.layout.hiddenSize, perToken = (d_.engramNgram - 1) * d_.engramHeads;
@@ -326,9 +387,12 @@ void DeepSeek41Target::addEngram(metal::CommandGraph &graph, const Scratch &s, c
     const uint32_t n = std::min(tile, rows - begin);
     ops::Embedding::add(graph, rowsOf<uint32_t>(s.engramSlots, table * rows + begin, n, perToken), stagedRows,
                         s.engramRows, n * perToken);
-    project(graph, s.engramRows, layer.engram->kv, s.engramKv, n, linear);
-    ops::Engram::addGate(graph, rowsOf<float>(s.streams, begin, n, MHC_STREAMS * hidden), s.engramKv,
-                         engramGates_[table], hidden, d_.normEpsilon, n);
+    if (!fixesShapes(decode && stepKernels_, n) ||
+        !operators_.linear().addProjectionFixed(graph, s.engramRows, layer.engram->kv, s.engramKv, n, planRows))
+      project(graph, s.engramRows, layer.engram->kv, s.engramKv, n, linear, planRows);
+    const auto addGate = decode && stepKernels_ ? ops::Engram::addWideGate : ops::Engram::addGate;
+    addGate(graph, rowsOf<float>(s.streams, begin, n, MHC_STREAMS * hidden), s.engramKv, engramGates_[table], hidden,
+            d_.normEpsilon, n);
   }
 }
 
@@ -356,8 +420,19 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
     kv = backend_.view(s.sourceKv, at, laneBytes);
     gate = backend_.view(s.sourceGate, at, laneBytes);
   }
-  addFloatProjection(graph, input, compressor.kv, rowsOf<float>(kv, 1, n, kLatent), n);
-  if (ratio > 1) addFloatProjection(graph, input, *compressor.gate, rowsOf<float>(gate, 1, n, kLatent), n);
+  // A decode step's two projections of the same rows, in one dispatch where one format holds both.
+  const bool fast = verify && stepKernels_;
+  if (fast && ratio > 1) {
+    const std::array<ops::FloatProjection, 2> both{
+        ops::FloatProjection{&compressor.kv.blocks().segments.front(), rowsOf<float>(kv, 1, n, kLatent), kLatent, 0,
+                             {ops::FloatTile::Simdgroup}},
+        ops::FloatProjection{&compressor.gate->blocks().segments.front(), rowsOf<float>(gate, 1, n, kLatent), kLatent,
+                             0, {ops::FloatTile::Simdgroup}}};
+    ops::addGgufFloat(graph, input, both, n, ops::FloatOutput::Float32);
+  } else {
+    addFloatProjection(graph, input, compressor.kv, rowsOf<float>(kv, 1, n, kLatent), n);
+    if (ratio > 1) addFloatProjection(graph, input, *compressor.gate, rowsOf<float>(gate, 1, n, kLatent), n);
+  }
   // An fp32 row copies as a row of bf16 pairs.
   constexpr uint32_t row = 2 * kLatent;
   if (open) {
@@ -376,17 +451,22 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
     else
       pooled = rowsOf<float>(kv, start, groups, kLatent);
     const metal::MetalBuffer &freqs = frequencies_[1];
-    ops::LatentRotation::add(graph, pooled, true, compressor.norm.buffer, freqs, positions, s.groupNormalized,
-                             {1, kLatent, 0, false, ops::LatentRounding::None, true, d_.normEpsilon}, groups);
-    ops::LatentRotation::add(graph, pooled, true, compressor.norm.buffer, freqs, positions, s.compressed,
-                             {1, kLatent, pairs, false, ops::LatentRounding::Fp4E4m3Scale, true, d_.normEpsilon},
-                             groups);
+    const ops::LatentRotationShape norm{1, kLatent, 0, false, ops::LatentRounding::None, true, d_.normEpsilon},
+        round{1, kLatent, pairs, false, ops::LatentRounding::Fp4E4m3Scale, true, d_.normEpsilon},
+        roundKey{1, d_.indexerHeadDimension, pairs, false, ops::LatentRounding::Fp4Pow2Scale, true, d_.normEpsilon};
+    // A decode step's one rotation also stores the normed rows.
+    if (fast) {
+      addRotation(graph, true, pooled, compressor.norm.buffer, freqs, positions, s.compressed, round, groups,
+                  s.groupNormalized);
+    } else {
+      ops::LatentRotation::add(graph, pooled, true, compressor.norm.buffer, freqs, positions, s.groupNormalized, norm,
+                               groups);
+      ops::LatentRotation::add(graph, pooled, true, compressor.norm.buffer, freqs, positions, s.compressed, round,
+                               groups);
+    }
     addFloatProjection(graph, s.groupNormalized, compressor.indexKey, s.indexKeysFloat, groups);
-    ops::LatentRotation::add(graph, s.indexKeysFloat, true, compressor.indexKeyNorm.buffer, freqs, positions,
-                             s.indexKeys,
-                             {1, d_.indexerHeadDimension, pairs, false, ops::LatentRounding::Fp4Pow2Scale, true,
-                              d_.normEpsilon},
-                             groups);
+    addRotation(graph, fast, s.indexKeysFloat, compressor.indexKeyNorm.buffer, freqs, positions, s.indexKeys, roundKey,
+                groups);
     ops::LatentIndex::addStore(graph, s.compressed, s.indexKeys, {sequence.pageTable, kvLayers[source]}, first,
                                groups, ratio);
   }
@@ -405,48 +485,140 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
   for (const QwenTargetStateCapture &capture : sequence.captures) keepOpen(capture.row, capture.auxiliary);
 }
 
+bool DeepSeek41Target::listsKeys(const Scratch &s, const ops::LinearScratch &linear, uint32_t index,
+                                 const Rows &sequence, uint32_t count) const {
+  if (!stepKernels_ || !sequence.verifyRows || !weights_.layers[index].indexer)
+    return false;
+  const uint32_t ratio = ratioOf(sourceOf(index)), groups = (sequence.committed + sequence.rows) / ratio;
+  return groups && d_.indexerHeads == LATENT_INDEX_MAX_HEADS && d_.candidateBlockGroups == LATENT_INDEX_TILE &&
+         d_.indexerTopGroups == LATENT_LISTS_SELECTED && ops::LatentIndex::tileRatio(ratio) &&
+         uint64_t{count} * ops::LatentIndex::tileColumns(groups) * sizeof(float) <= ops::LatentIndex::kScoreBytes &&
+         ops::LatentIndexLists::fits(groups, count, s.blockScores, linear.counters);
+}
+
 // A sequence's rows [first, first + count) of the step (inside the tile from
 // row `begin` on, whose query latents are in s.qr) through the indexer of
 // layer `index`: each row's top groups of its KV source, among the
 // candidate blocks after the candidate layer, into s.selected; in pieces of
-// rows whose scores of every group fit the scratch.
+// rows whose scores fit the scratch. Keep the same projection tiles for
+// active rows even when the lane is padded or a later indexer scores less.
 void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, uint32_t index, const Rows &sequence,
                                   uint32_t begin, uint32_t first, uint32_t count,
-                                  const metal::MetalBuffer &normalized, std::span<const SplashKvLayer> kvLayers) const {
+                                  const metal::MetalBuffer &normalized, std::span<const SplashKvLayer> kvLayers,
+                                  const ops::LatentNorms::KeyLists *lists,
+                                  const ops::LatentIndexLists::Matrix *beside,
+                                  const metal::MetalBuffer &arrivals) const {
   const DeepSeek41IndexerWeights &indexer = *weights_.layers[index].indexer;
   const uint32_t source = sourceOf(index), ratio = ratioOf(source), pairs = weights_.layout.rotaryPairs;
   const uint32_t groups = (sequence.committed + sequence.rows) / ratio;
   const uint32_t heads = d_.indexerHeads, dim = d_.indexerHeadDimension, topK = d_.indexerTopGroups;
   const uint32_t block = d_.candidateBlockGroups, keptStride = d_.candidateTopBlocks;
   const uint32_t blocks = (groups + block - 1) / block;
+  // A decode step's indexer on the step's own kernels; a prompt's masks the scores past the candidate layer.
+  const bool step = sequence.verifyRows && stepKernels_;
+  const bool compact = step && index > d_.candidateLayer &&
+                       (sequence.committed + sequence.rows) / ratioOf(sourceOf(d_.candidateLayer)) != 0;
+  const uint32_t columns = compact ? std::min<uint64_t>(groups, uint64_t{keptStride} * block) : groups;
   const uint32_t piece = ops::LatentIndex::pieceRows(groups, count);
   const float scale = 1.0F / std::sqrt(float(dim)) / std::sqrt(float(heads));
+  // A decode step's few rows through kernels whose lines of scores are whole
+  // tiles.
+  const bool tiled = step &&
+                     heads == LATENT_INDEX_MAX_HEADS && block == LATENT_INDEX_TILE &&
+                     ops::LatentIndex::tileRatio(ratio) &&
+                     uint64_t{count} * ops::LatentIndex::tileColumns(groups) * sizeof(float) <=
+                         ops::LatentIndex::kScoreBytes;
   for (uint32_t at = 0; at < count; at += piece) {
     const uint32_t m = std::min(piece, count - at), row = first + at;
     const metal::MetalBuffer positions = rowsOf<uint32_t>(s.positions, row, m, 1);
-    addFloatProjection(graph, rowsOf<uint16_t>(s.qr, row - begin, m, d_.queryRank), indexer.query, s.indexQueries, m);
-    ops::LatentRotation::add(graph, s.indexQueries, true, weights_.layers[index].queryNorm.buffer, frequencies_[1],
-                             positions, s.indexRotated,
-                             {heads, dim, pairs, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0F}, m);
-    // The heads' weights, of fewer columns than a 64-row tile, on the float
-    // tile alone, as a router's.
-    ops::addGgufFloat(graph, rowsOf<uint16_t>(normalized, row, m, weights_.layout.hiddenSize),
-                      indexer.weights.blocks().segments.front(), s.indexWeights, m, heads, 0,
-                      ops::FloatOutput::Float32, {ops::FloatTile::Simdgroup});
-    ops::LatentIndex::addScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
-                                positions, s.indexScores, heads, groups, groups, ratio, scale, m);
+    const metal::MetalBuffer latents = rowsOf<uint16_t>(s.qr, row - begin, m, d_.queryRank),
+                             hidden = rowsOf<uint16_t>(normalized, row, m, weights_.layout.hiddenSize);
+    const ops::QuantizedSegment &query = indexer.query.blocks().segments.front(),
+                                &weights = indexer.weights.blocks().segments.front();
+    if (tiled && ops::LatentIndex::takesQueries(query, weights, heads, pairs)) {
+      ops::LatentIndex::addQueries(graph, latents, query, hidden, weights, frequencies_[1], positions, s.indexRotated,
+                                   s.indexWeights, heads, pairs, m);
+    } else {
+      // A decode step's few long walks of the heads' weights and its queries,
+      // which read nothing of each other's, may run at once.
+      const bool paired = step &&
+                          ops::addGgufFloatPair(
+                              graph, {hidden, latents},
+                              {{{&weights, s.indexWeights, heads, 0, {ops::FloatTile::Simdgroup}},
+                                {&query, s.indexQueries, indexer.query.outputSize, 0, {ops::FloatTile::Simdgroup}}}},
+                              m);
+      if (!paired) addFloatProjection(graph, latents, indexer.query, s.indexQueries, m);
+      addRotation(graph, step, s.indexQueries, weights_.layers[index].queryNorm.buffer,
+                  frequencies_[1], positions, s.indexRotated,
+                  {heads, dim, pairs, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0F}, m);
+      // The heads' weights, of fewer columns than a 64-row tile, on the float
+      // tile alone, as a router's.
+      if (!paired)
+        ops::addGgufFloat(graph, hidden, weights, s.indexWeights, m, heads, 0, ops::FloatOutput::Float32,
+                          {ops::FloatTile::Simdgroup});
+    }
     const metal::MetalBuffer kept = rowsOf<uint32_t>(s.kept, row, m, keptStride);
+    const metal::MetalBuffer selected = rowsOf<uint32_t>(s.selected, row, m, topK);
+    ops::LatentIndex::Filter filter{};
+    if (step) {
+      filter.live = rowsOf<uint32_t>(sequence.verifyRows, sequence.lane, 1, 1);
+      filter.first = row - sequence.rowBegin;
+    }
+    // While the blocks are no more than the candidates kept, every row keeps
+    // each block it reaches: the later layers' columns are the groups, and
+    // the candidate layer has none to choose.
+    const bool whole = tiled && blocks <= keptStride;
+    if (compact && !whole) {
+      filter.kept = kept;
+      filter.block = block;
+      filter.listStride = keptStride;
+    }
+    // The last threadgroup of a row's scores selects its groups and lists its
+    // keys (listsKeys: one piece, of tiles). A start's graphs, which never
+    // run, take every form.
+    const bool alternates = graph.preparesAlternates();
+    if (lists) {
+      const ops::LatentIndexLists::Scores scores{.queries = s.indexRotated,
+                                                 .weights = s.indexWeights,
+                                                 .keys = {sequence.pageTable, kvLayers[source]},
+                                                 .positions = positions,
+                                                 .scores = s.indexScores,
+                                                 .groups = groups,
+                                                 .columns = columns,
+                                                 .ratio = ratio,
+                                                 .weightScale = scale,
+                                                 .rows = m,
+                                                 .filter = filter,
+                                                 .highest = s.blockScores,
+                                                 .arrivals = arrivals};
+      if (beside) ops::LatentIndexLists::addBeside(graph, scores, *lists, *beside);
+      if (!beside || alternates) ops::LatentIndexLists::add(graph, scores, *lists);
+    }
+    if (tiled) {
+      if (!lists || alternates)
+        ops::LatentIndex::addTileScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
+                                        positions, s.indexScores, groups, columns, ratio, scale, m, filter);
+      if (index == d_.candidateLayer && !whole) {
+        ops::LatentIndex::addTileBlocks(graph, s.indexScores, positions, s.blockScores, groups, ratio, m, filter);
+        ops::LatentIndex::addTileSelect(graph, s.blockScores, kept, blocks, keptStride, keptStride, m, filter);
+      }
+      if (!lists || alternates)
+        ops::LatentIndex::addTileSelect(graph, s.indexScores, selected, columns, topK, topK, m, filter);
+      continue;
+    }
+    ops::LatentIndex::addScores(graph, s.indexRotated, s.indexWeights, {sequence.pageTable, kvLayers[source]},
+                                positions, s.indexScores, heads, groups, columns, ratio, scale, m, filter);
     if (index == d_.candidateLayer) {
-      ops::LatentIndex::addBlocks(graph, s.indexScores, positions, s.blockScores, groups, groups, block, ratio, m);
-      ops::LatentIndex::addSelect(graph, s.blockScores, kept, blocks, keptStride, blocks, keptStride, m);
-    } else if (index > d_.candidateLayer &&
+      ops::LatentIndex::addBlocks(graph, s.indexScores, positions, s.blockScores, groups, groups, block, ratio, m,
+                                  filter);
+      ops::LatentIndex::addSelect(graph, s.blockScores, kept, blocks, keptStride, blocks, keptStride, m, filter);
+    } else if (!step && index > d_.candidateLayer &&
                (sequence.committed + sequence.rows) / ratioOf(sourceOf(d_.candidateLayer))) {
-      // A later layer keeps to the blocks the candidate layer chose, which a
-      // sequence too short for its groups left it none of.
+      // A later layer keeps to the blocks the candidate layer chose, which a sequence too short for its groups left it
+      // none of.
       ops::LatentIndex::addMask(graph, s.indexScores, kept, groups, groups, block, keptStride, m);
     }
-    ops::LatentIndex::addSelect(graph, s.indexScores, rowsOf<uint32_t>(s.selected, row, m, topK), groups, topK,
-                                groups, topK, m);
+    ops::LatentIndex::addSelect(graph, s.indexScores, selected, columns, topK, columns, topK, m, filter);
   }
 }
 
@@ -460,7 +632,8 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
                                     bool decode, uint32_t index, std::span<const Rows> sequences,
                                     uint32_t rows, const metal::MetalBuffer &normalized,
                                     const metal::MetalBuffer &previousMixes,
-                                    std::span<const SplashKvLayer> kvLayers) const {
+                                    std::span<const SplashKvLayer> kvLayers, uint32_t planRows,
+                                    const metal::MetalBuffer &arrivals) const {
   const DeepSeek41Layout &layout = weights_.layout;
   const DeepSeek41LayerWeights &layer = weights_.layers[index];
   const bool compressed = DeepSeek41Dimensions::has(d_.compressedLayers, index);
@@ -469,17 +642,103 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
   const uint32_t pairs = layout.rotaryPairs, window = layout.slidingWindow, topK = d_.indexerTopGroups;
   const uint32_t keyStride = window + topK, source = sourceOf(index);
   const uint32_t groupWidth = d_.groupWidth(width), rank = d_.outputRank, joinedWidth = d_.outputGroups * rank;
-  ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.attentionMix.fn, layer.attentionMix.scale,
-                                       layer.attentionMix.base, s.mixChunks, s.attentionMixes, mhc_, rows);
-  ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previousMixes, layer.attentionNorm.buffer, normalized,
-                                           mhc_, rows);
+  const bool fast = decode && stepKernels_;
+  const bool fused = decode && fusesStreams(s, rows);
+  const bool ahead = fast && ops::ManifoldHyperConnection::loadsAhead(mhc_);
+  if (fused && index && mixesAhead(index)) {
+    // The layer before ended this mix and made this input (addDecode).
+  } else if (fused && mixesAhead(index)) {
+    ops::ManifoldHyperConnection::addFinishAndPreNormAhead(graph, s.mixChunks, layer.attentionMix.scale,
+                                                           layer.attentionMix.base,
+                                 s.attentionMixes, s.streams, previousMixes, layer.attentionNorm.buffer, normalized,
+                                 mhc_, rows);
+  } else if (ahead) {
+    ops::ManifoldHyperConnection::addMixAndPreNormAhead(graph, s.streams, layer.attentionMix.fn,
+                                                        layer.attentionMix.scale,
+                              layer.attentionMix.base, s.mixChunks, s.attentionMixes, previousMixes,
+                              layer.attentionNorm.buffer, normalized, mhc_, rows);
+  } else {
+    ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.attentionMix.fn, layer.attentionMix.scale,
+                                         layer.attentionMix.base, s.mixChunks, s.attentionMixes, mhc_, rows);
+    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previousMixes, layer.attentionNorm.buffer,
+                                             normalized, mhc_, rows);
+  }
   // The rows' latents, normed, rotated at their positions and rounded to
   // FP8; a decode step keeps every layer's for its commit.
   const metal::MetalBuffer latents =
       decode ? rowsOf<uint16_t>(s.layerLatents, index * s.rows, s.rows, kLatent) : s.latents;
-  project(graph, normalized, layer.kv, s.latentsRaw, rows, linear);
-  ops::LatentRotation::add(graph, s.latentsRaw, false, layer.kvNorm.buffer, freqs, s.positions, latents,
-                           {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d_.normEpsilon}, rows);
+  // A row reads the groups of its KV source its last indexer selected, none
+  // before its source's first group.
+  const auto groupsOf = [&](const Rows &sequence) {
+    return compressed ? (sequence.committed + sequence.rows) / ratioOf(source) : 0;
+  };
+  // The key lists of rows [first, first + count) of a sequence, from row `at`
+  // of the tile on.
+  const auto keyLists = [&](const Rows &sequence, uint32_t first, uint32_t at, uint32_t count) {
+    const uint32_t groups = groupsOf(sequence);
+    return ops::LatentNorms::KeyLists{
+        .positions = rowsOf<uint32_t>(s.positions, first, count, 1),
+        .selected = rowsOf<uint32_t>(s.selected, first, count, topK),
+        .indices = rowsOf<uint32_t>(s.keyIndices, at, count, keyStride),
+        .counts = rowsOf<uint32_t>(s.keyCounts, at, count, 1),
+        .keys = {window, window, sequence.committed, groups ? ratioOf(source) : 0, sequence.verifyRows, sequence.lane},
+        .selectedStride = groups ? topK : 0,
+        .keyStride = keyStride,
+        .rows = count};
+  };
+  // A decode step projects its queries beside its latents, and one dispatch
+  // norms both and, of a lone sequence whose selection stands (no indexer of
+  // this layer changes it), lists its keys.
+  const bool norms = fast && ops::LatentNorms::fits(d_.queryRank, pairs, topK);
+  const bool listed = norms && sequences.size() == 1 && !(layer.indexer && groupsOf(sequences.front()));
+  // The kv and the first query projection read the same rows, so a decode step
+  // may run both at once.
+  const bool paired = fast;
+  const auto addInputs = [&] {
+    return paired && operators_.linear().addInputs(graph, normalized, {&layer.kv, &layer.queryA},
+                                                   {s.latentsRaw, s.qa}, rows, planRows);
+  };
+  // The second query matrix as a tile beside the lists of the rows
+  // [begin, begin + n), where a lone sequence's indexer makes them.
+  const auto matrixBeside = [&](uint32_t begin, uint32_t n) -> std::optional<ops::Linear::MatrixTile> {
+    if (fast && sequences.size() == 1 && ops::LatentIndexLists::turns(kLatent, pairs))
+      if (const Rows &lone = sequences.front(); lone.rowBegin == begin && lone.rows == n && groupsOf(lone) &&
+                                                listsKeys(s, linear, index, lone, n))
+        return operators_.linear().matrixTile(layer.queryB, s.qr, s.q, n, planRows);
+    return std::nullopt;
+  };
+  bool inputs = false;
+  if (norms) {
+    const ops::LatentNorms::Vectors vectors{.kv = s.latentsRaw,
+                                            .kvNorm = layer.kvNorm.buffer,
+                                            .frequencies = freqs,
+                                            .positions = s.positions,
+                                            .latents = latents,
+                                            .query = s.qa,
+                                            .queryNorm = layer.queryNorm.buffer,
+                                            .normalizedQuery = s.qr,
+                                            .normEpsilon = d_.normEpsilon,
+                                            .rows = rows};
+    const Rows &lone = sequences.front();
+    const auto lists = keyLists(lone, lone.rowBegin, lone.rowBegin, lone.rows);
+    // The projections' last tiles norm their rows, and the lists are made
+    // beside them.
+    const bool whole = paired && ops::MatrixNorms::add(graph, operators_.linear(), normalized, layer.kv,
+                                                               layer.queryA, vectors, listed ? &lists : nullptr,
+                                                               arrivals, planRows);
+    if (!whole) {
+      if (!addInputs()) {
+        project(graph, normalized, layer.kv, s.latentsRaw, rows, linear, planRows);
+        project(graph, normalized, layer.queryA, s.qa, rows, linear, planRows);
+      }
+      ops::LatentNorms::add(graph, &vectors, listed ? &lists : nullptr);
+    }
+  } else {
+    inputs = addInputs();
+    if (!inputs) project(graph, normalized, layer.kv, s.latentsRaw, rows, linear, planRows);
+    ops::LatentRotation::add(graph, s.latentsRaw, false, layer.kvNorm.buffer, freqs, s.positions, latents,
+                             {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d_.normEpsilon}, rows);
+  }
   if (layer.compressor)
     for (const Rows &sequence : sequences) addSourceGroups(graph, s, index, sequence, normalized, kvLayers);
   const uint32_t tile = decode ? rows : kLayerTile;
@@ -487,48 +746,88 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
   for (uint32_t begin = 0; begin < rows; begin += tile) {
     const uint32_t n = std::min(tile, rows - begin);
     const metal::MetalBuffer positions = rowsOf<uint32_t>(s.positions, begin, n, 1);
-    project(graph, decode ? normalized : fromRow(normalized, begin, hidden, 2), layer.queryA, s.qa, n, linear);
-    ops::LatentRotation::add(graph, s.qa, false, layer.queryNorm.buffer, freqs, positions, s.qr,
-                             {1, d_.queryRank, 0, false, ops::LatentRounding::None, true, d_.normEpsilon}, n);
-    project(graph, s.qr, layer.queryB, s.q, n, linear);
-    ops::LatentRotation::add(graph, s.q, false, layer.queryNorm.buffer, freqs, positions, s.qRotated,
-                             {heads, kLatent, pairs, false, ops::LatentRounding::None, false, 0.0F}, n);
+    ops::FixedShapes *const fixed = fixesShapes(fast, n) ? s.fixed.get() : nullptr;
+    if (!inputs && !norms)
+      project(graph, decode ? normalized : fromRow(normalized, begin, hidden, 2), layer.queryA, s.qa, n, linear,
+              planRows);
+    if (!norms)
+      ops::LatentRotation::add(graph, s.qa, false, layer.queryNorm.buffer, freqs, positions, s.qr,
+                               {1, d_.queryRank, 0, false, ops::LatentRounding::None, true, d_.normEpsilon}, n);
+    // A decode step takes its values from its scores to the rotated output in
+    // one dispatch, where that fits every sequence's rows.
+    const bool joinsValues = std::ranges::all_of(sequences, [&](const Rows &sequence) {
+      return ops::LatentAttention::fitsStep(fast, planRows, heads, keyStride, sequence.rows);
+    });
+    // A lone sequence's indexer that lists its keys runs beside the second
+    // query matrix, which also rotates its queries then.
+    std::optional<ops::LatentIndexLists::Matrix> beside;
+    if (auto matrix = matrixBeside(begin, n))
+      beside = ops::LatentIndexLists::Matrix{.tile = std::move(*matrix),
+                                             .input = s.qr,
+                                             .output = s.q,
+                                             .frequencies = freqs,
+                                             .width = kLatent,
+                                             .pairs = pairs};
+    // A decode step's second query projection rotates its queries before it stores them.
+    if (!fast) {
+      project(graph, s.qr, layer.queryB, s.q, n, linear, planRows);
+      ops::LatentRotation::add(graph, s.q, false, layer.queryNorm.buffer, freqs, positions, s.qRotated,
+                               {heads, kLatent, pairs, false, ops::LatentRounding::None, false, 0.0F}, n);
+    } else if (!beside || graph.preparesAlternates()) {
+      if (!operators_.linear().addProjectionTurned(graph, s.qr, layer.queryB, s.q, {freqs, positions, kLatent, pairs},
+                                                   n, linear, planRows, fixed)) {
+        project(graph, s.qr, layer.queryB, s.q, n, linear, planRows);
+        ops::LatentRotation::addQuery(graph, s.q, freqs, positions, heads, kLatent, pairs, n);
+      }
+    }
     for (const Rows &sequence : sequences) {
       const uint32_t first = std::max(sequence.rowBegin, begin);
       const uint32_t end = std::min(sequence.rowBegin + sequence.rows, begin + n);
       if (first >= end) continue;
       const uint32_t count = end - first, at = first - begin;
-      // A row reads the groups of its KV source its last indexer selected,
-      // none before its source's first group.
-      const uint32_t groups = compressed ? (sequence.committed + sequence.rows) / ratioOf(source) : 0;
-      if (layer.indexer && groups)
-        addIndexer(graph, s, index, sequence, begin, first, count, normalized, kvLayers);
-      const uint32_t selectedStride = groups ? topK : 0;
-      const metal::MetalBuffer keyIndices = rowsOf<uint32_t>(s.keyIndices, at, count, keyStride);
-      const metal::MetalBuffer keyCounts = rowsOf<uint32_t>(s.keyCounts, at, count, 1);
-      const metal::MetalBuffer rowPositions = rowsOf<uint32_t>(s.positions, first, count, 1);
-      ops::LatentAttention::addKeys(
-          graph, rowPositions, groups ? rowsOf<uint32_t>(s.selected, first, count, topK) : rowPositions, keyIndices,
-          keyCounts,
-          {window, window, sequence.committed, groups ? ratioOf(source) : 0, sequence.verifyRows, sequence.lane},
-          selectedStride, keyStride,
-          count);
-      ops::LatentAttention::add(
-          graph, rowsOf<uint16_t>(s.qRotated, at, count, width),
-          {rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index), window},
-          {{}, sequence.pageTable, kvLayers[source]}, keyIndices, keyCounts, layer.sinks,
-          rowsOf<float>(s.scores, at, count, heads * keyStride), s.parts,
-          rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count);
+      const ops::LatentNorms::KeyLists lists = keyLists(sequence, first, at, count);
+      const bool indexed = layer.indexer && groupsOf(sequence);
+      const bool lister = beside || (fast && indexed && listsKeys(s, linear, index, sequence, count));
+      if (indexed)
+        addIndexer(graph, s, index, sequence, begin, first, count, normalized, kvLayers, lister ? &lists : nullptr,
+                   beside ? &*beside : nullptr, linear.counters);
+      if (!listed && !lister)
+        addKeys(graph, norms, lists.positions, lists.selected, lists.indices, lists.counts, lists.keys,
+                lists.selectedStride, lists.keyStride, lists.rows);
+      const ops::LatentAttention::WindowLatents recent{
+          rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index), window};
+      const ops::LatentAttention::CompressedKeys keys{{}, sequence.pageTable, kvLayers[source], fast, planRows};
+      const metal::MetalBuffer queries = rowsOf<uint16_t>(fast ? s.q : s.qRotated, at, count, width),
+                               scores = rowsOf<float>(s.scores, at, count, heads * keyStride);
+      if (joinsValues) {
+        ops::LatentAttention::addStepScores(graph, queries, recent, keys, lists.indices, lists.counts, scores, heads,
+                                            keyStride, scale, count, fixed);
+        ops::LatentAttention::addStepValues(graph, scores, recent, keys, lists.indices, lists.counts, layer.sinks,
+                                            freqs, lists.positions,
+                                            rowsOf<uint16_t>(s.rotatedBack, at, count, width), heads, keyStride, pairs,
+                                            count, fixed);
+        continue;
+      }
+      ops::LatentAttention::add(graph, queries, recent, keys, lists.indices, lists.counts, layer.sinks, scores, s.parts,
+                                rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count);
     }
-    ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
-                             {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);
-    for (uint32_t group = 0; group < d_.outputGroups; ++group) {
+    if (!joinsValues)
+      addRotation(graph, fast, s.out, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
+                  {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);
+    const bool folded = fast && operators_.linear().addGroupedOutputFold(graph, s.rotatedBack, layer.outputA,
+                                                                           s.joined, n, linear, planRows,
+                                                                           fixed != nullptr);
+    const bool grouped = folded || (fast && operators_.linear().addGroupedOutput(
+                                                  graph, s.rotatedBack, layer.outputA, s.joined, n, linear, planRows));
+    for (uint32_t group = 0; !grouped && group < d_.outputGroups; ++group) {
       ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, n,
                         groupWidth);
-      project(graph, s.groupInput, layer.outputA[group], s.groupOutput, n, linear);
+      project(graph, s.groupInput, layer.outputA[group], s.groupOutput, n, linear, planRows);
       ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, n, rank);
     }
-    project(graph, s.joined, layer.outputB, decode ? s.branch : fromRow(s.branch, begin, hidden, 2), n, linear);
+    const metal::MetalBuffer branch = decode ? s.branch : fromRow(s.branch, begin, hidden, 2);
+    if (!fixed || !operators_.linear().addProjectionFixed(graph, s.joined, layer.outputB, branch, n, planRows))
+      project(graph, s.joined, layer.outputB, branch, n, linear, planRows);
     // A prefill's indexer layer waits for the host after each
     // kIndexerStepRows of a chunk's rows: the work before a wait is a
     // sixteenth of a command's.
@@ -544,7 +843,27 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
         ops::LatentAttention::addRingUpdate(graph, before, step, ring(capture.auxiliary, index), {},
                                             sequence.committed, capture.row, window);
     }
-  ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);
+  if (fused)
+    ops::ManifoldHyperConnection::addPostMixAndInput(
+        graph, s.streams, s.branch, s.attentionMixes, layer.ffnMix.fn, otherStreams(s, rows), s.mixChunks,
+        {layer.ffnMix.scale, layer.ffnMix.base, s.ffnMixes, layer.ffnNorm.buffer, normalized, s.inputs, s.inputCounts},
+        mhc_, rows, fixesShapes(fast, rows) ? s.fixed.get() : nullptr);
+  else
+    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);
+}
+
+bool DeepSeek41Target::fusesStreams(const Scratch &s, uint32_t rows) const noexcept {
+  return stepKernels_ && 2 * uint64_t{rows} <= std::max(s.rows, 2 * kVerifyRows) &&
+         ops::ManifoldHyperConnection::fusesPasses(mhc_, rows, moeShape_.routesPerToken());
+}
+
+bool DeepSeek41Target::mixesAhead(uint32_t index) const noexcept {
+  return index < weights_.layout.layers && !weights_.layers[index].engram;
+}
+
+metal::MetalBuffer DeepSeek41Target::otherStreams(const Scratch &s, uint32_t rows) const {
+  return rowsOf<float>(s.streams, std::max(s.rows, 2 * kVerifyRows) / 2, rows,
+                       MHC_STREAMS * weights_.layout.hiddenSize);
 }
 
 void DeepSeek41Target::addStreamCapture(metal::CommandGraph &graph, const metal::MetalBuffer &streams, uint32_t slot,
@@ -563,9 +882,10 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
                                                              QwenPrefillLayers layers, ops::AneFfn *) {
   const DeepSeek41Layout &layout = weights_.layout;
   if (chunks.size() == 1 && chunks.front().decode) {
-    if (layers.first || layers.end != layout.layers)
+    if (layers.first >= layers.end || layers.end > layout.layers ||
+        (!opened_ && (layers.first || layers.end != layout.layers)))
       throw std::invalid_argument("a DeepSeek-V4.1 decode step runs every layer");
-    return addDecode(graph, chunks.front(), kv);
+    return addDecode(graph, chunks.front(), kv, layers);
   }
   if (chunks.empty() || chunks.size() > prefill_.size() || kv.layers().size() != sources_.size() ||
       layers.first >= layers.end || layers.end > layout.layers)
@@ -719,7 +1039,7 @@ void DeepSeek41Target::readAhead(std::span<const QwenTargetPrefillChunk> chunks)
 }
 
 void DeepSeek41Target::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
-                                         std::span<const uint32_t>) {
+                                         std::span<const uint32_t> path) {
   if (lane >= geometry_.lanes) throw std::invalid_argument("invalid DeepSeek-V4.1 verify lane");
   if (request.tokens.size() < position) throw std::logic_error("DeepSeek-V4.1 verify history is shorter than its position");
   const uint32_t prior = d_.engramNgram - 1;
@@ -727,13 +1047,68 @@ void DeepSeek41Target::prepareVerifyLane(uint32_t lane, uint64_t position, const
   for (uint32_t back = 1; back <= prior; ++back)
     before[back - 1] = position >= back ? request.tokens[position - back] : d_.engramPadToken;
   preparedPositions_[lane] = position;
+  // A cycle opens in a one-lane engine alone (openVerify), so lane 0's tokens
+  // are all it hashes.
+  opened_ = false;
+  known_.clear();
+  if (lane || path.empty()) return;
+  knownPrior_ = static_cast<uint32_t>(std::min<uint64_t>(prior, position));
+  const std::span<const uint32_t> history = request.tokens.first(position).last(knownPrior_);
+  known_.assign(history.begin(), history.end());
+  known_.insert(known_.end(), path.begin(), path.end());
+}
+
+uint32_t DeepSeek41Target::openingLayers(const ops::StepRows &step) const {
+  // A cycle beside other lanes (whose prompts' read-ahead a stage would wait
+  // for), a draft whose tokens the host does not know, or a target whose experts
+  // stream (whose loads are host steps) runs the forward in one part, its
+  // Engram rows hashed on the GPU and staged by a host step.
+  const uint32_t opening = static_cast<uint32_t>(std::countr_zero(d_.engramLayers));
+  if (!stepKernels_ || geometry_.lanes != 1 || step.lanes != 1 || !geometry_.captureLayers().empty() || !opening ||
+      opening >= weights_.layout.layers ||
+      std::ranges::any_of(weights_.layers,
+                          [](const DeepSeek41LayerWeights &layer) { return layer.ffn.stream != nullptr; }))
+    return 0;
+  return opening;
+}
+
+uint32_t DeepSeek41Target::openVerify(const ops::StepRows &step) {
+  opened_ = false;
+  // Nor does a warmup, which has no path.
+  const uint32_t opening = known_.empty() ? 0 : openingLayers(step);
+  if (!opening) return 0;
+  // The rows as addVerifyInput lays them out: the lane's path, then its
+  // anchor again in the rows past it. Of the path the step's rows hold as
+  // much as their chances allow (draft_verify_rows); the rows past those
+  // attend nothing, route no expert and are no lane's, whatever their tokens.
+  const uint32_t rows = verifyStride(step), anchor = known_[knownPrior_];
+  known_.resize(knownPrior_ + rows, anchor);
+  engramVerifyRows(weights_.engramHash(), weights_.engramFirstRows, known_, knownPrior_, rows, openedRows_);
+  opened_ = true;
+  return opening;
+}
+
+// Reads the rows the cache lacks in the background, once the cycle's first
+// part went to the GPU, while the host builds the second.
+void DeepSeek41Target::startVerifyReads() {
+  if (opened_) weights_.streamedTable->prefetch(openedRows_);
+}
+
+// The step's rows into the staging its layers gather them from. The layers
+// that run meanwhile touch neither the staging nor the slots.
+void DeepSeek41Target::finishVerifyReads() {
+  if (!opened_) return;
+  const Scratch &s = *verify_;
+  const uint64_t count = openedRows_.size(), rowBytes = weights_.streamedTable->table().rowBytes;
+  weights_.streamedTable->stage(openedRows_, {contents<uint8_t>(s.engramStaging), count * rowBytes},
+                                {contents<uint32_t>(s.engramSlots), count}, SparseRowUse::Decode);
 }
 
 void DeepSeek41Target::addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const {
   const ops::StepRows &step = input.step;
   ops::requireStepRows(step);
   const Scratch &s = *verify_;
-  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = lanes * stride;
+  const uint32_t lanes = step.lanes, stride = verifyStride(step), rows = lanes * stride;
   // The step's rows in the target's layout, their positions, each lane's row
   // count and its groups' positions.
   std::array<uint32_t, kLanes> committed{};
@@ -746,6 +1121,9 @@ void DeepSeek41Target::addVerifyInput(metal::CommandGraph &graph, const QwenVeri
                                      .groups = s.groupPositions,
                                      .groupStride = s.rows + 1},
                                     std::span(committed).first(lanes), stride, 1, true);
+  // An opened cycle's Engram rows are hashed (openVerify) and staged
+  // (finishVerifyReads) by the host.
+  if (opened_) return;
   const uint32_t engramLayers = static_cast<uint32_t>(std::popcount(d_.engramLayers));
   EngramHashParams params{.rows = rows,
                           .lane_rows = stride,
@@ -775,7 +1153,7 @@ void DeepSeek41Target::addVerifyInput(metal::CommandGraph &graph, const QwenVeri
 // final norm's rows go back to the packed layout, which the head reads.
 std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph &graph,
                                                             const QwenTargetPrefillChunk &chunk,
-                                                            const kv::PageStorage &kv) const {
+                                                            const kv::PageStorage &kv, QwenPrefillLayers layers) const {
   const DeepSeek41Layout &layout = weights_.layout;
   const QwenTargetDecodeBuffers &d = *chunk.decode;
   const ops::StepRows &step = d.step;
@@ -784,7 +1162,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
     throw std::invalid_argument("invalid DeepSeek-V4.1 decode step");
   const std::span<const SplashKvLayer> kvLayers = kv.layers();
   const Scratch &s = *verify_;
-  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = lanes * stride;
+  const uint32_t lanes = step.lanes, stride = verifyStride(step), rows = lanes * stride;
   const uint32_t engramLayers = static_cast<uint32_t>(std::popcount(d_.engramLayers));
   std::vector<Rows> sequences;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -804,48 +1182,103 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
       lane_.groupPositions[kind] = rowsOf<uint32_t>(s.groupPositions, (lane * 2 + kind) * (s.rows + 1), stride + 1, 1);
     sequences.push_back(lane_);
   }
-  const ops::MoePlan plan = operators_.moe(moeShape_, geometry_.moeRouterFormat, rows, ops::StepKind::Decode);
+  // The shared expert takes every plan row. At one or two rows it
+  // would switch to column sums. Keep its original width while the
+  // lane layout still filters the routed experts to the live prefix.
+  const uint32_t planRows = lanes * deepSeek41LaneStride(step);
+  const auto plan = operators_.moe(moeShape_, geometry_.moeRouterFormat, planRows, ops::StepKind::Decode);
+  // Both norms write only the live prefix. Clear the unused tail once
+  // before any layer reads it through the router or shared expert.
+  if (!layers.first && rows < planRows)
+    ops::RowCopy::add(graph, zeros_, {0, layout.hiddenSize, 0}, chunk.buffers.normalized,
+                      {rows, layout.hiddenSize, 0}, planRows - rows, layout.hiddenSize);
   const ops::MoeBuffers ffn{.input = chunk.buffers.normalized,
                             .residual = zeros_,
                             .output = s.ffnOut,
                             .scratch = chunk.buffers.moe,
                             .lanes = lanes,
-                            .laneRows = s.laneLayout};
+                            .laneRows = s.laneLayout,
+                            .liveRows = stepKernels_ ? rows : 0,
+                            .arrivals = chunk.buffers.linearScratch.counters,
+                            .fixed = fixesShapes(stepKernels_, rows) ? s.fixed.get() : nullptr};
   const ops::LinearScratch &linear = chunk.buffers.linearScratch;
+  const metal::MetalBuffer arrivals =
+      ops::MatrixNorms::clearedArrivals(backend_, s.arrivals, verify_->commands++);
   const metal::MetalBuffer hidden = chunk.buffers.hidden[1];
-  addEmbedding(graph, s.tokens, hidden, rows, ops::StepKind::Decode);
-  ops::ManifoldHyperConnection::addInit(graph, hidden, s.streams, mhc_, rows);
-  for (uint32_t index = 0; index < layout.layers; ++index) {
+  const bool fused = fusesStreams(s, rows);
+  const bool ahead = stepKernels_ && ops::ManifoldHyperConnection::loadsAhead(mhc_);
+  const metal::MetalBuffer afterAttention = fused ? otherStreams(s, rows) : s.streams;
+  if (!layers.first) {
+    addEmbedding(graph, s.tokens, hidden, rows, ops::StepKind::Decode);
+    if (fused && mixesAhead(0))
+      ops::ManifoldHyperConnection::addInitAndMix(graph, hidden, weights_.layers[0].attentionMix.fn, s.streams,
+                                                  s.mixChunks, mhc_, rows);
+    else
+      ops::ManifoldHyperConnection::addInit(graph, hidden, s.streams, mhc_, rows);
+  }
+  for (uint32_t index = layers.first; index < layers.end; ++index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
     if (layer.engram)
-      addEngram(graph, s, linear, true, index, rows, engramLayers * rows * (d_.engramNgram - 1) * d_.engramHeads);
+      addEngram(graph, s, linear, true, index, rows, engramLayers * rows * (d_.engramNgram - 1) * d_.engramHeads,
+                planRows);
     if (const auto slot = geometry_.captureSlot(index))
       addStreamCapture(graph, s.streams, *slot, d.capturedTargetHidden, 0, rows);
     addAttention(graph, s, linear, true, index, sequences, rows, chunk.buffers.normalized,
-                 index ? s.ffnMixes : firstMixes_, kvLayers);
-    ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
-                                         s.mixChunks, s.ffnMixes, mhc_, rows);
-    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
-                                             chunk.buffers.normalized, mhc_, rows);
+                 index ? s.ffnMixes : firstMixes_, kvLayers, rows == planRows ? 0 : planRows, arrivals);
+    // Where the passes are fused, the attention's ended this mix and made this input.
+    if (!fused && ahead) {
+      ops::ManifoldHyperConnection::addMixAndPreNormAhead(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale,
+                                                          layer.ffnMix.base, s.mixChunks, s.ffnMixes, s.attentionMixes,
+                                                          layer.ffnNorm.buffer, chunk.buffers.normalized, mhc_, rows);
+    } else if (!fused) {
+      ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
+                                           s.mixChunks, s.ffnMixes, mhc_, rows);
+      ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
+                                               chunk.buffers.normalized, mhc_, rows);
+    }
     ops::MoE::addRouting(graph, ffn, layer.ffn, plan);
     if (layer.ffn.stream) {
       const ops::MoeLoadPart part{&ffn, &plan};
       const std::function<void()> beside = [&] { ops::MoE::addResident(graph, ffn, layer.ffn, plan); };
       layer.ffn.stream->addLoad(graph, std::span(&part, 1), layer.ffn.streamBlock, std::span(&beside, 1));
     }
-    ops::MoE::addRouted(graph, ffn, layer.ffn, plan);
-    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
+    if (!fused) {
+      ops::MoE::addRouted(graph, ffn, layer.ffn, plan);
+      ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
+      continue;
+    }
+    ops::MoE::addExpertOutputs(graph, ffn, layer.ffn, plan);
+    const ops::MoeCombine combine{ffn.scratch.expertOutput, ffn.scratch.routeRows,
+                                  ffn.scratch.routingWeights, ffn.residual,
+                                  {plan.rows(), layout.hiddenSize, moeShape_.routesPerToken(), 1u}};
+    if (mixesAhead(index + 1)) {
+      const DeepSeek41LayerWeights &after = weights_.layers[index + 1];
+      ops::ManifoldHyperConnection::addCombinePostMixAndInput(
+          graph, afterAttention, combine, s.ffnMixes, after.attentionMix.fn, s.streams, s.mixChunks,
+          {after.attentionMix.scale, after.attentionMix.base, s.attentionMixes, after.attentionNorm.buffer,
+           chunk.buffers.normalized, s.inputs, s.inputCounts},
+          mhc_, rows, ffn.fixed);
+    } else {
+      ops::ManifoldHyperConnection::addCombineAndPost(graph, afterAttention, combine, s.ffnMixes, s.streams, mhc_,
+                                                      rows);
+    }
   }
-  ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.ffnMixes, weights_.finalNorm.buffer, hidden, mhc_,
-                                           rows);
+  if (layers.end != layout.layers) return {};
+  const auto finalNorm = ahead ?
+      ops::ManifoldHyperConnection::addPreNormAhead : ops::ManifoldHyperConnection::addPreNorm;
+  finalNorm(graph, s.streams, s.ffnMixes, weights_.finalNorm.buffer, hidden, mhc_, rows);
   std::array<uint32_t, kLanes> committed{};
-  ops::LatentAttention::addLaneRows(graph, hidden, d.finalHidden, {.packed = chunk.buffers.laneRows},
-                                    std::span(committed).first(lanes), stride, layout.hiddenSize / 2, false);
+  // A step of one row has it at row 0 in either layout: the head takes its
+  // final norm where it is, with no row to scatter.
+  const bool single = stepKernels_ && lanes == 1 && rows == 1;
+  if (!single)
+    ops::LatentAttention::addLaneRows(graph, hidden, d.finalHidden, {.packed = chunk.buffers.laneRows},
+                                      std::span(committed).first(lanes), stride, layout.hiddenSize / 2, false);
   // The head computes each row as the plan of the lanes' rows does, as the
   // layers did, whatever rows the packed layout holds.
-  operators_.linear().addProjection(graph, d.finalHidden, weights_.logitsProjection, d.logits, step.rows, linear,
-                                    rows);
-  return {d.finalHidden};
+  const metal::MetalBuffer &normed = single ? hidden : d.finalHidden;
+  operators_.linear().addProjection(graph, normed, weights_.logitsProjection, d.logits, step.rows, linear, planRows);
+  return {normed};
 }
 
 void DeepSeek41Target::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
@@ -857,26 +1290,53 @@ void DeepSeek41Target::addStateCommit(metal::CommandGraph &graph, QwenTargetComm
                                       const ops::StepRows &step) const {
   QwenTarget::addStateCommit(graph, buffers, step);
   const Scratch &s = *verify_;
-  const uint32_t window = weights_.layout.slidingWindow, stride = deepSeek41LaneStride(step);
-  // Each lane's retained rows are the path its acceptance wrote, a chain's
-  // first rows (QwenTargetCommitBuffers::retainedRows).
-  for (uint32_t lane = 0; lane < step.lanes; ++lane) {
-    const uint32_t committed = static_cast<uint32_t>(preparedPositions_[lane]);
-    for (uint32_t layer = 0; layer < weights_.layout.layers; ++layer)
-      ops::LatentAttention::addRingUpdate(
-          graph, ring(buffers.auxiliaryIn[lane], layer),
-          rowsOf<uint16_t>(s.layerLatents, layer * s.rows + lane * stride, stride, kLatent),
-          ring(buffers.auxiliaryOut[lane], layer), buffers.retainedRows, committed, stride, window, lane);
-    for (uint32_t source = 0; source < sources_.size(); ++source) {
-      if (ratioOf(source) == 1) continue;
-      const uint32_t paired = pairedOf_[source];
-      const uint64_t laneBytes = uint64_t{kVerifyRows + 1} * kLatent * sizeof(float);
-      const uint64_t at = (uint64_t{paired} * geometry_.lanes + lane) * laneBytes;
-      ops::LatentAttention::addOpenCommit(graph, backend_.view(s.sourceKv, at, laneBytes),
-                                          backend_.view(s.sourceGate, at, laneBytes),
-                                          openGroup(buffers.auxiliaryOut[lane], paired), buffers.retainedRows,
-                                          committed, kLatent, lane);
+  const uint32_t window = weights_.layout.slidingWindow, stride = verifyStride(step);
+  if (!stepKernels_) {
+    // Each lane's retained rows are the path its acceptance wrote, a chain's first rows
+    // (QwenTargetCommitBuffers::retainedRows).
+    for (uint32_t lane = 0; lane < step.lanes; ++lane) {
+      const uint32_t committed = static_cast<uint32_t>(preparedPositions_[lane]);
+      for (uint32_t layer = 0; layer < weights_.layout.layers; ++layer)
+        ops::LatentAttention::addRingUpdate(
+            graph, ring(buffers.auxiliaryIn[lane], layer),
+            rowsOf<uint16_t>(s.layerLatents, layer * s.rows + lane * stride, stride, kLatent),
+            ring(buffers.auxiliaryOut[lane], layer), buffers.retainedRows, committed, stride, window, lane);
+      for (uint32_t source = 0; source < sources_.size(); ++source) {
+        if (ratioOf(source) == 1) continue;
+        const uint32_t paired = pairedOf_[source];
+        const uint64_t laneBytes = uint64_t{kVerifyRows + 1} * kLatent * sizeof(float);
+        const uint64_t at = (uint64_t{paired} * geometry_.lanes + lane) * laneBytes;
+        ops::LatentAttention::addOpenCommit(graph, backend_.view(s.sourceKv, at, laneBytes),
+                                            backend_.view(s.sourceGate, at, laneBytes),
+                                            openGroup(buffers.auxiliaryOut[lane], paired), buffers.retainedRows,
+                                            committed, kLatent, lane);
+      }
     }
+    return;
+  }
+  // Every ring and open group of a lane in one dispatch, of the rings only
+  // the rows the state it writes lacks. A step of one row always retains
+  // it, so its commit reads nothing acceptance wrote.
+  const bool single = step.lanes == 1 && step.rows == 1;
+  const auto paired = static_cast<uint32_t>(std::popcount(d_.compressorLayers & d_.pairedLayers));
+  for (uint32_t lane = 0; lane < step.lanes; ++lane) {
+    const uint32_t projections = lane * (kVerifyRows + 1);
+    ops::StepEnd::addStateCommit(
+        graph, {.stateIn = buffers.auxiliaryIn[lane],
+                .stateOut = buffers.auxiliaryOut[lane],
+                .latents = fromRow(s.layerLatents, lane * stride, kLatent, sizeof(uint16_t)),
+                .layerRows = s.rows,
+                .kv = paired ? fromRow(s.sourceKv, projections, kLatent, sizeof(float)) : metal::MetalBuffer{},
+                .gate = paired ? fromRow(s.sourceGate, projections, kLatent, sizeof(float)) : metal::MetalBuffer{},
+                .sourceRows = geometry_.lanes * (kVerifyRows + 1),
+                .layers = weights_.layout.layers,
+                .sources = paired,
+                .ring = window,
+                .committed = static_cast<uint32_t>(preparedPositions_[lane]),
+                .rows = single ? 1 : stride,
+                .retained = single ? metal::MetalBuffer{} : buffers.retainedRows,
+                .lane = lane,
+                .behind = buffers.behindRows[lane]});
   }
 }
 

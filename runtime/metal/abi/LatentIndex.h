@@ -30,6 +30,16 @@ struct LatentCompressParams {
 static_assert(sizeof(LatentCompressParams) == 12,
               "latent compression parameters are 12 bytes on both sides");
 
+// A piece starts at row first of a lane. With limited set, only rows below
+// its GPU count are live. A nonzero block maps a compact column through
+// the row's sorted list of kept blocks, with list_stride entries per row.
+struct LatentFilterParams {
+  uint32_t limited;
+  uint32_t first;
+  uint32_t block;
+  uint32_t list_stride;
+};
+
 struct LatentIndexParams {
   uint32_t rows;
   uint32_t heads;
@@ -45,10 +55,11 @@ struct LatentIndexParams {
   // hold group g's key at the place of position (g + 1) * ratio - 1, its
   // first LATENT_INDEX_DIM values (latent_index_store).
   SplashKvLayer kv;
+  LatentFilterParams filter;
 };
 
-static_assert(sizeof(LatentIndexParams) == 32,
-              "latent index parameters are 32 bytes on both sides");
+static_assert(sizeof(LatentIndexParams) == 48,
+              "latent index parameters are 48 bytes on both sides");
 
 // A KV source's compressed groups into a sequence's pages
 // (latent_index_store; kv::Layout of one head of LATENT_STORE_WIDTH values,
@@ -80,10 +91,11 @@ struct LatentSelectParams {
   // The scores a row's line holds room for, and the indices of its output.
   uint32_t stride;
   uint32_t out_stride;
+  LatentFilterParams filter;
 };
 
-static_assert(sizeof(LatentSelectParams) == 20,
-              "latent selection parameters are 20 bytes on both sides");
+static_assert(sizeof(LatentSelectParams) == 36,
+              "latent selection parameters are 36 bytes on both sides");
 
 // The candidate blocks of `block` groups (latent_index_blocks and
 // latent_index_mask): a block's score is its groups' highest, the block of
@@ -98,7 +110,9 @@ struct LatentBlockParams {
   uint32_t ratio;
   // The block indices a row's list holds room for.
   uint32_t list_stride;
+  uint32_t limited;
+  uint32_t first;
 };
 
-static_assert(sizeof(LatentBlockParams) == 28,
-              "latent block parameters are 28 bytes on both sides");
+static_assert(sizeof(LatentBlockParams) == 36,
+              "latent block parameters are 36 bytes on both sides");

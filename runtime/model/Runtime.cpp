@@ -1864,7 +1864,8 @@ struct Runtime::Impl {
     const uint32_t most = std::min(mostStepRows, lanes * kDecodeRows);
     std::vector<ops::StepRows> steps;
     for (uint32_t rows = lanes; rows <= most; ++rows)
-      if (rows == most || rows == lanes * kDraftRows || std::ranges::binary_search(stepClasses, rows + 1))
+      if (rows == most || rows == lanes * kDraftRows || (rows == 1 && targetModel->hasOneRowKernels()) ||
+          std::ranges::binary_search(stepClasses, rows + 1))
         for (const uint32_t cap : {kDraftRows, kDecodeRows})
           if (rows <= lanes * cap)
             steps.push_back({lanes, rows, cap});
@@ -2678,7 +2679,7 @@ struct Runtime::Impl {
   // The target runs a decode step as a prefill chunk whose lane rows the selector placed on the GPU.
   void encodeTargetDecodeForward(CommandGraph &graph, std::span<Request *const> entries,
                                  std::span<const ModelBatchItem> items, const ops::StepRows &step,
-                                 SpilledKvReads &reads) {
+                                 SpilledKvReads &reads, std::optional<QwenPrefillLayers> part = {}) {
     if (entries.empty() || entries.size() > kLaneCount || entries.size() != items.size() ||
         step.lanes != entries.size())
       throw std::invalid_argument("invalid target decode step");
@@ -2717,7 +2718,21 @@ struct Runtime::Impl {
     decode.ranks = headRanks(entries, step.rows);
     const QwenTargetPrefillChunk chunk{buffers, sequences, step.rows, &decode};
     static_cast<void>(
-        targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads, {0, geometry.target.layers}, nullptr));
+        targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
+                                part.value_or(QwenPrefillLayers{0, geometry.target.layers}), nullptr));
+  }
+
+  // The part of an opened cycle's forward (QwenTarget::openVerify) that runs before the host's work for it ended: the
+  // target's own inputs of the verify rows the draft's selector wrote, and its layers before `opening`. Such a target
+  // embeds its rows and rotates them itself, so the inputs the runtime makes for the others (encodeBatchVerifyInput's
+  // RoPE tables and embedded rows) are left out.
+  void encodeVerifyOpening(CommandGraph &graph, std::span<Request *const> entries,
+                           std::span<const ModelBatchItem> items, const ops::StepRows &step, SpilledKvReads &reads,
+                           uint32_t opening) {
+    targetModel->addVerifyInput(graph, {decodeArena->batchSlice(DecodeTensor::InputTokens, step.lanes),
+                                        decodeArena->batchSlice(DecodeTensor::TreeRows, step.lanes),
+                                        decodeArena->batchSlice(DecodeTensor::LaneLayout, step.lanes), step});
+    encodeTargetDecodeForward(graph, entries, items, step, reads, QwenPrefillLayers{0, opening});
   }
 
   void encodeTargetVerifyBatchPolicy(CommandGraph &graph,
@@ -2844,6 +2859,7 @@ struct Runtime::Impl {
       buffers.auxiliaryOut.push_back(states.next(entry.stateLane).auxiliary);
       buffers.indexTables.push_back(laneTables(entry.stateLane).index);
       buffers.positions.push_back(static_cast<uint32_t>(items[lane].logicalPosition));
+      buffers.behindRows[lane] = static_cast<uint32_t>(std::popcount(states.metadata(entry.stateLane).pendingPath));
     }
     targetModel->addStateCommit(graph, std::move(buffers), step);
   }
@@ -3832,6 +3848,18 @@ Runtime::decodeAsync(const BatchPlan &plan,
   impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
   std::shared_ptr<SpilledKvReads> reads = impl_->decodeReads(items);
   WorkCount count({}, impl_->model.expertStore(), reads);
+  // A target may open the cycle (QwenTarget::openVerify): the draft's part then also holds its verify input and its
+  // first layers, so that the GPU works while the host reads what the layers after them read and builds those. The
+  // opening layers write the step's scratch alone.
+  uint32_t opening = 0;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+  if (impl_->treeTokens.empty())
+#endif
+    opening = impl_->targetModel->openVerify(step);
+  if (opening) {
+    impl_->encodeVerifyOpening(draft, entries, items, step, *reads, opening);
+    impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
+  }
   // The GPU runs the draft's part while the host builds the target's, so nothing below may write a buffer the draft
   // reads. If the target's part cannot be built, the draft has changed nothing a lane keeps.
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
@@ -3858,13 +3886,19 @@ Runtime::decodeAsync(const BatchPlan &plan,
 #endif
   const auto targetPart = [&] {
     impl_->targetModel->startVerifyReads();
-    impl_->encodeBatchVerifyInput(target, step, impl_->anchorPositions(entries, items));
-    impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);
+    if (!opening)
+      impl_->encodeBatchVerifyInput(target, step, impl_->anchorPositions(entries, items));
+    impl_->encodeTargetDecodeForward(target, entries, items, step, *reads,
+                                     QwenPrefillLayers{opening, impl_->geometry.target.layers});
     if (constrained)
       target.hold([exchange](const metal::HostStepTiming &timing) { exchange->hold = timing; });
     impl_->encodeVerifyCommit(target, entries, items, {maximumRetained.data(), width}, step);
     impl_->recordGraph(Impl::GraphSite::DecodeTarget, target);
-    return target.command();
+    metal::Command command = target.command();
+    // The host's reads end behind the part's encoding (finishVerifyReads), before the GPU may gather their rows.
+    if (opening)
+      command.ready = [&] { impl_->targetModel->finishVerifyReads(); };
+    return command;
   };
 
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());

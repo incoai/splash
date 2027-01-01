@@ -891,6 +891,18 @@ DeepSeek-V4.1-Flash's layers attend latents (`model/DeepSeek41Target.hpp`,
 indexer selects. A sequence's pages hold the groups, and its state each layer's ring
 of latents. Its Engram rows stream as PLE rows do.
 
+## DeepSeek-V4.1 decode steps
+
+What this section describes runs on a GPU with the matrix tile (M5 and M6), the kind it was measured on. Every other GPU
+runs a decode step by the plain passes, as one command.
+
+A decode step of one lane is short, so what waits between its parts counts. Its command opens before the host's work
+ends: the step's rows, their embeddings and the layers before the first Engram layer run while the host reads the
+Engram rows, which the second part gathers (`Command::ready`). Attention scores and values of a step of few rows run
+on kernels of their own, and so does the routing of its experts. A layer's sublayers end in one pass the next
+hyper-connection mix and its input where nothing changes the streams between, in a second set of streams, so that no
+dispatch stands between them. Matrices whose sizes the model fixes have them in their code.
+
 ## Delta product
 
 `ops::DeltaProduct` (Mistral 5) is a linear attention whose state S, 64 x 128 a head,

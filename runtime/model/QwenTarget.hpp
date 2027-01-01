@@ -349,6 +349,10 @@ struct QwenTargetCommitBuffers final {
   uint32_t indexLayerBytes = 0;
   // Each lane's before the step.
   std::vector<uint32_t> positions;
+  // How many rows each lane's last step retained, where that step was a decode step: auxiliaryOut then still holds the
+  // state before it, which lacks those rows alone of auxiliaryIn. 0 after a prefill or a restore: auxiliaryOut may hold
+  // anything.
+  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> behindRows{};
 };
 
 // Folds the first rows of a lane's accepted path into a cached cell. `state` is the cell the verify wrote, which
@@ -454,6 +458,18 @@ public:
                                  std::span<const uint32_t> path);
   // Call once the draft went to the GPU: waking the readers earlier on the engine thread delays the draft.
   virtual void startVerifyReads();
+  // The layers, from the first on, that the first part of a decode cycle's command
+  // (MetalBackend::submitCommandPartsAsync) may run after its draft: the GPU then has their work while the host reads
+  // what the layers after them read (startVerifyReads, finishVerifyReads) and builds those. 0 where a step's forward is
+  // the second part's alone, as every family's but DeepSeek-V4.1's is. A cycle asks once, after its prepareVerifyLane
+  // calls and before it adds any of its forward, and where it opens it adds the target's own inputs (addVerifyInput)
+  // and those layers (addPrefill) to the first part, and no input of the runtime's own: the target reads none.
+  [[nodiscard]] virtual uint32_t openVerify(const ops::StepRows &step);
+  // Whether a step of one row runs kernels that no other step runs, which a start then prepares it for.
+  [[nodiscard]] virtual bool hasOneRowKernels() const noexcept { return false; }
+  // Ends the reads of a cycle that openVerify opened: all that the layers after its opening ones read of the host is
+  // written once this returns, which it must before their commands are committed. Throws where a read failed.
+  virtual void finishVerifyReads();
   [[nodiscard]] virtual PromptReads *promptReads() noexcept { return nullptr; }
   // For the first tokens after prompts; a decode step's forward ends in a head of its own. Reads the hidden rows as
   // they are: a family whose layers do not end in the final norm norms them into finalHidden first.

@@ -10,11 +10,14 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/LatentAttention.h"
+#include "metal/abi/LatentScoresTiled.h"
 
 #include <cstdint>
 #include <span>
 
 namespace splash::ops {
+
+class FixedShapes;
 
 struct LatentAttention final {
   // The window latents a step's keys name: the step's own (`step`), and,
@@ -32,6 +35,10 @@ struct LatentAttention final {
     metal::MetalBuffer pool;
     metal::MetalBuffer pageTable;
     SplashKvLayer kv{};
+    // Verify passes include padded rows with no keys.
+    bool verify = false;
+    // A compact single lane still uses the split order of its original width.
+    uint32_t planRows = 0;
   };
   // out = fp32 [rows][heads][LATENT_ATTENTION_DIM]: each head of q (bf16
   // [rows][heads][LATENT_ATTENTION_DIM]) over its row's keys, the first
@@ -44,6 +51,36 @@ struct LatentAttention final {
                   const CompressedKeys &compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                   metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
                   metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows);
+  // Whether a decode step's rows take the two passes below: one to eight rows
+  // of a plan of eight, at the model's heads and key lists, summed in the parts
+  // that plan has. `planRows` as in CompressedKeys.
+  [[nodiscard]] static constexpr bool fitsStep(bool verify, uint32_t planRows, uint32_t heads, uint32_t keyStride,
+                                               uint32_t rows) noexcept {
+    return verify && rows && rows <= 8 && (planRows ? planRows : rows) == 8 && heads == LATENT_SCORES_TILED_HEADS &&
+           keyStride == LATENT_SCORES_TILED_KEYS;
+  }
+  // scores = fp32 [rows][heads][keyStride] of such a step: each head's products
+  // with its row's keys, times `scale`; a row's scores past its count stay as
+  // they were. `q` holds the queries as rotated. The bits of add's scores, in
+  // tiles of 32 heads by two keys whose loads are on the way before they are
+  // needed. With `fixed`, one row runs by latent_attention_step_scores_fixed, which
+  // has its shapes in its code.
+  static void addStepScores(metal::CommandGraph &graph, metal::MetalBuffer q, const WindowLatents &window,
+                            const CompressedKeys &compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
+                            metal::MetalBuffer scores, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
+                            FixedShapes *fixed = nullptr);
+  // rotated = bf16 [rows][heads][LATENT_ATTENTION_DIM] of those `scores`, left
+  // as they are: each head's softmax beside its sink over its row's keys, their
+  // values summed by it, the last `pairs` pairs rotated back by positions[row]
+  // times frequencies[pair], and FP8's grid, in one dispatch with the bits of
+  // add and LatentRotation::add. With `fixed`, one row of the model's heads and
+  // pairs runs by latent_attention_step_values_fixed, which has its shapes in its
+  // code.
+  static void addStepValues(metal::CommandGraph &graph, metal::MetalBuffer scores, const WindowLatents &window,
+                            const CompressedKeys &compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
+                            metal::MetalBuffer sinks, metal::MetalBuffer frequencies, metal::MetalBuffer positions,
+                            metal::MetalBuffer rotated, uint32_t heads, uint32_t keyStride, uint32_t pairs,
+                            uint32_t rows, FixedShapes *fixed = nullptr);
   // The same with a pool of window latents and a pool of compressed ones.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer window,
                   metal::MetalBuffer compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,

@@ -193,17 +193,31 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
 }
 
 // A DeepSeek-V4.1 model under root whose weights load, of deepseekGeometry, installed without a draft
-// (--draft-model none), which only this family's can be; no vision tower.
-inline engine::RuntimeResourcesConfig deepSeekConfig(const char *metallibPath, const std::filesystem::path &root) {
+// (--draft-model none), which only this family's can be; no vision tower. Hashed weights are the GGUF's random values,
+// and its attention then has the family's heads and keys, the shape of the kernels that run a decode step's lone row;
+// its first layer reads no Engram, as the family's, so that a lone lane's cycle opens before its Engram rows are read.
+inline engine::RuntimeResourcesConfig deepSeekConfig(const char *metallibPath, const std::filesystem::path &root,
+                                                     SyntheticFill fill = SyntheticFill::Zeros) {
   model::DeepSeek41Layout target;
   model::QwenTargetDimensions geometry = gguf_fixtures::deepseekGeometry();
   geometry.nativeContextTokens = target.nativeContextTokens;
   geometry.stopTokens = {255};
   geometry.deepseek.indexerHeads = 8; // a float projection's outputs come in eights
+  if (fill == SyntheticFill::Hashed) {
+    geometry.attentionQueryHeads = target.attentionQueryHeads;
+    geometry.attentionWidth = target.attentionWidth;
+    geometry.deepseek.outputGroups = target.deepseek.outputGroups;
+    geometry.deepseek.indexerTopGroups = target.deepseek.indexerTopGroups;
+    geometry.deepseek.candidateBlockGroups = target.deepseek.candidateBlockGroups;
+    geometry.deepseek.candidateTopBlocks = target.deepseek.candidateTopBlocks;
+    geometry.deepseek.engramLayers = 0b1010;
+  }
   static_cast<model::QwenTargetDimensions &>(target) = geometry;
   std::filesystem::create_directories(root / "target");
   test::writeFile(root / "target" / "model.gguf",
-                  test::gguf::file(gguf_fixtures::deepseekMetadata(target), gguf_fixtures::deepseekTensors(target)));
+                  test::gguf::file(gguf_fixtures::deepseekMetadata(target),
+                                   fill == SyntheticFill::Hashed ? gguf_fixtures::deepseekRandomTensors(target, 4100)
+                                                                 : gguf_fixtures::deepseekTensors(target)));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
   config.modelRoot = root;

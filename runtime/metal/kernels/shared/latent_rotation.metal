@@ -38,10 +38,10 @@ inline float latent_round_e2m1(float x) {
   return copysign(rint(magnitude / step) * step, x);
 }
 
-template <typename In>
+template <typename In, bool SaveNormalized = false>
 inline void latent_rotate(device const In *input, device const float *norm, device const float *frequencies,
                           device const uint *positions, device bfloat *output, constant LatentRotationParams &p,
-                          uint2 group, uint lane) {
+                          uint2 group, uint lane, device bfloat *normalized) {
 #pragma clang fp contract(off)
   const uint row = group.x, vector = group.y;
   if (row >= p.rows || vector >= p.vectors) return;
@@ -55,6 +55,9 @@ inline void latent_rotate(device const In *input, device const float *norm, devi
     for (uint i = 0; i < n; ++i) squares += v[i] * v[i];
     const float inverse = precise::divide(1.0f, precise::sqrt(simd_sum(squares) / float(p.width) + p.norm_epsilon));
     for (uint i = 0; i < n; ++i) v[i] = v[i] * inverse * norm[first + i];
+    // Save the indexer's bf16 input, retaining fp32 for the rotated latent.
+    if constexpr (SaveNormalized)
+      for (uint i = 0; i < n; ++i) normalized[base + i] = bfloat(v[i]);
   }
   // The rotated pairs, interleaved: pair j holds values tail + 2j and tail + 2j + 1.
   const uint tail = p.width - 2 * p.rope_pairs;
@@ -97,8 +100,36 @@ inline void latent_rotate(device const In *input, device const float *norm, devi
                    device const float *frequencies [[buffer(2)]], device const uint *positions [[buffer(3)]], \
                    device bfloat *output [[buffer(4)]], constant LatentRotationParams &p [[buffer(5)]],       \
                    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {    \
-    latent_rotate<In>(input, norm, frequencies, positions, output, p, group, lane);                             \
+    latent_rotate<In>(input, norm, frequencies, positions, output, p, group, lane, output);                     \
   }
 LATENT_ROTATION_ENTRY(latent_rotation_bf16, bfloat)
 LATENT_ROTATION_ENTRY(latent_rotation_f32, float)
 #undef LATENT_ROTATION_ENTRY
+
+kernel void latent_rotation_normalized_f32(
+    device const float *input [[buffer(0)]], device const float *norm [[buffer(1)]],
+    device const float *frequencies [[buffer(2)]], device const uint *positions [[buffer(3)]],
+    device bfloat *output [[buffer(4)]], device bfloat *normalized [[buffer(5)]],
+    constant LatentRotationParams &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  latent_rotate<float, true>(input, norm, frequencies, positions, output, p, group, lane, normalized);
+}
+
+// Forward queries have no normalization or rounding. The projection owns
+// this buffer until attention reads it, so leave the prefix in place.
+kernel void latent_query_rotate(device bfloat *q [[buffer(0)]], device const float *frequencies [[buffer(1)]],
+                                device const uint *positions [[buffer(2)]],
+                                constant LatentRotationParams &p [[buffer(3)]],
+                                uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+#pragma clang fp contract(off)
+  const ulong tail = (ulong(group.x) * p.vectors + group.y) * p.width + p.width - 2 * p.rope_pairs;
+  const float position = float(positions[group.x]);
+  for (uint pair = lane; pair < p.rope_pairs; pair += 32) {
+    const ulong at = tail + 2 * pair;
+    const float angle = position * frequencies[pair];
+    const float cosine = precise::cos(angle), sine = precise::sin(angle);
+    const float even = float(q[at]), odd = float(q[at + 1]);
+    q[at] = bfloat(even * cosine - odd * sine);
+    q[at + 1] = bfloat(even * sine + odd * cosine);
+  }
+}

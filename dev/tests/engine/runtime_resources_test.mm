@@ -1488,6 +1488,62 @@ void testADraftlessModelDecodes(const char *metallibPath) {
           "a draftless cycle after the start's warmups created pipelines: " + log);
 }
 
+// An idle engine gives its memory back and takes it again before its next request (engine::ReleasableMemory), which
+// loses the contents. A draftless engine's one lane then replies as before: the kernels of a step's lone row read
+// numbers in the step scratch that no step writes.
+void testADraftlessReplyOutlivesARelease(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-draftless-release");
+  RuntimeResourcesConfig config = deepSeekConfig(metallibPath, root.path(), test::SyntheticFill::Hashed);
+  config.lanes = 1;
+  std::unique_ptr<RuntimeResources> resources;
+  static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+  const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
+  const KvPool::RunwayHold runway(resources->kvPool());
+  // Past the attention's window, so that the reply reads compressed groups too; no run of tokens comes twice, so that
+  // no cycle has a chain to verify.
+  std::vector<uint32_t> prompt(300);
+  for (uint32_t index = 0; index < prompt.size(); ++index) prompt[index] = (index * index + 7 * index / 3) % 251;
+  const auto tokens = static_cast<uint32_t>(prompt.size());
+  constexpr uint32_t kReplyTokens = 32;
+  std::vector<uint32_t> pages(kv::pagesOf(tokens + kReplyTokens + 2 * model::ExecutionLimits::targetVerifyRows));
+  std::iota(pages.begin(), pages.end(), 0U);
+  const auto reply = [&](uint64_t id) {
+    ModelRequest request{.id = id, .prompt = prompt, .maxNewTokens = 2 * kReplyTokens,
+                         .flags = RequestIgnoreEndOfSequence};
+    request.sampling = {.temperature = 1.0F, .seed = 29};
+    runtime->beginColdRequest(request, 0);
+    ModelBatchItem chunk{.requestId = id, .tokenCount = tokens, .pageTable = pages, .pageTableRevision = 1};
+    chunk.inputTokens = prompt;
+    const auto prefilled = runtime->prefill({.kind = WorkKind::Prefill, .items = {{id, tokens}}},
+                                            std::span<const ModelBatchItem>(&chunk, 1));
+    require(prefilled.size() == 1 && prefilled[0].failure.empty(), "the prompt of a reply around a release failed");
+    std::vector<uint32_t> result;
+    for (uint64_t position = tokens; result.size() < kReplyTokens;) {
+      const ModelBatchItem item{.requestId = id, .logicalPosition = position, .pageTable = pages,
+                                .pageTableRevision = 1};
+      const auto decoded = runtime->decode({.kind = WorkKind::Decode, .items = {{id, 0}}},
+                                           std::span<const ModelBatchItem>(&item, 1));
+      require(decoded.size() == 1 && decoded[0].failure.empty() && !decoded[0].outputTokens.empty(),
+              "a cycle of a reply around a release failed or decoded nothing");
+      position += decoded[0].outputTokens.size() - decoded[0].outputTokensWithoutKv;
+      result.insert(result.end(), decoded[0].outputTokens.begin(), decoded[0].outputTokens.end());
+    }
+    runtime->end(id);
+    return result;
+  };
+  const std::vector<uint32_t> before = reply(745);
+  require(std::set<uint32_t>(before.begin(), before.end()).size() > kReplyTokens / 4,
+          "the reply before a release repeats a few tokens, as one of lost contents would");
+  require(reply(746) == before, "one prompt and one seed gave two replies");
+  ReleasableMemory &memory = resources->releasableMemory();
+  memory.addStepScratch(runtime->stepScratch());
+  memory.release();
+  require(memory.released(), "the idle engine's memory was not given back");
+  while (!memory.restore(metal::admittedWithin))
+    while (memory.writing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  require(!memory.released() && reply(747) == before, "the reply after the memory went and came back is another");
+}
+
 // The page may lie further ahead than the cycle's rows; a later cycle whose retained rows reach it seals the state.
 void testADecodeCapturePastItsCycleWaits(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-decode-capture");
@@ -2952,6 +3008,7 @@ int main(int argc, char **argv) {
       testAReplyCaptureAfterTheWarmupsCreatesNothing(argv[1]);
       testADecodeCapturePastItsCycleWaits(argv[1]);
       testADraftlessModelDecodes(argv[1]);
+      testADraftlessReplyOutlivesARelease(argv[1]);
       testASuspendedRequestKeepsItsPenalties(argv[1]);
       testABorrowedReplyRestoresLikeAnOrdinaryCapture(argv[1]);
       testWriteBudgetOnlyWhenSet(argv[1]);
