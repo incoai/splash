@@ -1485,6 +1485,69 @@ TEST(APooledLaneNeedsItsOwnKvWhileTheHostIsShort) {
   }
 }
 
+// A model whose Neural Engine split takes commands of four chunks, over `limitBytes`, and a prompt of 20 chunks.
+struct SplitUnderALimit {
+  static constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget, kLongest = 4 * kChunk;
+  static constexpr uint64_t kSplit = 64 * 1024, kLane = 4096;
+  explicit SplitUnderALimit(uint64_t limitBytes)
+      : h({.pages = 4096,
+           .pageBytes = 16,
+           .extentPages = 8,
+           .memory = test::FakeMemory::Config{},
+           .limits = {.limitBytes = limitBytes},
+           .timing = &test::kM6FlashNextQ2,
+           .shape = [](Executor &m) {
+             m.maximumLanes = m.lanes = 2;
+             m.groupRows = kLongest;
+           }}),
+        split("neural_engine", *h.memory, kSplit, 0, 1, 1, 1) {
+    h.model.split = &split;
+    static_cast<void>(h.governor->ledger().addPool(split));
+    decodeOn(h, kLane);
+    h.engine.submit(waitRequest(1, 5 * kLongest, 1, 4));
+    h.runUntil("the long prompt ran no command", [&] { return !h.commands().empty(); });
+    require(h.commands().back().rows.front() == kLongest, "a prompt alone did not fill the split's command");
+  }
+  // Of the commands from `first` on that ran without the split's memory.
+  void requireChunks(size_t first) const {
+    for (size_t command = first; command < h.commands().size(); ++command) {
+      const std::vector<uint32_t> &rows = h.commands()[command].rows;
+      const uint32_t total = std::accumulate(rows.begin(), rows.end(), 0u);
+      require(total <= kChunk, "a command of " + std::to_string(total) + " rows ran on the GPU alone");
+    }
+  }
+  test::EngineHarness h;
+  test::FakeElasticPool split;
+};
+
+// Where macOS is short, a second request starts beside a long prompt by taking the Neural Engine split's memory. The
+// commands from then on are those of the GPU alone, from the one planned in the same tick.
+TEST(AStartTakesTheSplitsMemoryAndCommandsShorten) {
+  SplitUnderALimit s(8 * 32768);
+  test::EngineHarness &h = s.h;
+  h.advanceTo(h.now() + 2 * kHostSettleMilliseconds);
+  const uint64_t reserve = test::GovernorLimits{}.hostSpareReserveBytes + kHostMarginBytes;
+  h.memory->setHost(h.memory->hostBytes() - reserve - h.memory->total() - s.kLane / 2, MemoryPressure::Normal);
+  const size_t before = h.commands().size();
+  h.engine.submit(waitRequest(2, s.kChunk + 512, 5000, 1));
+  h.runUntil("the second request did not start", [&] { return h.events.outputs.contains(2); });
+  require(s.split.shrinks == 1, "the second request did not start by taking the split's memory");
+  require(!h.events.outputs.contains(1), "the second request waited for the whole long prompt");
+  s.requireChunks(before);
+}
+
+// So does the K/V of a prompt alone that the budget no longer holds beside the split.
+TEST(APromptsGrowthTakesTheSplitsMemoryAndCommandsShorten) {
+  SplitUnderALimit s(SplitUnderALimit::kSplit + SplitUnderALimit::kLane + 12 * 1024);
+  size_t before = s.h.commands().size();
+  s.h.runUntil("the prompt did not end", [&] {
+    if (!s.split.shrinks) before = s.h.commands().size();
+    return s.h.events.outputs.contains(1);
+  });
+  require(s.split.shrinks == 1, "the prompt's growth did not take the split's memory");
+  s.requireChunks(before);
+}
+
 // A second request under macOS's warning pays the host's deficit and its own lane with one chunk of the expert store,
 // though the host's counters show the release late.
 TEST(AStartPaysALaggingHostWithOneStoreChunk) {

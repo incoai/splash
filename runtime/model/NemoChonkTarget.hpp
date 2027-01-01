@@ -24,7 +24,7 @@ public:
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
+                                                           QwenPrefillLayers layers, ops::AneSplit *aneSplit) override;
   // Moves each lane's accepted index keys together, as addKvPathCommit does its K/V.
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                       const ops::StepRows &step) const override;

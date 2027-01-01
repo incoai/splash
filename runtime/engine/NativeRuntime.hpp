@@ -26,6 +26,9 @@ struct NativeLoopConfig {
   uint32_t gpuSharePercent = 100;
   // Told true at the first request held, false at the last one's end. Must not throw; may be empty.
   std::function<void(bool)> holdingRequests;
+  // Runs on the loop's thread before each wait and returns the milliseconds until it is due again, if it is. Must not
+  // throw; may be empty.
+  std::function<std::optional<double>()> beforeWait;
   std::function<uint64_t()> unixMicros = systemUnixMicros;
   std::function<double()> monotonicMilliseconds = awakeMilliseconds;
 };
@@ -75,6 +78,8 @@ public:
   }
   // How long FdTransport may block in poll(2); without a limit when empty.
   [[nodiscard]] std::optional<double> millisecondsUntilNextWakeup() const;
+  // The same, once the config's beforeWait ran.
+  [[nodiscard]] std::optional<double> prepareWait();
   [[nodiscard]] engine::EngineSnapshot statusSnapshot() const;
   [[nodiscard]] WeightsSnapshot weightsSnapshot() const { return core_.weightsSnapshot(); }
   [[nodiscard]] RuntimeMetricsSnapshot metricsSnapshot() const { return metrics_.snapshot(); }

@@ -75,8 +75,8 @@ void Inkling2LoopTarget::writeScratchConstants() { steps_.writeConstants(weights
 std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGraph &graph,
                                                                std::span<const QwenTargetPrefillChunk> chunks,
                                                                const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                               QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
-  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
+                                                               QwenPrefillLayers layers, ops::AneSplit *aneSplit) {
+  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneSplit);
   for (uint32_t index = 0; index < steps.size(); ++index) {
     PrefillStep &step = steps[index];
     step.scratch = step.decode ? steps_.verifyScratch() : steps_.prefillScratch(index);

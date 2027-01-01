@@ -183,16 +183,18 @@ void QwenTarget::requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, 
     throw std::invalid_argument("invalid Qwen prefill");
 }
 
-ops::AneFfn *QwenTarget::splitOf(std::span<const QwenTargetPrefillChunk> chunks, QwenPrefillLayers layers,
-                                 ops::AneFfn *aneFfn) const {
+ops::AneSplit *QwenTarget::splitOf(std::span<const QwenTargetPrefillChunk> chunks, QwenPrefillLayers layers,
+                                   ops::AneSplit *aneSplit) const {
   uint32_t rows = 0;
   for (const QwenTargetPrefillChunk &chunk : chunks) rows += chunk.rows;
-  if (!aneFfn || !aneFfn->splits(rows)) return nullptr;
-  const uint32_t first = aneFfn->firstStepRows(rows);
+  if (!aneSplit || !aneSplit->splits(rows)) return nullptr;
+  // One chunk alone gives the Neural Engine nothing to run beside.
+  if (aneSplit->mixers()) return aneSplit->mixers()->takesChunks(rows, chunks.size()) ? aneSplit : nullptr;
+  const uint32_t first = aneSplit->firstStepRows(rows);
   if (layers.first || layers.end != geometry_.layers || chunks.front().rows != first ||
       chunks.size() != (first < rows ? 2u : 1u))
     throw std::invalid_argument("a Qwen prefill the Neural Engine splits runs whole, in its steps' chunks");
-  return aneFfn;
+  return aneSplit;
 }
 
 QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk,
@@ -316,6 +318,24 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
                       1, width);
 }
 
+ops::LinearInput QwenTarget::mixerInput(const PrefillStep &step, const ops::Projection &projection) const {
+  return step.handsInput ? ops::LinearInput::Plain : linear(step).plan(projection, step.rows).input();
+}
+
+void QwenTarget::addMixerProjection(PrefillStep &step, const ops::Projection &projection, ops::PreparedInput normalized,
+                                    const metal::MetalBuffer &projected) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  if (step.aneMixers && step.aneMixers->handed(step.chunk)) {
+    step.aneMixers->take(step.graph, step.chunk, projected);
+    return;
+  }
+  const ops::Linear &linear = this->linear(step);
+  linear.add(step.graph,
+             {.input = b.normalized, .output = projected, .scratch = b.linearScratch,
+              .prepared = std::move(normalized)},
+             projection, linear.plan(projection, step.rows));
+}
+
 std::vector<ops::GdnPrefillCapture> QwenTarget::recurrentCaptures(const QwenTargetPrefillSequence &sequence,
                                                                   uint32_t layer) {
   std::vector<ops::GdnPrefillCapture> captures;
@@ -333,10 +353,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  addMixerProjection(step, mixer.inputProjection, std::move(normalized), b.gdnPacked);
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
   ops::PreparedInput hidden;
@@ -348,7 +365,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
         operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
   } else {
-    hidden = {b.gdnHidden, outputPlan.int8Input()};
+    hidden = {b.gdnHidden, step.handsOutput ? ops::LinearInput::Plain : outputPlan.int8Input()};
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
         return rowsOf<uint16_t>(buffer, sequence.rowBegin, sequence.rows, width);
@@ -370,6 +387,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
           {b.linearScratch, hidden.layout, outputPlan.storageRows(), sequence.rowBegin});
     }
   }
+  if (step.handsOutput) {
+    step.aneMixers->hand(step.graph, step.layer, step.chunk, b.gdnHidden, step.rows, ops::AneMixers::Side::Output);
+    return;
+  }
   linear.add(step.graph,
              {.input = b.gdnHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
               .scratch = b.linearScratch, .prepared = std::move(hidden)},
@@ -389,10 +410,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  addMixerProjection(step, mixer.inputProjection, std::move(normalized), b.fullPacked);
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
@@ -431,8 +449,13 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
       b.attentionStatistics, sequences, historyTables, histories, rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
-       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
+       b.linearScratch, lastRows || step.handsOutput ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
+  if (step.handsOutput) {
+    step.aneMixers->hand(step.graph, step.layer, step.chunk, b.attentionHidden, step.rows,
+                         ops::AneMixers::Side::Output);
+    return;
+  }
   // The residual is gathered into the normalized rows, which the input projection has read by now.
   metal::MetalBuffer residual =
       output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};
@@ -565,8 +588,8 @@ public:
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                                              const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) override {
-    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
+                                             QwenPrefillLayers layers, ops::AneSplit *aneSplit) override {
+    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneSplit);
     for (PrefillStep &step : steps) planAttention(step);
     return addPrefillLayers(std::span(steps), *this, layers);
   }
@@ -582,22 +605,39 @@ private:
   friend class QwenTarget;
 
   void addPrefillBegin(PrefillStep &) const {}
+  void addPrefillMixerInput(PrefillStep &step, uint32_t index) const {
+    const Layer &layer = weights_.layers[index];
+    const QwenTargetPrefillBuffers &b = step.buffers;
+    step.mixerInput = std::visit(
+        [&](const auto &mixer) {
+          return ops::Normalization::addRms(step.graph, b.hidden[index & 1], layer.inputNorm, b.normalized,
+                                            geometry_.hiddenSize, step.rows, b.linearScratch,
+                                            mixerInput(step, mixer.inputProjection));
+        },
+        layer.mixer);
+  }
   // A layer that outputs only its read rows puts them over its input's first rows, which its mixer has read.
   void addPrefillLayer(PrefillStep &step, uint32_t index) const {
+    addPrefillMixerRows(step, index);
+    addPrefillFfnInput(step, index);
+  }
+  // The layer's mixer, up to its output projection where that is handed over, and the FFN's input after it.
+  void addPrefillMixerRows(PrefillStep &step, uint32_t index) const {
+    const QwenTargetPrefillBuffers &b = step.buffers;
+    planOutputRows(step, index);
+    std::visit(
+        [&](const auto &mixer) {
+          addPrefillMixer(step, mixer, step.mixerInput, {mixerOutput(b, mixer), b.hidden[index & 1]});
+        },
+        weights_.layers[index].mixer);
+  }
+  void addPrefillFfnInput(PrefillStep &step, uint32_t index) const {
     const Layer &layer = weights_.layers[index];
     const QwenTargetPrefillBuffers &b = step.buffers;
     const metal::MetalBuffer input = b.hidden[index & 1];
-    planOutputRows(step, index);
-    const metal::MetalBuffer residual = std::visit(
-        [&](const auto &mixer) {
-          const ops::PreparedInput normalized = ops::Normalization::addRms(
-              step.graph, input, layer.inputNorm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
-              linear(step).plan(mixer.inputProjection, step.rows).input());
-          const BlockOutput block{mixerOutput(b, mixer), input};
-          addPrefillMixer(step, mixer, normalized, block);
-          return block.rows;
-        },
-        layer.mixer);
+    const metal::MetalBuffer residual =
+        std::visit([&](const auto &mixer) { return mixerOutput(b, mixer); }, layer.mixer);
+    takeMixerOutput(step, residual, input);
     addPrefillFfn(step, index, layer, residual, step.readRows.empty() ? b.hidden[(index & 1) ^ 1] : input);
   }
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const { return qwenMoeBlock(weights_.layers[index]); }

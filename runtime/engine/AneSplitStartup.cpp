@@ -1,4 +1,4 @@
-#include "engine/AneFfnStartup.hpp"
+#include "engine/AneSplitStartup.hpp"
 
 #include "AwakeClock.hpp"
 #include "StderrLine.hpp"
@@ -17,12 +17,16 @@ namespace {
 
 namespace ane_ffn = ops::ane_ffn;
 using Calibration = ane_ffn::Calibration;
-using Kind = AneFfnOutcome::Kind;
+using Kind = AneSplitOutcome::Kind;
 
 // How much longer than this start's a recalled calibration's timings may read before the start calibrates again.
 constexpr double kBusier = 0.1;
 // The least units a calibrated split may take, as calibration times two shares.
 constexpr uint32_t kCalibratedUnits = 2;
+// The layers of a timed prefill: enough for a mixer of each kind, few enough for a slow Mac's start.
+constexpr uint32_t kTimedLayers = 5;
+// The least part of the GPU alone's time that the mixers' split must save.
+constexpr double kMinimumMixersGain = 0.05;
 
 std::string grouped(uint32_t tokens) {
   std::string digits = std::to_string(tokens);
@@ -35,7 +39,7 @@ uint32_t contextOf(const EngineMemoryPlanResult &result) {
 }
 
 // Why the split does not run on `model`, whatever the memory plan holds; none when it may run.
-std::optional<std::pair<Kind, std::string>> notRunning(const AneFfnModel &model, const AneFfnSetting &setting) {
+std::optional<std::pair<Kind, std::string>> notRunning(const AneFfnModel &model, const AneSplitSetting &setting) {
   if (!model.dense) return std::pair{Kind::Unsupported, std::string("the target's FFN layers are not all dense")};
   if (!setting.enabled) return std::pair{Kind::Off, std::string("as given")};
   if (!model.unsupported.empty()) return std::pair{Kind::Unsupported, model.unsupported};
@@ -49,15 +53,28 @@ std::optional<std::pair<Kind, std::string>> notRunning(const AneFfnModel &model,
 struct Least final {
   uint32_t units, context;
 };
-Least leastOf(const AneFfnModel &model, const AneFfnSetting &setting, uint32_t requestedTokens, uint32_t without) {
+Least leastOf(const AneFfnModel &model, const AneSplitSetting &setting, uint32_t requestedTokens, uint32_t without) {
   if (setting.given)
     return {ane_ffn::nearestUnits(setting.given->share, model.units), std::max<uint32_t>(requestedTokens, 1)};
   if (requestedTokens) return {kCalibratedUnits, requestedTokens};
   return {std::max(kCalibratedUnits, model.units / 2), std::max<uint32_t>((without + 1) / 2, 1)};
 }
 
-// Logs nothing for a model not all dense, or for a context refused the GPU alone too, which the start reports.
-void logOutcome(const AneFfnOutcome &outcome, const AneFfnModel &model, const AneFfnSetting &setting,
+// What a split is called in the log, what the GPU runs alone without it, and whether the model's layers take one at all.
+struct Words final {
+  const char *split, *alone;
+  bool taken, supported;
+};
+Words wordsOf(const AneFfnModel &model) {
+  return {"FFN split", "the prefill FFN", model.dense, model.unsupported.empty()};
+}
+Words wordsOf(const AneMixersModel &model) {
+  return {"mixers split", "the prefill's mixers", model.layers != 0, model.unsupported.empty()};
+}
+
+// Logs nothing for a model whose layers take no split, or for a context refused the GPU alone too, which the start
+// reports.
+void logOutcome(const AneSplitOutcome &outcome, const Words &words, const AneSplitSetting &setting,
                 RequestedContext requested) {
   const std::string context = !requested.tokens && outcome.context != outcome.contextWithout
                                   ? "; context " + grouped(outcome.context) + " tokens (" +
@@ -65,32 +82,32 @@ void logOutcome(const AneFfnOutcome &outcome, const AneFfnModel &model, const An
                                   : "";
   switch (outcome.kind) {
   case Kind::Off:
-    if (model.dense && model.unsupported.empty()) logLine("The GPU runs the prefill FFN alone, ", outcome.reason, ".");
+    if (words.taken && words.supported) logLine("The GPU runs ", words.alone, " alone, ", outcome.reason, ".");
     return;
   case Kind::Unsupported:
-    if (model.dense) logLine("The GPU runs the prefill FFN alone: ", outcome.reason, ".");
+    if (words.taken) logLine("The GPU runs ", words.alone, " alone: ", outcome.reason, ".");
     return;
   case Kind::NoGain:
-    logLine("The GPU runs the prefill FFN alone: ", outcome.reason, context, ".");
+    logLine("The GPU runs ", words.alone, " alone: ", outcome.reason, context, ".");
     return;
   case Kind::Refused:
     if (requested.tokens > outcome.contextWithout) return;
     if (requested.relaunch)
-      logLine("Neural Engine FFN split off: ", outcome.reason, ".");
+      logLine("Neural Engine ", words.split, " off: ", outcome.reason, ".");
     else if (requested.tokens && outcome.context)
-      logWarning("Neural Engine FFN split off: ", outcome.reason, ", and ",
+      logWarning("Neural Engine ", words.split, " off: ", outcome.reason, ", and ",
                  setting.given ? "the given share" : "any split", " leaves at most ", grouped(outcome.context),
                  " tokens; pass --max-context ", outcome.context,
                  " or less to run it, or --disable-ane, which also silences this line.");
     else
-      logWarning("Neural Engine FFN split off: ", outcome.reason, "; --disable-ane silences this line.");
+      logWarning("Neural Engine ", words.split, " off: ", outcome.reason, "; --disable-ane silences this line.");
     return;
   case Kind::Unavailable:
-    logWarning("Neural Engine FFN split unavailable (", outcome.reason, "); the GPU runs the prefill FFN alone",
-               context, ". --disable-ane silences this line.");
+    logWarning("Neural Engine ", words.split, " unavailable (", outcome.reason, "); the GPU runs ", words.alone,
+               " alone", context, ". --disable-ane silences this line.");
     return;
   case Kind::Split:
-    logLine("Neural Engine FFN split ", outcome.reason, context, ".");
+    logLine("Neural Engine ", words.split, " ", outcome.reason, context, ".");
     return;
   case Kind::Pending:
     return;
@@ -100,6 +117,12 @@ void logOutcome(const AneFfnOutcome &outcome, const AneFfnModel &model, const An
 std::string fixed(double value) {
   std::ostringstream text;
   text << std::fixed << std::setprecision(1) << value;
+  return text.str();
+}
+
+std::string percent(double part) {
+  std::ostringstream text;
+  text << std::fixed << std::setprecision(2) << 100.0 * part;
   return text.str();
 }
 
@@ -126,7 +149,7 @@ std::string splitReason(const AneFfnPrepared &prepared, ops::AneFfn::Shares shar
 }
 
 // Why `step` failed, or none; rethrows a cancelled start, an interrupted wait for the ANE and a stopped backend.
-std::optional<std::string> failed(const AneFfnModel &model, const std::function<bool()> &cancelled,
+std::optional<std::string> failed(const std::function<bool()> &healthy, const std::function<bool()> &cancelled,
                                   const std::function<void()> &step, bool &refused) {
   try {
     step();
@@ -134,7 +157,7 @@ std::optional<std::string> failed(const AneFfnModel &model, const std::function<
   } catch (const ane::Interrupted &) {
     throw;
   } catch (const std::exception &error) {
-    if ((cancelled && cancelled()) || !model.healthy()) throw;
+    if ((cancelled && cancelled()) || !healthy()) throw;
     refused = dynamic_cast<const ane::Refused *>(&error);
     return error.what();
   }
@@ -162,12 +185,12 @@ bool takeable(const Calibration &record, uint32_t maxAneUnits) {
            record.minimumRows < (record.twoStepUnits ? ops::AneFfn::kTwoStepRows : ops::AneFfn::kMaximumRows + 1)));
 }
 
-AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, RequestedContext requested,
+AneSplitStart decide(const AneFfnModel &model, const AneSplitSetting &setting, RequestedContext requested,
                    const std::function<EngineMemoryPlanResult(uint64_t)> &planMemory,
                    const std::function<bool()> &cancelled) {
   const uint32_t without = contextOf(planMemory(0));
   const auto gpuAlone = [&](Kind kind, std::string reason, uint32_t context) {
-    AneFfnStart start;
+    AneSplitStart start;
     start.outcome = {kind, std::move(reason), context, without};
     start.requested = requested;
     return start;
@@ -178,6 +201,8 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
       setting.given ? std::optional(ane_ffn::nearestUnits(setting.given->share, model.units)) : std::nullopt;
   // Whether a command of two steps queues no more evaluations than the Neural Engine holds in flight.
   const bool twoSteps = ops::AneFfn::fits(model.layers, ops::AneFfn::Steps::Two);
+  if (setting.given && setting.given->share >= 1.0)
+    throw std::invalid_argument("ANE FFN split leaves the GPU a part of the channels: its share is below 1");
   if (setting.given && (setting.given->minimumRows < ops::AneFfn::kMinimumRows ||
                         setting.given->minimumRows >= (twoSteps ? ops::AneFfn::kTwoStepRows : ops::AneFfn::kMaximumRows + 1)))
     throw std::invalid_argument("ANE FFN split has no function of " + std::to_string(setting.given->minimumRows) +
@@ -214,7 +239,7 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
   const auto planned = [&](uint32_t aneUnits, Kind kind, std::string reason) {
     EngineMemoryPlanResult plan = planWith(aneUnits);
     if (!plan.plan) throw std::logic_error("the memory plan does not hold the split it chose");
-    AneFfnStart start;
+    AneSplitStart start;
     start.outcome = {kind, std::move(reason), contextOf(plan), without};
     start.plan = std::move(plan.plan);
     start.requested = requested;
@@ -232,9 +257,9 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
     bool refused = false;
     const auto prepare = [&] { return model.prepare(shares(), rows, false); };
     if (const std::optional<std::string> reason =
-            failed(model, cancelled, [&] { prepared = withinLimit(model, units, units, prepare); }, refused))
+            failed(model.healthy, cancelled, [&] { prepared = withinLimit(model, units, units, prepare); }, refused))
       return gpuAlone(Kind::Unavailable, *reason, contextWith(*given));
-    AneFfnStart start = planned(*given, Kind::Split,
+    AneSplitStart start = planned(*given, Kind::Split,
                                 splitReason(prepared, shares(), rows, model.units, true, "",
                                             "set up in " + secondsSince(started)));
     start.split = std::move(prepared.split);
@@ -245,7 +270,7 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
   if (calibration && !takeable(*calibration, maxAneUnits)) calibration.reset();
   if (calibration && !calibration->aneUnits && calibration->refusals != 1)
     return gpuAlone(Kind::Unavailable, calibration->withoutSplit(), without);
-  AneFfnStart start = planned(maxAneUnits, Kind::Pending, "set up once the engine has prefilled a full chunk");
+  AneSplitStart start = planned(maxAneUnits, Kind::Pending, "set up once the engine has prefilled a full chunk");
   start.maxAneUnits = maxAneUnits;
   start.calibration = std::move(calibration);
   return start;
@@ -253,7 +278,7 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
 
 } // namespace
 
-AneFfnSetting AneFfnSetting::fromGiven(std::optional<double> share, std::optional<uint32_t> minimumRows) {
+AneSplitSetting AneSplitSetting::fromGiven(std::optional<double> share, std::optional<uint32_t> minimumRows) {
   if (!share) {
     if (minimumRows) throw std::invalid_argument("ANE FFN least chunk rows given without a share");
     return {};
@@ -262,15 +287,15 @@ AneFfnSetting AneFfnSetting::fromGiven(std::optional<double> share, std::optiona
   return {.given = Given{*share, minimumRows.value_or(Given{}.minimumRows)}};
 }
 
-AneFfnStart startAneFfn(const AneFfnModel &model, const AneFfnSetting &setting, RequestedContext requested,
+AneSplitStart startAneFfn(const AneFfnModel &model, const AneSplitSetting &setting, RequestedContext requested,
                         const std::function<EngineMemoryPlanResult(uint64_t aneFfnBytes)> &planMemory,
                         const std::function<bool()> &cancelled) {
-  AneFfnStart start = decide(model, setting, requested, planMemory, cancelled);
-  logOutcome(start.outcome, model, setting, requested);
+  AneSplitStart start = decide(model, setting, requested, planMemory, cancelled);
+  logOutcome(start.outcome, wordsOf(model), setting, requested);
   return start;
 }
 
-AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, double prefillMilliseconds,
+AneSplitFinished finishAneFfn(const AneFfnModel &model, const AneSplitStart &start, double prefillMilliseconds,
                             const std::function<bool()> &cancelled) {
   if (start.outcome.kind != Kind::Pending) throw std::logic_error("the Neural Engine split was not left to set up");
   const uint32_t maxAneUnits = start.maxAneUnits;
@@ -278,10 +303,10 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
   logLine("Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).");
   const auto started = AwakeClock::now();
   const auto finished = [&](Kind kind, std::string reason, std::unique_ptr<ops::AneFfn> split = {}) {
-    AneFfnFinished result{std::move(split), start.outcome};
+    AneSplitFinished result{std::move(split), start.outcome};
     result.outcome.kind = kind;
     result.outcome.reason = std::move(reason);
-    logOutcome(result.outcome, model, {}, start.requested);
+    logOutcome(result.outcome, wordsOf(model), {}, start.requested);
     return result;
   };
   // What the next start does once this one tried to remember `record`.
@@ -306,7 +331,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     return finished(Kind::Split, std::move(reason), std::move(prepared.split));
   };
   bool refusal = false;
-  const auto failure = [&](const std::function<void()> &step) { return failed(model, cancelled, step, refusal); };
+  const auto failure = [&](const std::function<void()> &step) { return failed(model.healthy, cancelled, step, refusal); };
   try {
     // The rest of the prefill's layer of a full chunk on the GPU alone, beside its FFN layer.
     const double layerNow = prefillMilliseconds / model.layers;
@@ -429,7 +454,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
                   std::to_string(ops::AneFfn::kMaximumRows) + "-row layer by the fit against " +
                   fixed(timings.gpuAlone + timings.mixer)
             : std::string();
-    AneFfnFinished result = serve(std::move(prepared), made, ": " + timed + pipelinedTimed, "calibrated");
+    AneSplitFinished result = serve(std::move(prepared), made, ": " + timed + pipelinedTimed, "calibrated");
     made.refusals = 0;
     model.remember(maxAneUnits, made);
     return result;
@@ -442,7 +467,193 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
   }
 }
 
-bool aneFfnRefused(const AneFfnModel &model, const AneFfnSetting &setting, uint32_t requestedContextTokens,
+AneSplitStart startAneMixers(const AneMixersModel &model, const AneSplitSetting &setting, RequestedContext requested,
+                             const std::function<EngineMemoryPlanResult(uint64_t splitBytes)> &planMemory) {
+  EngineMemoryPlanResult alone = planMemory(0);
+  AneSplitStart start;
+  start.requested = requested;
+  start.outcome.context = start.outcome.contextWithout = contextOf(alone);
+  const auto without = [&](Kind kind, std::string reason) {
+    start.outcome.kind = kind;
+    start.outcome.reason = std::move(reason);
+    logOutcome(start.outcome, wordsOf(model), setting, requested);
+    return std::move(start);
+  };
+  if (!model.layers) return without(Kind::Unsupported, "the Neural Engine takes no part of the target's prefill");
+  if (!setting.enabled) return without(Kind::Off, "as given");
+  if (!model.unsupported.empty()) return without(Kind::Unsupported, model.unsupported);
+  if (std::optional<std::string> reason = model.unavailable()) return without(Kind::Unsupported, std::move(*reason));
+  if (setting.given) start.givenRows = setting.given->minimumRows;
+  start.calibration = setting.recalibrate || setting.given ? std::nullopt : model.recall();
+  if (start.calibration && start.calibration->refusals == Calibration::kRefusals)
+    // A Mac whose GPU is quicker alone has nothing to be warned of; a start the Neural Engine refused has said so.
+    return without(Kind::NoGain, "two starts in a row found no gain or no split; " +
+                                     Calibration::nextStart(start.calibration));
+  // The split's memory comes out of the KV cache, but not out of the requests that run at once.
+  EngineMemoryPlanResult beside = planMemory(model.plannedBytes);
+  const uint32_t asked = std::min(requested.tokens, start.outcome.contextWithout);
+  if (asked && contextOf(beside) < asked) {
+    start.outcome.context = contextOf(beside);
+    return without(Kind::Refused, "the plan with it does not hold the context asked for");
+  }
+  if (alone.plan && (!contextOf(beside) || !beside.plan->runsAsMany(*alone.plan))) {
+    // No smaller context to advise.
+    if (asked) start.outcome.context = 0;
+    return without(Kind::Refused, "the plan with it runs fewer requests at once");
+  }
+  start.outcome.context = contextOf(beside);
+  start.outcome.kind = Kind::Pending;
+  start.outcome.reason = "set up once the engine has prefilled a full chunk";
+  start.plan = std::move(beside.plan);
+  return start;
+}
+
+AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStart &start, double prefillMilliseconds,
+                                 const std::function<bool()> &cancelled) {
+  if (start.outcome.kind != Kind::Pending) throw std::logic_error("the Neural Engine split was not left to set up");
+  logLine("Setting up the Neural Engine mixers split (splash serve --disable-ane keeps the mixers on the GPU).");
+  const auto started = AwakeClock::now();
+  std::optional<Calibration> record = start.calibration;
+  const auto finished = [&](Kind kind, std::string reason, std::unique_ptr<ops::AneSplit> split = {}) {
+    AneSplitFinished result{std::move(split), start.outcome};
+    result.outcome.kind = kind;
+    result.outcome.reason = std::move(reason);
+    logOutcome(result.outcome, wordsOf(model), {}, start.requested);
+    return result;
+  };
+  // Counts a start without the split, and says what the next one does.
+  const auto miss = [&] {
+    const Calibration missed = ane_ffn::refused(start.calibration);
+    return Calibration::nextStart(model.remember(missed) ? missed : start.calibration);
+  };
+  // A full chunk's layer on the GPU alone: a calibration taken on a busier Mac than this one is now does not serve.
+  const double layer = prefillMilliseconds / model.layers;
+  if (record && record->aneUnits && record->mixer > (1.0 + kBusier) * layer) {
+    logLine("The Neural Engine mixers split's calibration was taken on a busier Mac (", fixed(record->mixer),
+            " ms a full chunk's layer, ", fixed(layer), " now); the start calibrates it again.");
+    record.reset();
+  }
+  AneMixersPrepared prepared;
+  bool refused = false;
+  const auto errorOf = [&] { return percent(prepared.error) + "% from the GPU's projections"; };
+  if (start.givenRows) {
+    if (const std::optional<std::string> reason =
+            failed(model.healthy, cancelled, [&] { prepared = model.prepare(); }, refused))
+      return finished(Kind::Unavailable, *reason);
+    if (prepared.split) prepared.split->setMinimumRows(*start.givenRows);
+    return finished(Kind::Split, "for commands of " + std::to_string(*start.givenRows) + " rows or more, as given: " +
+                                     errorOf(),
+                    std::move(prepared.split));
+  }
+  std::string timed;
+  const uint32_t layers = std::min(kTimedLayers, model.layers);
+  using Form = AneMixersForm;
+  constexpr uint32_t pair = ops::AneMixers::kPairRows, longest = ops::AneMixers::kMaximumRows;
+  const auto time = [&](uint32_t rows, Form form) {
+    return ane_ffn::usable(model.time(rows, layers, prepared.split.get(), form));
+  };
+  const auto calibrate = [&] {
+    // The milliseconds of `rows` rows on the GPU alone, with the inputs on the Neural Engine and with the outputs too.
+    struct Timed final {
+      uint32_t rows = 0;
+      double gpu = 0.0, inputs = 0.0, outputs = 0.0;
+    };
+    // Whether the outputs go there too at the sizes looked at so far, longest first.
+    bool both = prepared.outputs;
+    const auto measure = [&](uint32_t rows) {
+      both = both && rows >= ops::AneMixers::kLeastOutputRows;
+      Timed size{.rows = rows};
+      size.gpu = time(rows, Form::Alone);
+      size.inputs = time(rows, Form::Inputs);
+      if (both) size.outputs = time(rows, Form::Outputs);
+      return size;
+    };
+    // A form's first command wakes the Neural Engine and touches surfaces no other has, so it is not timed.
+    const auto timeWarm = [&](uint32_t rows, Form form) {
+      static_cast<void>(time(rows, form));
+      return time(rows, form);
+    };
+    // The size that decides, there and back, so that a Mac that slows down meanwhile favors no form.
+    Timed half{.rows = pair};
+    if (both) half.outputs = timeWarm(pair, Form::Outputs);
+    half.inputs = both ? time(pair, Form::Inputs) : timeWarm(pair, Form::Inputs);
+    half.gpu = (time(pair, Form::Alone) + time(pair, Form::Alone)) / 2.0;
+    half.inputs = (half.inputs + time(pair, Form::Inputs)) / 2.0;
+    if (both) half.outputs = (half.outputs + time(pair, Form::Outputs)) / 2.0;
+    // Whether the outputs save at least as much more as the inputs alone do when these serve. The first layer's inputs
+    // stay on the GPU, as no layer runs before it: one of the few timed, but of all the target's then. By the timed
+    // layers as they are, an M3 Ultra took the outputs of Qwen3.6-35B-A3B's prompts of 3,300 tokens, which then ran 6 to
+    // 16% longer.
+    const auto outputsGain = [&](const Timed &at) {
+      const double timedPart = (layers - 1.0) / layers, servedPart = (model.layers - 1.0) / model.layers;
+      return at.gpu - at.outputs >= (layers == 1 ? 1.0 : servedPart / timedPart) * (at.gpu - at.inputs);
+    };
+    // Where a third chunk costs that size more than the outputs save, they may pay in the longest command, which
+    // without them is two of half its rows and takes as long.
+    Timed top = half;
+    if (both && !outputsGain(half))
+      top = {longest, 2.0 * half.gpu, 2.0 * half.inputs, timeWarm(longest, Form::Outputs)};
+    // The least rows from which every longer command gains, and those from which it gains most with the outputs.
+    uint32_t least = 0, outputs = 0;
+    const auto gains = [&](const Timed &at) {
+      both = both && outputsGain(at);
+      if ((both ? at.outputs : at.inputs) > (1.0 - kMinimumMixersGain) * at.gpu) return false;
+      least = at.rows;
+      if (both) outputs = std::min(at.rows, pair + 1);
+      return true;
+    };
+    timed = fixed((both && outputsGain(top) ? top.outputs : top.inputs) / layers) + " ms per " +
+            std::to_string(top.rows) + "-row layer against " + fixed(top.gpu / layers) + " on the GPU alone";
+    Timed last = top;
+    while (gains(last) && last.rows > ops::AneMixers::kMinimumRows)
+      last = last.rows > pair ? half : measure(last.rows / 2);
+    if (!least) return;
+    record = Calibration{.aneUnits = 1,
+                         .minimumRows = least,
+                         .gpu = {{{last.rows, last.gpu / layers}, {top.rows, top.gpu / layers}}},
+                         .refusals = 0,
+                         .mixer = layer,
+                         .alone = top.gpu / layers,
+                         .verified = top.inputs / layers,
+                         .outputRows = outputs};
+  };
+  const bool recalled = record && record->aneUnits;
+  if (const std::optional<std::string> reason = failed(
+          model.healthy, cancelled,
+          [&] {
+            prepared = model.prepare();
+            if (!recalled) {
+              record.reset();
+              calibrate();
+            } else {
+              // The start's last warmup runs a chunk, which this split may run in another form or not at all: the
+              // pipelines of its longest command are created here.
+              static_cast<void>(record->outputRows ? time(longest, Form::Outputs) : time(pair, Form::Inputs));
+            }
+          },
+          refused))
+    return finished(Kind::Unavailable, *reason + (refused ? "; " + miss() : ""));
+  if (!record)
+    return finished(Kind::NoGain, "no Neural Engine split beats it by enough, " + timed + " (calibrated in " +
+                                      secondsSince(started) + "; " + miss() + ")");
+  record->refusals = 0;
+  model.remember(*record);
+  if (prepared.split) {
+    prepared.split->setMinimumRows(record->minimumRows);
+    prepared.split->setOutputRows(record->outputRows ? record->outputRows : longest + 1);
+    prepared.split->setBreaker(ane_ffn::Breaker(record->gpu, 0.0));
+  }
+  return finished(Kind::Split, "for commands of " + std::to_string(record->minimumRows) + " rows or more" +
+                                   (record->outputRows
+                                        ? ", with their outputs from " + std::to_string(record->outputRows)
+                                        : "") +
+                                   (timed.empty() ? "" : ": " + timed) + ", " + errorOf() + " (" +
+                                   (recalled ? "set up as calibrated before in " : "calibrated in ") +
+                                   secondsSince(started) + ")",
+                  std::move(prepared.split));
+}
+
+bool aneFfnRefused(const AneFfnModel &model, const AneSplitSetting &setting, uint32_t requestedContextTokens,
                    const std::function<EngineMemoryPlanResult(uint64_t aneFfnBytes)> &planMemory) {
   if (notRunning(model, setting)) return false;
   const Least least = leastOf(model, setting, requestedContextTokens, contextOf(planMemory(0)));

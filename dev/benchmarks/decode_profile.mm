@@ -11,6 +11,8 @@
 // --kv-format, --state-format, --activations, --weights, --expert-memory, --ple-memory,
 // --ple-file-cache          as splash serve takes them
 // --attribute off           the fused times alone
+// --ane on                  the mixers' Neural Engine split, from its least rows; the fused times alone
+// --ane-output-rows N       with it, the mixers' outputs too in commands of N rows or more; past two chunks by default
 // --dispatch-list FILE      the attributed dispatches in order (index, pipeline, GPU microseconds), Bn's to FILE.Bn
 // --census on               each pipeline's dispatches of --census-cycles N captured cycles as one command, back to
 //                           back; it writes the lanes' states again, so give it one width a run
@@ -25,6 +27,7 @@
 #include "engine/Types.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
+#include "ops/AneMixers.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/Vision.hpp"
 #include "metal/BackendInstrumentation.hpp"
@@ -498,7 +501,7 @@ void prefill(model::Runtime &executor, Lane &lane,
   uint32_t offset = 0;
   while (offset < prompt.size()) {
     const uint32_t count = std::min<uint32_t>(
-        model::ExecutionLimits::prefillTokenBudget,
+        executor.commandLimits().overlapRows,
         static_cast<uint32_t>(prompt.size()) - offset);
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{lane.id, count, offset}},
@@ -593,7 +596,7 @@ int main(int argc, char **argv) {
                      "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] "
                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
                      "[--ple-memory auto|off|SIZE] [--ple-file-cache on|off|auto] "
-                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--experts on|off] "
+                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--ane on|off] [--census on|off] [--census-cycles N] [--experts on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
@@ -623,8 +626,9 @@ int main(int argc, char **argv) {
       // The engine's --activations: auto (int8 where the plans take it) or bf16 (none: a decode step's attention
       // queries stay bf16); not given, the model's default (ModelDescriptor::activations).
       std::optional<ops::Int8Activations> int8Activations;
-      bool attribute = true, census = false, routedExperts = false;
+      bool attribute = true, census = false, routedExperts = false, ane = false;
       uint32_t censusCycles = 8;
+      std::optional<uint32_t> aneOutputRows;
       // The start's warmups (its prefill of the most rows and of each row class, with the pipelines they create,
       // and its decode warmups, which measure the step costs, StepCosts);
       // the counting prompt, or a file's token ids; and each cycle's choice
@@ -645,7 +649,7 @@ int main(int argc, char **argv) {
       std::optional<uint32_t> thinkingTokens;
       const std::map<std::string_view, bool *> switches{
           {"--warmups", &warmups}, {"--step-log", &stepLog},
-          {"--serving-check", &servingCheck}, {"--attribute", &attribute}, {"--census", &census},
+          {"--serving-check", &servingCheck}, {"--attribute", &attribute}, {"--census", &census}, {"--ane", &ane},
           {"--experts", &routedExperts}};
       for (int index = 3; index < argc; index += 2) {
         const std::string_view option(argv[index]);
@@ -698,6 +702,8 @@ int main(int argc, char **argv) {
           thinkingTokens = parseCount(value, 1, UINT32_MAX, option);
         } else if (option == "--census-cycles") {
           censusCycles = parseCount(value, 1, UINT32_MAX, option);
+        } else if (option == "--ane-output-rows") {
+          aneOutputRows = parseCount(value, 1, UINT32_MAX, option);
         } else if (option == "--warmup-widths") {
           warmupWidths = parseCount(value, 1, model::ExecutionLimits::maximumBatchWidth, option);
         } else if (option == "--step-rows") {
@@ -720,6 +726,8 @@ int main(int argc, char **argv) {
         throw std::invalid_argument("--images takes no other option than --cycles");
       if (servingCheck && (!warmups || stepRows || laneRows))
         throw std::invalid_argument("--serving-check takes --warmups on and forces its own steps");
+      if (ane && attribute)
+        throw std::invalid_argument("--ane on times fused commands: it takes --attribute off");
 
       const std::filesystem::path root(argv[2]);
       if (!grids.empty()) {
@@ -797,6 +805,14 @@ int main(int argc, char **argv) {
       context.verifyRows = verifyRows;
       context.lanes = runtimeLanes;
       context.joinsExperts = tools::servedJoinsExperts(operators);
+      std::unique_ptr<ops::AneMixers> split;
+      if (ane) {
+        split = std::make_unique<ops::AneMixers>(backend, model::aneMixerInputs(model), ops::AneMixers::kMinimumRows,
+                                                 std::function<bool()>{}, model::aneMixerOutputs(model));
+        if (aneOutputRows) split->setOutputRows(*aneOutputRows);
+        context.aneSplit = split.get();
+        context.overlapsChunks = true;
+      }
       model::Runtime executor(context);
       if (warmups) {
         // A start's prefill warmups (Bootstrap): the first layers of the prefill of

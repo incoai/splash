@@ -31,7 +31,7 @@ public:
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
+                                                           QwenPrefillLayers layers, ops::AneSplit *aneSplit) override;
   void addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
                         metal::MetalBuffer captured) const override;
   void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
@@ -79,7 +79,11 @@ private:
                                                      QwenPrefillLayers layers) const;
   // The final mix goes to hidden[1], or to a decode step's final hidden rows.
   void addPrefillBegin(PrefillStep &step) const;
+  void addPrefillMixerInput(PrefillStep &step, uint32_t index) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
+  // The layer's mixer, up to its output projection where that is handed over, and the FFN's input after it.
+  void addPrefillMixerRows(PrefillStep &step, uint32_t index) const;
+  void addPrefillFfnInput(PrefillStep &step, uint32_t index) const;
   // The PLE history after capture.row rows of a sequence that starts at `rowBegin` of the scratch.
   void addCaptureHistory(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rowBegin,
                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;

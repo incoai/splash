@@ -74,7 +74,7 @@ protected:
 
   // One prefill command and one decode step of every lane.
   std::vector<LaneLogits> runLanes(model::Runtime &executor, const std::vector<std::vector<uint32_t>> &prompts,
-                                   uint32_t flags = 0) {
+                                   uint32_t flags = 0, model::PrefillLead lead = {}) {
     using namespace engine;
     const auto lanes = static_cast<uint32_t>(prompts.size());
     const auto logits = [&](uint32_t lane) {
@@ -100,11 +100,13 @@ protected:
       items.back().inputTokens = prompts[lane];
       steps.push_back(windowed({request.id, rows, 0, tables[lane], 1}));
     }
+    prefill.lead = lead;
     std::vector<LaneLogits> result(lanes);
     const std::vector<ModelStepResult> prefilled = executor.prefill(prefill, items);
     require(prefilled.size() == lanes, "a prefill of several sequences returned another count of results");
     for (uint32_t lane = 0; lane < lanes; ++lane) {
-      require(prefilled[lane].failure.empty() && prefilled[lane].firstToken, "a lane's prefill failed");
+      require(prefilled[lane].failure.empty(), "a lane's prefill failed: " + prefilled[lane].failure);
+      require(prefilled[lane].firstToken.has_value(), "a lane's prefill sampled no token");
       result[lane].prompt = logits(lane);
       result[lane].firstToken = *prefilled[lane].firstToken;
     }

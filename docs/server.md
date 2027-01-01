@@ -197,7 +197,7 @@ Completion suggests commands, installed and suggested models
 | `--decode-share` | `0.5` | GPU time for running answers beside long prompts, per unit of the prompts' time: higher keeps the answers faster and slows the prompts, `0` alternates one command each. |
 | `--decode-gap` | `500` | The longest a prompt may hold up running answers, in milliseconds, 1 to 30,000. Lower is smoother for them and slower for the prompt. See [prompts beside running requests](#prompts-beside-running-requests). |
 | `--gpu-share` | `100` | The percentage of time the GPU works, 50 to 100. Less cools and quiets the Mac at about that much speed: 75 writes at 70 to 75%, 50 at 44 to 50%. `POST /v1/gpu-share` changes it while the server runs. |
-| `--disable-ane` | Off | Read prompts on the GPU alone. By default dense models share long prompts with the Neural Engine where that is faster; it takes some memory from the context. |
+| `--disable-ane` | Off | Read prompts on the GPU alone. By default dense models, and Qwen MoE models whose experts are all in memory, share long prompts with the Neural Engine where that is faster; it takes some memory from the context. |
 | `--recalibrate-ane` | Off | Measure the Neural Engine's share again at this start, as when another program used it during the last measurement. |
 | `--activations` | `auto`; Inkling-2: `bf16` | On M5 and later Macs `auto` reads prompts faster by rounding activations to int8; `bf16` is more exact, for evaluations, or beside a LoRA adapter on Muse Glimmer's attention. See [activation precision](#activation-precision). |
 | `--loop-adapter` | None | Qwen4-35B-A3B: a looped adapter's folder, local or `OWNER/REPO:FOLDER`. See [loop adapters](models.md#loop-adapters). |
@@ -351,7 +351,7 @@ is the model's native window, 256K tokens for the Qwen families and Flint,
 1,048,576 for Qwen4-35B-A3B, Muse Glimmer and Mistral 5 Nano and 1,010,000 for
 Inkling 2, when the budget holds it beside the weights and,
 unless `--disable-ane`, the largest
-[Neural Engine split](internals.md#neural-engine-prefill) of a dense model, and
+[Neural Engine split](internals.md#neural-engine-prefill) of the model, and
 otherwise what the budget holds. `--max-context` sets it, such as
 `--max-context 100K`; one the memory cannot hold stops the start with the most it
 can. The startup summary, `/status` (`maximum_context_tokens`, and what bounds it
@@ -644,8 +644,8 @@ where Splash created it. To delete the cache, stop the server and delete the fol
 
 - Each model has a cache of its own, and so does each setting that changes its
   results: `--weights`, `--kv-format`, `--cached-states`, `--activations bf16`,
-  `--disable-ane` on a dense model, a `--max-context` past 256K, a LoRA or loop
-  adapter. All share the one limit: caches no server uses go first, the least
+  `--disable-ane` on a dense or a Qwen MoE model, a `--max-context` past 256K, a LoRA
+  or loop adapter. All share the one limit: caches no server uses go first, the least
   recently used first. Servers that run at once each keep to a limit of their own.
 - Every start deletes caches nobody used for 14 days, and at once the unencrypted
   ones of 1.9.2 and older, unless a server holds them; of these the log and the Mac

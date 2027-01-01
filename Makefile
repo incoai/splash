@@ -242,6 +242,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/AneFfn.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \
+	runtime/ops/AneMixers.cpp \
+	runtime/ops/AneSplit.cpp \
 	runtime/ops/DenseAttention.cpp \
 	runtime/ops/DenseLinear.cpp \
 	runtime/ops/DraftAttention.cpp \
@@ -282,7 +284,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/metal/DeviceCapabilities.cpp \
 	runtime/engine/MemoryPlan.cpp \
 	runtime/engine/StreamedMemoryPlan.cpp \
-	runtime/engine/AneFfnStartup.cpp \
+	runtime/engine/AneSplitStartup.cpp \
 	runtime/engine/Scheduler.cpp \
 	runtime/engine/Cache.cpp \
 	runtime/engine/WriteBehind.cpp \
@@ -366,12 +368,14 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Runtime.cpp \
 	runtime/model/RuntimeArenas.cpp
 ENGINE_MM_SOURCES := \
+	runtime/ane/Awake.mm \
 	runtime/ane/Handoff.mm \
 	runtime/ane/Program.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
 	runtime/model/ModelDescriptor.mm \
 	runtime/engine/ThermalState.mm \
 	runtime/engine/AneFfnModel.mm \
+	runtime/engine/AneMixersModel.mm \
 	runtime/engine/DiskTier.mm \
 	runtime/engine/RuntimeResources.mm \
 	runtime/engine/Bootstrap.mm \

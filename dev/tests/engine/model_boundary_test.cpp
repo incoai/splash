@@ -130,10 +130,11 @@ TEST(RowsPastTheCommandsBreakTheRowRule) {
                 {.commandRows = kChunk});
 }
 
-TEST(TwoLanesPastAChunkBreakTheChunkRule) {
-  requireBreaks(prefill({3000, 2000}), "run past", "two lanes past a chunk broke no rule");
-  requireBreaks(prefill({kChunk - 8, 16, kChunk}), "run past",
-                "a lane of two tiles across a chunk's end and one past the next broke no rule");
+// Each boundary of a command's chunks has a cell for the state of the lane that crosses it.
+TEST(LanesPastAChunkBreakNoRule) {
+  requireKeeps(prefill({3000, 2000}), "two lanes past a chunk broke a rule");
+  requireKeeps(prefill({kChunk - 8, 16, kChunk}),
+               "a lane of two tiles across a chunk's end and one past the next broke a rule");
 }
 
 // A chunk ends after the whole attention tiles of a lane's rows that run past it (model::chunkPartRows), and the rows
@@ -170,8 +171,6 @@ TEST(TheFirstRuleBrokenIsNamed) {
   requireBreaks(rows, "passes", "too many passes of too many rows did not break the pass rule first");
   requireBreaks(prefill({3000, 6000}), "rows exceed",
                 "too many rows in two lanes past a chunk did not break the row rule first");
-  requireBreaks(prefill({3000, 2000}, 2), "run past",
-                "two streaming lanes past a chunk did not break the chunk rule first");
 }
 
 // The reference of model::attentionPairs, counted row by row.

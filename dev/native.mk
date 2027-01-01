@@ -14,7 +14,7 @@ CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
 	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
 	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
-	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
+	gguf-planner linear-plan operator-workspace ane-split-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
 	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv $(CONTROL_PLANE_TESTS) \
 	cache-property engine-sim
@@ -64,6 +64,10 @@ $(METAL_TEST_ENV) $T/ane-ffn $(LIB) kernels
 $T/ane-ffn $(LIB) split
 $T/ane-ffn $(LIB) faults
 $T/ane-ffn $(LIB) program
+$(METAL_TEST_ENV) $T/ane-mixers $(LIB) kernels
+$T/ane-mixers $(LIB) split
+$T/ane-mixers $(LIB) faults
+$T/overlap $(LIB)
 $T/ane-program-faults $(LIB)
 $(METAL_TEST_ENV) $T/gguf-moe $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-e512 $T/production-and-test.metallib
@@ -212,7 +216,7 @@ $T/safetensors-checkpoint: dev/tests/engine/safetensors_checkpoint_test.cpp
 $T/family-values: dev/tests/engine/family_values_test.cpp
 $T/vision-preparation: dev/tests/engine/vision_preparation_test.cpp
 $T/native-arguments: dev/tests/engine/native_arguments_test.cpp
-$T/ane-ffn-startup: dev/tests/engine/ane_ffn_startup_test.cpp
+$T/ane-split-startup: dev/tests/engine/ane_split_startup_test.cpp
 $T/operator-workspace: dev/tests/engine/operator_workspace_test.cc
 $T/execution-plans: dev/tests/engine/execution_plans_test.cc
 $T/kernel-selection: dev/tests/engine/kernel_selection_test.cc $(ENGINE_INSTRUMENTED_METAL_OBJECT)
@@ -237,6 +241,8 @@ $T/trellis-moe: dev/tests/engine/trellis_moe_test.cpp $(LIB)
 $T/lora-projection: dev/tests/engine/lora_projection_test.mm $(LIB)
 $T/lora-peft: dev/tests/engine/lora_peft_test.mm $(LIB)
 $T/ane-ffn: dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
+$T/ane-mixers: dev/tests/engine/ane_mixers_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
+$T/overlap: dev/tests/engine/overlap_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/ane-program-faults: dev/tests/engine/ane_program_faults_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/gguf-moe $T/gguf-moe-e512 $T/gguf-moe-sigmoid $T/gguf-moe-biased $T/gguf-moe-ungated: \
 	dev/tests/engine/gguf_moe_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) $T/production-and-test.metallib
@@ -379,8 +385,9 @@ test-vision-real: preflight $(TARGET) $T/vision-encoder $(LIB)
 			done; \
 		else echo "vision parity: skipped, no reference for a text-only installation, an MLX affine tower or a quantized Qwen projector"; fi
 
-test-real: test-vision-real $T/model-runtime-oracle
+test-real: test-vision-real $T/model-runtime-oracle $T/overlap
 	$T/model-runtime-oracle $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 $(ORACLE_ARGS)
+	$T/overlap $(LIB) "$(MODEL_ROOT)"
 	$T/model-runtime-oracle $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --state-format bf16 \
 		--spill-buffers 2 $(ORACLE_ARGS)
 	$T/model-runtime-oracle $(LIB) "$(MODEL_ROOT)" --spill-tokens 32768 --spill-window 64 $(ORACLE_ARGS)

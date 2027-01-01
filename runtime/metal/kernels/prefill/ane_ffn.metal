@@ -249,3 +249,113 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
     output[index] = bfloat(float(output[index]) + staged[position.x][j] * scale[j]);
   }
 }
+
+// The mixers' input projections on the ANE (ops/AneMixers.cpp), in fp16 and without a rotation: with each row scaled to
+// its largest magnitude they come as near the exact projections as the GPU's do, within 0.2%.
+kernel void ane_mixer_weights_gguf(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
+                                   device uchar *c [[buffer(2)]], device half *output [[buffer(3)]],
+                                   constant AneMixerWeightParams &params [[buffer(4)]],
+                                   uint2 tile [[threadgroup_position_in_grid]],
+                                   uint simd_group [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tile.x * ANE_FFN_WEIGHT_ROWS + simd_group, column = tile.y * ANE_FFN_ROTATION_UNIT + lane * 4;
+  if (row >= params.rows || column >= params.width) return;
+  float v[4];
+  quant_format_switch(kFormat, [&](auto format) {
+    ane_ffn_gguf_values<decltype(format)>(v, a, b, c, params.groups, params.row + row, params.input + column);
+  });
+  *(device half4 *)(output + ulong(row) * params.stride + column) =
+      half4(float4(v[0], v[1], v[2], v[3]) * params.factor);
+}
+
+// The same of a segment of plain rows; `groups` is the values from one row to the next.
+template <class T>
+kernel void ane_mixer_weights_rows(device const T *input [[buffer(0)]], device half *output [[buffer(1)]],
+                                   constant AneMixerWeightParams &params [[buffer(2)]],
+                                   uint2 at [[thread_position_in_grid]]) {
+  output[ulong(at.y) * params.stride + at.x] =
+      half(float(input[ulong(params.row + at.y) * params.groups + params.input + at.x]) * params.factor);
+}
+template [[host_name("ane_mixer_weights_f32")]] kernel void ane_mixer_weights_rows<float>(
+    device const float *, device half *, constant AneMixerWeightParams &, uint2);
+template [[host_name("ane_mixer_weights_bf16")]] kernel void ane_mixer_weights_rows<bfloat>(
+    device const bfloat *, device half *, constant AneMixerWeightParams &, uint2);
+
+// The largest magnitude of each row of `width` values, `stride` apart: of normalized rows, which it scales to at most
+// one for fp16, and of a layer's weights.
+template <class T>
+kernel void ane_mixer_peaks(device const T *input [[buffer(0)]], device float *scale [[buffer(1)]],
+                            constant AneMixerRowsParams &params [[buffer(2)]],
+                            uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  device const vec<T, 4> *values = (device const vec<T, 4> *)(input + ulong(row) * params.stride);
+  float4 peak = 0;
+  for (uint i = lane; i < params.width / 4; i += 32) peak = max(peak, fabs(float4(values[i])));
+  const float2 half_peak = max(peak.xy, peak.zw);
+  const float most = simd_max(max(half_peak.x, half_peak.y));
+  if (lane == 0) scale[row] = max(most, ANE_FFN_PEAK_FLOOR);
+}
+template [[host_name("ane_mixer_peaks_bf16")]] kernel void ane_mixer_peaks<bfloat>(
+    device const bfloat *, device float *, constant AneMixerRowsParams &, uint, uint);
+template [[host_name("ane_mixer_peaks_f16")]] kernel void ane_mixer_peaks<half>(
+    device const half *, device float *, constant AneMixerRowsParams &, uint, uint);
+
+// A simdgroup transposes 32 x 32 values through threadgroup memory, so that every lane loads and stores whole vectors:
+// 2,048 x 16,384 values take an M3 Ultra 0.15 ms, as a plain copy does, and one value at a time 0.23.
+kernel void ane_mixer_pack(device const bfloat *input [[buffer(0)]], device const float *scale [[buffer(1)]],
+                           device half *output [[buffer(2)]], constant AneMixerRowsParams &params [[buffer(3)]],
+                           uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half staged[ANE_FFN_TILE * ANE_FFN_TILE];
+  const uint row = tile.y * ANE_FFN_TILE + lane, column = tile.x * ANE_FFN_TILE;
+  if (row < params.rows) {
+    const float inverse = 1.0f / scale[row];
+    device const bfloat4 *values = (device const bfloat4 *)(input + ulong(row) * params.width + params.channel + column);
+    for (uint i = 0; i < ANE_FFN_TILE / 4; ++i) {
+      const half4 v = half4(float4(values[i]) * inverse);
+      for (uint e = 0; e < 4; ++e) staged[(i * 4 + e) * ANE_FFN_TILE + lane] = v[e];
+    }
+  } else {
+    for (uint i = 0; i < ANE_FFN_TILE; ++i) staged[i * ANE_FFN_TILE + lane] = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device half4 *channel = (device half4 *)(output + ulong(column + lane) * params.stride + tile.y * ANE_FFN_TILE);
+  threadgroup const half4 *values = (threadgroup const half4 *)(staged + lane * ANE_FFN_TILE);
+  for (uint i = 0; i < ANE_FFN_TILE / 4; ++i) channel[i] = values[i];
+}
+
+// The ANE's channels into the projection's columns from `channel` on. Sets `status` where a value is not finite.
+// `residual` rows, of the output's width, are added where kAdds.
+template <bool kAdds>
+kernel void ane_mixer_join(device const half *input [[buffer(0)]], device const float *scale [[buffer(1)]],
+                           device bfloat *output [[buffer(2)]], device atomic_uint *status [[buffer(3)]],
+                           device const bfloat *residual [[buffer(4)]], constant AneMixerRowsParams &params [[buffer(5)]],
+                           uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half staged[ANE_FFN_TILE * ANE_FFN_TILE];
+  const uint column = tile.x * ANE_FFN_TILE, row = tile.y * ANE_FFN_TILE + lane;
+  device const half4 *channel =
+      (device const half4 *)(input + ulong(column + lane) * params.stride + tile.y * ANE_FFN_TILE);
+  for (uint i = 0; i < ANE_FFN_TILE / 4; ++i) {
+    const half4 v = channel[i];
+    for (uint e = 0; e < 4; ++e) staged[(i * 4 + e) * ANE_FFN_TILE + lane] = v[e];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  bool finite = true;
+  if (row < params.rows) {
+    threadgroup const half4 *values = (threadgroup const half4 *)(staged + lane * ANE_FFN_TILE);
+    const ulong at = ulong(row) * params.width + params.channel + column;
+    device bfloat4 *to = (device bfloat4 *)(output + at);
+    device const bfloat4 *added = (device const bfloat4 *)(residual + at);
+    for (uint i = 0; i < ANE_FFN_TILE / 4; ++i) {
+      const float4 v = float4(values[i]) * (scale[row] * params.factor);
+      finite = finite && all(isfinite(v));
+      to[i] = bfloat4(kAdds ? float4(added[i]) + v : v);
+    }
+  }
+  if (!simd_all(finite) && simd_is_first()) atomic_store_explicit(status, 1u, memory_order_relaxed);
+}
+#define ANE_MIXER_JOIN(name, adds)                                                                                     \
+  template [[host_name(name)]] kernel void ane_mixer_join<adds>(                                                       \
+      device const half *, device const float *, device bfloat *, device atomic_uint *, device const bfloat *,         \
+      constant AneMixerRowsParams &, uint2, uint);
+ANE_MIXER_JOIN("ane_mixer_join", false)
+ANE_MIXER_JOIN("ane_mixer_join_residual", true)
+#undef ANE_MIXER_JOIN

@@ -639,6 +639,7 @@ public:
     return {.commandRows = groupRows,
             .layers = passes,
             .minimumUnitRows = splitRows ? splitRows : 1u,
+            .overlapRows = split && split->units() ? groupRows : model::ExecutionLimits::prefillTokenBudget,
             .lanes = lanes,
             .indexPageLanes = 1,
             .streamsWeights = streamedExperts};
@@ -1096,6 +1097,8 @@ public:
   // The expert store as an elastic pool (pools()), whose residency prices
   // the timed commands' reads and which their routing serves.
   FakeElasticPool *experts = nullptr;
+  // The Neural Engine split's memory, with which a command may hold groupRows rows outside a group.
+  FakeElasticPool *split = nullptr;
   // With it, commands take the profile's time and sample its work; with a clock too, each completes once the clock
   // reaches its end.
   std::optional<TimedWork> timing;

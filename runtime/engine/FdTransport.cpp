@@ -31,8 +31,8 @@ namespace {
   throw std::system_error(errno, std::generic_category(), operation);
 }
 
-int pollTimeout(const NativeRuntime &loop) {
-  const std::optional<double> delay = loop.millisecondsUntilNextWakeup();
+int pollTimeout(NativeRuntime &loop) {
+  const std::optional<double> delay = loop.prepareWait();
   return delay ? static_cast<int>(std::min(std::ceil(*delay), double(INT_MAX))) : -1;
 }
 

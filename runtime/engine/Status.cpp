@@ -42,10 +42,11 @@ void writeWeights(json::Writer &w, const WeightsSnapshot &weights) {
 }
 
 // reruns: the chunks the GPU ran again alone once the split's work for them failed.
-void writeAneFfn(json::Writer &w, const AneFfnSnapshot &split, uint64_t reruns) {
+void writeAneFfn(json::Writer &w, const AneSplitSnapshot &split, uint64_t reruns) {
   constexpr std::string_view kStates[] = {"off", "split", "stopped"};
   w.object([&] {
     w.field("state", kStates[static_cast<size_t>(split.state)])
+        .field("work", split.work)
         .field("share", split.share)
         .field("minimum_rows", split.minimumRows)
         .field("reason", split.reason)
