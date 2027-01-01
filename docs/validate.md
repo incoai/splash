@@ -218,11 +218,13 @@ reads the first 24 and writes nine rows, for the tokens 24 to 32, to
 `--weights`, `--expert-memory` and `--ple-memory`, and
 
 - `--captures yes`: the rows of the layers the draft reads
-  (`OUTPUT-END.captures.f32`, one row a position);
-- `--draft yes`: the draft's candidates, scores and edges at the window's first
-  decode cycle (`OUTPUT-END.draft.json`);
-- `--captured-rows FILE`: rows the draft reads in place of the target's, laid out as
-  `--captures yes` writes them, each a bf16 value.
+  (`OUTPUT-END.captures.f32`, one row per position, stored as fp32);
+- `--draft yes`: run the draft on the first decode cycle of each window even when
+  the forced tokens fill the step, and write its candidates, scores and edges to
+  `OUTPUT-END.draft.json`;
+- `--captured-rows FILE`: use these rows in place of the target's. Pass the
+  `.captures.f32` file unchanged. Each fp32 value must be finite and exactly
+  representable as bf16.
 
 A reference's residuals compare with the captures
 (`dev/tools/flint_reference.py` writes Flint's,

@@ -17,6 +17,7 @@
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/ExecutionGeometry.h"
 #include "model/ModelFactory.hpp"
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
@@ -122,11 +123,38 @@ void require(bool condition, const std::string &message) {
     throw std::runtime_error(message);
 }
 
+std::vector<uint16_t> readCapturedRows(const std::string &path) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  require(file.is_open(), "cannot read " + path);
+  const std::streamoff bytes = file.tellg();
+  require(bytes > 0, "--captured-rows requires a nonempty file");
+  require(bytes % sizeof(float) == 0, "--captured-rows is not whole fp32 values");
+  std::vector<float> values(bytes / sizeof(float));
+  file.seekg(0);
+  file.read(reinterpret_cast<char *>(values.data()), bytes);
+  require(static_cast<bool>(file), "cannot read " + path);
+  std::vector<uint16_t> rows;
+  rows.reserve(values.size());
+  for (float value : values) {
+    if (!std::isfinite(value)) throw std::invalid_argument("--captured-rows holds a non-finite value");
+    const auto bits = exactBfloat16(value);
+    if (!bits) throw std::invalid_argument("--captured-rows holds a value that is not a bf16");
+    rows.push_back(*bits);
+  }
+  return rows;
+}
+
 // The draft's lattice of the last decode cycle of lane 0, alone in its step,
 // as JSON arrays in its order (RuntimeInstrumentation::DraftLattice).
 void writeDraftLattice(const model::Runtime &executor, const std::string &path, uint32_t position, uint32_t anchor) {
-  const model::RuntimeInstrumentation::DraftLattice lattice =
-      model::RuntimeInstrumentation::lastDraftLattice(executor, 0, 1);
+  auto lattice = model::RuntimeInstrumentation::lastDraftLattice(executor, 0, 1);
+  // The first position has only the anchor as predecessor. The selector never writes the other rows.
+  constexpr size_t candidates = SPLASH_DRAFT_CANDIDATES;
+  std::fill(lattice.edges.begin() + candidates, lattice.edges.begin() + candidates * candidates, 0.0f);
+  // Even finite captures can overflow in the draft. Check before opening the JSON file.
+  const auto finite = [](float value) { return std::isfinite(value); };
+  require(std::ranges::all_of(lattice.unary, finite) && std::ranges::all_of(lattice.edges, finite),
+          "draft lattice holds a non-finite score");
   std::ofstream file(path);
   file << std::setprecision(9) << "{\"position\": " << position << ", \"anchor\": " << anchor;
   const auto list = [&](const char *name, const auto &values) {
@@ -197,6 +225,10 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
     BatchPlan plan{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
     ModelBatchItem item{id, position, 0, pages, 1};
     item.windowTables = windowTables;
+    // The forced token chain can skip the draft. Force the first step to fill the requested lattice.
+    const bool captureDraft = draft && cycle == 0;
+    if (captureDraft)
+      model::RuntimeInstrumentation::forceStepRows(executor, kRows);
     const std::vector<ModelStepResult> results = executor.decode(plan, std::span(&item, 1));
     require(results.size() == 1 && results[0].failure.empty(),
             "decode failed: " + (results.empty() ? std::string("no result") : results[0].failure));
@@ -206,9 +238,11 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
     require(emitted.size() == kRows && results[0].outputTokensWithoutKv == 0 &&
                 std::ranges::equal(emitted, tokens.subspan(position, kRows)),
             "decode cycle " + std::to_string(cycle) + " did not retain the forced ids");
-    if (draft && !cycle)
+    if (captureDraft) {
+      model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
       writeDraftLattice(executor, output + "-" + std::to_string(window.end) + ".draft.json", position,
                         tokens[position]);
+    }
     const std::span<const float> rows = model::RuntimeInstrumentation::lastLogits(executor, 0);
     for (uint32_t row = 0; row < kRows; ++row)
       logits.put(1 + cycle * kRows + row, rows.subspan(uint64_t{row} * vocabulary, vocabulary),
@@ -285,12 +319,8 @@ int main(int argc, char **argv) {
           throw std::invalid_argument("--window arguments must have distinct END values (repeated " +
                                       std::to_string(window.end) + ")");
       const uint32_t lastEnd = *ends.rbegin();
-      std::ifstream captureFile;
-      if (capturedRows) {
-        captureFile.open(*capturedRows, std::ios::binary | std::ios::ate);
-        require(captureFile.is_open(), "cannot read " + *capturedRows);
-        require(captureFile.tellg() > 0, "--captured-rows requires a nonempty file");
-      }
+      std::vector<uint16_t> replacedRows;
+      if (capturedRows) replacedRows = readCapturedRows(*capturedRows);
       const std::vector<uint32_t> tokens = readTokens(argv[3]);
       // The last window's last row predicts id END.
       require(lastEnd < tokens.size(), "TOKENS holds no id " + std::to_string(lastEnd));
@@ -349,22 +379,9 @@ int main(int argc, char **argv) {
                   tokens.size());
       // The rows its draft reads in place of its target's, as bf16.
       const uint32_t rowWidth = model.draft.layout.targetHiddenSize();
-      std::vector<uint16_t> replacedRows;
-      if (capturedRows) {
-        const auto bytes = static_cast<uint64_t>(captureFile.tellg());
-        require(bytes % (uint64_t{rowWidth} * sizeof(float)) == 0,
+      if (capturedRows)
+        require(replacedRows.size() % rowWidth == 0,
                 "--captured-rows is not whole rows of " + std::to_string(rowWidth) + " fp32 values");
-        std::vector<float> values(bytes / sizeof(float));
-        captureFile.seekg(0);
-        captureFile.read(reinterpret_cast<char *>(values.data()), static_cast<std::streamsize>(bytes));
-        require(static_cast<bool>(captureFile), "cannot read " + *capturedRows);
-        replacedRows.resize(values.size());
-        for (size_t index = 0; index < values.size(); ++index) {
-          const std::optional<uint16_t> bits = exactBfloat16(values[index]);
-          require(bits.has_value(), "--captured-rows holds a value that is not a bf16");
-          replacedRows[index] = *bits;
-        }
-      }
       model::RuntimeInstrumentation::replaceCapturedRows(executor, replacedRows);
       for (size_t index = 0; index < windows.size(); ++index)
         runWindow(executor, tokens, windows[index], index + 1, pageTable, windowTables, vocabulary, argv[4],
