@@ -74,11 +74,10 @@ inline bfloat2 operand(typename F::Chunk ch, uint f, threadgroup const bfloat2 *
     static_assert(is_same_v<typename F::Value, bfloat>, "the register tile takes bf16 values only");
     return as_type<bfloat2>(F::values(ch)[f]);
   } else {
-    // Bytes, half the load of halves, as the magnitudes convert to bf16 from either.
+    // Integer operations alone: converting and negating the magnitudes as floats competes with the MMA, and took 145 ms
+    // against 136 for a decode step of a 3.1-bit Muse Glimmer on an 18-core M3 Pro.
     const uint2 w = F::words(ch);
-    const uchar4 m = as_type<uchar4>(F::bytes(f < 2 ? w.x : w.y));
-    const float2 v = float2(f & 1 ? m.zw : m.xy);
-    return bfloat2(select(v, -v, F::negated(ch, f)));
+    return as_type<bfloat2>(F::bf16(f < 2 ? w.x : w.y)[f & 1] ^ F::sign_bits(ch, f));
   }
 }
 

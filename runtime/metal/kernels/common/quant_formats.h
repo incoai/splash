@@ -259,35 +259,47 @@ template <uint Entries> constexpr uint quant_grid_word(constant const uint32_t (
 template <uint Entries> constexpr uint quant_grid_word(constant const uint64_t (&grid)[Entries], uint word) {
   return uint(grid[word / 2] >> (32 * (word % 2)));
 }
-template <uint Words> struct QuantGridHalves { uint2 words[Words]; };
-constexpr uint quant_half_bits(uint magnitude) {
+// A grid's magnitudes as floats of 16 bits, two elements a word: exact in half and in bf16, as they are bytes.
+template <uint Words> struct QuantGridFloats { uint2 words[Words]; };
+template <uint Bias, uint Mantissa> constexpr uint quant_float_bits(uint magnitude) {
   uint exponent = 0;
   while (magnitude >> (exponent + 1)) ++exponent;
-  return magnitude ? (15 + exponent) << 10 | ((magnitude << (10 - exponent)) & 0x3FF) : 0;
+  const uint fraction = (magnitude << (Mantissa - exponent)) & ((1u << Mantissa) - 1);
+  return magnitude ? (Bias + exponent) << Mantissa | fraction : 0;
 }
-constexpr uint quant_half_pair(uint bytes) {
-  return quant_half_bits(bytes & 0xFF) | quant_half_bits((bytes >> 8) & 0xFF) << 16;
+template <uint Bias, uint Mantissa> constexpr uint quant_float_pair(uint bytes) {
+  return quant_float_bits<Bias, Mantissa>(bytes & 0xFF) | quant_float_bits<Bias, Mantissa>((bytes >> 8) & 0xFF) << 16;
 }
-template <class Entry, uint Entries>
-constexpr QuantGridHalves<Entries * sizeof(Entry) / 4> quant_grid_halves(constant const Entry (&grid)[Entries]) {
-  QuantGridHalves<Entries * sizeof(Entry) / 4> halves{};
+template <uint Bias, uint Mantissa, class Entry, uint Entries>
+constexpr QuantGridFloats<Entries * sizeof(Entry) / 4> quant_grid_floats(constant const Entry (&grid)[Entries]) {
+  QuantGridFloats<Entries * sizeof(Entry) / 4> floats{};
   for (uint i = 0; i < Entries * sizeof(Entry) / 4; ++i) {
     const uint word = quant_grid_word(grid, i);
-    halves.words[i] = uint2(quant_half_pair(word), quant_half_pair(word >> 16));
+    floats.words[i] = uint2(quant_float_pair<Bias, Mantissa>(word), quant_float_pair<Bias, Mantissa>(word >> 16));
   }
-  return halves;
+  return floats;
 }
-constant constexpr auto kIQ3SHalves = quant_grid_halves(kIQ3SGrid);
-constant constexpr auto kIQ3XXSHalves = quant_grid_halves(kIQ3XXSGrid);
-constant constexpr auto kIQ2XXSHalves = quant_grid_halves(kIQ2XXSGrid);
-constant constexpr auto kIQ2XSHalves = quant_grid_halves(kIQ2XSGrid);
-constant constexpr auto kIQ2SHalves = quant_grid_halves(kIQ2SGrid);
-// A grid word's magnitudes as halves, exact, and as bytes.
+#define QUANT_GRID_FLOATS(grid)                                                   \
+  constant constexpr auto grid##Halves = quant_grid_floats<15, 10>(grid##Grid);  \
+  constant constexpr auto grid##Bf16 = quant_grid_floats<127, 7>(grid##Grid);
+QUANT_GRID_FLOATS(kIQ3S)
+QUANT_GRID_FLOATS(kIQ3XXS)
+QUANT_GRID_FLOATS(kIQ2XXS)
+QUANT_GRID_FLOATS(kIQ2XS)
+QUANT_GRID_FLOATS(kIQ2S)
+#undef QUANT_GRID_FLOATS
+// A grid word's magnitudes as halves and as bf16, exact, and as bytes.
 #define QUANT_GRID(grid)                                                         \
   static uint2 halves(uint word) { return grid##Halves.words[word]; }            \
+  static uint2 bf16(uint word) { return grid##Bf16.words[word]; }                \
   static uint bytes(uint word) { return quant_grid_word(grid##Grid, word); }
 // The signs of pair p in a sign byte, element i's at bit 2p + i.
 inline bool2 quant_byte_signs(uint signs, uint p) { return bool2(signs & (1u << (2 * p)), signs & (2u << (2 * p))); }
+// The same as the sign bits of two floats of 16 bits.
+inline uint quant_byte_sign_bits(uint signs, uint p) {
+  const uint byte = signs & 0xFF;
+  return ((byte | byte << 15) << (15 - 2 * p)) & 0x80008000u;
+}
 // IQ3_S: plane0 halfword c the low index bytes of elements 4c..4c+3 and 16+4c..16+4c+3, then chunk c's signs in byte
 // 8 + c; plane1 chunk c's two ninth index bits at 2c, then the scale's byte; meta half d.
 // value = d * (1 + 2 * scale) * signed grid value. A chunk's fields start at bit 0, others above them.
@@ -312,6 +324,7 @@ struct FmtIQ3S {
     return uint2((q.grid & 0xFF) | (q.high & 1) << 8, ((q.grid >> 8) & 0xFF) | (q.high & 2) << 7);
   }
   static bool2 negated(Chunk q, uint p) { return quant_byte_signs(q.signs, p); }
+  static uint sign_bits(Chunk q, uint p) { return quant_byte_sign_bits(q.signs, p); }
   static QuantCoef coef(Meta mt, Chunk q) { return {float2(float(as_type<half>(mt)) * float(1 + 2 * q.scale))}; }
 };
 // Q2_K: plane0 2-bit codes (halfword c = chunk c); meta half d, half dmin, the 16 scale bytes. value = d * sc * q -
@@ -357,6 +370,9 @@ inline bool2 quant_xxs_negated(QuantXXSChunk q, uint p) {
   const uint bit = 8 * (p & 1) + 2 * (p >> 1);
   return bool2(q.signs & (1u << bit), q.signs & (1u << (bit + 16)));
 }
+inline uint quant_xxs_sign_bits(QuantXXSChunk q, uint p) {
+  return (q.signs << (15 - 8 * (p & 1) - 2 * (p >> 1))) & 0x80008000u;
+}
 // IQ3_XXS: plane0 halfword c the 8-bit grid indices of elements 4c..4c+3 and 16+4c..16+4c+3, then the group's sign
 // word; meta half d. value = d * (1 + 2 * scale) / 4 * signed grid value.
 struct FmtIQ3XXS {
@@ -373,6 +389,7 @@ struct FmtIQ3XXS {
   QUANT_GRID(kIQ3XXS)
   static uint2 words(Chunk q) { return uint2(q.grid & 0xFF, q.grid >> 8); }
   static bool2 negated(Chunk q, uint p) { return quant_xxs_negated(q, p); }
+  static uint sign_bits(Chunk q, uint p) { return quant_xxs_sign_bits(q, p); }
   static QuantCoef coef(Meta mt, Chunk q) { return {float2(float(as_type<half>(mt)) * float(1 + 2 * q.scale) * 0.25f)}; }
 };
 // IQ2_XXS: plane0 halfword h the 8-bit grid indices of elements 8h..8h+7 and 16+8h..16+8h+7, then the group's sign
@@ -389,6 +406,7 @@ struct FmtIQ2XXS {
   QUANT_GRID(kIQ2XXS)
   static uint2 words(Chunk q) { return 2 * uint2(q.grid & 0xFF, (q.grid >> 8) & 0xFF) + (q.grid >> 16); }
   static bool2 negated(Chunk q, uint p) { return quant_xxs_negated(q, p); }
+  static uint sign_bits(Chunk q, uint p) { return quant_xxs_sign_bits(q, p); }
   static QuantCoef coef(Meta mt, Chunk q) { return {float2(float(as_type<half>(mt)) * float(1 + 2 * q.scale) * 0.125f)}; }
 };
 // IQ2_XS: plane0 four 16-bit entries, entry l (elements 8l..8l+7) a 9-bit grid index and a 7-bit sign index; plane1 the
@@ -407,6 +425,7 @@ struct FmtIQ2XS {
   QUANT_GRID(kIQ2XS)
   static uint2 words(Chunk q) { return 2 * uint2(q.x & 0xFFFF, q.x >> 16) + ((q.y >> 16) & 1); }
   static bool2 negated(Chunk q, uint p) { return quant_byte_signs(q.y, p); }
+  static uint sign_bits(Chunk q, uint p) { return quant_byte_sign_bits(q.y, p); }
   static QuantCoef coef(Meta mt, Chunk q) { return quant_iq2_coef(mt, q.y >> 8); }
 };
 // IQ2_S: plane0 the entries' low index bytes, then their sign bytes; plane1 two high index bits of entry l at bits 2l,
@@ -427,6 +446,7 @@ struct FmtIQ2S {
   QUANT_GRID(kIQ2S)
   static uint2 words(Chunk q) { return 2 * uint2(q.x & 0xFFFF, q.x >> 16) + ((q.y >> 16) & 1); }
   static bool2 negated(Chunk q, uint p) { return quant_byte_signs(q.y, p); }
+  static uint sign_bits(Chunk q, uint p) { return quant_byte_sign_bits(q.y, p); }
   static QuantCoef coef(Meta mt, Chunk q) { return quant_iq2_coef(mt, q.y >> 8); }
 };
 // Bytes 0, 1 and 2, 3 of a word in pair order.
