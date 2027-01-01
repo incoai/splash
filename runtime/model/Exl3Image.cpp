@@ -124,12 +124,39 @@ void addExl3Tasks(uint8_t *image, const Exl3Section &section, std::vector<std::f
   const uint64_t slotTrel = section.descriptor.plane0Bytes / src.experts;
   const uint64_t slotSuh = section.descriptor.plane1Bytes / src.experts;
   const uint64_t slotSvh = section.descriptor.metaTotalBytes / src.experts;
+  const uint64_t inTiles = src.columns / EXL3_TILE;
+  const uint64_t outTiles = src.rows / EXL3_TILE;
+  const uint64_t tileBytes = uint64_t{src.halfwords} * sizeof(uint16_t);
+  const auto repackToTileMajor = [inTiles, outTiles, tileBytes](uint8_t *dst, const SourceTensor &trel) {
+    const uint64_t rowBytes = outTiles * tileBytes;
+    const uint64_t stepTk = std::max<uint64_t>(1, kLoadStepBytes / std::max<uint64_t>(1, rowBytes));
+    std::vector<uint8_t> buf(std::min(inTiles, stepTk) * rowBytes);
+    for (uint64_t tk0 = 0; tk0 < inTiles; tk0 += stepTk) {
+      const uint64_t count = std::min(stepTk, inTiles - tk0);
+      trel.read(tk0 * rowBytes, {buf.data(), count * rowBytes});
+      for (uint64_t k = 0; k < count; ++k) {
+        const uint8_t *srcRow = buf.data() + k * rowBytes;
+        for (uint64_t tn = 0; tn < outTiles; ++tn)
+          std::memcpy(dst + (tn * inTiles + tk0 + k) * tileBytes, srcRow + tn * tileBytes, tileBytes);
+      }
+    }
+  };
   if (src.experts == 1) {
     const SourceTensor *trel = src.trellis.front();
-    for (uint64_t off = 0; off < slotTrel; off += kLoadStepBytes) {
-      const uint64_t chunk = std::min<uint64_t>(kLoadStepBytes, slotTrel - off);
-      uint8_t *to = image + section.trellisOffset + off;
-      tasks.emplace_back([to, trel, off, chunk] { trel->read(off, {to, chunk}); });
+    const uint64_t rowBytes = outTiles * tileBytes;
+    const uint64_t stepTk = std::max<uint64_t>(1, kLoadStepBytes / std::max<uint64_t>(1, rowBytes));
+    for (uint64_t tk0 = 0; tk0 < inTiles; tk0 += stepTk) {
+      const uint64_t count = std::min(stepTk, inTiles - tk0);
+      uint8_t *dst = image + section.trellisOffset;
+      tasks.emplace_back([dst, trel, tk0, count, inTiles, outTiles, tileBytes, rowBytes] {
+        std::vector<uint8_t> buf(count * rowBytes);
+        trel->read(tk0 * rowBytes, {buf.data(), buf.size()});
+        for (uint64_t k = 0; k < count; ++k) {
+          const uint8_t *srcRow = buf.data() + k * rowBytes;
+          for (uint64_t tn = 0; tn < outTiles; ++tn)
+            std::memcpy(dst + (tn * inTiles + tk0 + k) * tileBytes, srcRow + tn * tileBytes, tileBytes);
+        }
+      });
     }
     tasks.emplace_back([image, section, slotSuh] {
       const Exl3Projection &s = *section.source;
@@ -141,10 +168,10 @@ void addExl3Tasks(uint8_t *image, const Exl3Section &section, std::vector<std::f
   const uint32_t perTask = static_cast<uint32_t>(std::max<uint64_t>(1, kLoadStepBytes / std::max<uint64_t>(1, slotTrel)));
   for (uint32_t first = 0; first < src.experts; first += perTask) {
     const uint32_t end = std::min(src.experts, first + perTask);
-    tasks.emplace_back([image, section, first, end, slotTrel, slotSuh, slotSvh] {
+    tasks.emplace_back([image, section, first, end, slotTrel, slotSuh, slotSvh, repackToTileMajor] {
       const Exl3Projection &s = *section.source;
       for (uint32_t e = first; e < end; ++e) {
-        s.trellis[e]->read(0, {image + section.trellisOffset + uint64_t{e} * slotTrel, slotTrel});
+        repackToTileMajor(image + section.trellisOffset + uint64_t{e} * slotTrel, *s.trellis[e]);
         s.suh[e]->read(0, {image + section.suhOffset + uint64_t{e} * slotSuh, slotSuh});
         s.svh[e]->read(0, {image + section.svhOffset + uint64_t{e} * slotSvh, slotSvh});
       }

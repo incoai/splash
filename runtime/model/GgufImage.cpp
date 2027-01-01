@@ -707,7 +707,7 @@ std::string imageFormats(const Image &image) {
   const auto exl3 = [&](const Exl3Section &part) {
     if (!part.source) return;
     const Exl3Projection &source = *part.source;
-    lines.push_back(part.name + " exl3/" + (source.codebook == Exl3Mcg ? "mcg/" : "mul1/") +
+    lines.push_back(part.name + " exl3-tm/" + (source.codebook == Exl3Mcg ? "mcg/" : "mul1/") +
                     std::to_string(source.halfwords) + " " + std::to_string(source.rows) + "x" +
                     std::to_string(source.columns) + "x" + std::to_string(source.experts));
   };

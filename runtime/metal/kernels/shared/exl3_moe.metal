@@ -1,9 +1,9 @@
 // EXL3 routed MoE kernels (ungated ClampedSquare MoE, e.g. NemoChonk-Nano-95B-A7B-Preview-exl3).
 // Expert chunk layout per projection z (1 = up/w1, 2 = down/w2):
-//   c.w0   : trellis [K/16, N/16, n/2] uint32 per slot
+//   c.w0   : trellis [N/16, K/16, n/2] uint32 per slot (output-tile-major, repacked by moe_exl3_load)
 //   c.w1   : suh     [K] fp16 input signs per slot
 //   c.meta : svh     [N] fp16 output signs/scales per slot
-// The up pass fuses H_128(z) * svh1 -> ClampedSquare -> * suh2 -> H_128 into one epilogue (zero extra traffic).
+// The up pass fuses H_128(z) * svh1 -> ClampedSquare -> * suh2 -> H_128 into one register-only simdgroup epilogue.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Exl3.h"
 #include "metal/abi/MoE.h"
@@ -16,8 +16,11 @@
 
 using namespace metal;
 
+constant uint kExl3Rate [[function_constant(EXL3_CONSTANT_RATE)]];
+constant bool kExl3RateDefined = is_function_constant_defined(kExl3Rate);
+
 // Fused MoE row gather + per-expert block-128 Hadamard input rotation for w1 (projection 1's c.w1 = suh1).
-// Grid: (max_tiles, K / 128, 1), TG: (128, 1, 1).
+// Zero-barrier single-simdgroup WHT. Grid: (max_tiles, K / 128, 1), TG: (32, 1, 1).
 kernel void moe_exl3_gather_rotate_in(device const bfloat *input [[buffer(0)]],
                                       device const uint *grouped_routes [[buffer(1)]],
                                       device const MoeTileDescriptor *tiles [[buffer(2)]],
@@ -27,93 +30,93 @@ kernel void moe_exl3_gather_rotate_in(device const bfloat *input [[buffer(0)]],
                                       constant Exl3MoeRotateParams &p [[buffer(6)]],
                                       constant ulong *chunks [[buffer(7)]],
                                       uint2 group [[threadgroup_position_in_grid]],
-                                      uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float buf[EXL3_HAD_DIM];
+                                      uint lane [[thread_index_in_simdgroup]]) {
   const uint t = moe_first_tile(tile_count, p.tiles) + group.x;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
   const MoeExpertChunk c = moe_expert_chunk(chunks, p.floor_slots, p.chunk_slots, slots[tile.expert], 1u);
-  const uint col = group.y * EXL3_HAD_DIM + tid;
-  const float sign = float(reinterpret_cast<device const half *>(c.w1)[ulong(c.local) * p.width + col]);
+  const uint col = group.y * EXL3_HAD_DIM + lane;
+  device const half *suh = reinterpret_cast<device const half *>(c.w1) + ulong(c.local) * p.width + col;
+  const float4 sign = float4(float(suh[0u]), float(suh[32u]), float(suh[64u]), float(suh[96u]));
   for (uint r = 0u; r < tile.rows; ++r) {
     const uint dst_row = tile.first_row + r;
     const uint src_row = grouped_routes[dst_row] / p.routes_per_row;
-    const float v = float(input[ulong(src_row) * p.width + col]) * sign;
-    grouped_input[ulong(dst_row) * p.width + col] = bfloat(exl3_hadamard128(v, buf, tid));
+    const ulong src = ulong(src_row) * p.width + col;
+    const ulong dst = ulong(dst_row) * p.width + col;
+    float4 v = float4(float(input[src]), float(input[src + 32u]), float(input[src + 64u]), float(input[src + 96u])) * sign;
+    v = hadamard4(hadamard32(v, lane)) * kExl3Had128Scale;
+    grouped_input[dst] = bfloat(v.x);
+    grouped_input[dst + 32u] = bfloat(v.y);
+    grouped_input[dst + 64u] = bfloat(v.z);
+    grouped_input[dst + 96u] = bfloat(v.w);
   }
 }
 
 namespace {
 
-inline float exl3_moe_had128_tg256(threadgroup float *buf, uint tid) {
-  float v = tid < 128u ? hadamard32(buf[tid], tid & 31u) : 0.0f;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 128u) buf[tid] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 128u) {
-    const float peer = buf[tid ^ 32u];
-    v = (tid & 32u) ? peer - v : v + peer;
+// Single-simdgroup 128-point WHT + svh (+ fused ClampedSquare -> * suh_down -> WHT for up pass), zero barriers.
+template <bool FuseDownRot>
+inline void exl3_moe_finish_row_sg(threadgroup const float *row_buf, device const half *svh,
+                                   device const half *suh_down, device bfloat *output, uint dst_row, uint N,
+                                   uint out_block, uint lane) {
+  float4 v(row_buf[lane], row_buf[32u + lane], row_buf[64u + lane], row_buf[96u + lane]);
+  v = hadamard4(hadamard32(v, lane)) * kExl3Had128Scale;
+  v *= float4(float(svh[out_block + lane]), float(svh[out_block + 32u + lane]),
+              float(svh[out_block + 64u + lane]), float(svh[out_block + 96u + lane]));
+  if constexpr (FuseDownRot) {
+    v = float4(float(bfloat(ClampedSquare::value(v.x))) * float(suh_down[out_block + lane]),
+               float(bfloat(ClampedSquare::value(v.y))) * float(suh_down[out_block + 32u + lane]),
+               float(bfloat(ClampedSquare::value(v.z))) * float(suh_down[out_block + 64u + lane]),
+               float(bfloat(ClampedSquare::value(v.w))) * float(suh_down[out_block + 96u + lane]));
+    v = hadamard4(hadamard32(v, lane)) * kExl3Had128Scale;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 128u) buf[tid] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 128u) {
-    const float peer = buf[tid ^ 64u];
-    v = (tid & 64u) ? peer - v : v + peer;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return v * kExl3Had128Scale;
-}
-
-inline float exl3_moe_wht128_pair(threadgroup float *rbuf, bool live_r, float init_val, uint sub_tid) {
-  float v = live_r ? hadamard32(init_val, sub_tid & 31u) : 0.0f;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (live_r) rbuf[sub_tid] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (live_r) {
-    const float peer = rbuf[sub_tid ^ 32u];
-    v = (sub_tid & 32u) ? peer - v : v + peer;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (live_r) rbuf[sub_tid] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (live_r) {
-    const float peer = rbuf[sub_tid ^ 64u];
-    v = (sub_tid & 64u) ? peer - v : v + peer;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return v * kExl3Had128Scale;
+  const ulong base = ulong(dst_row) * N + out_block + lane;
+  output[base + 0u] = bfloat(v.x);
+  output[base + 32u] = bfloat(v.y);
+  output[base + 64u] = bfloat(v.z);
+  output[base + 96u] = bfloat(v.w);
 }
 
 template <uint Codebook, ushort R>
-inline void exl3_moe_strip_gemv(device const bfloat *x, uint live_rows, uint K, uint out_tiles, uint tn, uint n_hw,
-                                device const uint *trellis, uint lane, thread float (&acc0)[R],
-                                thread float (&acc1)[R]) {
+inline void exl3_moe_strip_gemv(device const bfloat *x, uint live_rows, uint K, uint tn, uint n_hw,
+                                device const uint *trellis, uint lane, uint tk_begin, uint tk_end,
+                                thread float (&acc0)[R], thread float (&acc1)[R]) {
+  const uint rate = kExl3RateDefined ? kExl3Rate : 0u;
   const uint in_tiles = K >> 4u;
-  const uint nwords = n_hw >> 1u;
-  const uint row0 = (lane & 3u) * 2u;
-  device const bfloat *row_ptr[R];
+  const uint nwords = (rate ? rate : n_hw) >> 1u;
+  device const uint *tw = trellis + (ulong(tn) * in_tiles + tk_begin) * nwords;
+  device const bfloat *x_base = x + (lane & 3u) * 2u;
 #pragma unroll
   for (ushort r = 0; r < R; ++r) {
-    row_ptr[r] = x + ulong(min(uint(r), live_rows - 1u)) * K + row0;
     acc0[r] = 0.0f;
     acc1[r] = 0.0f;
   }
-  for (uint tk = 0u; tk < in_tiles; ++tk) {
-    device const uint *tw = trellis + (ulong(tk) * out_tiles + tn) * nwords;
+  for (uint tk = tk_begin; tk < tk_end; ++tk, tw += nwords) {
     uint cw[8];
-    exl3_lane_codewords(tw, n_hw, lane, cw);
-    const float2 v0 = float2(exl3_decode2<Codebook>(uint2(cw[0], cw[1])));
-    const float2 v1 = float2(exl3_decode2<Codebook>(uint2(cw[2], cw[3])));
-    const float2 v2 = float2(exl3_decode2<Codebook>(uint2(cw[4], cw[5])));
-    const float2 v3 = float2(exl3_decode2<Codebook>(uint2(cw[6], cw[7])));
+    exl3_lane_codewords_fc(tw, n_hw, rate, lane, cw);
     const uint kbase = tk * 16u;
+    if constexpr (R == 1) {
+      device const bfloat2 *x2 = reinterpret_cast<device const bfloat2 *>(x_base + kbase);
+      const float2 xa = float2(x2[0]), xb = float2(x2[4]);
+      const float2 v0 = float2(exl3_decode2<Codebook>(uint2(cw[0], cw[1])));
+      const float2 v1 = float2(exl3_decode2<Codebook>(uint2(cw[2], cw[3])));
+      acc0[0] = fma(xa.x, v0.x, fma(xa.y, v0.y, fma(xb.x, v1.x, fma(xb.y, v1.y, acc0[0]))));
+      const float2 v2 = float2(exl3_decode2<Codebook>(uint2(cw[4], cw[5])));
+      const float2 v3 = float2(exl3_decode2<Codebook>(uint2(cw[6], cw[7])));
+      acc1[0] = fma(xa.x, v2.x, fma(xa.y, v2.y, fma(xb.x, v3.x, fma(xb.y, v3.y, acc1[0]))));
+    } else {
+      const half2 v0 = exl3_decode2<Codebook>(uint2(cw[0], cw[1]));
+      const half2 v1 = exl3_decode2<Codebook>(uint2(cw[2], cw[3]));
+      const half2 v2 = exl3_decode2<Codebook>(uint2(cw[4], cw[5]));
+      const half2 v3 = exl3_decode2<Codebook>(uint2(cw[6], cw[7]));
 #pragma unroll
-    for (ushort r = 0; r < R; ++r) {
-      device const bfloat *xr = row_ptr[r] + kbase;
-      const float x0 = float(xr[0]), x1 = float(xr[1]), x8 = float(xr[8]), x9 = float(xr[9]);
-      acc0[r] = fma(x0, v0.x, fma(x1, v0.y, fma(x8, v1.x, fma(x9, v1.y, acc0[r]))));
-      acc1[r] = fma(x0, v2.x, fma(x1, v2.y, fma(x8, v3.x, fma(x9, v3.y, acc1[r]))));
+      for (ushort r = 0; r < R; ++r) {
+        const uint row = min(uint(r), live_rows - 1u);
+        device const bfloat2 *x2 = reinterpret_cast<device const bfloat2 *>(x_base + ulong(row) * K + kbase);
+        const float2 xa = float2(x2[0]), xb = float2(x2[4]);
+        acc0[r] = fma(xa.x, float(v0.x), fma(xa.y, float(v0.y), fma(xb.x, float(v1.x), fma(xb.y, float(v1.y), acc0[r]))));
+        acc1[r] = fma(xa.x, float(v2.x), fma(xa.y, float(v2.y), fma(xb.x, float(v3.x), fma(xb.y, float(v3.y), acc1[r]))));
+      }
     }
   }
 #pragma unroll
@@ -125,136 +128,121 @@ inline void exl3_moe_strip_gemv(device const bfloat *x, uint live_rows, uint K, 
   }
 }
 
-// Register GEMV for MoE up (FuseDownRot = true) or down (FuseDownRot = false).
+// Register GEMV for MoE up (FuseDownRot = true) or down (FuseDownRot = false), 1 barrier total.
 template <uint Codebook, ushort R, bool FuseDownRot>
 __attribute__((noinline)) void exl3_moe_gemv(device const bfloat *x, uint live_rows, uint first_row, uint K, uint N,
                                              uint n_hw, device const uint *trellis, device const half *svh,
                                              device const half *suh_down, device bfloat *output,
                                              threadgroup float *out_buf, uint block_idx, uint sg, uint lane) {
-  const uint out_tiles = N >> 4u;
   const uint tn = block_idx * 8u + sg;
   const uint col0 = lane >> 2u;
-  const uint tid = sg * 32u + lane;
   float acc0[R], acc1[R];
-  exl3_moe_strip_gemv<Codebook, R>(x, live_rows, K, out_tiles, tn, n_hw, trellis, lane, acc0, acc1);
-  const uint out_block = block_idx * EXL3_OUTPUT_BLOCK;
-  const float s_out = tid < EXL3_OUTPUT_BLOCK ? float(svh[out_block + tid]) : 0.0f;
-  const float s_dn = (FuseDownRot && tid < EXL3_OUTPUT_BLOCK) ? float(suh_down[out_block + tid]) : 1.0f;
+  exl3_moe_strip_gemv<Codebook, R>(x, live_rows, K, tn, n_hw, trellis, lane, 0u, K >> 4u, acc0, acc1);
+  if ((lane & 3u) == 0u) {
 #pragma unroll
-  for (ushort r = 0; r < R; ++r) {
-    if (r >= live_rows) break;
-    if ((lane & 3u) == 0u) {
-      out_buf[sg * 16u + col0] = acc0[r];
-      out_buf[sg * 16u + col0 + 8u] = acc1[r];
+    for (ushort r = 0; r < R; ++r) {
+      if (r >= live_rows) break;
+      out_buf[uint(r) * EXL3_OUTPUT_BLOCK + sg * 16u + col0] = acc0[r];
+      out_buf[uint(r) * EXL3_OUTPUT_BLOCK + sg * 16u + col0 + 8u] = acc1[r];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float v = exl3_moe_had128_tg256(out_buf, tid) * s_out;
-    if constexpr (FuseDownRot) {
-      // Round ClampedSquare to bf16 before applying suh2 + H_128, matching unfused up -> down input transform.
-      const float h = float(bfloat(ClampedSquare::value(v))) * s_dn;
-      if (tid < EXL3_OUTPUT_BLOCK) out_buf[tid] = h;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      v = exl3_moe_had128_tg256(out_buf, tid);
-    }
-    if (tid < EXL3_OUTPUT_BLOCK) output[ulong(first_row + r) * N + out_block + tid] = bfloat(v);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < live_rows) {
+    exl3_moe_finish_row_sg<FuseDownRot>(out_buf + sg * EXL3_OUTPUT_BLOCK, svh, suh_down, output, first_row + sg, N,
+                                        block_idx * EXL3_OUTPUT_BLOCK, lane);
   }
 }
 
-// Direct Apple9 simdgroup_matrix MoE pass for 5..32 rows (4 KB TG memory, 8 simdgroups = 128 output cols).
+// Register-only split-K MoE down pass (zero TG memory, zero barriers): writes fp32 partials at [splits, routes, N].
+template <uint Codebook, ushort R>
+__attribute__((noinline)) void exl3_moe_down_split_rows(device const bfloat *x, uint live_rows, uint first_row, uint K,
+                                                        uint N, uint n_hw, device const uint *trellis,
+                                                        device float *partials, uint block_idx, uint split, uint splits,
+                                                        uint routes, uint sg, uint lane) {
+  const uint in_tiles = K >> 4u;
+  const uint tk_begin = (in_tiles * split) / splits;
+  const uint tk_end = (in_tiles * (split + 1u)) / splits;
+  const uint tn = block_idx * 8u + sg;
+  const uint col0 = lane >> 2u;
+  float acc0[R], acc1[R];
+  exl3_moe_strip_gemv<Codebook, R>(x, live_rows, K, tn, n_hw, trellis, lane, tk_begin, tk_end, acc0, acc1);
+  if ((lane & 3u) == 0u) {
+    const uint col = block_idx * EXL3_OUTPUT_BLOCK + sg * 16u + col0;
+    const ulong plane_off = ulong(split) * routes;
+#pragma unroll
+    for (ushort r = 0; r < R; ++r) {
+      if (r >= live_rows) break;
+      const ulong dst = (plane_off + first_row + r) * N + col;
+      partials[dst] = acc0[r];
+      partials[dst + 8u] = acc1[r];
+    }
+  }
+}
+
+// Direct register-only Apple9 simdgroup_matrix MoE pass for 5..32 rows (4 KB TG park, zero K-loop staging/barriers).
 template <uint Codebook, ushort RB, bool FuseDownRot>
 __attribute__((noinline)) void exl3_moe_sgmatrix(device const bfloat *x, uint live_rows, uint first_row, uint K, uint N,
                                                  uint n_hw, device const uint *trellis, device const half *svh,
                                                  device const half *suh_down, device bfloat *output,
-                                                 threadgroup half *stage_all, uint block_idx, uint sg, uint lane) {
+                                                 threadgroup float *park, uint block_idx, uint sg, uint lane) {
+  const uint rate = kExl3RateDefined ? kExl3Rate : 0u;
   const uint in_tiles = K >> 4u;
-  const uint out_tiles = N >> 4u;
   const uint tn = block_idx * 8u + sg;
-  const uint nwords = n_hw >> 1u;
-  const uint row0 = (lane & 3u) * 2u;
-  const uint col0 = lane >> 2u;
+  const uint nwords = (rate ? rate : n_hw) >> 1u;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
-  threadgroup half *my_stage = stage_all + sg * 256u;
+  const uint g = uint(l.fm) * 4u + (uint(l.fn) >> 1u);
 
-  device const bfloat *row_ptr[RB];
-#pragma unroll
-  for (ushort r = 0; r < RB; ++r) {
-    row_ptr[r] = x + ulong(min(uint(r) * 8u + uint(l.fm), live_rows - 1u)) * K + l.fn;
-  }
+  device const bfloat *xr0[RB], *xr1[RB];
   float2 acc[RB][2];
 #pragma unroll
   for (ushort r = 0; r < RB; ++r) {
+    xr0[r] = x + ulong(min(uint(r) * 8u + uint(l.fn), live_rows - 1u)) * K + uint(l.fm);
+    xr1[r] = x + ulong(min(uint(r) * 8u + uint(l.fn) + 1u, live_rows - 1u)) * K + uint(l.fm);
     acc[r][0] = float2(0.0f);
     acc[r][1] = float2(0.0f);
   }
 
-  for (uint tk = 0u; tk < in_tiles; ++tk) {
-    device const uint *tw = trellis + (ulong(tk) * out_tiles + tn) * nwords;
+  device const uint *tw = trellis + ulong(tn) * in_tiles * nwords;
+  for (uint tk = 0u; tk < in_tiles; ++tk, tw += nwords) {
     uint cw[8];
-    exl3_lane_codewords(tw, n_hw, lane, cw);
-    const half2 v0 = exl3_decode2<Codebook>(uint2(cw[0], cw[1]));
-    const half2 v1 = exl3_decode2<Codebook>(uint2(cw[2], cw[3]));
-    const half2 v2 = exl3_decode2<Codebook>(uint2(cw[4], cw[5]));
-    const half2 v3 = exl3_decode2<Codebook>(uint2(cw[6], cw[7]));
-    my_stage[(row0 + 0u) * 16u + (col0 + 0u)] = v0.x;
-    my_stage[(row0 + 1u) * 16u + (col0 + 0u)] = v0.y;
-    my_stage[(row0 + 8u) * 16u + (col0 + 0u)] = v1.x;
-    my_stage[(row0 + 9u) * 16u + (col0 + 0u)] = v1.y;
-    my_stage[(row0 + 0u) * 16u + (col0 + 8u)] = v2.x;
-    my_stage[(row0 + 1u) * 16u + (col0 + 8u)] = v2.y;
-    my_stage[(row0 + 8u) * 16u + (col0 + 8u)] = v3.x;
-    my_stage[(row0 + 9u) * 16u + (col0 + 8u)] = v3.y;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    const half2 b00 = *reinterpret_cast<threadgroup const half2 *>(my_stage + uint(l.fm) * 16u + uint(l.fn));
-    const half2 b01 = *reinterpret_cast<threadgroup const half2 *>(my_stage + uint(l.fm) * 16u + 8u + uint(l.fn));
-    const half2 b10 = *reinterpret_cast<threadgroup const half2 *>(my_stage + (8u + uint(l.fm)) * 16u + uint(l.fn));
-    const half2 b11 = *reinterpret_cast<threadgroup const half2 *>(my_stage + (8u + uint(l.fm)) * 16u + 8u + uint(l.fn));
-    const uint k_slice = tk * 16u;
+    exl3_lane_codewords_fc(tw, n_hw, rate, g, cw);
+    const half2 a00 = exl3_decode2<Codebook>(uint2(cw[0], cw[1]));
+    const half2 a01 = exl3_decode2<Codebook>(uint2(cw[2], cw[3]));
+    const half2 a10 = exl3_decode2<Codebook>(uint2(cw[4], cw[5]));
+    const half2 a11 = exl3_decode2<Codebook>(uint2(cw[6], cw[7]));
+    const uint kb = tk * 16u;
 #pragma unroll
     for (ushort r = 0; r < RB; ++r) {
-      device const bfloat2 *ap = reinterpret_cast<device const bfloat2 *>(row_ptr[r] + k_slice);
-      const bfloat2 a0 = ap[0], a1 = ap[4];
-      sgmatrix::mma_acc(acc[r][0], a0, b00);
-      sgmatrix::mma_acc(acc[r][1], a0, b01);
-      sgmatrix::mma_acc(acc[r][0], a1, b10);
-      sgmatrix::mma_acc(acc[r][1], a1, b11);
+      const bfloat2 b0(xr0[r][kb], xr1[r][kb]);
+      const bfloat2 b1(xr0[r][kb + 8u], xr1[r][kb + 8u]);
+      sgmatrix::mma_acc(acc[r][0], a00, b0);
+      sgmatrix::mma_acc(acc[r][1], a10, b0);
+      sgmatrix::mma_acc(acc[r][0], a01, b1);
+      sgmatrix::mma_acc(acc[r][1], a11, b1);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup float *park = reinterpret_cast<threadgroup float *>(stage_all);
-  const uint tid = sg * 32u + lane;
-  const uint half_id = tid >> 7u;
-  const uint sub_tid = tid & 127u;
   const uint out_block = block_idx * EXL3_OUTPUT_BLOCK;
-  const float s_out = float(svh[out_block + sub_tid]);
-  const float s_dn = FuseDownRot ? float(suh_down[out_block + sub_tid]) : 1.0f;
-
 #pragma unroll
   for (ushort rb = 0; rb < RB; ++rb) {
     const uint r0 = uint(rb) * 8u;
     if (r0 >= live_rows) break;
     const uint slice = min(8u, live_rows - r0);
-    if (uint(l.fm) < slice) {
-      const uint base = uint(l.fm) * 128u + sg * 16u + uint(l.fn);
-      park[base + 0u] = acc[rb][0].x;
-      park[base + 1u] = acc[rb][0].y;
-      park[base + 8u] = acc[rb][1].x;
-      park[base + 9u] = acc[rb][1].y;
+    if (uint(l.fn) < slice) {
+      const uint c = sg * 16u + uint(l.fm);
+      park[uint(l.fn) * EXL3_OUTPUT_BLOCK + c] = acc[rb][0].x;
+      park[uint(l.fn) * EXL3_OUTPUT_BLOCK + c + 8u] = acc[rb][1].x;
+      if (uint(l.fn) + 1u < slice) {
+        park[(uint(l.fn) + 1u) * EXL3_OUTPUT_BLOCK + c] = acc[rb][0].y;
+        park[(uint(l.fn) + 1u) * EXL3_OUTPUT_BLOCK + c + 8u] = acc[rb][1].y;
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint rr = 0u; rr < slice; rr += 2u) {
-      const uint my_r = rr + half_id;
-      const bool live_r = my_r < slice;
-      threadgroup float *rbuf = park + my_r * 128u;
-      float v = exl3_moe_wht128_pair(rbuf, live_r, live_r ? rbuf[sub_tid] : 0.0f, sub_tid) * s_out;
-      if constexpr (FuseDownRot) {
-        const float h = live_r ? float(bfloat(ClampedSquare::value(v))) * s_dn : 0.0f;
-        v = exl3_moe_wht128_pair(rbuf, live_r, h, sub_tid);
-      }
-      if (live_r) output[ulong(first_row + r0 + my_r) * N + out_block + sub_tid] = bfloat(v);
+    if (sg < slice) {
+      exl3_moe_finish_row_sg<FuseDownRot>(park + sg * EXL3_OUTPUT_BLOCK, svh, suh_down, output, first_row + r0 + sg, N,
+                                          out_block, lane);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
@@ -282,6 +270,8 @@ inline Exl3ExpertView exl3_expert_view(uint expert, uint K, uint N, uint n_hw, d
 
 } // namespace
 
+// Capped at R <= 4 (2 KB TG memory, half the static register ceiling of R=8) because >90% of MoE decode tiles have
+// 1..2 rows; rare 5..8-row tiles run two 4-row passes.
 template <uint Codebook, uint Projection>
 kernel void moe_exl3_m8(device const bfloat *input [[buffer(0)]],
                         device const MoeTileDescriptor *tiles [[buffer(1)]],
@@ -290,34 +280,34 @@ kernel void moe_exl3_m8(device const bfloat *input [[buffer(0)]],
                         constant ulong *chunks [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
                         uint simd_lane [[thread_index_in_simdgroup]],
                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float out_buf[EXL3_OUTPUT_BLOCK];
+  threadgroup float out_buf[4 * EXL3_OUTPUT_BLOCK];
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
   const Exl3ExpertView v = exl3_expert_view<Projection>(tile.expert, p.input_size, p.output_size, p.n_halfwords, slots,
                                                         chunks, p.floor_slots, p.chunk_slots);
-  device const bfloat *x = input + ulong(tile.first_row) * p.input_size;
   constexpr bool kFuseDown = (Projection == 1u);
-  if (tile.rows == 1u)
-    exl3_moe_gemv<Codebook, 1, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                          v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
-                                          simd_lane);
-  else if (tile.rows == 2u)
-    exl3_moe_gemv<Codebook, 2, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                          v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
-                                          simd_lane);
-  else if (tile.rows == 3u)
-    exl3_moe_gemv<Codebook, 3, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                          v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
-                                          simd_lane);
-  else if (tile.rows == 4u)
-    exl3_moe_gemv<Codebook, 4, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                          v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
-                                          simd_lane);
-  else
-    exl3_moe_gemv<Codebook, 8, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                          v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
-                                          simd_lane);
+  for (uint r0 = 0u; r0 < tile.rows; r0 += 4u) {
+    if (r0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint live = min(4u, tile.rows - r0);
+    device const bfloat *x = input + ulong(tile.first_row + r0) * p.input_size;
+    if (live == 1u)
+      exl3_moe_gemv<Codebook, 1, kFuseDown>(x, 1u, tile.first_row + r0, p.input_size, p.output_size, p.n_halfwords,
+                                            v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
+                                            simd_lane);
+    else if (live == 2u)
+      exl3_moe_gemv<Codebook, 2, kFuseDown>(x, 2u, tile.first_row + r0, p.input_size, p.output_size, p.n_halfwords,
+                                            v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
+                                            simd_lane);
+    else if (live == 3u)
+      exl3_moe_gemv<Codebook, 3, kFuseDown>(x, 3u, tile.first_row + r0, p.input_size, p.output_size, p.n_halfwords,
+                                            v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
+                                            simd_lane);
+    else
+      exl3_moe_gemv<Codebook, 4, kFuseDown>(x, 4u, tile.first_row + r0, p.input_size, p.output_size, p.n_halfwords,
+                                            v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
+                                            simd_lane);
+  }
 }
 
 template <uint Codebook, uint Projection>
@@ -328,7 +318,7 @@ kernel void moe_exl3_m32(device const bfloat *input [[buffer(0)]],
                          constant ulong *chunks [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
                          uint simd_lane [[thread_index_in_simdgroup]],
                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  alignas(16) threadgroup half stage[8 * 256];
+  threadgroup float park[8 * EXL3_OUTPUT_BLOCK];
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
@@ -336,52 +326,125 @@ kernel void moe_exl3_m32(device const bfloat *input [[buffer(0)]],
                                                         chunks, p.floor_slots, p.chunk_slots);
   device const bfloat *x = input + ulong(tile.first_row) * p.input_size;
   constexpr bool kFuseDown = (Projection == 1u);
-  threadgroup float *out_buf = reinterpret_cast<threadgroup float *>(stage);
   if (tile.rows == 1u)
     exl3_moe_gemv<Codebook, 1, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                          v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
-                                          simd_lane);
+                                          v.trellis, v.svh, v.suh_down, output, park, group.x, simd_group, simd_lane);
   else if (tile.rows == 2u)
     exl3_moe_gemv<Codebook, 2, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                          v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
-                                          simd_lane);
+                                          v.trellis, v.svh, v.suh_down, output, park, group.x, simd_group, simd_lane);
   else if (tile.rows == 3u)
     exl3_moe_gemv<Codebook, 3, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                          v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
-                                          simd_lane);
+                                          v.trellis, v.svh, v.suh_down, output, park, group.x, simd_group, simd_lane);
   else if (tile.rows == 4u)
     exl3_moe_gemv<Codebook, 4, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                          v.trellis, v.svh, v.suh_down, output, out_buf, group.x, simd_group,
-                                          simd_lane);
+                                          v.trellis, v.svh, v.suh_down, output, park, group.x, simd_group, simd_lane);
   else if (tile.rows <= 8u)
     exl3_moe_sgmatrix<Codebook, 1, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                              v.trellis, v.svh, v.suh_down, output, stage, group.x, simd_group,
+                                              v.trellis, v.svh, v.suh_down, output, park, group.x, simd_group,
                                               simd_lane);
   else if (tile.rows <= 16u)
     exl3_moe_sgmatrix<Codebook, 2, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                              v.trellis, v.svh, v.suh_down, output, stage, group.x, simd_group,
+                                              v.trellis, v.svh, v.suh_down, output, park, group.x, simd_group,
                                               simd_lane);
   else if (tile.rows <= 24u)
     exl3_moe_sgmatrix<Codebook, 3, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                              v.trellis, v.svh, v.suh_down, output, stage, group.x, simd_group,
+                                              v.trellis, v.svh, v.suh_down, output, park, group.x, simd_group,
                                               simd_lane);
   else
     exl3_moe_sgmatrix<Codebook, 4, kFuseDown>(x, tile.rows, tile.first_row, p.input_size, p.output_size, p.n_halfwords,
-                                              v.trellis, v.svh, v.suh_down, output, stage, group.x, simd_group,
+                                              v.trellis, v.svh, v.suh_down, output, park, group.x, simd_group,
                                               simd_lane);
+}
+
+// Split-K MoE down pass for decode tiles (tile.rows <= 8). Zero TG memory, zero barriers.
+// Grid: (n_blocks * splits, active_tiles, 1) via down_grid; TG: (256, 1, 1).
+template <uint Codebook>
+kernel void moe_exl3_m8_down_split(device const bfloat *input [[buffer(0)]],
+                                   device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                   device const uint *tile_count [[buffer(2)]], device float *partials [[buffer(3)]],
+                                   device const uint *slots [[buffer(4)]], constant Exl3MoePassParams &p [[buffer(5)]],
+                                   constant ulong *chunks [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                                   uint simd_lane [[thread_index_in_simdgroup]],
+                                   uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const uint n_blocks = p.output_size / EXL3_OUTPUT_BLOCK;
+  const uint block_idx = group.x % n_blocks;
+  const uint split = group.x / n_blocks;
+  if (split >= p.splits) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const Exl3ExpertView v = exl3_expert_view<2u>(tile.expert, p.input_size, p.output_size, p.n_halfwords, slots, chunks,
+                                                p.floor_slots, p.chunk_slots);
+  for (uint r0 = 0u; r0 < tile.rows; r0 += 4u) {
+    const uint live = min(4u, tile.rows - r0);
+    device const bfloat *x = input + ulong(tile.first_row + r0) * p.input_size;
+    if (live == 1u)
+      exl3_moe_down_split_rows<Codebook, 1>(x, 1u, tile.first_row + r0, p.input_size, p.output_size, p.n_halfwords,
+                                            v.trellis, partials, block_idx, split, p.splits, p.routes, simd_group,
+                                            simd_lane);
+    else if (live == 2u)
+      exl3_moe_down_split_rows<Codebook, 2>(x, 2u, tile.first_row + r0, p.input_size, p.output_size, p.n_halfwords,
+                                            v.trellis, partials, block_idx, split, p.splits, p.routes, simd_group,
+                                            simd_lane);
+    else if (live == 3u)
+      exl3_moe_down_split_rows<Codebook, 3>(x, 3u, tile.first_row + r0, p.input_size, p.output_size, p.n_halfwords,
+                                            v.trellis, partials, block_idx, split, p.splits, p.routes, simd_group,
+                                            simd_lane);
+    else
+      exl3_moe_down_split_rows<Codebook, 4>(x, 4u, tile.first_row + r0, p.input_size, p.output_size, p.n_halfwords,
+                                            v.trellis, partials, block_idx, split, p.splits, p.routes, simd_group,
+                                            simd_lane);
+  }
+}
+
+// Reduces split-K MoE down fp32 partials, applies block-128 WHT + svh, and stores bfloat expert outputs.
+// Reuses indirect down_grid (group.x >= n_blocks returns immediately); TG: (32, 1, 1).
+kernel void moe_exl3_down_finish(device const float *partials [[buffer(0)]],
+                                 device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                 device const uint *tile_count [[buffer(2)]], device bfloat *output [[buffer(3)]],
+                                 device const uint *slots [[buffer(4)]], constant Exl3MoePassParams &p [[buffer(5)]],
+                                 constant ulong *chunks [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_blocks = p.output_size / EXL3_OUTPUT_BLOCK;
+  if (group.x >= n_blocks) return;
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const MoeExpertChunk c = moe_expert_chunk(chunks, p.floor_slots, p.chunk_slots, slots[tile.expert], 2u);
+  const uint out_block = group.x * EXL3_OUTPUT_BLOCK;
+  device const half *svh = reinterpret_cast<device const half *>(c.meta) + ulong(c.local) * p.output_size + out_block;
+  const float4 scale = float4(float(svh[lane]), float(svh[32u + lane]), float(svh[64u + lane]), float(svh[96u + lane]));
+  const ulong split_stride = ulong(p.routes) * p.output_size;
+  for (uint r = 0u; r < tile.rows; ++r) {
+    const uint dst_row = tile.first_row + r;
+    const ulong base = ulong(dst_row) * p.output_size + out_block + lane;
+    float4 sum(0.0f);
+    for (uint s = 0u; s < p.splits; ++s) {
+      const ulong pbase = ulong(s) * split_stride + base;
+      sum += float4(partials[pbase], partials[pbase + 32u], partials[pbase + 64u], partials[pbase + 96u]);
+    }
+    float4 v = hadamard4(hadamard32(sum, lane)) * kExl3Had128Scale * scale;
+    output[base + 0u] = bfloat(v.x);
+    output[base + 32u] = bfloat(v.y);
+    output[base + 64u] = bfloat(v.z);
+    output[base + 96u] = bfloat(v.w);
+  }
 }
 
 #define EXL3_MOE_KERNELS(Cb, Name)                                                                                     \
   template [[host_name("moe_exl3_m8_up_" #Name)]] kernel decltype(moe_exl3_m8<Cb, 1u>) moe_exl3_m8<Cb, 1u>;            \
   template [[host_name("moe_exl3_m32_up_" #Name)]] kernel decltype(moe_exl3_m32<Cb, 1u>) moe_exl3_m32<Cb, 1u>;         \
   template [[host_name("moe_exl3_m8_down_" #Name)]] kernel decltype(moe_exl3_m8<Cb, 2u>) moe_exl3_m8<Cb, 2u>;          \
+  template [[host_name("moe_exl3_m8_down_split_" #Name)]] kernel decltype(moe_exl3_m8_down_split<Cb>)                  \
+      moe_exl3_m8_down_split<Cb>;                                                                                      \
   template [[host_name("moe_exl3_m32_down_" #Name)]] kernel decltype(moe_exl3_m32<Cb, 2u>) moe_exl3_m32<Cb, 2u>;
 
 EXL3_MOE_KERNELS(Exl3Mul1, mul1)
 EXL3_MOE_KERNELS(Exl3Mcg, mcg)
 #undef EXL3_MOE_KERNELS
 
-// Zero-repack EXL3 expert load from CPU-staged safetensors bytes into an ExpertChunks slot.
+// EXL3 expert load from CPU-staged safetensors bytes into an ExpertChunks slot.
+// Repacks trellis plane0 from K-major [K/16, N/16, n/2] to output-tile-major [N/16, K/16, n/2] on the fly.
 // Grid: (max_slot_bytes / 16 / 256, jobs, 3 - first_projection), TG: (256, 1, 1).
 kernel void moe_exl3_load(device const uchar *staging [[buffer(0)]], device const uint *slots [[buffer(1)]],
                           device const ulong *sources [[buffer(2)]], constant MoeExpertLoadParams &p [[buffer(3)]],
@@ -393,13 +456,23 @@ kernel void moe_exl3_load(device const uchar *staging [[buffer(0)]], device cons
   device const ulong *at = sources + (ulong(pos.y) * 3u + z) * 3u;
   const uint i = pos.x;
   const uint off = i * 4u;
-  if (ulong(i) * EXL3_MOE_LOAD_BYTES_PER_THREAD < q.slot_bytes[0]) {
+  const uint total_words = uint(q.slot_bytes[0] >> 2u);
+  if (off < total_words) {
+    const uint in_tiles = q.columns >> 4u;
+    const uint out_tiles = q.rows >> 4u;
+    const uint nwords = q.trellis_code >> 1u;
     device const packed_uchar4 *s0 = reinterpret_cast<device const packed_uchar4 *>(staging + at[0]);
     device packed_uchar4 *d0 = reinterpret_cast<device packed_uchar4 *>(c.w0 + local * q.slot_bytes[0]);
-    d0[off + 0u] = s0[off + 0u];
-    d0[off + 1u] = s0[off + 1u];
-    d0[off + 2u] = s0[off + 2u];
-    d0[off + 3u] = s0[off + 3u];
+#pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+      const uint word_idx = off + k;
+      if (word_idx >= total_words) break;
+      const uint dst_tile = word_idx / nwords;
+      const uint w = word_idx - dst_tile * nwords;
+      const uint tn = dst_tile / in_tiles;
+      const uint tk = dst_tile - tn * in_tiles;
+      d0[word_idx] = s0[(ulong(tk) * out_tiles + tn) * nwords + w];
+    }
   }
   if (ulong(i) * EXL3_MOE_LOAD_BYTES_PER_THREAD < q.slot_bytes[1]) {
     device const packed_uchar4 *s1 = reinterpret_cast<device const packed_uchar4 *>(staging + at[1]);

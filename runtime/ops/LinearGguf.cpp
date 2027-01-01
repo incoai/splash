@@ -871,13 +871,14 @@ void Linear::addExl3(metal::CommandGraph &graph, const LinearBuffers &b, const P
     requireExl3(s, 1, "EXL3 projection");
     // Each EXL3 segment carries its own suh input sign vector.
     graph.add("exl3_rotate_in", {b.input, s.plane1, b.scratch.rotated}, Exl3RotateParams{k, w.rows},
-              {k / EXL3_HAD_DIM, w.rows, 1}, {EXL3_HAD_DIM, 1, 1});
+              {k / EXL3_HAD_DIM, w.rows, 1}, {EXL3_HAD_THREADS, 1, 1});
     const std::string cb = s.exl3Codebook == Exl3Mcg ? "mcg" : "mul1";
     if (prefill) {
       const Exl3LinearParams params{w.rows, k, s.outputSize, n, s.columnOffset, s.trellisCode, 1, epilogue};
       graph.add("exl3_linear_prefill_" + cb, {b.scratch.rotated, s.plane0, s.meta, b.output, aux}, params,
                 {s.outputSize / EXL3_OUTPUT_BLOCK, (w.rows + EXL3_PREFILL_ROWS - 1) / EXL3_PREFILL_ROWS, 1},
                 {EXL3_LINEAR_THREADS, 1, 1});
+      graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(s.trellisCode)}});
       continue;
     }
     uint32_t splits = exl3Splits(calibration_, s.outputSize, k);
@@ -888,11 +889,13 @@ void Linear::addExl3(metal::CommandGraph &graph, const LinearBuffers &b, const P
     if (splits == 1) {
       graph.add("exl3_linear_decode_" + cb, {b.scratch.rotated, s.plane0, s.meta, b.output, aux}, params,
                 {s.outputSize / EXL3_OUTPUT_BLOCK, 1, 1}, {EXL3_LINEAR_THREADS, 1, 1});
+      graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(s.trellisCode)}});
     } else {
       graph.add("exl3_linear_split_" + cb, {b.scratch.rotated, s.plane0, b.scratch.partials}, params,
                 {s.outputSize / EXL3_OUTPUT_BLOCK, splits, 1}, {EXL3_LINEAR_THREADS, 1, 1});
+      graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(s.trellisCode)}});
       graph.add("exl3_linear_finish", {b.scratch.partials, s.meta, b.output, aux}, params,
-                {s.outputSize / EXL3_OUTPUT_BLOCK, w.rows, 1}, {EXL3_OUTPUT_BLOCK, 1, 1});
+                {s.outputSize / EXL3_OUTPUT_BLOCK, w.rows, 1}, {EXL3_HAD_THREADS, 1, 1});
     }
   }
 }

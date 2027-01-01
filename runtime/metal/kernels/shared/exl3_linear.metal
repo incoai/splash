@@ -1,5 +1,5 @@
-// EXL3 dense linear kernels: block-128 input rotation, register GEMV decode (single-pass and split-K), and direct
-// Apple9 simdgroup_matrix prefill (4 KB TG memory, fused output block-128 Hadamard * svh + epilogue).
+// EXL3 dense linear kernels: block-128 input rotation, register GEMV decode (rows 1..4), and direct register-only
+// Apple9 simdgroup_matrix (rows 5..32, zero K-loop TG staging or barriers, zero-barrier single-simdgroup WHT epilogue).
 #pragma clang fp reassociate(off)
 #include "metal/abi/Exl3.h"
 #include "metal/kernels/common/activation.h"
@@ -10,41 +10,26 @@
 
 using namespace metal;
 
-// Input transform: rot[row, col] = H_128(input[row, col] * suh[col]).
-// Grid: (width / 128, rows, 1), TG: (128, 1, 1).
+constant uint kExl3Rate [[function_constant(EXL3_CONSTANT_RATE)]];
+constant bool kExl3RateDefined = is_function_constant_defined(kExl3Rate);
+
+// Input transform: rot[row, col] = H_128(input[row, col] * suh[col]). Zero-barrier single-simdgroup WHT.
+// Grid: (width / 128, rows, 1), TG: (32, 1, 1).
 kernel void exl3_rotate_in(device const bfloat *input [[buffer(0)]], device const half *suh [[buffer(1)]],
                            device bfloat *output [[buffer(2)]], constant Exl3RotateParams &p [[buffer(3)]],
-                           uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float buf[EXL3_HAD_DIM];
-  const uint col = group.x * EXL3_HAD_DIM + tid;
+                           uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint col = group.x * EXL3_HAD_DIM + lane;
   const ulong at = ulong(group.y) * p.width + col;
-  const float v = float(input[at]) * float(suh[col]);
-  output[at] = bfloat(exl3_hadamard128(v, buf, tid));
+  float4 v(float(input[at]) * float(suh[col]), float(input[at + 32u]) * float(suh[col + 32u]),
+           float(input[at + 64u]) * float(suh[col + 64u]), float(input[at + 96u]) * float(suh[col + 96u]));
+  v = hadamard4(hadamard32(v, lane)) * kExl3Had128Scale;
+  output[at] = bfloat(v.x);
+  output[at + 32u] = bfloat(v.y);
+  output[at + 64u] = bfloat(v.z);
+  output[at + 96u] = bfloat(v.w);
 }
 
 namespace {
-
-// Block-128 WHT across a 256-thread TG where threads 0..127 hold the 128 values in `buf[0..127]`.
-// All 256 threads hit every barrier in lockstep.
-inline float exl3_hadamard128_tg256(threadgroup float *buf, uint tid) {
-  float v = tid < 128u ? hadamard32(buf[tid], tid & 31u) : 0.0f;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 128u) buf[tid] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 128u) {
-    const float peer = buf[tid ^ 32u];
-    v = (tid & 32u) ? peer - v : v + peer;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 128u) buf[tid] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 128u) {
-    const float peer = buf[tid ^ 64u];
-    v = (tid & 64u) ? peer - v : v + peer;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return v * kExl3Had128Scale;
-}
 
 inline void exl3_store_elem(device void *output, device const bfloat *residual, ulong dst_idx, float val,
                             uint epilogue) {
@@ -61,36 +46,62 @@ inline void exl3_store_elem(device void *output, device const bfloat *residual, 
   }
 }
 
+// Single-simdgroup 128-point WHT + svh + epilogue store for one row (zero threadgroup barriers).
+inline void exl3_finish_row_sg(threadgroup const float *row_buf, device const half *svh, device void *output,
+                               device const bfloat *residual, uint row, uint out_stride, uint col_offset,
+                               uint out_block, uint epilogue, uint lane) {
+  float4 v(row_buf[lane], row_buf[32u + lane], row_buf[64u + lane], row_buf[96u + lane]);
+  v = hadamard4(hadamard32(v, lane)) * kExl3Had128Scale;
+  const ulong base = ulong(row) * out_stride + col_offset + out_block + lane;
+#pragma unroll
+  for (uint j = 0u; j < 4u; ++j) {
+    const float val = v[j] * float(svh[out_block + j * 32u + lane]);
+    exl3_store_elem(output, residual, base + j * 32u, val, epilogue);
+  }
+}
+
 // Multi-row register GEMV over 16x16 tiles tk in [tk_begin, tk_end) for one 16-column strip (one simdgroup).
-// Lane `lane` accumulates 4 K-rows per tile across column pair (col0, col0 + 8) for up to R rows.
+// Register-lean: no row_ptr[R] array, half2 decoded weights, running tile pointer.
 template <uint Codebook, ushort R>
-inline void exl3_strip_gemv(device const bfloat *x_rot, uint live_rows, uint K, uint out_tiles, uint tn, uint n_hw,
+inline void exl3_strip_gemv(device const bfloat *x_rot, uint live_rows, uint K, uint tn, uint n_hw,
                             device const uint *trellis, uint tk_begin, uint tk_end, uint lane,
                             thread float (&acc0)[R], thread float (&acc1)[R]) {
-  const uint nwords = n_hw >> 1u;
-  const uint row0 = (lane & 3u) * 2u;
-  device const bfloat *row_ptr[R];
+  const uint rate = kExl3RateDefined ? kExl3Rate : 0u;
+  const uint in_tiles = K >> 4u;
+  const uint nwords = (rate ? rate : n_hw) >> 1u;
+  device const uint *tw = trellis + (ulong(tn) * in_tiles + tk_begin) * nwords;
+  device const bfloat *x_base = x_rot + (lane & 3u) * 2u;
 #pragma unroll
   for (ushort r = 0; r < R; ++r) {
-    row_ptr[r] = x_rot + ulong(min(uint(r), live_rows - 1u)) * K + row0;
     acc0[r] = 0.0f;
     acc1[r] = 0.0f;
   }
-  for (uint tk = tk_begin; tk < tk_end; ++tk) {
-    device const uint *tw = trellis + (ulong(tk) * out_tiles + tn) * nwords;
+  for (uint tk = tk_begin; tk < tk_end; ++tk, tw += nwords) {
     uint cw[8];
-    exl3_lane_codewords(tw, n_hw, lane, cw);
-    const float2 v0 = float2(exl3_decode2<Codebook>(uint2(cw[0], cw[1])));
-    const float2 v1 = float2(exl3_decode2<Codebook>(uint2(cw[2], cw[3])));
-    const float2 v2 = float2(exl3_decode2<Codebook>(uint2(cw[4], cw[5])));
-    const float2 v3 = float2(exl3_decode2<Codebook>(uint2(cw[6], cw[7])));
+    exl3_lane_codewords_fc(tw, n_hw, rate, lane, cw);
     const uint kbase = tk * 16u;
+    if constexpr (R == 1) {
+      device const bfloat2 *x2 = reinterpret_cast<device const bfloat2 *>(x_base + kbase);
+      const float2 xa = float2(x2[0]), xb = float2(x2[4]);
+      const float2 v0 = float2(exl3_decode2<Codebook>(uint2(cw[0], cw[1])));
+      const float2 v1 = float2(exl3_decode2<Codebook>(uint2(cw[2], cw[3])));
+      acc0[0] = fma(xa.x, v0.x, fma(xa.y, v0.y, fma(xb.x, v1.x, fma(xb.y, v1.y, acc0[0]))));
+      const float2 v2 = float2(exl3_decode2<Codebook>(uint2(cw[4], cw[5])));
+      const float2 v3 = float2(exl3_decode2<Codebook>(uint2(cw[6], cw[7])));
+      acc1[0] = fma(xa.x, v2.x, fma(xa.y, v2.y, fma(xb.x, v3.x, fma(xb.y, v3.y, acc1[0]))));
+    } else {
+      const half2 v0 = exl3_decode2<Codebook>(uint2(cw[0], cw[1]));
+      const half2 v1 = exl3_decode2<Codebook>(uint2(cw[2], cw[3]));
+      const half2 v2 = exl3_decode2<Codebook>(uint2(cw[4], cw[5]));
+      const half2 v3 = exl3_decode2<Codebook>(uint2(cw[6], cw[7]));
 #pragma unroll
-    for (ushort r = 0; r < R; ++r) {
-      device const bfloat *xr = row_ptr[r] + kbase;
-      const float x0 = float(xr[0]), x1 = float(xr[1]), x8 = float(xr[8]), x9 = float(xr[9]);
-      acc0[r] = fma(x0, v0.x, fma(x1, v0.y, fma(x8, v1.x, fma(x9, v1.y, acc0[r]))));
-      acc1[r] = fma(x0, v2.x, fma(x1, v2.y, fma(x8, v3.x, fma(x9, v3.y, acc1[r]))));
+      for (ushort r = 0; r < R; ++r) {
+        const uint row = min(uint(r), live_rows - 1u);
+        device const bfloat2 *x2 = reinterpret_cast<device const bfloat2 *>(x_base + ulong(row) * K + kbase);
+        const float2 xa = float2(x2[0]), xb = float2(x2[4]);
+        acc0[r] = fma(xa.x, float(v0.x), fma(xa.y, float(v0.y), fma(xb.x, float(v1.x), fma(xb.y, float(v1.y), acc0[r]))));
+        acc1[r] = fma(xa.x, float(v2.x), fma(xa.y, float(v2.y), fma(xb.x, float(v3.x), fma(xb.y, float(v3.y), acc1[r]))));
+      }
     }
   }
 #pragma unroll
@@ -102,41 +113,36 @@ inline void exl3_strip_gemv(device const bfloat *x_rot, uint live_rows, uint K, 
   }
 }
 
-// Single-pass decode (splits == 1): computes [first_row .. first_row + live_rows) for one 128-col output block
-// and fuses H_128 * svh + epilogue in threadgroup memory.
+// Single-pass decode (splits == 1, rows 1..4): computes [first_row .. first_row + live_rows) for one 128-col output
+// block and runs all live rows' H_128 * svh + epilogue in parallel across the 8 simdgroups (1 barrier total).
 template <uint Codebook, ushort R>
 __attribute__((noinline)) void exl3_linear_decode_rows(device const bfloat *x_rot, uint first_row, uint live_rows,
-                                                       uint K, uint N, uint out_stride, uint col_offset, uint n_hw,
+                                                       uint K, uint out_stride, uint col_offset, uint n_hw,
                                                        uint epilogue, device const uint *trellis,
                                                        device const half *svh, device void *output,
                                                        device const bfloat *residual, threadgroup float *out_buf,
                                                        uint block_idx, uint sg, uint lane) {
-  const uint out_tiles = N >> 4u;
   const uint tn = block_idx * 8u + sg;
   const uint col0 = lane >> 2u;
-  const uint tid = sg * 32u + lane;
   float acc0[R], acc1[R];
-  exl3_strip_gemv<Codebook, R>(x_rot + ulong(first_row) * K, live_rows, K, out_tiles, tn, n_hw, trellis, 0u, K >> 4u,
+  exl3_strip_gemv<Codebook, R>(x_rot + ulong(first_row) * K, live_rows, K, tn, n_hw, trellis, 0u, K >> 4u,
                                lane, acc0, acc1);
-  const uint out_block = block_idx * EXL3_OUTPUT_BLOCK;
-  const float scale = tid < EXL3_OUTPUT_BLOCK ? float(svh[out_block + tid]) : 0.0f;
+  if ((lane & 3u) == 0u) {
 #pragma unroll
-  for (ushort r = 0; r < R; ++r) {
-    if (r >= live_rows) break;
-    if ((lane & 3u) == 0u) {
-      out_buf[sg * 16u + col0] = acc0[r];
-      out_buf[sg * 16u + col0 + 8u] = acc1[r];
+    for (ushort r = 0; r < R; ++r) {
+      if (r >= live_rows) break;
+      out_buf[uint(r) * EXL3_OUTPUT_BLOCK + sg * 16u + col0] = acc0[r];
+      out_buf[uint(r) * EXL3_OUTPUT_BLOCK + sg * 16u + col0 + 8u] = acc1[r];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float v = exl3_hadamard128_tg256(out_buf, tid);
-    if (tid < EXL3_OUTPUT_BLOCK) {
-      const ulong dst = ulong(first_row + r) * out_stride + col_offset + out_block + tid;
-      exl3_store_elem(output, residual, dst, v * scale, epilogue);
-    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < live_rows) {
+    exl3_finish_row_sg(out_buf + sg * EXL3_OUTPUT_BLOCK, svh, output, residual, first_row + sg, out_stride, col_offset,
+                       block_idx * EXL3_OUTPUT_BLOCK, epilogue, lane);
   }
 }
 
-// Split-K pass 1: writes unrotated fp32 partials[split, row, col] for one K slice.
+// Split-K pass 1 (rows 1..4): writes unrotated fp32 partials[split, row, col] for one K slice.
 template <uint Codebook, ushort R>
 __attribute__((noinline)) void exl3_linear_split_rows(device const bfloat *x_rot, uint live_rows, uint K, uint N,
                                                       uint n_hw, uint split, uint splits, device const uint *trellis,
@@ -144,11 +150,10 @@ __attribute__((noinline)) void exl3_linear_split_rows(device const bfloat *x_rot
   const uint in_tiles = K >> 4u;
   const uint tk_begin = (split * in_tiles) / splits;
   const uint tk_end = ((split + 1u) * in_tiles) / splits;
-  const uint out_tiles = N >> 4u;
   const uint tn = block_idx * 8u + sg;
   const uint col0 = lane >> 2u;
   float acc0[R], acc1[R];
-  exl3_strip_gemv<Codebook, R>(x_rot, live_rows, K, out_tiles, tn, n_hw, trellis, tk_begin, tk_end, lane, acc0, acc1);
+  exl3_strip_gemv<Codebook, R>(x_rot, live_rows, K, tn, n_hw, trellis, tk_begin, tk_end, lane, acc0, acc1);
   if ((lane & 3u) != 0u) return;
   const uint base_col = block_idx * EXL3_OUTPUT_BLOCK + sg * 16u;
   device float *dst_split = partials + ulong(split) * live_rows * N;
@@ -160,120 +165,130 @@ __attribute__((noinline)) void exl3_linear_split_rows(device const bfloat *x_rot
   }
 }
 
-// Direct Apple9 simdgroup_matrix prefill over one 128-col output block x (RB * 8) rows.
-// Uses only 4 KB TG memory (8 simdgroups x 16x16 half = 4 KB, reused as 8x128 float park in epilogue).
+// Direct register-only Apple9 simdgroup_matrix over [tk_begin, tk_end): computes W^T @ X^T with zero TG staging
+// and zero K-loop barriers. Permuting the trellis slot index g = fm * 4 + (fn >> 1) aligns each lane's 8 decoded
+// weights directly with sgmatrix::mma_acc's A = W^T fragment layout.
 template <uint Codebook, ushort RB>
-__attribute__((noinline)) void exl3_linear_prefill_tile(device const bfloat *x_rot, uint first_row, uint live_rows,
-                                                        uint K, uint N, uint out_stride, uint col_offset, uint n_hw,
-                                                        uint epilogue, device const uint *trellis,
-                                                        device const half *svh, device void *output,
-                                                        device const bfloat *residual, threadgroup half *stage_all,
-                                                        uint block_idx, uint sg, uint lane) {
+inline void exl3_strip_smat(device const bfloat *x_rot, uint live_rows, uint K, uint tn, uint n_hw,
+                            device const uint *trellis, uint tk_begin, uint tk_end, sgmatrix::Lane l,
+                            thread float2 (&acc)[RB][2]) {
+  const uint rate = kExl3RateDefined ? kExl3Rate : 0u;
   const uint in_tiles = K >> 4u;
-  const uint out_tiles = N >> 4u;
-  const uint tn = block_idx * 8u + sg;
-  const uint nwords = n_hw >> 1u;
-  const uint row0 = (lane & 3u) * 2u;
-  const uint col0 = lane >> 2u;
-  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
-  threadgroup half *my_stage = stage_all + sg * 256u;
-
-  device const bfloat *x_base = x_rot + ulong(first_row) * K;
-  device const bfloat *row_ptr[RB];
+  const uint nwords = (rate ? rate : n_hw) >> 1u;
+  const uint g = uint(l.fm) * 4u + (uint(l.fn) >> 1u);
+  device const bfloat *xr0[RB], *xr1[RB];
 #pragma unroll
   for (ushort r = 0; r < RB; ++r) {
-    row_ptr[r] = x_base + ulong(min(uint(r) * 8u + uint(l.fm), live_rows - 1u)) * K + l.fn;
-  }
-  float2 acc[RB][2];
-#pragma unroll
-  for (ushort r = 0; r < RB; ++r) {
+    xr0[r] = x_rot + ulong(min(uint(r) * 8u + uint(l.fn), live_rows - 1u)) * K + uint(l.fm);
+    xr1[r] = x_rot + ulong(min(uint(r) * 8u + uint(l.fn) + 1u, live_rows - 1u)) * K + uint(l.fm);
     acc[r][0] = float2(0.0f);
     acc[r][1] = float2(0.0f);
   }
-
-  for (uint tk = 0u; tk < in_tiles; ++tk) {
-    device const uint *tw = trellis + (ulong(tk) * out_tiles + tn) * nwords;
+  device const uint *tw = trellis + (ulong(tn) * in_tiles + tk_begin) * nwords;
+  for (uint tk = tk_begin; tk < tk_end; ++tk, tw += nwords) {
     uint cw[8];
-    exl3_lane_codewords(tw, n_hw, lane, cw);
-    const half2 v0 = exl3_decode2<Codebook>(uint2(cw[0], cw[1]));
-    const half2 v1 = exl3_decode2<Codebook>(uint2(cw[2], cw[3]));
-    const half2 v2 = exl3_decode2<Codebook>(uint2(cw[4], cw[5]));
-    const half2 v3 = exl3_decode2<Codebook>(uint2(cw[6], cw[7]));
-    my_stage[(row0 + 0u) * 16u + (col0 + 0u)] = v0.x;
-    my_stage[(row0 + 1u) * 16u + (col0 + 0u)] = v0.y;
-    my_stage[(row0 + 8u) * 16u + (col0 + 0u)] = v1.x;
-    my_stage[(row0 + 9u) * 16u + (col0 + 0u)] = v1.y;
-    my_stage[(row0 + 0u) * 16u + (col0 + 8u)] = v2.x;
-    my_stage[(row0 + 1u) * 16u + (col0 + 8u)] = v2.y;
-    my_stage[(row0 + 8u) * 16u + (col0 + 8u)] = v3.x;
-    my_stage[(row0 + 9u) * 16u + (col0 + 8u)] = v3.y;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    // W_inner is [16 K][16 N] row-major, so B[l.fm][l.fn..l.fn+1] is a single aligned half2 load.
-    const half2 b00 = *reinterpret_cast<threadgroup const half2 *>(my_stage + uint(l.fm) * 16u + uint(l.fn));
-    const half2 b01 = *reinterpret_cast<threadgroup const half2 *>(my_stage + uint(l.fm) * 16u + 8u + uint(l.fn));
-    const half2 b10 = *reinterpret_cast<threadgroup const half2 *>(my_stage + (8u + uint(l.fm)) * 16u + uint(l.fn));
-    const half2 b11 = *reinterpret_cast<threadgroup const half2 *>(my_stage + (8u + uint(l.fm)) * 16u + 8u + uint(l.fn));
-    const uint k_slice = tk * 16u;
+    exl3_lane_codewords_fc(tw, n_hw, rate, g, cw);
+    const half2 a00 = exl3_decode2<Codebook>(uint2(cw[0], cw[1]));
+    const half2 a01 = exl3_decode2<Codebook>(uint2(cw[2], cw[3]));
+    const half2 a10 = exl3_decode2<Codebook>(uint2(cw[4], cw[5]));
+    const half2 a11 = exl3_decode2<Codebook>(uint2(cw[6], cw[7]));
+    const uint kb = tk * 16u;
 #pragma unroll
     for (ushort r = 0; r < RB; ++r) {
-      device const bfloat2 *ap = reinterpret_cast<device const bfloat2 *>(row_ptr[r] + k_slice);
-      const bfloat2 a0 = ap[0], a1 = ap[4];
-      sgmatrix::mma_acc(acc[r][0], a0, b00);
-      sgmatrix::mma_acc(acc[r][1], a0, b01);
-      sgmatrix::mma_acc(acc[r][0], a1, b10);
-      sgmatrix::mma_acc(acc[r][1], a1, b11);
+      const bfloat2 b0(xr0[r][kb], xr1[r][kb]);
+      const bfloat2 b1(xr0[r][kb + 8u], xr1[r][kb + 8u]);
+      sgmatrix::mma_acc(acc[r][0], a00, b0);
+      sgmatrix::mma_acc(acc[r][1], a10, b0);
+      sgmatrix::mma_acc(acc[r][0], a01, b1);
+      sgmatrix::mma_acc(acc[r][1], a11, b1);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
+}
 
+// Single-pass decode (splits == 1, rows 5..8) via direct register-only sgmatrix (1 barrier total).
+template <uint Codebook>
+__attribute__((noinline)) void exl3_linear_decode_smat(device const bfloat *x_rot, uint first_row, uint live_rows,
+                                                       uint K, uint out_stride, uint col_offset, uint n_hw,
+                                                       uint epilogue, device const uint *trellis,
+                                                       device const half *svh, device void *output,
+                                                       device const bfloat *residual, threadgroup float *out_buf,
+                                                       uint block_idx, uint sg, uint lane) {
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  float2 acc[1][2];
+  exl3_strip_smat<Codebook, 1>(x_rot + ulong(first_row) * K, live_rows, K, block_idx * 8u + sg, n_hw, trellis, 0u,
+                               K >> 4u, l, acc);
+  if (uint(l.fn) < live_rows) {
+    const uint c = sg * 16u + uint(l.fm);
+    out_buf[uint(l.fn) * EXL3_OUTPUT_BLOCK + c] = acc[0][0].x;
+    out_buf[uint(l.fn) * EXL3_OUTPUT_BLOCK + c + 8u] = acc[0][1].x;
+    if (uint(l.fn) + 1u < live_rows) {
+      out_buf[(uint(l.fn) + 1u) * EXL3_OUTPUT_BLOCK + c] = acc[0][0].y;
+      out_buf[(uint(l.fn) + 1u) * EXL3_OUTPUT_BLOCK + c + 8u] = acc[0][1].y;
+    }
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Reuse the 4 KB stage as park[8][128] float (exact 4096 bytes), transforming 2 rows at a time across 256 threads.
-  threadgroup float *park = reinterpret_cast<threadgroup float *>(stage_all);
-  const uint tid = sg * 32u + lane;
-  const uint half_id = tid >> 7u;
-  const uint sub_tid = tid & 127u;
-  const uint out_block = block_idx * EXL3_OUTPUT_BLOCK;
-  const float scale = float(svh[out_block + sub_tid]);
+  if (sg < live_rows) {
+    exl3_finish_row_sg(out_buf + sg * EXL3_OUTPUT_BLOCK, svh, output, residual, first_row + sg, out_stride, col_offset,
+                       block_idx * EXL3_OUTPUT_BLOCK, epilogue, lane);
+  }
+}
 
+// Split-K pass 1 (rows 5..8) via direct register-only sgmatrix (zero TG memory, zero barriers).
+template <uint Codebook>
+__attribute__((noinline)) void exl3_linear_split_smat(device const bfloat *x_rot, uint live_rows, uint K, uint N,
+                                                      uint n_hw, uint split, uint splits, device const uint *trellis,
+                                                      device float *partials, uint block_idx, uint sg, uint lane) {
+  const uint in_tiles = K >> 4u;
+  const uint tk_begin = (split * in_tiles) / splits;
+  const uint tk_end = ((split + 1u) * in_tiles) / splits;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  float2 acc[1][2];
+  exl3_strip_smat<Codebook, 1>(x_rot, live_rows, K, block_idx * 8u + sg, n_hw, trellis, tk_begin, tk_end, l, acc);
+  if (uint(l.fn) >= live_rows) return;
+  const uint c = block_idx * EXL3_OUTPUT_BLOCK + sg * 16u + uint(l.fm);
+  device float *dst_split = partials + ulong(split) * live_rows * N;
+  dst_split[ulong(l.fn) * N + c] = acc[0][0].x;
+  dst_split[ulong(l.fn) * N + c + 8u] = acc[0][1].x;
+  if (uint(l.fn) + 1u < live_rows) {
+    dst_split[ulong(l.fn + 1u) * N + c] = acc[0][0].y;
+    dst_split[ulong(l.fn + 1u) * N + c + 8u] = acc[0][1].y;
+  }
+}
+
+// Direct register-only Apple9 simdgroup_matrix prefill over one 128-col output block x (RB * 8) rows.
+// Uses only 4 KB TG memory (8x128 float park in epilogue; zero K-loop staging or barriers).
+template <uint Codebook, ushort RB>
+__attribute__((noinline)) void exl3_linear_prefill_tile(device const bfloat *x_rot, uint first_row, uint live_rows,
+                                                        uint K, uint out_stride, uint col_offset, uint n_hw,
+                                                        uint epilogue, device const uint *trellis,
+                                                        device const half *svh, device void *output,
+                                                        device const bfloat *residual, threadgroup float *park,
+                                                        uint block_idx, uint sg, uint lane) {
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  float2 acc[RB][2];
+  exl3_strip_smat<Codebook, RB>(x_rot + ulong(first_row) * K, live_rows, K, block_idx * 8u + sg, n_hw, trellis, 0u,
+                                K >> 4u, l, acc);
+  const uint out_block = block_idx * EXL3_OUTPUT_BLOCK;
 #pragma unroll
   for (ushort rb = 0; rb < RB; ++rb) {
     const uint r0 = uint(rb) * 8u;
     if (r0 >= live_rows) break;
     const uint slice = min(8u, live_rows - r0);
-    if (uint(l.fm) < slice) {
-      const uint base = uint(l.fm) * 128u + sg * 16u + uint(l.fn);
-      park[base + 0u] = acc[rb][0].x;
-      park[base + 1u] = acc[rb][0].y;
-      park[base + 8u] = acc[rb][1].x;
-      park[base + 9u] = acc[rb][1].y;
+    if (uint(l.fn) < slice) {
+      const uint c = sg * 16u + uint(l.fm);
+      park[uint(l.fn) * EXL3_OUTPUT_BLOCK + c] = acc[rb][0].x;
+      park[uint(l.fn) * EXL3_OUTPUT_BLOCK + c + 8u] = acc[rb][1].x;
+      if (uint(l.fn) + 1u < slice) {
+        park[(uint(l.fn) + 1u) * EXL3_OUTPUT_BLOCK + c] = acc[rb][0].y;
+        park[(uint(l.fn) + 1u) * EXL3_OUTPUT_BLOCK + c + 8u] = acc[rb][1].y;
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Transform two rows per iteration (threads 0..127 -> row rr, threads 128..255 -> row rr + 1) using separate
-    // 128-float slices of park (rows 0..1 use park[0..255], etc., so in-place WHT never clobbers unread rows!).
-    for (uint rr = 0u; rr < slice; rr += 2u) {
-      const uint my_r = rr + half_id;
-      const bool live_r = my_r < slice;
-      threadgroup float *rbuf = park + my_r * 128u;
-      float v = live_r ? hadamard32(rbuf[sub_tid], sub_tid & 31u) : 0.0f;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (live_r) rbuf[sub_tid] = v;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (live_r) {
-        const float peer = rbuf[sub_tid ^ 32u];
-        v = (sub_tid & 32u) ? peer - v : v + peer;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (live_r) rbuf[sub_tid] = v;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (live_r) {
-        const float peer = rbuf[sub_tid ^ 64u];
-        v = (sub_tid & 64u) ? peer - v : v + peer;
-        const ulong dst = ulong(first_row + r0 + my_r) * out_stride + col_offset + out_block + sub_tid;
-        exl3_store_elem(output, residual, dst, v * kExl3Had128Scale * scale, epilogue);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < slice) {
+      exl3_finish_row_sg(park + sg * EXL3_OUTPUT_BLOCK, svh, output, residual, first_row + r0 + sg, out_stride,
+                         col_offset, out_block, epilogue, lane);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
@@ -287,26 +302,26 @@ kernel void exl3_linear_decode(device const bfloat *x_rot [[buffer(0)]], device 
                                uint2 group [[threadgroup_position_in_grid]],
                                uint simd_lane [[thread_index_in_simdgroup]],
                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float out_buf[EXL3_OUTPUT_BLOCK];
+  threadgroup float out_buf[8 * EXL3_OUTPUT_BLOCK];
   const uint first_row = group.y * 8u;
   if (first_row >= p.rows) return;
   const uint live = min(8u, p.rows - first_row);
   if (live == 1u)
-    exl3_linear_decode_rows<Codebook, 1>(x_rot, first_row, live, p.input_size, p.output_size, p.out_stride,
-                                         p.col_offset, p.n_halfwords, p.epilogue, trellis, svh, output, residual,
-                                         out_buf, group.x, simd_group, simd_lane);
+    exl3_linear_decode_rows<Codebook, 1>(x_rot, first_row, live, p.input_size, p.out_stride, p.col_offset,
+                                         p.n_halfwords, p.epilogue, trellis, svh, output, residual, out_buf, group.x,
+                                         simd_group, simd_lane);
   else if (live == 2u)
-    exl3_linear_decode_rows<Codebook, 2>(x_rot, first_row, live, p.input_size, p.output_size, p.out_stride,
-                                         p.col_offset, p.n_halfwords, p.epilogue, trellis, svh, output, residual,
-                                         out_buf, group.x, simd_group, simd_lane);
+    exl3_linear_decode_rows<Codebook, 2>(x_rot, first_row, live, p.input_size, p.out_stride, p.col_offset,
+                                         p.n_halfwords, p.epilogue, trellis, svh, output, residual, out_buf, group.x,
+                                         simd_group, simd_lane);
   else if (live <= 4u)
-    exl3_linear_decode_rows<Codebook, 4>(x_rot, first_row, live, p.input_size, p.output_size, p.out_stride,
-                                         p.col_offset, p.n_halfwords, p.epilogue, trellis, svh, output, residual,
-                                         out_buf, group.x, simd_group, simd_lane);
+    exl3_linear_decode_rows<Codebook, 4>(x_rot, first_row, live, p.input_size, p.out_stride, p.col_offset,
+                                         p.n_halfwords, p.epilogue, trellis, svh, output, residual, out_buf, group.x,
+                                         simd_group, simd_lane);
   else
-    exl3_linear_decode_rows<Codebook, 8>(x_rot, first_row, live, p.input_size, p.output_size, p.out_stride,
-                                         p.col_offset, p.n_halfwords, p.epilogue, trellis, svh, output, residual,
-                                         out_buf, group.x, simd_group, simd_lane);
+    exl3_linear_decode_smat<Codebook>(x_rot, first_row, live, p.input_size, p.out_stride, p.col_offset, p.n_halfwords,
+                                      p.epilogue, trellis, svh, output, residual, out_buf, group.x, simd_group,
+                                      simd_lane);
 }
 
 // Split-K pass 1 (splits > 1, rows <= 8). Grid: (N / 128, splits, 1), TG: (256, 1, 1).
@@ -326,26 +341,31 @@ kernel void exl3_linear_split(device const bfloat *x_rot [[buffer(0)]], device c
     exl3_linear_split_rows<Codebook, 4>(x_rot, p.rows, p.input_size, p.output_size, p.n_halfwords, group.y, p.splits,
                                         trellis, partials, group.x, simd_group, simd_lane);
   else
-    exl3_linear_split_rows<Codebook, 8>(x_rot, p.rows, p.input_size, p.output_size, p.n_halfwords, group.y, p.splits,
-                                        trellis, partials, group.x, simd_group, simd_lane);
+    exl3_linear_split_smat<Codebook>(x_rot, p.rows, p.input_size, p.output_size, p.n_halfwords, group.y, p.splits,
+                                     trellis, partials, group.x, simd_group, simd_lane);
 }
 
-// Split-K pass 2: reduces partials[0..splits-1], applies H_128 * svh + epilogue.
-// Grid: (N / 128, rows, 1), TG: (128, 1, 1).
+// Split-K pass 2: reduces partials[0..splits-1], applies zero-barrier single-simdgroup H_128 * svh + epilogue.
+// Grid: (N / 128, rows, 1), TG: (32, 1, 1).
 kernel void exl3_linear_finish(device const float *partials [[buffer(0)]], device const half *svh [[buffer(1)]],
                                device void *output [[buffer(2)]], device const bfloat *residual [[buffer(3)]],
                                constant Exl3LinearParams &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
-                               uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float buf[EXL3_OUTPUT_BLOCK];
+                               uint lane [[thread_index_in_simdgroup]]) {
   const uint row = group.y;
-  const uint col = group.x * EXL3_OUTPUT_BLOCK + tid;
-  float sum = 0.0f;
+  const uint col = group.x * EXL3_OUTPUT_BLOCK + lane;
   const ulong stride = ulong(p.rows) * p.output_size;
   const ulong base = ulong(row) * p.output_size + col;
-  for (uint s = 0u; s < p.splits; ++s) sum += partials[ulong(s) * stride + base];
-  const float v = exl3_hadamard128(sum, buf, tid) * float(svh[col]);
+  float4 sum(0.0f);
+  for (uint s = 0u; s < p.splits; ++s) {
+    const ulong at = ulong(s) * stride + base;
+    sum += float4(partials[at], partials[at + 32u], partials[at + 64u], partials[at + 96u]);
+  }
+  const float4 v = hadamard4(hadamard32(sum, lane)) * kExl3Had128Scale;
   const ulong dst = ulong(row) * p.out_stride + p.col_offset + col;
-  exl3_store_elem(output, residual, dst, v, p.epilogue);
+#pragma unroll
+  for (uint j = 0u; j < 4u; ++j) {
+    exl3_store_elem(output, residual, dst + j * 32u, v[j] * float(svh[col + j * 32u]), p.epilogue);
+  }
 }
 
 // Prefill kernel (rows > 8). Grid: (N / 128, ceil(rows / 32), 1), TG: (256, 1, 1).
@@ -356,26 +376,26 @@ kernel void exl3_linear_prefill(device const bfloat *x_rot [[buffer(0)]], device
                                 uint2 group [[threadgroup_position_in_grid]],
                                 uint simd_lane [[thread_index_in_simdgroup]],
                                 uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  alignas(16) threadgroup half stage[8 * 256];
+  threadgroup float park[8 * EXL3_OUTPUT_BLOCK];
   const uint first_row = group.y * EXL3_PREFILL_ROWS;
   if (first_row >= p.rows) return;
   const uint live = min(EXL3_PREFILL_ROWS, p.rows - first_row);
   if (live <= 8u)
-    exl3_linear_prefill_tile<Codebook, 1>(x_rot, first_row, live, p.input_size, p.output_size, p.out_stride,
-                                          p.col_offset, p.n_halfwords, p.epilogue, trellis, svh, output, residual,
-                                          stage, group.x, simd_group, simd_lane);
+    exl3_linear_prefill_tile<Codebook, 1>(x_rot, first_row, live, p.input_size, p.out_stride, p.col_offset,
+                                          p.n_halfwords, p.epilogue, trellis, svh, output, residual, park, group.x,
+                                          simd_group, simd_lane);
   else if (live <= 16u)
-    exl3_linear_prefill_tile<Codebook, 2>(x_rot, first_row, live, p.input_size, p.output_size, p.out_stride,
-                                          p.col_offset, p.n_halfwords, p.epilogue, trellis, svh, output, residual,
-                                          stage, group.x, simd_group, simd_lane);
+    exl3_linear_prefill_tile<Codebook, 2>(x_rot, first_row, live, p.input_size, p.out_stride, p.col_offset,
+                                          p.n_halfwords, p.epilogue, trellis, svh, output, residual, park, group.x,
+                                          simd_group, simd_lane);
   else if (live <= 24u)
-    exl3_linear_prefill_tile<Codebook, 3>(x_rot, first_row, live, p.input_size, p.output_size, p.out_stride,
-                                          p.col_offset, p.n_halfwords, p.epilogue, trellis, svh, output, residual,
-                                          stage, group.x, simd_group, simd_lane);
+    exl3_linear_prefill_tile<Codebook, 3>(x_rot, first_row, live, p.input_size, p.out_stride, p.col_offset,
+                                          p.n_halfwords, p.epilogue, trellis, svh, output, residual, park, group.x,
+                                          simd_group, simd_lane);
   else
-    exl3_linear_prefill_tile<Codebook, 4>(x_rot, first_row, live, p.input_size, p.output_size, p.out_stride,
-                                          p.col_offset, p.n_halfwords, p.epilogue, trellis, svh, output, residual,
-                                          stage, group.x, simd_group, simd_lane);
+    exl3_linear_prefill_tile<Codebook, 4>(x_rot, first_row, live, p.input_size, p.out_stride, p.col_offset,
+                                          p.n_halfwords, p.epilogue, trellis, svh, output, residual, park, group.x,
+                                          simd_group, simd_lane);
 }
 
 #define EXL3_LINEAR_KERNELS(Cb, Name)                                                                                  \

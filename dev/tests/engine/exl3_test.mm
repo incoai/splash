@@ -10,6 +10,8 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Exl3.h"
 #include "metal/abi/MoE.h"
+#include "model/Exl3Image.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/Linear.hpp"
@@ -20,11 +22,15 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -164,6 +170,19 @@ template <class T> MetalBuffer upload(MetalBackend &backend, const std::vector<T
   MetalBuffer buf = backend.allocateBuffer(data.size() * sizeof(T), BufferStorage::Shared, "exl3-test");
   std::memcpy(buf.contents(), data.data(), data.size() * sizeof(T));
   return buf;
+}
+
+// Repacks K-major [E, K/16, N/16, n] into output-tile-major [E, N/16, K/16, n].
+std::vector<uint16_t> toTileMajor(const std::vector<uint16_t> &src, uint32_t experts, uint32_t inTiles,
+                                  uint32_t outTiles, uint32_t nHw) {
+  std::vector<uint16_t> dst(src.size());
+  const size_t expertHw = size_t{inTiles} * outTiles * nHw;
+  for (uint32_t e = 0; e < experts; ++e)
+    for (uint32_t tk = 0; tk < inTiles; ++tk)
+      for (uint32_t tn = 0; tn < outTiles; ++tn)
+        std::memcpy(dst.data() + e * expertHw + (size_t{tn} * inTiles + tk) * nHw,
+                    src.data() + e * expertHw + (size_t{tk} * outTiles + tn) * nHw, nHw * sizeof(uint16_t));
+  return dst;
 }
 
 void testCodebooks(MetalBackend &backend) {
@@ -319,7 +338,7 @@ void testProductionLinear(MetalBackend &backend) {
     MetalBuffer inBuf = upload(backend, input);
     MetalBuffer suhBuf = upload(backend, suh);
     MetalBuffer svhBuf = upload(backend, svh);
-    MetalBuffer trelBuf = upload(backend, trellis);
+    MetalBuffer trelBuf = upload(backend, toTileMajor(trellis, 1, inTiles, outTiles, c.n));
     MetalBuffer resBuf = upload(backend, residual);
     MetalBuffer rotBuf = backend.allocateBuffer(c.rows * kK * sizeof(uint16_t), BufferStorage::Shared, "exl3-rot");
     const uint64_t outBytes = uint64_t{c.rows} * kOutStride * (isF32 ? sizeof(float) : sizeof(uint16_t));
@@ -330,18 +349,22 @@ void testProductionLinear(MetalBackend &backend) {
     const Exl3LinearParams lp{c.rows, kK, kN, kOutStride, kColOffset, c.n, c.splits, c.epilogue};
     CommandGraph graph;
     graph.add("exl3_rotate_in", {inBuf, suhBuf, rotBuf}, Exl3RotateParams{kK, c.rows}, {kK / 128u, c.rows, 1},
-              {128, 1, 1});
+              {EXL3_HAD_THREADS, 1, 1});
     if (c.prefill) {
       graph.add("exl3_linear_prefill_" + cbName, {rotBuf, trelBuf, svhBuf, outBuf, resBuf}, lp,
                 {kN / 128u, (c.rows + EXL3_PREFILL_ROWS - 1u) / EXL3_PREFILL_ROWS, 1}, {256, 1, 1});
+      graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(c.n)}});
     } else if (c.splits > 1) {
       MetalBuffer partBuf =
           backend.allocateBuffer(uint64_t{c.splits} * c.rows * kN * sizeof(float), BufferStorage::Shared, "exl3-part");
       graph.add("exl3_linear_split_" + cbName, {rotBuf, trelBuf, partBuf}, lp, {kN / 128u, c.splits, 1}, {256, 1, 1});
-      graph.add("exl3_linear_finish", {partBuf, svhBuf, outBuf, resBuf}, lp, {kN / 128u, c.rows, 1}, {128, 1, 1});
+      graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(c.n)}});
+      graph.add("exl3_linear_finish", {partBuf, svhBuf, outBuf, resBuf}, lp, {kN / 128u, c.rows, 1},
+                {EXL3_HAD_THREADS, 1, 1});
     } else {
       graph.add("exl3_linear_decode_" + cbName, {rotBuf, trelBuf, svhBuf, outBuf, resBuf}, lp,
                 {kN / 128u, (c.rows + 7u) / 8u, 1}, {256, 1, 1});
+      graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(c.n)}});
     }
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 
@@ -412,8 +435,10 @@ void testProductionMoe(MetalBackend &backend, uint32_t tileRows, uint32_t cb, ui
   tc.loaded_gate_up_grid[0] = I / EXL3_OUTPUT_BLOCK; tc.loaded_gate_up_grid[1] = numTiles - residentTiles; tc.loaded_gate_up_grid[2] = 1;
   tc.loaded_down_grid[0] = K / EXL3_OUTPUT_BLOCK; tc.loaded_down_grid[1] = numTiles - residentTiles; tc.loaded_down_grid[2] = 1;
 
-  MetalBuffer upW0 = upload(backend, upTrel), upW1 = upload(backend, upSuh), upMeta = upload(backend, upSvh);
-  MetalBuffer dnW0 = upload(backend, dnTrel), dnW1 = upload(backend, dnSuh), dnMeta = upload(backend, dnSvh);
+  MetalBuffer upW0 = upload(backend, toTileMajor(upTrel, E, K / 16u, I / 16u, nHw)), upW1 = upload(backend, upSuh),
+              upMeta = upload(backend, upSvh);
+  MetalBuffer dnW0 = upload(backend, toTileMajor(dnTrel, E, I / 16u, K / 16u, nHw)), dnW1 = upload(backend, dnSuh),
+              dnMeta = upload(backend, dnSvh);
 
   std::vector<uint32_t> slotMap(E);
   for (uint32_t e = 0; e < E; ++e) slotMap[e] = e;
@@ -459,15 +484,18 @@ void testProductionMoe(MetalBackend &backend, uint32_t tileRows, uint32_t cb, ui
   CommandGraph graph;
   auto addRange = [&](uint32_t range, uint32_t rangeTiles, size_t upGridOff, size_t dnGridOff) {
     graph.add("moe_exl3_gather_rotate_in", {inBuf, routesBuf, tilesBuf, tcBuf, slotsBuf, groupedIn},
-              Exl3MoeRotateParams{K, topK, floorSlots, chunkSlots, range}, {rangeTiles, K / 128u, 1}, {128, 1, 1});
+              Exl3MoeRotateParams{K, topK, floorSlots, chunkSlots, range}, {rangeTiles, K / 128u, 1},
+              {EXL3_HAD_THREADS, 1, 1});
     graph.addresses(planesPtr);
     graph.add(upKernel, {groupedIn, tilesBuf, tcBuf, interBuf, slotsBuf},
-              Exl3MoePassParams{K, I, nHw, floorSlots, chunkSlots, range},
+              Exl3MoePassParams{K, I, nHw, floorSlots, chunkSlots, range, 1u, totalRoutes},
               {I / EXL3_OUTPUT_BLOCK, rangeTiles, 1}, IndirectGrid{tcBuf, upGridOff}, {EXL3_LINEAR_THREADS, 1, 1});
+    graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(nHw)}});
     graph.addresses(planesPtr);
     graph.add(dnKernel, {interBuf, tilesBuf, tcBuf, outBuf, slotsBuf},
-              Exl3MoePassParams{I, K, nHw, floorSlots, chunkSlots, range},
+              Exl3MoePassParams{I, K, nHw, floorSlots, chunkSlots, range, 1u, totalRoutes},
               {K / EXL3_OUTPUT_BLOCK, rangeTiles, 1}, IndirectGrid{tcBuf, dnGridOff}, {EXL3_LINEAR_THREADS, 1, 1});
+    graph.specialize({{EXL3_CONSTANT_RATE, exl3_fixed_rate(nHw)}});
     graph.addresses(planesPtr);
   };
   if (multiChunk) {
@@ -560,7 +588,8 @@ void testOpsIntegration(MetalBackend &backend) {
       for (uint16_t &s : suh) s = f32ToFp16((rng() & 1u) ? 1.0f : -1.0f);
       for (uint16_t &s : svh) s = f32ToFp16(((rng() & 1u) ? 1.0f : -1.0f) * (0.08f + 0.08f * std::fabs(dist(rng))));
       dense = cpuReconstructMatrix(trel.data(), suh.data(), svh.data(), k, n, rate, cb);
-      return ops::QuantizedSegment::exl3(cb, rate, n, k, upload(backend, trel), upload(backend, suh), upload(backend, svh));
+      return ops::QuantizedSegment::exl3(cb, rate, n, k, upload(backend, toTileMajor(trel, 1, k / 16u, n / 16u, rate)),
+                                         upload(backend, suh), upload(backend, svh));
     };
     constexpr uint32_t K = 256, N1 = 256, N2 = 128, N = N1 + N2;
     std::vector<double> w1, w2;
@@ -638,11 +667,12 @@ void testOpsIntegration(MetalBackend &backend) {
     }
   }
 
-  // 3. ops::MoE end-to-end (addRouting + addExpertLoad via moe_exl3_load + addRouted) for ungated ClampedSquare MoE.
-  {
-    std::mt19937 rng(0xE3130303u);
+  // 3. ops::MoE end-to-end (addRouting + addExpertLoad via moe_exl3_load + addRouted) for ungated ClampedSquare MoE,
+  // covering both single-pass down (I=512) and split-K down (I=2048, splits=4 on decode).
+  for (const uint32_t I : {512u, 2048u}) {
+    std::mt19937 rng(0xE3130303u + I);
     std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
-    constexpr uint32_t E = 8, K = 256, I = 512, topK = 2, nHw = 40;
+    constexpr uint32_t E = 8, K = 256, topK = 2, nHw = 40;
     const ops::MoeShape shape{.hiddenSize = K,
                               .experts = E,
                               .expertsPerToken = topK,
@@ -729,7 +759,8 @@ void testOpsIntegration(MetalBackend &backend) {
       ops::MoE::addExpertLoad(lg, staging, weights.chunks, upload(backend, loadSlots), upload(backend, sources), lp, E,
                               IndirectGrid{gridBuf, 0});
       static_cast<void>(backend.submitCommandAsync(lg.dispatches()).wait());
-      require(std::memcmp(upW0.contents(), upTrel.data(), E * upSlotTrel) == 0, "moe_exl3_load up trellis mismatch");
+      const std::vector<uint16_t> upExpected = toTileMajor(upTrel, E, K / 16u, I / 16u, nHw);
+      require(std::memcmp(upW0.contents(), upExpected.data(), E * upSlotTrel) == 0, "moe_exl3_load up trellis mismatch");
       require(std::memcmp(upW1.contents(), upSuh.data(), E * upSlotSuh) == 0, "moe_exl3_load up suh mismatch");
       require(std::memcmp(dnMeta.contents(), dnSvh.data(), E * dnSlotSvh) == 0, "moe_exl3_load down svh mismatch");
     }
@@ -789,10 +820,145 @@ void testOpsIntegration(MetalBackend &backend) {
         }
       }
       const double rel = std::sqrt(sumErr / sumRef);
-      std::cout << "ops::MoE exl3 rows=" << rows << " tile=" << plan.tileRows() << ": rel_rmse=" << rel << " ok\n";
+      std::cout << "ops::MoE exl3 I=" << I << " rows=" << rows << " tile=" << plan.tileRows()
+                << ": rel_rmse=" << rel << " ok\n";
       require(rel < 0.008, "ops::MoE EXL3 error too high");
     }
   }
+}
+
+void testExl3SafetensorsLoader() {
+  namespace fs = std::filesystem;
+  namespace model = splash::model;
+  const fs::path dir = fs::temp_directory_path() / ("splash_exl3_loader_test_" + std::to_string(getpid()));
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{dir};
+  fs::create_directories(dir);
+
+  std::mt19937 rng(0xE3130404u);
+  struct Entry {
+    std::string name, dtype;
+    std::vector<uint64_t> shape;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<Entry> entries;
+  auto addU16 = [&](std::string name, std::string dtype, std::vector<uint64_t> shape, const std::vector<uint16_t> &v) {
+    std::vector<uint8_t> raw(v.size() * sizeof(uint16_t));
+    if (!raw.empty()) std::memcpy(raw.data(), v.data(), raw.size());
+    entries.push_back({std::move(name), std::move(dtype), std::move(shape), std::move(raw)});
+  };
+
+  // 1. EXL3 ngram_codec embedding (V=16, H=512, K=6 -> 2 groups * 97 halfwords = 194).
+  constexpr uint32_t kVocab = 16, kHidden = 512, kBits = 6, kGroups = 2, kRowWords = 194;
+  std::vector<uint16_t> embTrel(kVocab * kRowWords), embSigns(kGroups * 256);
+  for (uint16_t &w : embTrel) w = static_cast<uint16_t>(rng());
+  for (uint16_t &s : embSigns) s = f32ToFp16((rng() & 1u) ? 1.0f : -1.0f);
+  addU16("model.embed_tokens.trellis", "I16", {kVocab, kRowWords}, embTrel);
+  addU16("model.embed_tokens.signs", "F16", {kGroups, 256}, embSigns);
+
+  // 2. Dense EXL3 projection (MCG, n=64, K=128, N=256) with out_scales folding into svh.
+  constexpr uint32_t dK = 128, dN = 256, dRate = 64;
+  std::vector<uint16_t> dTrel((dK / 16u) * (dN / 16u) * dRate), dSuh(dK), dSvh(dN), dOutScales(dN);
+  for (uint16_t &w : dTrel) w = static_cast<uint16_t>(rng());
+  for (uint16_t &s : dSuh) s = f32ToFp16((rng() & 1u) ? 1.0f : -1.0f);
+  for (uint32_t i = 0; i < dN; ++i) {
+    dSvh[i] = f32ToFp16((i & 1u) ? 0.5f : -0.25f);
+    dOutScales[i] = f32ToFp16(2.0f);
+  }
+  addU16("model.layers.0.proj.trellis", "I16", {dK / 16u, dN / 16u, dRate}, dTrel);
+  addU16("model.layers.0.proj.suh", "F16", {dK}, dSuh);
+  addU16("model.layers.0.proj.svh", "F16", {dN}, dSvh);
+  addU16("model.layers.0.proj.out_scales", "F16", {dN}, dOutScales);
+  addU16("model.layers.0.proj.mcg", "U16", {1}, {1});
+
+  // 3. Unstacked EXL3 MoE experts (E=4, MUL1, n=40, K=128, N=256).
+  constexpr uint32_t mE = 4, mK = 128, mN = 256, mRate = 40;
+  const uint32_t mSlotHw = (mK / 16u) * (mN / 16u) * mRate;
+  std::vector<uint16_t> mTrel(mE * mSlotHw), mSuh(mE * mK), mSvh(mE * mN);
+  for (uint16_t &w : mTrel) w = static_cast<uint16_t>(rng());
+  for (uint16_t &s : mSuh) s = f32ToFp16((rng() & 1u) ? 1.0f : -1.0f);
+  for (uint16_t &s : mSvh) s = f32ToFp16(0.125f);
+  for (uint32_t e = 0; e < mE; ++e) {
+    const std::string p = "model.layers.0.experts." + std::to_string(e) + ".w1";
+    addU16(p + ".trellis", "I16", {mK / 16u, mN / 16u, mRate},
+           std::vector<uint16_t>(mTrel.begin() + e * mSlotHw, mTrel.begin() + (e + 1) * mSlotHw));
+    addU16(p + ".suh", "F16", {mK}, std::vector<uint16_t>(mSuh.begin() + e * mK, mSuh.begin() + (e + 1) * mK));
+    addU16(p + ".svh", "F16", {mN}, std::vector<uint16_t>(mSvh.begin() + e * mN, mSvh.begin() + (e + 1) * mN));
+    addU16(p + ".mul1", "U16", {1}, {1});
+  }
+
+  // Serialize synthetic safetensors file.
+  std::ostringstream hdr;
+  hdr << "{";
+  uint64_t off = 0;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const Entry &e = entries[i];
+    if (i) hdr << ",";
+    hdr << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[ ";
+    for (size_t d = 0; d < e.shape.size(); ++d) hdr << (d ? "," : "") << e.shape[d];
+    hdr << "],\"data_offsets\":[" << off << "," << (off + e.bytes.size()) << "]}";
+    off += e.bytes.size();
+  }
+  hdr << "}";
+  const std::string hdrStr = hdr.str();
+  const uint64_t hdrLen = hdrStr.size();
+  {
+    std::ofstream out(dir / "model.safetensors", std::ios::binary);
+    out.write(reinterpret_cast<const char *>(&hdrLen), sizeof(hdrLen));
+    out.write(hdrStr.data(), static_cast<std::streamsize>(hdrStr.size()));
+    for (const Entry &e : entries)
+      if (!e.bytes.empty()) out.write(reinterpret_cast<const char *>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+    require(out.good(), "failed to write synthetic EXL3 safetensors");
+  }
+
+  model::SafetensorsCheckpoint ckpt(dir);
+  const auto emb = model::findExl3Embedding(ckpt, "model.embed_tokens", kVocab, kHidden);
+  require(emb && emb->kBits == kBits && emb->rowWords == kRowWords && emb->groups == kGroups, "EXL3 embed find mismatch");
+  const auto embDesc = model::exl3EmbedDescriptor(kVocab, kHidden, emb->kBits, emb->rowWords);
+  require(embDesc && embDesc->plane0Bytes == uint64_t{kVocab} * kRowWords * 2, "EXL3 embed descriptor mismatch");
+
+  const auto dense = model::findExl3Projection(ckpt, "model.layers.0.proj", dN, dK);
+  require(dense && dense->codebook == Exl3Mcg && dense->halfwords == dRate && dense->outScales.size() == 1,
+          "EXL3 dense find mismatch");
+  const auto denseDesc = model::exl3Descriptor(dense->codebook, dense->halfwords, dN, dK, 1);
+  require(denseDesc.has_value(), "EXL3 dense descriptor failed");
+  {
+    std::vector<uint8_t> img(denseDesc->plane0Bytes + denseDesc->plane1Bytes + denseDesc->metaTotalBytes, 0);
+    const model::Exl3Section sec{"proj", std::make_shared<model::Exl3Projection>(*dense), *denseDesc, 0,
+                                 denseDesc->plane0Bytes, denseDesc->plane0Bytes + denseDesc->plane1Bytes};
+    std::vector<std::function<void()>> tasks;
+    model::addExl3Tasks(img.data(), sec, tasks);
+    for (auto &t : tasks) t();
+    const std::vector<uint16_t> wantTrel = toTileMajor(dTrel, 1, dK / 16u, dN / 16u, dRate);
+    require(std::memcmp(img.data(), wantTrel.data(), denseDesc->plane0Bytes) == 0, "EXL3 dense repack mismatch");
+    require(std::memcmp(img.data() + sec.suhOffset, dSuh.data(), denseDesc->plane1Bytes) == 0, "EXL3 dense suh mismatch");
+    const auto *gotSvh = reinterpret_cast<const uint16_t *>(img.data() + sec.svhOffset);
+    for (uint32_t i = 0; i < dN; ++i)
+      require(std::fabs(fp16ToF32(gotSvh[i]) - fp16ToF32(dSvh[i]) * 2.0f) < 1e-4f, "EXL3 out_scales folding mismatch");
+  }
+
+  const auto moe = model::findExl3Experts(ckpt, "model.layers.0.experts.", "w1", mE, mN, mK);
+  require(moe && moe->experts == mE && moe->codebook == Exl3Mul1 && moe->halfwords == mRate, "EXL3 MoE find mismatch");
+  const auto moeDesc = model::exl3Descriptor(moe->codebook, moe->halfwords, mE * mN, mK, mE);
+  require(moeDesc.has_value(), "EXL3 MoE descriptor failed");
+  {
+    std::vector<uint8_t> img(moeDesc->plane0Bytes + moeDesc->plane1Bytes + moeDesc->metaTotalBytes, 0);
+    const model::Exl3Section sec{"moe", std::make_shared<model::Exl3Projection>(*moe), *moeDesc, 0,
+                                 moeDesc->plane0Bytes, moeDesc->plane0Bytes + moeDesc->plane1Bytes};
+    std::vector<std::function<void()>> tasks;
+    model::addExl3Tasks(img.data(), sec, tasks);
+    for (auto &t : tasks) t();
+    const std::vector<uint16_t> wantTrel = toTileMajor(mTrel, mE, mK / 16u, mN / 16u, mRate);
+    require(std::memcmp(img.data(), wantTrel.data(), moeDesc->plane0Bytes) == 0, "EXL3 MoE repack mismatch");
+    require(std::memcmp(img.data() + sec.suhOffset, mSuh.data(), moeDesc->plane1Bytes) == 0, "EXL3 MoE suh mismatch");
+    require(std::memcmp(img.data() + sec.svhOffset, mSvh.data(), moeDesc->metaTotalBytes) == 0, "EXL3 MoE svh mismatch");
+  }
+  std::cout << "Exl3Image safetensors loader (embed, dense+out_scales, unstacked MoE repack) ok\n";
 }
 
 } // namespace
@@ -805,10 +971,12 @@ int main(int argc, char **argv) {
     }
     try {
       MetalBackend backend(argv[1]);
+      testExl3SafetensorsLoader();
       testCodebooks(backend);
       testDecodeTiles(backend);
       testProductionEmbed(backend);
       testProductionLinear(backend);
+      testProductionMoe(backend, 8, Exl3Mul1, 32, false);
       testProductionMoe(backend, 8, Exl3Mul1, 40, false);
       testProductionMoe(backend, 8, Exl3Mul1, 40, true);
       testProductionMoe(backend, 8, Exl3Mcg, 40, false);
@@ -816,7 +984,7 @@ int main(int argc, char **argv) {
       testProductionMoe(backend, 32, Exl3Mul1, 40, true);
       testProductionMoe(backend, 32, Exl3Mcg, 64, false);
       testOpsIntegration(backend);
-      std::cout << "All EXL3 core + production kernel + ops integration tests passed\n";
+      std::cout << "All EXL3 core + production kernel + ops + safetensors loader tests passed\n";
       return 0;
     } catch (const std::exception &e) {
       std::cerr << "FAIL: " << e.what() << "\n";

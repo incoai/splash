@@ -34,11 +34,17 @@ enum Exl3Epilogue : uint32_t {
 #define EXL3_RATE_MAX 128u
 #define EXL3_OUTPUT_BLOCK 128u
 #define EXL3_LINEAR_THREADS 256u
+#define EXL3_HAD_THREADS 32u
 #define EXL3_PREFILL_ROWS 32u
+#define EXL3_CONSTANT_RATE 0u
 
 // Rate `n` is the number of uint16 halfwords per 16x16 tile (K = n / 16 bits/weight, even in [16, 128]).
 inline constexpr bool exl3_valid_rate(uint32_t halfwords) {
   return halfwords >= EXL3_RATE_MIN && halfwords <= EXL3_RATE_MAX && (halfwords & 1u) == 0u;
+}
+
+inline constexpr uint32_t exl3_fixed_rate(uint32_t halfwords) {
+  return (halfwords == 32u || halfwords == 40u || halfwords == 64u || halfwords == 96u) ? halfwords : 0u;
 }
 
 inline constexpr uint32_t exl3_tile_words(uint32_t halfwords) {
@@ -92,5 +98,7 @@ struct Exl3MoePassParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t tiles;        // MOE_TILES_*
+  uint32_t splits;       // K partitions (>= 1; > 1 only on down split pass)
+  uint32_t routes;       // total route rows (stride between split planes in partials)
 };
-static_assert(sizeof(Exl3MoePassParams) == 24, "EXL3 MoE pass parameters are 24 bytes on both sides");
+static_assert(sizeof(Exl3MoePassParams) == 32, "EXL3 MoE pass parameters are 32 bytes on both sides");
