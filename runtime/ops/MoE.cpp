@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -52,6 +53,11 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
                   shape.router != MoeRouter::Softmax || !shape.sharedGate || shape.gateSoftcap || shape.upSoftcap))
     throw std::invalid_argument("Trellis MoE requires slots for a full layer and one gated shared expert");
   const Layout layout = trellis ? Layout::Trellis : Layout::Planes;
+  for (const QuantizedSegment *segment : {&weights.gate.routed, &weights.up.routed, &weights.down.routed})
+    if (segment->codes != QuantizedSegment::Codes::Whole &&
+        (segment->codes != QuantizedSegment::Codes::ByInput || segment != &weights.down.routed ||
+         !moeByInput(shape, segment->formatId)))
+      throw std::invalid_argument("MoE expert planes are in an order that no pass reads");
   for (const auto &[projection, expertName, sharedName, output, input] :
        {std::tuple{&weights.gate, "MoE expert gate", "MoE shared gate", intermediate, hidden},
         std::tuple{&weights.up, "MoE expert up", "MoE shared up", intermediate, hidden},
@@ -148,6 +154,21 @@ struct Int8Runs {
 Int8Runs int8Runs(const MoePlan &plan, const BlockMoeWeights &weights) {
   if (!plan.configuration().int8Passes) return {};
   return {moeInt8GateUp(weights), moeInt8Down(weights)};
+}
+
+// The down pass over planes by input: its kernel, threads and threadgroups a tile.
+struct ByInputPass final {
+  const char *kernel = nullptr;
+  uint32_t threads = 0, threadgroups = 0;
+};
+std::optional<ByInputPass> byInputPass(const MoePlan &plan, const BlockMoeWeights &weights) {
+  if (weights.down.routed.codes != QuantizedSegment::Codes::ByInput) return std::nullopt;
+  if (plan.configuration().matrixTile) throw std::invalid_argument("the matrix tile does not read planes by input");
+  const uint32_t hidden = plan.shape().hiddenSize;
+  if (plan.configuration().expertTile == MoeExpertTile::M8)
+    return ByInputPass{"moe_expert_by_input_active_down", MOE_ACTIVE_THREADS,
+                       hidden / QUANT_INPUT_ROWS * plan.tileRows() / 2};
+  return ByInputPass{"moe_expert_by_input_down", MOE_BY_INPUT_THREADS, hidden / MOE_BY_INPUT_THREADS};
 }
 
 // What the passes over the tiles `range` (MOE_TILES_*) names launch and read.
@@ -281,6 +302,14 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
     graph.addresses(planes);
     return;
   }
+  if (const auto pass = byInputPass(plan, weights)) {
+    graph.add(pass->kernel,
+              {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, scratch.expertOutput, slots,
+               weights.expertScales},
+              downParams, {group.down_columns, tiles, 1}, downGrid, {pass->threads, 1, 1});
+    graph.addresses(planes);
+    return;
+  }
   metal::BufferList downBuffers{scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount,
                                 down.shared.plane0, down.shared.plane1Slot(), down.shared.meta,
                                 scratch.expertOutput, slots, weights.expertScales};
@@ -358,6 +387,7 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
                            : shape.hiddenSize / GGUF_TILE_COLUMNS / plan.configuration().downColumnTiles,
                        weights.loads(), buffers.lanes,
                        plan.configuration().chainedPasses && !trellis, combinesShared(plan, weights, buffers)};
+  if (const auto pass = byInputPass(plan, weights)) group.down_columns = pass->threadgroups;
   // A trellis threadgroup runs one output block of a tile; the gate and the up share a pass.
   if (trellis) {
     group.gate_up_columns = 2 * shape.expertIntermediateSize / TRELLIS_OUTPUT_BLOCK;

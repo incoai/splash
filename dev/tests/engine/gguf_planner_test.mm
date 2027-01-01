@@ -2057,6 +2057,21 @@ void checkNemoChonk(const std::filesystem::path &directory) {
   check(inputs(images[0]) == Runs{{GGUF_FMT_AF8G64, q + k + v + z}} && !images[2].experts->projections[0].rows &&
             images[2].experts->projections[1].format == GGUF_FMT_MXFP4,
         "planner plans a NemoChonk checkpoint in oQ's 8 bits");
+  // Resident and streamed, the down projection alone, and only for a device that reads it so.
+  for (const bool stream : {false, true})
+    for (const bool byInput : {false, true}) {
+      const model::gguf::PlanOptions options{.streamExperts = stream, .downByInput = byInput};
+      const model::gguf::Image image = model::safetensorsTargetPlan(g).images(checkpoint, options).images[2];
+      std::vector<model::gguf::Repack> experts;
+      if (stream) experts.assign(image.experts->projections.begin() + 1, image.experts->projections.end());
+      else
+        std::ranges::copy_if(image.repacks, std::back_inserter(experts),
+                             [](const model::gguf::Repack &repack) { return repack.format == GGUF_FMT_MXFP4; });
+      check(experts.size() == 2 && experts[0].planes() == GGUF_FMT_MXFP4 &&
+                experts[1].planes() == (byInput ? GGUF_FMT_MXFP4 | GGUF_FMT_BY_INPUT : GGUF_FMT_MXFP4),
+            std::string("planner orders an ungated expert's ") + (stream ? "streamed" : "resident") + " down planes " +
+                (byInput ? "by input" : "by row"));
+    }
 }
 
 // A section made of rows of tensors that several layers share, in the order listed.

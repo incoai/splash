@@ -665,15 +665,16 @@ constexpr uint64_t kRepackChunkBytes = kGgufRepackStagingBytes - kHostPageBytes;
 
 // The rows of one repack step: whole tiles, as many as the staging holds with the pages they lie in.
 uint64_t repackRows(const gguf::Repack &repack) {
-  const uint64_t tileBytes = QUANT_TILE_ROWS * ggufRowBytes(kQuantFormats[repack.format], repack.columns);
-  const uint64_t rows = std::min(repack.rows, kRepackChunkBytes / tileBytes * QUANT_TILE_ROWS);
+  const uint64_t tileRows = quant_plane_rows(repack.planes());
+  const uint64_t tileBytes = tileRows * ggufRowBytes(kQuantFormats[repack.format], repack.columns);
+  const uint64_t rows = std::min(repack.rows, kRepackChunkBytes / tileBytes * tileRows);
   if (!rows) throw GgufError("weight row exceeds the repack staging");
   return rows;
 }
 
 void requireRepack(const gguf::Repack &repack, uint64_t imageBytes) {
-  if (repack.format >= GGUF_FMT_COUNT || !repack.rows || repack.rows % QUANT_TILE_ROWS || !repack.columns ||
-      repack.columns % ggufColumnUnit(kQuantFormats[repack.format]))
+  if (repack.format >= GGUF_FMT_COUNT || !repack.rows || repack.rows % quant_plane_rows(repack.planes()) ||
+      !repack.columns || repack.columns % ggufColumnUnit(kQuantFormats[repack.format]))
     throw GgufError("invalid prepared weight repack");
   const QuantFormat &format = kQuantFormats[repack.format];
   const uint64_t rowBytes = ggufRowBytes(format, repack.columns);

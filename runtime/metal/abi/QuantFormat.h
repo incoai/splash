@@ -101,6 +101,12 @@
 #define GGUF_FMT_LEADING 0x400u
 #define QUANT_LEADING_BYTES 20u
 #define QUANT_TRAILING_BYTES 12u
+// Added to MXFP4: the same planes by input, so that a kernel reads the weights of nonzero inputs alone. Of each
+// QUANT_INPUT_ROWS rows, plane0 holds [K] lines of a code a row, row n's at bit 4 (n % 2) of byte n / 2, and meta
+// [K / 32][QUANT_INPUT_ROWS] exponents.
+#define GGUF_FMT_BY_INPUT 0x800u
+#define QUANT_INPUT_ROWS 256u
+#define QUANT_INPUT_LINE_BYTES (QUANT_INPUT_ROWS / 2)
 
 // An image descriptor's tensor type for an MLX affine format; no GGUF type has this form.
 #define QUANT_AFFINE_TYPE(bits, group) (0x4D4C0000u | ((bits) << 8) | (group))
@@ -114,6 +120,8 @@
 #define QUANT_NVFP464_TYPE 0x4E563634u
 #define QUANT_MXFP8_TYPE 0x4D584638u
 #define QUANT_FP8128_TYPE 0x46503842u
+// An image descriptor's for MXFP4 planes by input (GGUF_FMT_BY_INPUT).
+#define QUANT_MXFP4_BY_INPUT_TYPE 0x4D584649u
 // The same for BF16's and F16's forms of 64-element blocks.
 #define QUANT_BF1664_TYPE 0x42463634u
 #define QUANT_F1664_TYPE 0x46313634u
@@ -226,7 +234,8 @@ inline constexpr bool quant_uniform_q4k(uint32_t scales, uint32_t mins, uint32_t
   return scales == 0x01010101u && mins == (m | (m >> 4) << 6) * 0x01010101u && upper == (1u | (m & 15u) << 4) * 0x01010101u;
 }
 #ifndef __METAL_VERSION__
-// The format of an id that may be GGUF_FMT_Q4K_UNIFORM or have GGUF_FMT_SPLIT or GGUF_FMT_LEADING, with their planes.
+// The format of an id that may be GGUF_FMT_Q4K_UNIFORM or have GGUF_FMT_SPLIT, GGUF_FMT_LEADING or GGUF_FMT_BY_INPUT,
+// with their planes.
 inline constexpr QuantFormat quant_planes(uint32_t id) {
   QuantFormat format = kQuantFormats[id & (GGUF_FMT_Q4K_UNIFORM - 1)];
   if (id == GGUF_FMT_Q4K_UNIFORM) format.meta_bytes = QUANT_UNIFORM_META_BYTES;
@@ -330,6 +339,10 @@ inline constexpr uint32_t quant_slot(uint32_t e) { return 8 * ((e >> 2) & 3) + 4
 
 // A plane tile holds one GGUF_TILE_COLUMNS column tile of every kernel, so any multiple of 64 rows starts on a tile.
 #define QUANT_TILE_ROWS 64u
+// The rows that one tile of an id's planes holds.
+inline constexpr uint32_t quant_plane_rows(uint32_t id) {
+  return id & GGUF_FMT_BY_INPUT ? QUANT_INPUT_ROWS : QUANT_TILE_ROWS;
+}
 
 // The columns a tensor must be a multiple of: a 64-input span of the activation tables, or a larger native block.
 inline constexpr uint32_t quant_column_unit(uint32_t block_elements) {

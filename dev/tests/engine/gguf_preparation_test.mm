@@ -1184,9 +1184,28 @@ struct Shape {
   uint32_t windows = 1;
 };
 
+// MXFP4 planes in the order of GGUF_FMT_BY_INPUT.
+Packed planesByInput(const Packed &planes, uint32_t rows, uint32_t K) {
+  Packed result = planes;
+  std::fill(result.w0.begin(), result.w0.end(), uint8_t{0});
+  const uint64_t groups = K / 32;
+  for (uint64_t n = 0; n < rows; ++n)
+    for (uint64_t g = 0; g < groups; ++g) {
+      const uint64_t unit = (n / QUANT_TILE_ROWS * groups + g) * QUANT_TILE_ROWS + n % QUANT_TILE_ROWS;
+      const uint64_t block = n / QUANT_INPUT_ROWS * groups + g, row = n % QUANT_INPUT_ROWS;
+      for (uint32_t e = 0; e < 32; ++e) {
+        const uint32_t slot = quant_slot(e);
+        const uint8_t code = planes.w0[unit * 16 + slot / 2] >> (4 * (slot % 2)) & 15;
+        result.w0[(block * 32 + e) * QUANT_INPUT_LINE_BYTES + row / 2] |= uint8_t(code << (4 * (row % 2)));
+      }
+      result.meta[block * QUANT_INPUT_ROWS + row] = planes.meta[unit];
+    }
+  return result;
+}
+
 // The planes of a tensor's rows against the CPU reference's. blockNvfp4: stored as llama.cpp's NVFP4 rows.
 void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, Fmt f, const Shape &shape,
-                 uint32_t seed, bool blockNvfp4 = false) {
+                 uint32_t seed, bool blockNvfp4 = false, bool byInput = false) {
   const QuantFormat &layout = kQuantFormats[f];
   const uint32_t windows = shape.windows, rows = shape.rows * windows, K = shape.K;
   const uint32_t stride = rowBytes(f, windows * K), windowBytes = rowBytes(f, K);
@@ -1200,14 +1219,15 @@ void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, 
       const auto at = ordered.begin() + uint64_t{row} * stride + uint64_t{window} * windowBytes;
       windowRows.insert(windowRows.end(), at, at + windowBytes);
     }
-  const Packed expected = repack(f, windowRows, rows, K, nullptr);
+  const Packed byRow = repack(f, windowRows, rows, K, nullptr);
+  const Packed expected = byInput ? planesByInput(byRow, rows, K) : byRow;
   const uint64_t plane0 = model::kWeightFileAlignment, plane1 = model::alignWeightOffset(plane0 + expected.w0.size());
   const uint64_t meta = layout.plane1_bytes ? model::alignWeightOffset(plane1 + expected.w1.size()) : plane1;
   const uint64_t bytes = model::alignWeightOffset(meta + expected.meta.size()) + model::kWeightFileAlignment;
   const std::string what = std::string("prepared ") + fmtName(f) + " rows=" + std::to_string(rows) +
                            " K=" + std::to_string(K) + (shape.order.from == UINT64_MAX ? "" : " permuted") +
                            (windows == 1 ? "" : " windows=" + std::to_string(windows)) +
-                           (blockNvfp4 ? " from llama.cpp NVFP4" : "");
+                           (blockNvfp4 ? " from llama.cpp NVFP4" : "") + (byInput ? " by input" : "");
   const auto inputPath = directory / "repack-source";
   try {
     // A safetensors file's 16-bit values may start between two words.
@@ -1226,6 +1246,7 @@ void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, 
     step.plane0 = plane0;
     step.plane1 = layout.plane1_bytes ? plane1 : 0;
     step.meta = meta;
+    step.byInput = byInput;
     for (uint32_t window = 0; window < windows; ++window) {
       model::gguf::TensorRows sources{"fixture", layout.ggml_type, 0, shape.rows, stride, shape.order, &source};
       sources.windows = windows;
@@ -1317,6 +1338,9 @@ void checkExecutor(MetalBackend &backend, const std::filesystem::path &directory
   // llama.cpp's NVFP4 rows that are not whole 256-element blocks (an expert down projection of 1152
   // inputs) as NVFP4's form of 64-element blocks.
   checkRepack(backend, directory, NVFP464, {256, 1152, {}}, 746, true);
+  // The second takes several repack steps.
+  for (const Shape &shape : {Shape{256, 256, {}}, Shape{20 * 768, 4096, {}}})
+    checkRepack(backend, directory, MXFP4, shape, 747, false, true);
 }
 
 // Chunk i is staged while chunk i - 1's command runs, and submitted after it. A stage that throws submits nothing more.

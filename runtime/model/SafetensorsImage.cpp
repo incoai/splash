@@ -295,7 +295,9 @@ public:
           throw WeightStoreError(sources.back().name + " is in another format than its layer's first expert");
       }
     }
-    Repack repack = image_.expertPlanes(gguf_format_of(sources.front().type), count * rows, columns, name);
+    const uint32_t format = gguf_format_of(sources.front().type);
+    const bool byInput = down && options_.downByInput && ops::moeByInput(geometry_.moeBlockShape(), format);
+    Repack repack = image_.expertPlanes(format, count * rows, columns, name, byInput);
     repack.sources = std::move(sources);
     image_.expertRepack(std::move(repack));
   }
@@ -685,7 +687,10 @@ private:
       part.scale.rowsPerValue /= source.windows;
       part.windows = source.windows;
       part.window = source.window;
-      Repack repack = image_.expertPlanes(gguf_format_of(part.type), experts * rows, columns, source.name);
+      const uint32_t format = gguf_format_of(part.type);
+      const bool byInput =
+          projection == 2 && options_.downByInput && ops::moeByInput(geometry_.moeBlockShape(), format);
+      Repack repack = image_.expertPlanes(format, experts * rows, columns, source.name, byInput);
       repack.sources.push_back(std::move(part));
       image_.expertRepack(std::move(repack));
       scales[projection] = expertScaleValues(source.name, experts);

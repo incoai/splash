@@ -1757,6 +1757,56 @@ void rankApart(std::vector<float> &input, const Model &m, std::mt19937 &rng) {
     }
 }
 
+// Planes by input. An 8-row tile's outputs are within the bound of fp64 and do not depend on the step's other rows; a
+// 32-row tile's are those of planes by row, bit for bit, but where these run a column tile. From one chunk and from
+// several.
+int downPlanesByInput(MetalBackend &backend) {
+  if (!splash::ops::moeByInput(kShape, MXFP4)) return 0;
+  std::mt19937 rng(179);
+  const Model rows = makeModel(backend, kShape, {Q4K, MXFP4, MXFP4, Q4K, Q4K, Q4K}, rng);
+  const Model inputs = downByInput(backend, rows);
+  const BlockMoeWeights chunked = chunkedWeights(backend, inputs, kMultiChunkFloorSlots, kMultiChunkSlots);
+  Buffers b = randomRows(backend, kMaximumRows, rng);
+  std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
+  Stats stats;
+  int failures = 0;
+  uint32_t compared = 0;
+  MoeRun widest;
+  const auto check = [&](bool same, const std::string &label, const char *what) {
+    if (!same) printf("  %s: %s FAIL\n", label.c_str(), what);
+    failures += !same;
+  };
+  for (const uint32_t count : {64u, 33u, 8u, 3u, 2u, 1u}) {
+    const MoePlan plan = MoE::plan(kShape, count, MoeConfig{MoeExpertTile::M8});
+    const std::string label = "by input, " + std::to_string(count) + " rows on 8-row tiles";
+    const MoeRun run = runPlan(backend, inputs, b, plan, products, stats, label);
+    if (widest.output.empty()) widest = run;
+    check(std::equal(run.output.begin(), run.output.end(), widest.output.begin()), label,
+          "a row's output depends on the step's other rows");
+    check(stepOutput(backend, b, chunked, plan) == run.output, label, "the output differs from one chunk's");
+  }
+  for (const uint32_t count : {kRaggedChunkRows, 33u, 16u}) {
+    const MoePlan plan = MoE::plan(kShape, count, MoeConfig{MoeExpertTile::M32});
+    const std::string label = "by input, " + std::to_string(count) + " rows on 32-row tiles";
+    const MoeRun run = runPlan(backend, inputs, b, plan, products, stats, label),
+                 byRow = runPlan(backend, rows, b, plan, products, stats, label + ", by row");
+    for (uint32_t r = 0; r < count; ++r) {
+      const auto column = byRow.column.begin() + uint64_t{r} * kRoutes;
+      if (std::find(column, column + kRoutes, true) != column + kRoutes) continue;
+      ++compared;
+      const auto at = uint64_t{r} * kHidden;
+      check(std::equal(run.output.begin() + at, run.output.begin() + at + kHidden, byRow.output.begin() + at), label,
+            "a row's output differs from planes by row");
+    }
+    check(stepOutput(backend, b, chunked, plan) == run.output, label, "the output differs from one chunk's");
+  }
+  check(compared, "by input", "no row ran staged tiles alone");
+  printf("mxfp4 down planes by input: 8-row tiles at 1-64 rows, 32-row tiles at 16-%u, errors at most %.1e of "
+         "sum|x w|, %u rows bitwise those of planes by row, one chunk and several %s\n",
+         kRaggedChunkRows, stats.downWorst, compared, failures ? "FAIL" : "ok");
+  return failures;
+}
+
 // Experts permuted across a floor chunk and elastic ones, their router rows, biases and scales with them, give the bits
 // of one chunk in its own order; Q5_K has a second plane.
 int chunkedSlots(MetalBackend &backend) {
@@ -2268,7 +2318,7 @@ int main(int argc, const char *argv[]) {
                            laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 61 of no lane", 96,
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}},
                                          wideTilePasses(backend).back()) +
-                           chunkedSlots(backend) + int8Experts(backend) +
+                           chunkedSlots(backend) + downPlanesByInput(backend) + int8Experts(backend) +
                            stagedTiles(backend, argv[1]) +
                            (floats ? entryValues(backend) : 0);
       if (failures) {

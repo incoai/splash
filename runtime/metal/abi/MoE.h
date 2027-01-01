@@ -109,6 +109,11 @@ inline uint32_t moe_chained_tile_words(uint32_t down_columns) {
   return 1u + down_columns;
 }
 
+// Threads of the down passes over planes by input (GGUF_FMT_BY_INPUT): an 8-row tile's compute QUANT_INPUT_ROWS outputs
+// of two rows, a 32-row tile's an output each.
+#define MOE_ACTIVE_THREADS 256u
+#define MOE_BY_INPUT_THREADS 128u
+
 // The tiles an expert pass runs (MoeTileCount).
 #define MOE_TILES_ALL 0u
 #define MOE_TILES_RESIDENT 1u

@@ -109,7 +109,7 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
       throw std::invalid_argument("streamed experts do not match the MoE shape");
     const QuantFormat &format = kQuantFormats[repack.format];
     const GgufPlaneBytes planes = ggufPlaneBytes(format, rows[z], columns[z]);
-    layout[z] = {repack.format, rows[z], columns[z], ggufRowBytes(format, columns[z]),
+    layout[z] = {repack.planes(), rows[z], columns[z], ggufRowBytes(format, columns[z]),
                  {planes.plane0, planes.plane1, planes.meta}, {}};
     if (const auto stored = storedPlanes(repack))
       for (size_t p = 0; p < 3; ++p) layout[z].stored[p] = (*stored)[p].rowBytes;
@@ -1333,7 +1333,9 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
         size.routed[z] = {{}, {}, {}, rows, columns, 0, GGUF_FMT_COUNT, ops::QuantizedSegment::Layout::Trellis,
                           projection.trellisCode, projection.rotIn, TRELLIS_OUTPUT_BLOCK};
       else
-        size.routed[z] = ops::QuantizedSegment::planes(projection.format, rows, columns, {}, {}, {});
+        size.routed[z] = ops::QuantizedSegment::planes(projection.format & ~GGUF_FMT_BY_INPUT, rows, columns, {}, {},
+                                                       {});
+      if (projection.format & GGUF_FMT_BY_INPUT) size.routed[z].codes = ops::QuantizedSegment::Codes::ByInput;
     }
     size.loadGroups = ops::MoE::expertLoadGroups(size.load);
     // plane1's region is meta's for a format without one. Only the floor's chunks take memory now.

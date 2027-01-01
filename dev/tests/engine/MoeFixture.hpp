@@ -3,7 +3,9 @@
 // A GGUF sparse MoE block for the MoE tests. Each test seeds its own generator, so that no test moves another's inputs.
 
 #include "GgufFormatReference.hpp"
+#include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/GgufRepack.h"
 #include "model/ExpertStore.hpp"
 #include "model/Model.hpp"
 #include "ops/MoE.hpp"
@@ -162,6 +164,26 @@ inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::
   gguf.chunks = splash::ops::residentExpertChunks(gguf);
   m.weights = gguf;
   return m;
+}
+// The model with its routed down planes by input, as gguf_repack writes them from the same native rows.
+inline Model downByInput(splash::metal::MetalBackend &backend, const Model &m) {
+  Model result = m;
+  splash::ops::QuantizedSegment &down = result.weights.down.routed;
+  const Tensor &t = m.routed[2];
+  const uint64_t groups = uint64_t{t.rows} * t.columns / 32, codes = groups * 16;
+  const splash::metal::MetalBuffer planes = zeros(backend, codes + groups, "gguf-by-input");
+  splash::metal::CommandGraph graph;
+  graph.add("gguf_repack", {upload(backend, t.native.data(), t.native.size(), "gguf-native"), planes},
+            GgufRepackParams{t.rows, t.columns, m.formats[2] | GGUF_FMT_BY_INPUT, uint32_t(t.native.size() / t.rows), 0,
+                             uint32_t(codes)},
+            {(groups + 255) / 256, 1, 1}, {256, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  down.plane0 = backend.view(planes, 0, codes);
+  down.meta = backend.view(planes, codes, groups);
+  down.codes = splash::ops::QuantizedSegment::Codes::ByInput;
+  result.routed[2].segment = down;
+  result.weights.chunks = splash::ops::residentExpertChunks(result.weights);
+  return result;
 }
 // Gate, up and down in f and the next two formats, the shared expert's in the three after them.
 inline std::array<gguf_reference::Fmt, 6> modelFormats(const splash::ops::MoeShape &shape, int f,

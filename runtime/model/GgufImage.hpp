@@ -145,8 +145,13 @@ struct Repack {
   uint64_t norms = 0;
   // Q4_K planes as GGUF_FMT_Q4K_UNIFORM's.
   bool uniform = false;
+  // MXFP4 planes as GGUF_FMT_BY_INPUT's.
+  bool byInput = false;
   [[nodiscard]] uint32_t planes() const noexcept {
-    return uniform ? GGUF_FMT_Q4K_UNIFORM : norms ? format | GGUF_FMT_SPLIT : format;
+    return uniform   ? GGUF_FMT_Q4K_UNIFORM
+           : norms   ? format | GGUF_FMT_SPLIT
+           : byInput ? format | GGUF_FMT_BY_INPUT
+                     : format;
   }
 };
 // Repacks of no image section, whose rows the store reads an expert at a time.
@@ -197,6 +202,8 @@ struct PlanOptions {
   // Whether the images' Q4_K tensors seem to hold only uniform blocks, by reading a few; `uniformQ4K` plans them so.
   std::function<bool(std::span<const Image> images)> seemUniformQ4K{};
   bool uniformQ4K = false;
+  // Whether the device's expert passes read planes by input (ops::moeReadsByInput).
+  bool downByInput = false;
 };
 
 // `plan`(options)'s images, with uniform Q4_K planes where all their Q4_K tensors take them.
@@ -286,15 +293,17 @@ public:
   void descriptor(uint32_t type, uint64_t rows, uint64_t columns, const QuantFormat &format,
                   const GgufPlaneBytes &bytes, const std::string &name);
   // The caller adds the sources before repack() takes it.
-  [[nodiscard]] Repack planes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name);
+  [[nodiscard]] Repack planes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name,
+                              bool byInput = false);
   void repack(Repack repack);
   // One tensor of the image for each run of `parts` of one type, as a projection's segments each hold one format.
   void gatheredPlanes(std::vector<TensorRows> parts, uint64_t columns);
   void trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
                bool routed = false);
   // Gate, up and down in this order, each of experts * N rows, an empty one for experts without a gate; a repack of no
-  // image section when experts stream.
-  [[nodiscard]] Repack expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name);
+  // image section when experts stream. byInput: a format's that takes it (ops::moeByInput).
+  [[nodiscard]] Repack expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name,
+                                    bool byInput = false);
   void expertRepack(Repack repack);
   // A section of F32 [3][experts], the scales of the experts' gate, up and down products.
   using ExpertScales = std::variant<TensorRows, std::vector<float>>;

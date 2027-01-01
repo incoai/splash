@@ -136,9 +136,10 @@ struct QuantizedSegment final {
   Layout layout = Layout::Rows;
   uint32_t trellisCode = 0, rotIn = 0, rotOut = 0;
   // Uniform: one coefficient pair a Q4_K block; plans and reductions stay Q4_K's. Split: a head's split planes, or
-  // (Leading) the first of them read alone.
+  // (Leading) the first of them read alone. ByInput: an ungated expert's down projection alone (moeByInput).
   enum class Codes : uint32_t {
-    Whole = 0, Uniform = GGUF_FMT_Q4K_UNIFORM, Split = GGUF_FMT_SPLIT, Leading = GGUF_FMT_LEADING
+    Whole = 0, Uniform = GGUF_FMT_Q4K_UNIFORM, Split = GGUF_FMT_SPLIT, Leading = GGUF_FMT_LEADING,
+    ByInput = GGUF_FMT_BY_INPUT
   };
   Codes codes = Codes::Whole;
   // Of split planes: fp32 [outputSize], as gguf_split_norms writes them.

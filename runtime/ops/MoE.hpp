@@ -123,6 +123,12 @@ struct MoeShape final {
   bool operator==(const MoeShape &) const = default;
 };
 
+// Whether a down projection of the format may load by input: an ungated expert's activation leaves most inputs 0.
+[[nodiscard]] constexpr bool moeByInput(const MoeShape &shape, uint32_t format) noexcept {
+  return !shape.gated() && !shape.sharedSlices && format == GGUF_FMT_MXFP4 &&
+         shape.hiddenSize % QUANT_INPUT_ROWS == 0 && shape.expertIntermediateSize % MOE_ACTIVE_THREADS == 0;
+}
+
 // routed: slots * N rows of K inputs. shared: slice s's rows are s * N on, or a down's column
 // window s, in a format of their own.
 struct BlockExpertProjection final {
@@ -175,10 +181,12 @@ private:
     uint32_t outputSize = 0;
     uint32_t inputSize = 0;
     uint32_t trellisCode = 0, rotIn = 0, rotOut = 0;
+    QuantizedSegment::Codes codes = QuantizedSegment::Codes::Whole;
     bool operator==(const Routed &) const = default;
   };
   [[nodiscard]] static Routed routedOf(const QuantizedSegment &segment) noexcept {
-    return {segment.formatId, segment.outputSize, segment.inputSize, segment.trellisCode, segment.rotIn, segment.rotOut};
+    return {segment.formatId, segment.outputSize, segment.inputSize, segment.trellisCode,
+            segment.rotIn,    segment.rotOut,     segment.codes};
   }
 
   // Shared by every copy; planes[k - 1] holds the first k chunks' views.

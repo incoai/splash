@@ -10,6 +10,7 @@
 #include "model/SparseRowStore.hpp"
 #include "model/WeightImages.hpp"
 #include "ops/KernelCalibration.hpp"
+#include "ops/KernelSelection.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -65,7 +66,8 @@ protected:
   ~TargetImages() = default;
 
   [[nodiscard]] gguf::PlanOptions planOptions() const noexcept {
-    return {.streamExperts = experts_.memoryBytes != 0, .streamTable = table_.cacheBytes != 0, .weights = weights_};
+    return {.streamExperts = experts_.memoryBytes != 0, .streamTable = table_.cacheBytes != 0, .weights = weights_,
+            .downByInput = ops::moeReadsByInput(ops::KernelCalibration::of(backend_.capabilities()))};
   }
   // The table whose rows stream; null for none.
   [[nodiscard]] const gguf::Image *tablePlan() const noexcept {

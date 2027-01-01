@@ -214,12 +214,13 @@ public:
     return {format, std::move(source)};
   }
 
-  void expertTensor(const std::string &name, uint64_t rows, uint64_t columns) {
+  void expertTensor(const std::string &name, uint64_t rows, uint64_t columns, bool down = false) {
     const GgufTensor *tensor = find(name, quantizedType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
     auto [format, source] = expertRows(*tensor, rows, columns);
-    Repack repack = image_.expertPlanes(format, rows, columns, name);
+    const bool byInput = down && options_.downByInput && ops::moeByInput(geometry_.moeBlockShape(), format);
+    Repack repack = image_.expertPlanes(format, rows, columns, name, byInput);
     repack.sources.push_back(std::move(source));
     image_.expertRepack(std::move(repack));
   }
@@ -249,7 +250,7 @@ public:
         image_.expertRepack(std::move(repack));
       }
     }
-    expertTensor(downName, experts * hidden, width);
+    expertTensor(downName, experts * hidden, width, true);
     image_.expertScales(experts, {expertScale(unfused ? gateName : fusedName, experts),
                                   expertScale(unfused ? upName : fusedName, experts), expertScale(downName, experts)});
   }
@@ -853,12 +854,13 @@ void ImageBuilder::descriptor(uint32_t type, uint64_t rows, uint64_t columns, co
   image_.fills.push_back({section(encoded.size()), {encoded.begin(), encoded.end()}});
 }
 
-Repack ImageBuilder::planes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name) {
+Repack ImageBuilder::planes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name, bool byInput) {
   Repack result = tiledRepack(format, rows, columns, name);
   result.uniform = uniformQ4K_ && format == GGUF_FMT_Q4K;
+  result.byInput = byInput;
   const QuantFormat layout = quant_planes(result.planes());
   const GgufPlaneBytes bytes = ggufPlaneBytes(layout, rows, columns);
-  descriptor(layout.ggml_type, rows, columns, layout, bytes, name);
+  descriptor(byInput ? QUANT_MXFP4_BY_INPUT_TYPE : layout.ggml_type, rows, columns, layout, bytes, name);
   result.plane0 = section(bytes.plane0);
   result.plane1 = bytes.plane1 ? section(bytes.plane1) : 0;
   result.meta = section(bytes.meta);
@@ -903,14 +905,17 @@ void ImageBuilder::trellis(const std::string &name, const OqhProjection &source,
                             section(d->plane0Bytes), section(d->plane1Bytes), section(d->metaTotalBytes)});
 }
 
-Repack ImageBuilder::expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name) {
-  if (!streamExperts_) return planes(format, rows, columns, name);
+Repack ImageBuilder::expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name,
+                                  bool byInput) {
+  if (!streamExperts_) return planes(format, rows, columns, name, byInput);
   // As planes() lays its sections out.
   const GgufPlaneBytes bytes = ggufPlaneBytes(kQuantFormats[format], rows, columns);
   const uint64_t descriptorBytes = GgufTensorDescriptor{}.encode().size();
   for (const uint64_t section : {descriptorBytes, bytes.plane0, bytes.plane1, bytes.meta})
     if (section) residentCursor_ = alignWeightOffset(residentCursor_) + section;
-  return tiledRepack(format, rows, columns, name);
+  Repack result = tiledRepack(format, rows, columns, name);
+  result.byInput = byInput;
+  return result;
 }
 
 void ImageBuilder::expertRepack(Repack repack) {
