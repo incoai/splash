@@ -265,6 +265,28 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
       if (j == 0) *((device float *)meta) = 1.0f;
       break;
     }
+    case GGUF_FMT_BF12: {
+      // `word`: a value's fp16 exponent and seven bits of its significand, or its multiple of 2^-21 under exponent 0.
+      device const ushort *values = (device const ushort *)blk;
+      int top = 1;
+      for (uint e = 0; e < 256; ++e) top = max(top, int(values[e] >> 7 & 255));
+      uchar high[32], low[32];
+      for (uint e = 0; e < 32; ++e) {
+        const uint v = values[32 * j + e], exponent = v >> 7 & 255;
+        const int code = int(exponent) - top + 15;
+        uint word = uint(code) << 7 | (v & 127);
+        if (code < 1) word = exponent && code > -9 ? ((128 | (v & 127)) + (1u << -code)) >> (1 - code) : 0;
+        high[quant_slot(e)] = v >> 15 << 7 | word >> 4;
+        low[quant_slot(e)] = word & 15;
+      }
+      for (uint c = 0; c < 4; ++c)
+        for (uint i = 0; i < 8; ++i) out0[8 * c + i / 4 * 4 + i / 2 % 2 + i % 2 * 2] = high[8 * c + i];
+      for (uint c = 0; c < 4; ++c)
+        for (uint i = 0; i < 4; ++i)   // byte i: nibbles 2i and 2i + 1, of pair f's first weight at f, second at f + 4
+          out1[4 * c + i] = low[8 * c + (2 * i % 4) * 2 + i / 2] | low[8 * c + (2 * i % 4 + 1) * 2 + i / 2] << 4;
+      if (j == 0) *((device float *)meta) = as_type<float>(uint(top) << 23);
+      break;
+    }
     case GGUF_FMT_IQ3XXS: {   // {d, qs[64], signs and scales[32]}: entry t covers elements 4t..4t+3
       const uint2 q = gguf_words_at(blk + 2 + 8 * j);
       *(device packed_uint3 *)out0 = uint3(gguf_byte_turns(q.x, q.y), gguf_byte_turns(q.x >> 16, q.y >> 16),

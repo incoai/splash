@@ -18,6 +18,7 @@
 #include "model/WeightLayout.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/KernelSelection.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -991,7 +992,7 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
     };
     // A head of random values, BF16 then F16, loads under auto as Q8_0, its planned rows those
     // gguf_reference::quantizeQ8_0 writes from the values, and under original in its own format, its planned
-    // rows its values as stored.
+    // rows its values as stored. BF16's planes are of 12 bits where the device's projections read those.
     std::mt19937 rng(11);
     std::normal_distribution<float> weight(0.0f, 0.02f);
     using splash::model::gguf::Float16Weights;
@@ -1008,10 +1009,13 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
             const std::string name = std::string("a ") + (float16 ? "F16" : "BF16") + " head" +
                                      (q8 ? " under q8" : " as published");
             const uint32_t format = q8 ? GGUF_FMT_Q80 : float16 ? GGUF_FMT_F16 : GGUF_FMT_BF16;
+            const auto calibration = splash::ops::KernelCalibration::of(backend.capabilities());
+            const bool packs = format == GGUF_FMT_BF16 && splash::ops::projectionsReadBf12(calibration);
+            const uint32_t loaded = packs ? GGUF_FMT_BF12 : format;
             require(segmentFormats(std::get<Qwen3_8Weights>(
                                        loadModel(backend, root, descriptor, {.weights = weights}).target)
-                                       .logitsProjection) == std::vector<uint32_t>{format},
-                    name + " did not load in " + kQuantFormats[format].name);
+                                       .logitsProjection) == std::vector<uint32_t>{loaded},
+                    name + " did not load in " + kQuantFormats[loaded].name);
             const splash::model::SafetensorsCheckpoint checkpoint(root / "target");
             const std::vector<splash::model::gguf::Image> images = splash::model::safetensors::planImages(
                 checkpoint, target, splash::model::safetensors::normStorage(checkpoint, target), {.weights = weights});

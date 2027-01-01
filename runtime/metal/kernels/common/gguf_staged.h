@@ -58,6 +58,9 @@ inline void dequant_chunk(typename F::Chunk q, DequantCoef k, threadgroup half2 
     const uint2 v = F::values(q);
     lo = half4(float4(quant_e4m3_word(v.x)) * k.s.x);
     hi = half4(float4(quant_e4m3_word(v.y)) * k.s.y);
+  } else if constexpr (F::Id == GGUF_FMT_BF12) {
+    lo = half4(float4(as_type<half4>(uint2(F::halves(q, 0), F::halves(q, 1)))) * k.s.x);
+    hi = half4(float4(as_type<half4>(uint2(F::halves(q, 2), F::halves(q, 3)))) * k.s.y);
   } else if constexpr (F::Kind == QuantFloat16) {   // the values times s in float, then to half
     typedef vec<typename F::Value, 2> V2;
     const uint4 v = F::values(q);

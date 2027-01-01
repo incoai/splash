@@ -2371,6 +2371,7 @@ void splitVisibility(MetalBackend &backend, const Linear &linear, LinearTile til
 
 // ---------------------------------------------------------------- token gather
 // Each value is the bf16 rounding of GGML's fp32 value, for repeated tokens and in rows of no whole native block.
+// A table's rows stay as stored, so BF12's are BF16's.
 void tokenGather(MetalBackend &backend) {
   constexpr uint32_t kVocabulary = 64, kHidden = 1024;
   const std::vector<uint32_t> tokens{kVocabulary - 1, 0, 17, 17, 42, 3, kVocabulary - 1, 29, 8};
@@ -2389,7 +2390,7 @@ void tokenGather(MetalBackend &backend) {
     std::vector<float> values(kHidden);
     size_t differ = 0;
     for (size_t r = 0; r < tokens.size(); ++r) {
-      rowValues(f, native.data() + size_t(tokens[r]) * rowBytes(f, kHidden), kHidden, values.data());
+      rowValues(f == BF12 ? BF16 : f, native.data() + size_t(tokens[r]) * rowBytes(f, kHidden), kHidden, values.data());
       for (uint32_t k = 0; k < kHidden; ++k) differ += got[r * kHidden + k] != floatToBf16(values[k]);
     }
     if (differ) fail(std::string(fmtName(f)) + " gather: " + std::to_string(differ) + " values differ from bf16(GGML)");

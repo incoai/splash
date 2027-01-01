@@ -31,6 +31,7 @@ enum Fmt : int {
            PQ20 = GGUF_FMT_PQ20, NVFP4 = GGUF_FMT_NVFP4, FP8 = GGUF_FMT_FP8, Q50 = GGUF_FMT_Q50, Q51 = GGUF_FMT_Q51,
            BF16 = GGUF_FMT_BF16, F16 = GGUF_FMT_F16, Q20 = GGUF_FMT_Q20, NVFP464 = GGUF_FMT_NVFP464,
            MXFP8 = GGUF_FMT_MXFP8, BF1664 = GGUF_FMT_BF1664, F1664 = GGUF_FMT_F1664, FP8128 = GGUF_FMT_FP8128,
+           BF12 = GGUF_FMT_BF12,
            FMT_COUNT = GGUF_FMT_COUNT };
 inline constexpr Fmt Q4KU = Fmt(GGUF_FMT_Q4K_UNIFORM);
 inline const char *fmtName(uint32_t f) { return f == Q4KU ? "q4ku" : kQuantFormats[f].name; }
@@ -75,7 +76,7 @@ inline uint16_t f2h(float f) { __fp16 h = (__fp16)f; uint16_t u; memcpy(&u, &h, 
 inline float h2f(uint16_t u) { __fp16 h; memcpy(&h, &u, 2); return (float)h; }
 // BF16's and F16's rows are two bytes a value at any K, any other format's whole native blocks.
 inline uint32_t rowBytes(Fmt f, uint32_t K) {
-  if (f == BF16 || f == F16 || f == BF1664 || f == F1664) return K * 2;
+  if (f == BF16 || f == F16 || f == BF1664 || f == F1664 || f == BF12) return K * 2;
   const QuantFormat &i = kQuantFormats[f];
   return K / i.block_elements * i.block_bytes;
 }
@@ -205,9 +206,15 @@ inline std::vector<uint8_t> quantizeQ8_0(const std::vector<float> &x) {
   return blocks;
 }
 
+// The largest power of two in a block of 256 BF16 values.
+inline float bf12Scale(const uint8_t *block) {
+  int top = 1;
+  for (int k = 0; k < 256; ++k) { uint16_t x; memcpy(&x, block + 2 * k, 2); top = std::max(top, x >> 7 & 255); }
+  return std::ldexp(1.0f, top - 127);
+}
 // Whether a format holds 16-bit float values, BF16 or F16 (either form), and whether they are bf16's.
-inline bool float16(Fmt f) { return f == BF16 || f == F16 || f == BF1664 || f == F1664; }
-inline bool bfloat16(Fmt f) { return f == BF16 || f == BF1664; }
+inline bool float16(Fmt f) { return f == BF16 || f == F16 || f == BF1664 || f == F1664 || f == BF12; }
+inline bool bfloat16(Fmt f) { return f == BF16 || f == BF1664 || f == BF12; }
 // Normal draws in the format's magnitudes; every 61st BF16 value lies below half's normal range.
 template <class Scale>
 std::vector<uint8_t> makeFloat16Native(Fmt f, uint32_t N, uint32_t K, std::mt19937 &rng, Scale scale) {
@@ -369,7 +376,7 @@ inline std::uniform_real_distribution<float> scaleRange(Fmt f) {
     case NVFP4: case NVFP464: return std::uniform_real_distribution<float>(0.000008f, 0.00006f);
     case FP8: case FP8128: case MXFP8: return std::uniform_real_distribution<float>(0.00002f, 0.00012f);
     // The scale whose quantized values a 16-bit tensor's take (makeFloat16Native).
-    case BF16: case F16: case BF1664: case F1664: return std::uniform_real_distribution<float>(0.001f, 0.004f);
+    case BF16: case F16: case BF1664: case F1664: case BF12: return std::uniform_real_distribution<float>(0.001f, 0.004f);
     case FMT_COUNT: break;
   }
   unknownFormat(f);
@@ -418,7 +425,7 @@ inline void packXxsWord(uint32_t native, uint8_t *dst) {
 // The grid value (-1, 0 or 1) of element k of a kIQ1SGrid entry.
 inline int iq1Value(uint32_t entry, int k) { return int((entry >> (8 * (k % 4) + 4 * (k / 4))) & 0xF) - 1; }
 // reference values (llama.cpp dequantize_row_* semantics) + plane bytes for group g of one row
-inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uint8_t p0[64], uint8_t p1[8]) {
+inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uint8_t p0[64], uint8_t p1[16]) {
   const QuantFormat &fi = kQuantFormats[f];
   const uint8_t *blk = row + (g * 32 / fi.block_elements) * fi.block_bytes;
   const uint32_t j = (g * 32 % fi.block_elements) / 32;
@@ -601,6 +608,20 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
       }
       return;
     }
+    case BF12: {   // values over the block's largest power of two g, to 2^-21 or eight significant bits
+      const float g = bf12Scale(blk);
+      for (int k = 0; k < 32; ++k) {
+        uint16_t x; memcpy(&x, blk + 2 * (32 * j + k), 2);
+        const float v = splash::test::bf16ToFloat(x) / g, a = std::fabs(v);
+        const uint32_t word = a < 0x1p-14f ? uint32_t(std::floor(a * 0x1p21f + 0.5f)) : uint32_t(f2h(a)) >> 3;
+        vals[k] = std::copysign(h2f(uint16_t(word << 3)), v) * g;
+        const int slot = quant_slot(k), chunk = slot / 8, pair = slot % 8 / 2, second = slot % 2;
+        p0[8 * chunk + pair / 2 * 4 + pair % 2 + 2 * second] = uint8_t(x >> 15 << 7 | word >> 4);
+        uint8_t &low = p1[4 * chunk + (pair + 4 * second) / 2];
+        low = pair % 2 ? uint8_t((low & 15) | (word & 15) << 4) : uint8_t((low & 0xF0) | (word & 15));
+      }
+      return;
+    }
     case Q40: case Q41: case MXFP4: {
       const uint8_t *qs = blk + fi.meta_bytes;
       uint16_t d16, m16 = 0; memcpy(&d16, blk, 2); if (f == Q41) memcpy(&m16, blk + 2, 2);
@@ -715,13 +736,14 @@ inline void metaPack(Fmt f, const uint8_t *row, uint32_t unit, uint8_t *dst) {
     case BF16: case F16: case BF1664: case F1664: {   // the repack's g
       const float g = 1.0f; memcpy(dst, &g, 4); return;
     }
+    case BF12: { const float g = bf12Scale(blk); memcpy(dst, &g, 4); return; }
     case FMT_COUNT: break;
   }
   unknownFormat(f);
 }
 // GGML's fp32 values of one native row of K weights.
 inline void rowValues(Fmt f, const uint8_t *row, uint32_t K, float *values) {
-  uint8_t p0[64], p1[8];
+  uint8_t p0[64], p1[16];
   for (uint32_t g = 0; g < K / 32; ++g) groupPack(f, row, g, values + g * 32, p0, p1);
 }
 struct Packed { std::vector<uint8_t> w0, w1, meta; };
@@ -738,7 +760,7 @@ inline Packed repack(Fmt f, const std::vector<uint8_t> &native, uint32_t N, uint
   for (uint32_t n = 0; n < N; ++n) {
     const uint8_t *row = native.data() + (size_t)n * rb;
     for (uint32_t g = 0; g < G; ++g) {
-      float vals[32]; uint8_t p0[64], p1[8];
+      float vals[32]; uint8_t p0[64], p1[16];
       groupPack(f, row, g, vals, p0, p1);
       memcpy(p.w0.data() + quant_tile_index(n, g, G) * fi.plane0_bytes, p0, fi.plane0_bytes);
       if (fi.plane1_bytes) memcpy(p.w1.data() + quant_tile_index(n, g, G) * fi.plane1_bytes, p1, fi.plane1_bytes);
