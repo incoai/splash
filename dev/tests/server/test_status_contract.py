@@ -393,6 +393,10 @@ class StatusRouteTests(HarnessTestCase):
         self.assertGreater(before["started_at"], 0)
         self.assertLessEqual(before["started_at"], time.time())
 
+    def test_status_says_what_the_served_model_was_prepared_from(self):
+        target = {"files": ["model-F16.gguf"], "weights": "auto"}
+        self.assertEqual(self.harness(target=target).get("/status")["target"], target)
+
     def test_vision_capability_is_advertised_by_status_and_models(self):
         for vision, modalities in ((True, ["text", "image", "pdf"]), (False, ["text"])):
             with self.subTest(vision=vision):

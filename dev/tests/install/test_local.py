@@ -773,6 +773,70 @@ class LocalModelTest(unittest.TestCase):
             self.assertEqual(prepared[key], installed[key], key)
         self.assertEqual(prepared["sources"]["draft"], installed["sources"]["draft"])
 
+    def test_a_target_is_described_without_the_folders_of_a_local_one(self):
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            GGUF_REPO, "a" * 40, lambda root: self.gguf(root / "model-Q4_K_M.gguf")
+        )
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        chosen = selection(self.root, GGUF_REPO + ":Q4_K_M", language_only=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            upstream.prepare(chosen)
+        draft = draft_dir(self.root / "draft", MOE)
+        file = self.gguf(self.root / "mine" / "model-Q4_K_M.gguf")
+        folder = self.root / "mlx-model"
+        mlx_target(folder, DENSE)
+        for prepared, repo, revision, kind, files in (
+            (chosen.link, GGUF_REPO, "a" * 40, "gguf", ["model-Q4_K_M.gguf"]),
+            (self.prepare(file, draft), file.name, None, "gguf", [file.name]),
+            (
+                self.prepare(
+                    folder, draft_dir(self.root / "dense", DENSE), language_only=True
+                ),
+                "mlx-model",
+                None,
+                "mlx-affine",
+                sorted(path.name for path in folder.glob("*.safetensors")),
+            ),
+        ):
+            with self.subTest(repo=repo):
+                described = assembly.target(prepared, "original")
+                self.assertEqual(
+                    described,
+                    {
+                        "repo": repo,
+                        "revision": revision,
+                        "format": kind,
+                        "files": files,
+                        "weights": "original",
+                        "weights_converted": False,
+                    },
+                )
+                self.assertNotIn(str(self.root), json.dumps(described))
+
+    def test_a_target_s_weights_are_converted_where_auto_changes_any(self):
+        prepared = self.prepare(
+            self.gguf(self.root / "model-F16.gguf"), draft_dir(self.root / "draft", MOE)
+        )
+        record = assembly.recorded(prepared)
+        for changes, mode, converted in (
+            (True, "auto", True),
+            (False, "auto", False),
+            (None, "auto", None),
+            (True, "original", False),
+        ):
+            with (
+                self.subTest(changes=changes, mode=mode),
+                mock.patch.object(
+                    assembly,
+                    "recorded",
+                    return_value=record | {"quantizable_weights": changes},
+                ),
+            ):
+                described = assembly.target(prepared, mode)
+                self.assertEqual(described["weights"], mode)
+                self.assertIs(described["weights_converted"], converted)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -212,6 +212,7 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
+        target=None,
     ):
         # What the engine reported when it became ready. A relaunch may lower the context: read max_context for that.
         served = backend.runtime.capabilities
@@ -243,6 +244,8 @@ class Frontend:
         self.backend = backend
         # The loaded model, which /status reports even when clients use an alias.
         self.model = model
+        # What it was prepared from (assembly.target).
+        self.target = target
         names = tuple(served_model_names)
         if announce_served_name and not names:
             raise ValueError("announce_served_name needs a served model name")
@@ -341,6 +344,7 @@ class Frontend:
     def status(self):
         status = self.backend.status()
         status["capabilities"] = {"max_context_tokens": self.max_context}
+        status["target"] = self.target
         status["vision"] = self.vision
         status["input_modalities"] = self.input_modalities
         status["reasoning_switch"] = self.reasoning_switch

@@ -760,6 +760,8 @@ started.
 
 | Field | Meaning |
 | --- | --- |
+| `target.repo`, `revision`, `format`, `files` | What the served model was prepared from: the Hub repository and commit, `gguf` or `mlx-affine`, and the names of its weight files. A local model has its own file's or folder's name, never its path, and a `null` revision. |
+| `target.weights`, `weights_converted` | The [`--weights`](models.md#16-bit-weights) mode, and whether it loaded any weight otherwise than the files store it, as `auto` does an F16 file's projections in Q8_0; `null` where the installation does not say. |
 | `identity.kv.format`, `identity.cache.cached_states`, `identity.cache.activations` | The precision served: `--kv-format`, `--cached-states` (`none` for a model without recurrent states) and `--activations`. |
 | `identity.kv.target_model_sha256`, `identity.cache.loaded_model_layout_sha256` | Digests of the weights as they loaded, which differ between the two `--weights` of a [16-bit model](models.md#16-bit-weights). |
 | `identity.cache.rope_scaling` | YaRN of a `--max-context` past 256K: `type`, `factor`, `original_context_tokens`; else `null`. |
