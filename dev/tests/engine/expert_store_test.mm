@@ -2363,6 +2363,136 @@ int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &di
   return ok ? 0 : 1;
 }
 
+// NVFP4 interleaved row-pair gate/up (windows=2, window=0/1, sharing one
+// staging read per expert) beside NVFP464 down (windows=1), as Inkling-2-Mini's
+// release checkpoint stores routed experts (w13_weight / w2_weight, g = 1).
+int streamedNvfp4Interleaved(MetalBackend &backend, const std::filesystem::path &directory) {
+  std::mt19937 rng(409);
+  const MoeShape shape{2304, 16, 4, 1152};
+  const std::array<Fmt, 6> formats{NVFP4, NVFP4, NVFP464, NVFP4, NVFP4, NVFP464};
+  Model m = makeModel(backend, shape, formats, rng);
+  for (size_t p = 0; p < 3; ++p) {
+    setTensorScales(m.routed[p].native, m.formats[p], m.routed[p].columns, [](uint32_t) { return 1.0f; });
+    m.routed[p].segment = planeSegment(
+        backend, m.formats[p], repack(m.formats[p], m.routed[p].native, m.routed[p].rows, m.routed[p].columns,
+                                      &m.routed[p].values),
+        m.routed[p].rows, m.routed[p].columns);
+  }
+  m.weights.gate.routed = m.routed[0].segment;
+  m.weights.up.routed = m.routed[1].segment;
+  m.weights.down.routed = m.routed[2].segment;
+  m.weights.chunks = splash::ops::residentExpertChunks(m.weights);
+
+  auto nvfp4Planes = [](Fmt f, const std::vector<uint8_t> &native) {
+    const QuantFormat &qf = kQuantFormats[f];
+    const uint32_t scaleBytes = qf.meta_bytes - 4;
+    const uint32_t codesBytes = qf.block_bytes - qf.meta_bytes;
+    std::array<std::vector<uint8_t>, 2> out;
+    for (size_t at = 0; at < native.size(); at += qf.block_bytes) {
+      const uint8_t *blk = native.data() + at;
+      out[1].insert(out[1].end(), blk, blk + scaleBytes);
+      out[0].insert(out[0].end(), blk + qf.meta_bytes, blk + qf.meta_bytes + codesBytes);
+    }
+    return out;
+  };
+  const auto gateP = nvfp4Planes(NVFP4, m.routed[0].native);
+  const auto upP = nvfp4Planes(NVFP4, m.routed[1].native);
+  const auto downP = nvfp4Planes(NVFP464, m.routed[2].native);
+  const uint64_t totalW13Rows = m.routed[0].rows;
+  const uint64_t w13CodeRow = gateP[0].size() / totalW13Rows;
+  const uint64_t w13ScaleRow = gateP[1].size() / totalW13Rows;
+  std::vector<uint8_t> w13Codes(totalW13Rows * 2 * w13CodeRow);
+  std::vector<uint8_t> w13Scales(totalW13Rows * 2 * w13ScaleRow);
+  for (uint64_t r = 0; r < totalW13Rows; ++r) {
+    std::memcpy(w13Codes.data() + (2 * r) * w13CodeRow, gateP[0].data() + r * w13CodeRow, w13CodeRow);
+    std::memcpy(w13Codes.data() + (2 * r + 1) * w13CodeRow, upP[0].data() + r * w13CodeRow, w13CodeRow);
+    std::memcpy(w13Scales.data() + (2 * r) * w13ScaleRow, gateP[1].data() + r * w13ScaleRow, w13ScaleRow);
+    std::memcpy(w13Scales.data() + (2 * r + 1) * w13ScaleRow, upP[1].data() + r * w13ScaleRow, w13ScaleRow);
+  }
+  std::vector<uint8_t> bytes;
+  auto append = [&](const std::vector<uint8_t> &v) {
+    const uint64_t off = bytes.size();
+    bytes.insert(bytes.end(), v.begin(), v.end());
+    return off;
+  };
+  const uint64_t offW13Codes = append(w13Codes);
+  const uint64_t offW13Scales = append(w13Scales);
+  const uint64_t offW2Codes = append(downP[0]);
+  const uint64_t offW2Scales = append(downP[1]);
+  const std::filesystem::path path = directory / "nvfp4_interleaved.bin";
+  splash::test::writeFile(path, bytes);
+  auto source = std::make_shared<splash::model::WeightSource>(path);
+  std::array<splash::model::SourceTensor, 4> tensors;
+  tensors[0] = {source.get(), "U8", {}, offW13Codes, w13Codes.size()};
+  tensors[1] = {source.get(), "F8_E4M3", {}, offW13Scales, w13Scales.size()};
+  tensors[2] = {source.get(), "U8", {}, offW2Codes, downP[0].size()};
+  tensors[3] = {source.get(), "F8_E4M3", {}, offW2Scales, downP[1].size()};
+
+  splash::model::gguf::StreamedExperts experts;
+  for (size_t p = 0; p < 3; ++p) {
+    const Tensor &t = m.routed[p];
+    const Fmt f = m.formats[p];
+    splash::model::gguf::Repack &repack = experts.projections[p];
+    repack.format = f;
+    repack.rows = t.rows;
+    repack.columns = t.columns;
+    splash::model::gguf::TensorRows tr{"experts-" + std::to_string(p),
+                                       kQuantFormats[f].ggml_type,
+                                       0,
+                                       t.rows,
+                                       rowBytes(f, t.columns) * (p < 2 ? 2u : 1u),
+                                       {},
+                                       source.get(),
+                                       {p < 2 ? &tensors[0] : &tensors[2], p < 2 ? &tensors[1] : &tensors[3], nullptr},
+                                       splash::model::gguf::RowOrigin::Safetensors};
+    tr.windows = p < 2 ? 2u : 1u;
+    tr.window = p == 1 ? 1u : 0u;
+    repack.sources.push_back(std::move(tr));
+  }
+  StreamedBlocks blocks;
+  blocks.blocks = {experts, experts};
+  blocks.sources = source;
+  blocks.checks = {[file = source.get()] { file->checkUnchanged(); }};
+
+  int failures = 0;
+  for (size_t p = 0; p < 3; ++p) {
+    const auto sp = splash::model::storedPlanes(experts.projections[p]);
+    if (!sp || (*sp)[0].windows != (p < 2 ? 2u : 1u) || (*sp)[0].window != (p == 1 ? 1u : 0u)) {
+      printf("  NVFP4 interleaved: projection %zu storedPlanes invalid FAIL\n", p);
+      ++failures;
+    }
+  }
+  const uint64_t slots = shape.experts + 3;
+  ExpertStore store(backend, blocks, shape, storeOptions(arenaBytes(m, slots) + kSpareBytes, blocks, shape));
+  growToCap(store);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  Buffers b;
+  const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, 27),
+                            prefillStep(shape, kMaximumRows), decodeStep(shape, 3), prefillStep(shape, 9),
+                            shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64)};
+  for (const StepPlan &step : plans)
+    for (uint32_t block = 0; block < 2; ++block) {
+      const bool prefill = !step.lanes;
+      if (block == 0 || prefill) freshRows(backend, b, shape, rng);
+      const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+      const std::vector<uint16_t> got = runWeights(backend, streamed[block], b, step);
+      if (got != want) {
+        printf("  NVFP4 interleaved %s rows=%u block %u: output differs FAIL\n",
+               prefill ? "prefill" : "decode", step.plan.rows(), block);
+        ++failures;
+      } else if (!slotsHoldTheirExperts(m, streamed[block], b, step.plan)) {
+        printf("  NVFP4 interleaved %s rows=%u block %u: slot planes differ FAIL\n",
+               prefill ? "prefill" : "decode", step.plan.rows(), block);
+        ++failures;
+      }
+    }
+  printf("%-26s streamed decode B1-4, prefill 9/27/64/263 (w13 windows=2 shared staging + w2 NVFP464): bitwise the "
+         "resident experts' %s\n",
+         "NVFP4/NVFP464 (w13)", failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2410,6 +2540,7 @@ int main(int argc, const char *argv[]) {
                                   {{IQ3XXS, false}, {IQ2S, false}, {MXFP4, true}});
       failures += streamedUnionLoads(backend, kUngatedExperts, directory.path());
       failures += integerExpertsReadOnce(backend, directory.path());
+      failures += streamedNvfp4Interleaved(backend, directory.path());
       for (const auto &[rows, decode] : {std::pair{32u, false}, {32u, true}, {33u, false}, {257u, false}})
         failures += streamedLateReadAhead(backend, directory.path(), rows, decode);
       if (failures) {

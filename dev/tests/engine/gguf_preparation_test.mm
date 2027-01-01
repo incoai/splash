@@ -1669,7 +1669,7 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
                 windowHolds(windowStep.meta, windowed.meta),
             name + ": planes of its two column windows");
     }
-    // NVFP4 and permuted rows are built, the others read as stored.
+    // Permuted rows are built; affine, MXFP4, MXFP8, and unit-scale NVFP4 rows are read as stored.
     model::gguf::Repack exact = step;
     exact.rows = rows;
     const auto stored = model::storedPlanes(exact);
@@ -1679,12 +1679,9 @@ void checkMlxSources(MetalBackend &backend, const std::filesystem::path &directo
       plane.file->readFile(plane.offset, read);
       return read == bytes;
     };
-    if (f == gguf_reference::NVFP4)
-      check(!stored, name + ": no planes read as stored");
-    else
-      check(stored && fileHolds((*stored)[0], tensor.weight) && fileHolds((*stored)[1], tensor.scales) &&
-                (tensor.affine() ? fileHolds((*stored)[2], tensor.biases) : !(*stored)[2].rowBytes),
-            name + ": its planes as the checkpoint stores them");
+    check(stored && fileHolds((*stored)[0], tensor.weight) && fileHolds((*stored)[1], tensor.scales) &&
+              (tensor.affine() ? fileHolds((*stored)[2], tensor.biases) : !(*stored)[2].rowBytes),
+          name + ": its planes as the checkpoint stores them");
     exact.sources.front().order = {0, 1, 1, 1};
     check(!model::storedPlanes(exact), name + ": permuted rows have no stored planes");
     // By value: MLX writes an mxfp4 code of -0 as -0, the kernels as +0.
