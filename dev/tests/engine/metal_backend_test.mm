@@ -2469,6 +2469,74 @@ TEST(HostStepCheckBoundsOutlastItsDelays) {
                     " ms, before its release after " + std::to_string(kSpinCheckDelays[spin] * 1e3) + " ms");
 }
 
+// A command's second part may name the end of host work its dispatches read
+// (Command::ready). It runs once, on the submitting thread, while the first
+// part runs and before anything of the second does, whether or not a host
+// step splits the part. Where it fails, the command was its first part alone
+// and its submission throws the reason. Nothing else takes one.
+TEST(SecondPartReadsWhatItsHostWorkWrote) {
+    MetalBackend backend(metallib);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t)), source = sharedBuffer(backend, sizeof(uint32_t)),
+                copy = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    auto *written = static_cast<volatile uint32_t *>(source.contents());
+    auto *seen = static_cast<volatile uint32_t *>(copy.contents());
+    *value = 0;
+    *written = 0;
+    *seen = 0;
+    const uint32_t count = 1, one = 1;
+    const std::vector<ComputeDispatch> first(1, addition(buffer, count, one));
+    const std::vector<ComputeDispatch> second{
+        {"test_copy_u32", {{0, source}, {1, copy}}, {{2, &count, sizeof(count)}}, {1, 1, 1}, {1, 1, 1}},
+        addition(buffer, count, one)};
+    const std::vector<EventStep> steps{{1, {}, 0, EventStep::Kind::Host, [] {}}};
+    const std::thread::id submitting = std::this_thread::get_id();
+    uint32_t before = 0, runs = 0;
+    bool here = false, ranAhead = false, held = false;
+    const auto ready = [&] {
+        ++runs;
+        here = std::this_thread::get_id() == submitting;
+        ranAhead = waitFor([&] { return *value == before + 1; }, std::chrono::seconds(5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        held = *value == before + 1 && *seen == before;
+        *written = before + 2;
+    };
+    for (const bool split : {false, true}) {
+        before = *value, runs = 0, here = ranAhead = held = false;
+        (void)backend
+            .submitCommandPartsAsync(Command{first, {}},
+                                     [&] {
+                                         return Command{second, split ? std::span<const EventStep>(steps)
+                                                                      : std::span<const EventStep>(),
+                                                        ready};
+                                     })
+            .wait();
+        require(runs == 1 && here && ranAhead && held,
+                "a second part's host work did not end once, beside the first part and before the second");
+        require(*value == before + 2 && *seen == before + 2, "a second part did not read what its host work wrote");
+    }
+    before = *value;
+    rejects(
+        [&] {
+            (void)backend.submitCommandPartsAsync(Command{first, {}}, [&] {
+                return Command{second, {}, [] { throw std::runtime_error("the host's work failed"); }};
+            });
+        },
+        "the host's work failed", "a second part whose host work failed was submitted");
+    require(backend.healthy() && !backend.commandInFlight() && *value == before + 1 && *seen == before,
+            "a second part whose host work failed ran, or its first part did not");
+    constexpr const char *kRefused = "only a command's second part ends host work of its own";
+    rejects([&] { (void)backend.submitCommandAsync(Command{first, {}, ready}); }, kRefused,
+            "a whole command with host work of its own was submitted");
+    rejects(
+        [&] {
+            (void)backend.submitCommandPartsAsync(Command{first, {}, ready}, [&] { return Command{second, {}}; });
+        },
+        kRefused, "a first part with host work of its own was submitted");
+    require(backend.healthy() && !backend.commandInFlight() && *value == before + 1,
+            "a refused command ran or held the backend");
+}
+
 // The first host step runs before submission returns.
 TEST(EarlyBuffersRunWhileTheRestEncodes) {
     constexpr uint32_t kDispatchesAfter = 20000;
@@ -2968,6 +3036,145 @@ TEST(TailMetalCannotEncodeIsLeftOut) {
     const size_t logged = log.find("Metal left a command's tail out (unable to create Metal command buffer)");
     require(logged != std::string::npos && log.find("Metal left a command's tail", logged + 1) == std::string::npos,
             "a tail left out was not logged once, with why: " + log);
+}
+
+// The rest of the command that is to continue a tail (submitCommandPartsAsync's
+// `kept`) is encoded behind it and does not run until submitKeptAsync commits
+// it: then right behind the tail, on what the host wrote since, as one
+// submission, with a tail and a rest of its own. Let go of, with its tail, for
+// a rest built then, or as a table's reach changes, it never runs. One built
+// wrong throws once its command ended, and leaves the tail; one Metal gives no
+// buffer or encoder is left out, and leaves the tail too.
+TEST(KeptRests) {
+    constexpr uint32_t kTailDispatches = 256;
+    MetalBackend backend(metallib);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t)), seen = sharedBuffer(backend, sizeof(uint32_t)),
+                input = sharedBuffer(backend, sizeof(uint32_t)), read = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    auto *atRest = static_cast<volatile uint32_t *>(seen.contents());
+    auto *given = static_cast<volatile uint32_t *>(input.contents());
+    auto *taken = static_cast<volatile uint32_t *>(read.contents());
+    *value = 0;
+    *atRest = 0;
+    *given = 0;
+    *taken = 0;
+    const uint32_t count = 1, one = 1;
+    const auto copy = [&](const MetalBuffer &from, const MetalBuffer &to) {
+        return ComputeDispatch{
+            "test_copy_u32", {{0, from}, {1, to}}, {{2, &count, sizeof(count)}}, {1, 1, 1}, {1, 1, 1}};
+    };
+    const std::vector<ComputeDispatch> part(1, addition(buffer, count, one)),
+        tail(kTailDispatches, addition(buffer, count, one)),
+        rest{copy(buffer, seen), copy(input, read), addition(buffer, count, one)};
+    const auto partPart = [&] { return Command{part, {}}; };
+    const auto tailPart = [&] { return Command{tail, {}}; };
+    const auto restPart = [&] { return Command{rest, {}}; };
+    // A command of two dispatches, its tail and the rest that continues it.
+    const auto submit = [&] {
+        (void)backend.submitCommandPartsAsync(Command{part, {}}, partPart, {}, tailPart, false, {}, restPart).wait();
+    };
+    uint32_t expected = 0;
+    const uint64_t submitted = BackendInstrumentation::submittedCommands(backend);
+    submit();
+    expected += 2 + kTailDispatches;
+    require(backend.keepsRest() && backend.tailFollows() != 0 && !backend.commandInFlight(),
+            "a command kept no rest behind its tail, or held the gate with it");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(*atRest == 0 && *taken == 0, "a kept rest ran before it was submitted");
+    // Submitted: behind the tail, on the host's latest input; and again, as
+    // the command that keeps the next one's.
+    for (uint32_t round = 1; round <= 3; ++round) {
+        *given = 40 + round;
+        const bool last = round == 3;
+        const CommandTiming timing =
+            backend
+                .submitKeptAsync({}, last ? std::function<Command()>() : tailPart,
+                                 last ? std::function<Command()>() : restPart)
+                .wait();
+        require(*atRest == expected && *taken == 40 + round && timing.gpuSeconds > 0.0 &&
+                    BackendInstrumentation::submittedCommands(backend) == submitted + 1 + round &&
+                    backend.keepsRest() == !last && (backend.tailFollows() != 0) == !last,
+                "a kept rest did not run behind its tail on what the host wrote before it went, as one submission");
+        expected += 1 + (last ? 0 : kTailDispatches);
+    }
+    require(*value == expected, "a chain of kept rests ran other work than its own");
+    rejects([&] { (void)backend.submitKeptAsync(); }, "the backend keeps no rest of a command",
+            "a rest was submitted twice");
+    // Let go of: with its tail, waited for by hand, by a command that does not
+    // continue it, or by a release of memory; and alone, by a rest built in
+    // its place or by a table whose reach changed. It never ran.
+    MetalBuffer released = sharedBuffer(backend, sizeof(uint32_t)), table = sharedBuffer(backend, sizeof(uint64_t)),
+                reached =
+                    backend.allocateBuffer(sizeof(uint32_t), BufferStorage::Shared, "reached", BufferReach::Addressed);
+    const auto dropped = [&](const std::string &how, const std::function<void()> &drop, uint32_t ran, bool keepsTail) {
+        submit();
+        expected += 2 + kTailDispatches;
+        const uint32_t before = *atRest;
+        drop();
+        expected += ran;
+        require(!backend.keepsRest() && (backend.tailFollows() != 0) == keepsTail,
+                how + " kept the rest, or the wrong tail");
+        backend.settleTail();
+        require(*value == expected && *atRest == before && backend.healthy() && !backend.commandInFlight(),
+                "a rest let go of by " + how + " ran");
+    };
+    dropped("a wait for its tail", [&] { backend.settleTail(); }, 0, false);
+    dropped("another command", [&] { (void)backend.submitCommandAsync(part).wait(); }, 1, false);
+    dropped("a release of memory", [&] { backend.releaseMemory(released); }, 0, false);
+    dropped("a rest built in its place",
+            [&] { (void)backend.submitCommandPartsAsync(Command{part, {}}, partPart, {}, {}, true).wait(); }, 2, false);
+    dropped("a table's new reach", [&] { backend.setTableReach(table, std::span(&reached, 1)); }, 0, true);
+    // Built wrong.
+    const std::vector<EventStep> step{{1, {}, 0, EventStep::Kind::Host, [] {}}};
+    const std::vector<std::pair<std::function<Command()>, std::string>> wrongRests{
+        {[]() -> Command { throw std::runtime_error("no rest"); }, "no rest"},
+        {[&] { return Command{part, step}; }, "the rest kept for a tail has no event steps and no host work"},
+        {[&] { return Command{part, {}, [] {}}; }, "the rest kept for a tail has no event steps and no host work"},
+        {[] { return Command{}; }, "Metal command must contain a dispatch"}};
+    for (const auto &[wrongRest, reason] : wrongRests) {
+        rejects(
+            [&] {
+                (void)backend.submitCommandPartsAsync(Command{part, {}}, partPart, {}, tailPart, false, {}, wrongRest);
+            },
+            reason, "a rest built wrong (" + reason + ") was left out");
+        expected += 2 + kTailDispatches;
+        require(!backend.keepsRest() && backend.tailFollows() != 0 && backend.healthy() && !backend.commandInFlight(),
+                "a rest built wrong (" + reason + ") was kept, lost its tail or left the backend unhealthy");
+        (void)backend.submitCommandPartsAsync(Command{part, {}}, partPart, {}, {}, true).wait();
+        expected += 2;
+        require(*value == expected, "the command after a rest built wrong (" + reason + ") did not continue the tail");
+    }
+    // Left out: the command, its second part and its tail take three buffers
+    // and three encoders.
+    id<MTLCommandBuffer> command = [[MTLCreateSystemDefaultDevice() newCommandQueue] commandBuffer];
+    const std::string log = capturedStderr([&] {
+        for (const bool noEncoder : {false, true}) {
+            if (noEncoder) {
+                encodersLeft = 3;
+                MethodReplacement encoders(command, @selector(computeCommandEncoder),
+                                           reinterpret_cast<IMP>(encoderUntilExhausted));
+                originalEncoderAfterCommit = encoders.original;
+                submit();
+            } else {
+                MethodReplacement buffers([MTLCreateSystemDefaultDevice() newCommandQueue], @selector(commandBuffer),
+                                          reinterpret_cast<IMP>(limitedCommandBuffer));
+                originalQueueCommandBuffer = buffers.original;
+                commandBuffersLeft = 3;
+                submit();
+                commandBuffersLeft = -1;
+            }
+            expected += 2 + kTailDispatches;
+            require(!backend.keepsRest() && backend.tailFollows() != 0 && backend.healthy(),
+                    std::string("a rest Metal gave no ") + (noEncoder ? "encoder" : "buffer") +
+                        " was kept, or took its tail with it: " + backend.unhealthyReason());
+            (void)backend.submitCommandPartsAsync(Command{part, {}}, partPart, {}, {}, true).wait();
+            expected += 2;
+            require(*value == expected, "the command after a rest left out did not continue the tail");
+        }
+    });
+    const size_t logged = log.find("Metal left a command's tail out");
+    require(logged != std::string::npos && log.find("Metal left a command's tail", logged + 1) == std::string::npos,
+            "a rest left out was not logged once: " + log);
 }
 
 // The work after it still runs. A `timed` that throws leaves its command's result alone.
