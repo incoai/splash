@@ -44,7 +44,8 @@ class GeneratedTurns:
     """The turns generated here, each cut after every tag that may open a call, so that
     one changed call leaves the parts before it. A part is found by the text up to
     its end, but for whitespace beside a tag, a close that the template adds, an empty
-    block of reasoning that it leaves out and how a call's object is spaced."""
+    block of reasoning that it leaves out and differences in spacing and whole-number
+    notation in a call's JSON arguments."""
 
     # Tokens for as much KV as a full SSD cache holds: a turn that goes before its KV
     # costs the conversation the KV past it.
@@ -288,8 +289,8 @@ class GeneratedTurns:
 
     def _trimmed(self, texts):
         """`texts` and the tags between them, trimmed but for an argument's value, which
-        the API returns and the template writes as it is, and a call's object, which a
-        client may space otherwise."""
+        the API returns and the template writes as it is. A client may reformat
+        whitespace and whole numbers in a call's JSON object."""
         return [
             text
             if before == self.value
@@ -303,9 +304,21 @@ class GeneratedTurns:
         return self.backend.decode(tokens, skip_special_tokens=False)
 
 
+def _replay_value(value):
+    # A client may send 120000.0 back as 120000. Beyond the safe integer
+    # range a double can round distinct integers to the same value.
+    if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
+        return int(value)
+    if isinstance(value, dict):
+        return {key: _replay_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_replay_value(item) for item in value]
+    return value
+
+
 def _object(text):
     try:
-        return json_codec.dumps(json_codec.loads(text))
+        return json_codec.dumps(_replay_value(json_codec.loads(text)))
     except ValueError:
         return text.strip()
 
