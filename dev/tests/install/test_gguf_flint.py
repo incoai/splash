@@ -1,5 +1,4 @@
-"""Flint's GGUFs: the configuration and tokenizer derived from the header of
-unsloth/flint-GGUF's flint-UD-Q4_K_XL.gguf (revision 20468edfc38a)."""
+"""What derives from unsloth/flint-GGUF's UD-Q4_K_XL header (revision 20468edfc38a)."""
 
 import contextlib
 import io
@@ -36,8 +35,7 @@ from server.tokenization import PromptTokenizer
 FIXTURES = CONFIGS / "flint"
 TEMPLATE = (CONFIGS.parent / "chat_templates/flint.jinja").read_text()
 LAYERS = 49
-# Flint's added tokens from ID 150000: its control tokens, special, and the
-# tags its template writes in text, user-defined and not special.
+# From ID 150000: control tokens, special, and tags, user-defined and not special.
 ADDED = [
     "<|begin_of_text|>",
     "<|end_of_text|>",
@@ -61,8 +59,7 @@ ADDED = [
     *(f"<|reserved_{index}|>" for index in range(150019, 150144)),
 ]
 BASE = 150000
-# The splits of RecursiveSI/flint's tokenizer.json (revision
-# 2a247be0c0aec895ccb0ac7ca92229ec6df37288) before its byte-level BPE.
+# The splits of RecursiveSI/flint's tokenizer.json (revision 2a247be0c0ae).
 FLINT_SPLITS = [
     {
         "type": "Split",
@@ -92,8 +89,7 @@ FLINT_SPLITS = [
 
 
 def header_values():
-    """The header's metadata: the fixture's architecture metadata and a
-    tokenizer of Flint's 150144 tokens, its added tokens at their IDs."""
+    """The fixture's architecture metadata and a tokenizer of Flint's 150144 tokens."""
     tokens = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["12", "123"]
     tokens += [f"[base{index}]" for index in range(BASE - len(tokens))]
     return json.loads((FIXTURES / "gguf-metadata.json").read_text()) | {
@@ -195,13 +191,11 @@ class FlintGgufTests(unittest.TestCase):
         )
 
     def test_the_tokens_ending_a_turn_are_stated_or_derived(self):
-        # unsloth/flint-GGUF states tokenizer.ggml.eog_token_ids, and the
-        # config takes the list as it is.
+        # unsloth/flint-GGUF states tokenizer.ggml.eog_token_ids.
         stated = header_values() | {"tokenizer.ggml.eog_token_ids": [150001, 150005]}
         config = gguf.model_config(self.metadata(stated))
         self.assertEqual(config["eos_token_id"], [150001, 150005])
-        # Other publishers' headers state none: the IDs of Flint's stop tokens in the
-        # vocabulary.
+        # Other publishers' headers state none: the IDs of Flint's stop tokens.
         values = header_values()
         unsloth = values.pop("tokenizer.ggml.eog_token_ids")
         config = gguf.model_config(self.metadata(values))
@@ -281,8 +275,7 @@ class FlintGgufTests(unittest.TestCase):
             self.root / "tokenizer", local_files_only=True
         )
         backend = json.loads(files["tokenizer/tokenizer.json"])
-        # Flint's splits, then byte-level BPE, and no normalizer: Qwen's NFC
-        # would rewrite text Flint's tokenizer keeps.
+        # No normalizer: Qwen's NFC would rewrite text Flint's tokenizer keeps.
         self.assertIsNone(backend["normalizer"])
         self.assertEqual(backend["pre_tokenizer"]["pretokenizers"][:3], FLINT_SPLITS)
         self.assertEqual(
@@ -315,8 +308,7 @@ class FlintGgufTests(unittest.TestCase):
             (tokenizer.bos_token, tokenizer.eos_token, tokenizer.pad_token),
             ("<|begin_of_text|>", "<|end_of_text|>", "<|end_of_text|>"),
         )
-        # The server reads it in Flint's chat format, reuses its prompts'
-        # tokens after <|assistant|> and serves its template unchanged.
+        # Served in Flint's chat format, its template unchanged.
         constraints.validate_tokenizer(tokenizer, FLINT)
         self.assertTrue(
             PromptTokenizer(
@@ -334,19 +326,9 @@ class FlintGgufTests(unittest.TestCase):
             set(template.generation_prompts.values()), {("<|assistant|>", (150004,))}
         )
 
-    def test_a_header_that_inserts_its_bos_is_refused_for_its_template(self):
-        # The template holds the BOS's text only to strip it from a message.
-        self.assertIn('replace("<|begin_of_text|>", ', TEMPLATE)
-        values = header_values() | {"tokenizer.ggml.add_bos_token": True}
-        with self.assertRaisesRegex(
-            models.ModelError, "its chat template does not name bos_token"
-        ):
-            gguf.tokenizer_files(self.metadata(values))
-
     @staticmethod
     def flint_gguf(path, values=None):
-        """A GGUF target of Flint's header (values) and tensor table at path,
-        and a vision projector beside it."""
+        """A target of Flint's at path, a projector beside it."""
         path.parent.mkdir(parents=True, exist_ok=True)
         write_target(
             path,

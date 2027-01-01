@@ -1,24 +1,31 @@
 """The tokens generated for replies that a client sends back as text: the tokenizer may
 split that text otherwise, and the prompt would then miss the cached KV."""
 
+import hmac
 import os
 import re
-import struct
 import sys
 import threading
 from array import array
 from dataclasses import dataclass
 from hashlib import blake2b
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from . import json_codec
 from .diagnostics import print_status
 from .errors import write_all
 from .lru import LRUCache
 
 # Begins the replies file; the number is the version of what follows.
-_HEADER = b"Splash replies 1\n"
+_HEADER = b"Splash replies 2\n"
 
-# A turn's key and token count, before its tokens of four bytes each.
-_RECORD = struct.Struct("<16sI")
+# A record is the length of its rest, a nonce, and a turn's key and tokens, of four bytes
+# each, enciphered.
+_LENGTH_BYTES = 4
+_NONCE_BYTES = 12
+_KEY_BYTES = 16
 
 # Resident bytes of a cache entry beside its key and value.
 _ENTRY_BYTES = 240
@@ -27,7 +34,7 @@ _ENTRY_BYTES = 240
 @dataclass(frozen=True)
 class OpenTurn:
     """The turn that a prompt leaves open: a digest of the salt and of the text through
-    its first tag, and the tokens past that; None where the model writes the tag."""
+    the tag it starts after, and the tokens past that; None where the model writes the tag."""
 
     before: object
     tokens: array | None
@@ -36,25 +43,15 @@ class OpenTurn:
 class GeneratedTurns:
     """The turns generated here, each cut after every tag that may open a call, so that
     one changed call leaves the parts before it. A part is found by the text up to
-    its end, but for whitespace beside a tag and a close that the template adds."""
+    its end, but for whitespace beside a tag, a close that the template adds, an empty
+    block of reasoning that it leaves out and how a call's object is spaced."""
 
     # Tokens for as much KV as a full SSD cache holds: a turn that goes before its KV
     # costs the conversation the KV past it.
     BUDGET_BYTES = 32 << 20
 
-    def __init__(self, tokenizer, added, quote, opening, stops, closes, call, value):
-        self.backend = tokenizer.backend_tokenizer
-        self.names = {token_id: text for text, token_id in added.items()}
-        self.quote = quote
-        self.opening = opening
-        self.tag = max(filter(opening.startswith, added), key=len, default="")
-        self.enabled = bool(self.tag) and all(stop in added for stop in stops)
-        self.tag_id = added.get(self.tag)
-        self.stop_ids = frozenset(map(added.get, stops))
-        self.stops = re.compile("|".join(map(re.escape, stops)))
-        self.closes = closes
-        self.call, self.call_id = call, added.get(call)
-        self.value = value
+    def __init__(self, tokenizer, added, quote, chat_format=None):
+        self.enabled = False
         self.kept = LRUCache(self.BUDGET_BYTES)
         self.place = lambda: None
         # The file that place() named last, whose turns are in `kept` too.
@@ -62,6 +59,25 @@ class GeneratedTurns:
         # The last use of the file failed, so it lacks turns that it should hold.
         self.failed = False
         self.lock = threading.Lock()
+        if chat_format is None:
+            return
+        self.backend = tokenizer.backend_tokenizer
+        self.names = {token_id: text for text, token_id in added.items()}
+        self.quote = quote
+        # A turn starts past the tag that opens it, or past the last message before it.
+        self.opening = "" if chat_format.turn_follows else chat_format.turn_openings[1]
+        tag = max(filter(self.opening.startswith, added), key=len, default="")
+        self.tags = chat_format.turn_follows or (tag,)
+        stops = chat_format.stop_tokens
+        self.enabled = all(each in added for each in (*self.tags, *stops))
+        self.tag_ids = frozenset(map(added.get, self.tags))
+        self.stop_ids = frozenset(map(added.get, stops))
+        self.stops = re.compile("|".join(map(re.escape, stops)))
+        self.closes = chat_format.implied_closes
+        syntax = chat_format.call_syntax
+        self.call, self.call_id = syntax.call_tag, added.get(syntax.call_tag)
+        self.value = syntax.value_open
+        self.object = syntax.name_close if syntax.arguments == "object" else None
 
     def digest(self, text, end, salt, known=None):
         """The digest of the salt and of `text` up to `end`, a tag's end, and `end`. It
@@ -77,12 +93,12 @@ class GeneratedTurns:
         lacks the format's tags or reads others. Quotes in `text` are already marked."""
         if not self.enabled:
             return None
-        start = text.rfind(self.opening) + len(self.tag)
-        if start < len(self.tag) or self.stops.search(text, start):
-            text += self.tag
+        start = self._last(text)
+        if start is None or self.stops.search(text, start):
+            text += self.tags[0]
             return OpenTurn(self.digest(text, len(text), salt, known)[0], None)
         begun = len(tokens)
-        while begun and tokens[begun - 1] != self.tag_id:
+        while begun and tokens[begun - 1] not in self.tag_ids:
             begun -= 1
         if not begun:
             return None
@@ -91,7 +107,7 @@ class GeneratedTurns:
     def keep(self, turn, generated):
         tokens = array("I", turn.tokens or ())
         tokens.extend(generated)
-        if turn.tokens is None and (not tokens or tokens.pop(0) != self.tag_id):
+        if turn.tokens is None and (not tokens or tokens.pop(0) not in self.tag_ids):
             return
         if tokens and tokens[-1] in self.stop_ids:
             tokens.pop()
@@ -115,15 +131,9 @@ class GeneratedTurns:
         cuts a text at the template's tags, each between the texts beside it."""
         if not self.kept:
             return
-        at = max(0, begin - len(self.tag))
-        while (at := text.find(self.opening, at)) >= 0:
-            start = at + len(self.tag)
-            stop = self.stops.search(text, start)
-            if stop is None:
-                return
-            at = stop.end()
+        for start, stop in self._turns(text, begin):
             known = self.digest(text, start, salt, known)
-            texts = split(text[start : stop.start()])
+            texts = split(text[start:stop])
             digest, first = known[0].copy(), 0
             calls = (i for i in range(1, len(texts), 2) if texts[i] == self.call)
             for last in (*calls, len(texts)):
@@ -141,9 +151,36 @@ class GeneratedTurns:
                     yield start, end, tokens
                 first, start = last + 1, end
 
-    def persist(self, place):
-        """Keep the turns in the file that place() names too, and take back those in it.
-        place() returns None without a persistent cache."""
+    def _last(self, text, begin=0, end=None):
+        """Where the last turn that starts from `begin` to `end` does, or None."""
+        starts = []
+        for tag in self.tags:
+            at = text.rfind(self.opening or tag, max(0, begin - len(tag)), end)
+            if at >= 0:
+                starts.append(at + len(tag))
+        return max(starts, default=None)
+
+    def _turns(self, text, begin):
+        """The start and end of each turn from `begin` on."""
+        if not self.opening:
+            for stop in self.stops.finditer(text, begin):
+                if (start := self._last(text, begin, stop.start())) is not None:
+                    yield start, stop.start()
+                begin = stop.end()
+            return
+        [tag] = self.tags
+        at = max(0, begin - len(tag))
+        while (at := text.find(self.opening, at)) >= 0:
+            start = at + len(tag)
+            if (stop := self.stops.search(text, start)) is None:
+                return
+            yield start, stop.start()
+            at = stop.end()
+
+    def persist(self, place, key):
+        """Keep the turns in the file that place() names too, under a key made from `key`,
+        and take back those in it. place() returns None without a persistent cache."""
+        self.cipher = AESGCM(hmac.digest(key, b"splash replies", "sha256"))
         self.place = place
         self.follow()
 
@@ -171,14 +208,21 @@ class GeneratedTurns:
         try:
             with _opened(self.path) as file:
                 data, at = file.read(), 0
-                while at + _RECORD.size <= len(data):
-                    key, count = _RECORD.unpack_from(data, at)
-                    end = at + _RECORD.size + 4 * count
-                    if not count or end > len(data):
+                while at < len(data):
+                    nonce = at + _LENGTH_BYTES
+                    turn = nonce + _NONCE_BYTES
+                    end = nonce + int.from_bytes(data[at:nonce], "little")
+                    if end > len(data):
                         break
-                    self._put(key, array("I", data[at + _RECORD.size : end]))
+                    try:
+                        plain = self.cipher.decrypt(
+                            data[nonce:turn], data[turn:end], None
+                        )
+                    except (InvalidTag, ValueError):
+                        break
+                    self._put(plain[:_KEY_BYTES], array("I", plain[_KEY_BYTES:]))
                     at = end
-                # A turn that a crash cut short would hide every later one.
+                # What a crash cut short, or another key wrote, would hide every later turn.
                 if at < len(data):
                     file.truncate(len(_HEADER) + at)
         except OSError as error:
@@ -189,7 +233,7 @@ class GeneratedTurns:
         self.kept.put(key, tokens, size)
 
     def _append(self, parts):
-        written = b"".join(_record(*part) for part in parts)
+        written = b"".join(self._record(*part) for part in parts)
         try:
             with _opened(self.path) as file:
                 size = file.seek(0, os.SEEK_END)
@@ -201,11 +245,18 @@ class GeneratedTurns:
                     or size + len(written) > 2 * self.BUDGET_BYTES
                 ):
                     file.truncate(len(_HEADER))
-                    written = b"".join(_record(*turn) for turn in self.kept.items())
+                    written = b"".join(
+                        self._record(*turn) for turn in self.kept.items()
+                    )
                 write_all(file, written)
             self.failed = False
         except OSError as error:
             self._lost(error)
+
+    def _record(self, key, tokens):
+        nonce = os.urandom(_NONCE_BYTES)
+        rest = nonce + self.cipher.encrypt(nonce, key + tokens.tobytes(), None)
+        return len(rest).to_bytes(_LENGTH_BYTES, "little") + rest
 
     def _lost(self, error):
         if not self.failed:
@@ -237,14 +288,26 @@ class GeneratedTurns:
 
     def _trimmed(self, texts):
         """`texts` and the tags between them, trimmed but for an argument's value, which
-        the API returns and the template writes as it is."""
+        the API returns and the template writes as it is, and a call's object, which a
+        client may space otherwise."""
         return [
-            text if before == self.value else text.strip()
+            text
+            if before == self.value
+            else _object(text)
+            if before and before == self.object
+            else text.strip()
             for before, text in zip((None, *texts), texts)
         ]
 
     def _decode(self, tokens):
         return self.backend.decode(tokens, skip_special_tokens=False)
+
+
+def _object(text):
+    try:
+        return json_codec.dumps(json_codec.loads(text))
+    except ValueError:
+        return text.strip()
 
 
 def _opened(path):
@@ -264,10 +327,6 @@ def _opened(path):
 
 def _private(path, flags):
     return os.open(path, flags | os.O_NOFOLLOW, 0o600)
-
-
-def _record(key, tokens):
-    return _RECORD.pack(key, len(tokens)) + tokens.tobytes()
 
 
 def _bytes(text):

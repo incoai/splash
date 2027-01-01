@@ -1,5 +1,4 @@
-"""The projectors an installation of Muse Glimmer 1.5 selects and reads: its
-publisher's, of Q4_1 and Q8_0 matrices, and others' of the same tower."""
+"""The projectors an installation of Muse Glimmer 1.5 selects and reads."""
 
 import contextlib
 import io
@@ -25,8 +24,7 @@ from dev.tests.installer_fixtures import (
 )
 from install import assembly, families, gguf, hub, local, models, upstream
 
-# meta-models/Muse-Glimmer-1.5-30B-GGUF's files: its target, a DFlash draft of
-# it in GGUF and its projector.
+# Its publisher's files: its target, a DFlash draft in GGUF and its projector.
 GGUF_REPO = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
 TARGET = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
 DRAFT = "dflash-" + TARGET
@@ -48,8 +46,7 @@ BF16 = retyped(Q4_1="BF16", Q8_0="BF16")
 F16 = retyped(Q4_1="F16", Q8_0="F16", BF16="F16")
 Q8_0 = retyped(Q4_1="Q8_0")
 Q4_K = retyped(Q4_1="Q4_K")
-# The converter's earlier form for 1.0's tower and 1.5's alike: one patch embedding that
-# sums the two frames'.
+# The converter's earlier form: one patch embedding that sums the two frames'.
 SUMMED = (
     metadata(**{"clip.vision.projector_type": "muse-glimmer"}),
     [entry for entry in BF16 if entry[0] != "v.patch_embd.weight.1"],
@@ -63,8 +60,7 @@ class MuseGlimmerProjectorTests(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
 
     def repository(self, projectors, name="repository", *, target=False):
-        """A directory that reads as GGUF_REPO, headers alone, with projectors (file
-        name: tensor table, or header and table)."""
+        """GGUF_REPO's headers alone, with `projectors`."""
         root = self.root / name
         root.mkdir()
         if target:
@@ -78,8 +74,7 @@ class MuseGlimmerProjectorTests(unittest.TestCase):
         return hub.Repository.local_directory(root)
 
     def test_its_publisher_s_projector_is_read_by_its_weight_types(self):
-        # Its blocks' matrices in Q4_1 and Q8_0, its projector in BF16 and the
-        # rest in F32: a Q4_1 projector, by its types, whatever its name says.
+        # A Q4_1 projector by its types, whatever its name says.
         misnamed = "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"
         repo = self.repository({INT4: tensors(), misnamed: tensors()})
         for name in (INT4, misnamed):
@@ -88,8 +83,7 @@ class MuseGlimmerProjectorTests(unittest.TestCase):
             self.assertEqual(len(header.tensors), 810)
 
     def test_its_publisher_s_repository_installs_its_projector(self):
-        # Of the repository's three files, the projector is the one named
-        # mmproj; the family's tower takes it, and other towers do not.
+        # The family's tower takes the one named mmproj, and other towers do not.
         repo = self.repository({INT4: tensors()}, target=True)
         name, header = upstream.select_vision(repo, MUSE)
         self.assertEqual(
@@ -148,8 +142,7 @@ class MuseGlimmerProjectorTests(unittest.TestCase):
                 self.assertEqual(upstream.select_vision(repo, MUSE)[0], chosen)
 
     def test_local_files_take_its_publisher_s_projector(self):
-        # A local GGUF target of the family takes the projector named for it
-        # (local._projector), which another family's refuses.
+        # A local target takes the projector named for it.
         repo = self.repository({INT4: tensors()})
         mmproj = repo.file(INT4)
         self.assertEqual(local._projector(mmproj, repo, MUSE)[0], INT4)
@@ -158,8 +151,8 @@ class MuseGlimmerProjectorTests(unittest.TestCase):
             re.escape(
                 f"{mmproj} (clip: BF16, F32, Q4_1, Q8_0, projector type "
                 "muse-glimmer-1.5) is not a vision projector Splash loads for "
-                "Qwen3.8-27B, a qwen3vl_merger vision projector of BF16, F32 or "
-                "F16 weights"
+                "Qwen3.8-27B, a qwen3vl_merger vision projector of BF16, F32, "
+                "F16 or Q8_0 weights"
             ),
         ):
             local._projector(mmproj, repo, families.named("Qwen3.8-27B"))
@@ -260,7 +253,8 @@ class MuseGlimmerProjectorTests(unittest.TestCase):
         self.assertTrue(upstream._lacks_tower(chosen, record))
         text = selection(self.root, repo, language_only=True)
         self.assertFalse(upstream._lacks_tower(text, record))
-        record["tower_sources"] = families.TOWER_SOURCES
+        # As 1.9.2 recorded it, whose Muse Glimmer and Inkling 2 towers read as much.
+        record["tower_sources"] = 2
         self.assertFalse(upstream._lacks_tower(chosen, record))
 
     def test_local_files_install_its_publisher_s_projector(self):

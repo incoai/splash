@@ -24,13 +24,6 @@ static inline void gguf_store_pairs(thread const uchar *slots, device uchar *dst
     ((device uint *)dst)[c] = word;
   }
 }
-// Group j of a format that keeps its native bytes; the block's meta unit is copied once, with group 0.
-static inline void gguf_copy_native(device const uchar *blk, uint j, constant QuantFormat &f, uint at0, uint at1,
-                                    uint atMeta, device uchar *out0, device uchar *out1, device uchar *meta) {
-  for (uint i = 0; i < f.plane0_bytes; ++i) out0[i] = blk[at0 + f.plane0_bytes * j + i];
-  for (uint i = 0; i < f.plane1_bytes; ++i) out1[i] = blk[at1 + f.plane1_bytes * j + i];
-  if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[atMeta + i];
-}
 // Four consecutive 4-bit codes, at bits 0, 8, 16 and 24 of x, as a pair word holds them.
 static inline uint gguf_nibble_pairs(uint x) {
   return (x & 0xFu) | ((x >> 12) & 0xF0u) | ((x << 8) & 0xF0000u) | ((x >> 4) & 0xF00000u);
@@ -90,21 +83,41 @@ static inline void gguf_repack_nibbles(device const uchar *codes, uint j, device
   for (uint e = 0; e < 32; ++e) lo[quant_slot(e)] = (codes[16 * j + e / 2] >> (4 * (e % 2))) & 15;
   gguf_store_bits(lo, 4, out0);
 }
+// Bytes that start on a halfword.
+static inline uint gguf_word_at(device const uchar *p) {
+  return as_type<uint>(ushort2(*(device const packed_ushort2 *)p));
+}
+static inline uint2 gguf_words_at(device const uchar *p) {
+  return as_type<uint2>(ushort4(*(device const packed_ushort4 *)p));
+}
+// The 7 signs of eight elements and the eighth that makes them even, element 4h + 2k + i's at bit 16i + 8k + 4h.
+struct GgufXXSSigns { uint words[128]; };
+constexpr GgufXXSSigns gguf_xxs_signs() {
+  GgufXXSSigns signs{};
+  for (uint i = 0; i < 128; ++i)
+    for (uint e = 0; e < 7; ++e)
+      if (i >> e & 1) signs.words[i] ^= 1u << (16 * (e % 2) + 8 * (e / 2 % 2) + 4 * (e / 4)) ^ 1u << 28;
+  return signs;
+}
+constant constexpr auto kGgufXXSSigns = gguf_xxs_signs();
 // The sign word of an IQ3_XXS or IQ2_XXS group: 7 signs of elements 8l..8l+6 at bit 7l, the scale at bit 28.
 // Cycle l starts at the scale's bit l and turns at each negated element.
-static inline uint gguf_xxs_word(device const uchar *bytes) {
-  const uint native = uint(bytes[0]) | uint(bytes[1]) << 8 | uint(bytes[2]) << 16 | uint(bytes[3]) << 24;
-  uint word = 0;
-  for (uint l = 0; l < 4; ++l) {
-    const uint signs = (native >> (7 * l)) & 127, all = signs | (popcount(signs) & 1) << 7;
-    uint bit = (native >> (28 + l)) & 1;
-    word |= bit << l;
-    for (uint step = 1; step < 8; ++step) {
-      bit ^= (all >> (step < 4 ? 2 * step : 2 * step - 7)) & 1;
-      word |= bit << (4 * step + l);
-    }
-  }
-  return word;
+static inline uint gguf_xxs_word(uint native) {
+  const uint4 groups = uint4(native, native >> 7, native >> 14, native >> 21) & 127;
+  constant const uint *signs = kGgufXXSSigns.words;
+  uint word = (signs[groups.x] | signs[groups.y] << 1 | signs[groups.z] << 2 | signs[groups.w] << 3) & ~0xFu;
+  word |= native >> 28;
+  word ^= word << 4;
+  word ^= word << 8;
+  return word ^ word << 16;
+}
+// The d a block starts with, once, with its group 0.
+static inline void gguf_copy_d(device const uchar *blk, uint j, device uchar *meta) {
+  if (j == 0) *(device ushort *)meta = *(device const ushort *)blk;
+}
+// The bytes of x's low half and of y's by turns.
+static inline uint gguf_byte_turns(uint x, uint y) {
+  return (x & 0xFF) | (y & 0xFF) << 8 | (x & 0xFF00) << 8 | (y & 0xFF00) << 16;
 }
 // A group's 8-bit codes, each with the bits of `flip` turned, into split planes (GGUF_FMT_SPLIT).
 static inline void gguf_repack_split(device const uchar *codes, uchar flip, device uchar *leading, device uchar *last) {
@@ -252,41 +265,50 @@ static inline void gguf_repack_group(device const uchar *row, uint layout, uint 
       if (j == 0) *((device float *)meta) = 1.0f;
       break;
     }
-    case GGUF_FMT_IQ3XXS:   // {d, qs[64], signs and scales[32]}: entry t covers elements 4t..4t+3
-      for (uint c = 0; c < 4; ++c) { out0[2 * c] = blk[2 + 8 * j + c]; out0[2 * c + 1] = blk[6 + 8 * j + c]; }
-      *(device uint *)(out0 + 8) = gguf_xxs_word(blk + 66 + 4 * j);
-      if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
-      break;
-    case GGUF_FMT_IQ2XXS:   // {d, {qs[4], signs and scale}[8]}: entry l covers elements 8l..8l+7
-      for (uint h = 0; h < 2; ++h) { out0[2 * h] = blk[2 + 8 * j + h]; out0[2 * h + 1] = blk[4 + 8 * j + h]; }
-      *(device uint *)(out0 + 4) = gguf_xxs_word(blk + 6 + 8 * j);
-      if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
-      break;
-    case GGUF_FMT_IQ2XS:   // {d, qs[32], scales[8]}
-      gguf_copy_native(blk, j, f, 2, 66, 0, out0, out1, meta);
-      break;
-    case GGUF_FMT_IQ1S:   // {d, qs[32], qh[8] (16-bit)}
-      gguf_copy_native(blk, j, f, 2, 34, 0, out0, out1, meta);
-      break;
-    case GGUF_FMT_IQ1M:   // {qs[32], qh[16], scales[8]}
-      gguf_copy_native(blk, j, f, 0, 32, 48, out0, out1, meta);
-      break;
-    case GGUF_FMT_IQ2S: {   // {d, qs[32], signs[32], qh[8], scales[8]}: plane0 the group's qs, then its signs
-      for (uint i = 0; i < 4; ++i) { out0[i] = blk[2 + 4 * j + i]; out0[4 + i] = blk[34 + 4 * j + i]; }
-      out1[0] = blk[66 + j]; out1[1] = blk[74 + j];
-      if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
+    case GGUF_FMT_IQ3XXS: {   // {d, qs[64], signs and scales[32]}: entry t covers elements 4t..4t+3
+      const uint2 q = gguf_words_at(blk + 2 + 8 * j);
+      *(device packed_uint3 *)out0 = uint3(gguf_byte_turns(q.x, q.y), gguf_byte_turns(q.x >> 16, q.y >> 16),
+                                           gguf_xxs_word(gguf_word_at(blk + 66 + 4 * j)));
+      gguf_copy_d(blk, j, meta);
       break;
     }
+    case GGUF_FMT_IQ2XXS: {   // {d, {qs[4], signs and scale}[8]}: entry l covers elements 8l..8l+7
+      const uint2 q = gguf_words_at(blk + 2 + 8 * j);
+      *(device uint2 *)out0 = uint2(gguf_byte_turns(q.x, q.x >> 16), gguf_xxs_word(q.y));
+      gguf_copy_d(blk, j, meta);
+      break;
+    }
+    case GGUF_FMT_IQ2XS:   // {d, qs[32] (16-bit), scales[8]}
+      *(device uint2 *)out0 = gguf_words_at(blk + 2 + 8 * j);
+      *out1 = blk[66 + j];
+      gguf_copy_d(blk, j, meta);
+      break;
+    case GGUF_FMT_IQ1S:   // {d, qs[32], qh[8] (16-bit)}
+      *(device uint *)out0 = gguf_word_at(blk + 2 + 4 * j);
+      *(device ushort *)out1 = *(device const ushort *)(blk + 34 + 2 * j);
+      gguf_copy_d(blk, j, meta);
+      break;
+    case GGUF_FMT_IQ1M:   // {qs[32], qh[16], scales[8]}
+      *(device uint *)out0 = gguf_word_at(blk + 4 * j);
+      *(device ushort *)out1 = *(device const ushort *)(blk + 32 + 2 * j);
+      if (j == 0) *(device uint2 *)meta = gguf_words_at(blk + 48);
+      break;
+    case GGUF_FMT_IQ2S:   // {d, qs[32], signs[32], qh[8], scales[8]}: plane0 the group's qs, then its signs
+      *(device uint2 *)out0 = uint2(gguf_word_at(blk + 2 + 4 * j), gguf_word_at(blk + 34 + 4 * j));
+      *(device ushort *)out1 = ushort(blk[66 + j] | uint(blk[74 + j]) << 8);
+      gguf_copy_d(blk, j, meta);
+      break;
     case GGUF_FMT_IQ3S:
     default: {  // IQ3_S: grid entry t covers elements 4t..4t+3 (qs[t], ninth bit t of qh); sign bit e negates element e
-      device const uchar *qs = blk + 2 + 8 * j, *signs = blk + 74 + 4 * j;
-      const uint qh = blk[66 + j], scale = (blk[106 + j / 2] >> (4 * (j % 2))) & 15;
-      for (uint e = 0; e < 32; ++e) hi[quant_slot(e)] = (signs[e / 8] >> (e % 8)) & 1;
-      const uint sign = gguf_bit_word(hi, 1, 0);
-      for (uint c = 0; c < 4; ++c)
-        ((device uint *)out0)[c] = uint(qs[c]) | uint(qs[4 + c]) << 8 | ((sign >> (8 * c)) & 0xFF) << 16 |
-                                   ((qh >> c) & 1) << 24 | ((qh >> (4 + c)) & 1) << 25 | scale << 26;
-      if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
+      const uint2 q = gguf_words_at(blk + 2 + 8 * j);
+      const uint4 chunk(0, 1, 2, 3), signs = uint4(gguf_word_at(blk + 74 + 4 * j)) >> (4 * chunk) & 0x000F000Fu,
+                  high = uint4(blk[66 + j]) >> chunk & 0x11, sign = ((signs | signs >> 12) & 0xFF) << (8 * chunk),
+                  ninth = ((high | high >> 3) & 3) << (2 * chunk);
+      const uint scale = uint(blk[106 + j / 2]) >> (4 * (j % 2)) & 15;
+      *(device packed_uint3 *)out0 = uint3(gguf_byte_turns(q.x, q.y), gguf_byte_turns(q.x >> 16, q.y >> 16),
+                                           sign.x | sign.y | sign.z | sign.w);
+      *(device ushort *)out1 = ushort(ninth.x | ninth.y | ninth.z | ninth.w | scale << 8);
+      gguf_copy_d(blk, j, meta);
       break;
     }
   }
@@ -335,16 +357,17 @@ kernel void moe_expert_load(device const uchar *staging [[buffer(0)]], device co
                             device const ulong *sources [[buffer(2)]], constant MoeExpertLoadParams &p [[buffer(3)]],
                             constant ulong *chunks [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
                             uint index [[thread_index_in_threadgroup]]) {
-  constant MoeExpertLoadProjection &q = p.projections[group.z];
+  const uint z = p.first_projection + group.z;
+  constant MoeExpertLoadProjection &q = p.projections[z];
   const uint G = q.columns / 32, spans = (G + MOE_EXPERT_LOAD_SPAN - 1) / MOE_EXPERT_LOAD_SPAN;
   const uint n = group.x / spans * QUANT_TILE_ROWS + index % QUANT_TILE_ROWS;
   const uint first = group.x % spans * MOE_EXPERT_LOAD_SPAN, end = min(G, first + MOE_EXPERT_LOAD_SPAN);
   if (n >= q.rows) return;
-  const MoeExpertChunk c = moe_expert_chunk(chunks, p.floor_slots, p.chunk_slots, slots[group.y], group.z);
+  const MoeExpertChunk c = moe_expert_chunk(chunks, p.floor_slots, p.chunk_slots, slots[group.y], z);
   const ulong local = c.local;
   device uchar *w0 = c.w0 + local * q.slot_bytes[0], *w1 = c.w1 + local * q.slot_bytes[1],
                *meta = c.meta + local * q.slot_bytes[2];
-  device const ulong *at = sources + (ulong(group.y) * 3 + group.z) * p.source_planes;
+  device const ulong *at = sources + (ulong(group.y) * 3 + z) * p.source_planes;
   for (uint g = first + index / QUANT_TILE_ROWS; g < end; g += MOE_EXPERT_LOAD_THREADS / QUANT_TILE_ROWS) {
     if (q.stored_bytes[0])
       gguf_repack_stored_group(staging + at[0], staging + at[1], staging + at[2], q.stored_bytes, q.format, G, n, g,

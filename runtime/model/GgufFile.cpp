@@ -157,7 +157,13 @@ GgufFile::GgufFile(WeightSource &source) : GgufFile(std::array<WeightSource *, 1
 GgufFile::GgufFile(std::span<WeightSource *const> sources, SourceContents contents)
     : sources_(sources.begin(), sources.end()) {
   if (sources_.empty()) throw GgufError("a GGUF needs at least one file");
-  for (uint32_t file = 0; file < sources_.size(); ++file) parse(*sources_[file], file, contents);
+  for (uint32_t file = 0; file < sources_.size(); ++file) {
+    try {
+      parse(*sources_[file], file, contents);
+    } catch (const GgufError &error) {
+      throw GgufError(std::string(error.what()) + ": " + sources_[file]->path().string());
+    }
+  }
   // One part of a split GGUF read alone is refused here instead of failing later on missing tensors.
   if (metadata_.unsignedValue("split.count").value_or(1) != sources_.size())
     throw GgufError("the GGUF's split.count does not match its " + std::to_string(sources_.size()) +
@@ -173,7 +179,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
   Reader reader(source);
   char magic[4];
   reader.bytes(magic, 4);
-  if (std::memcmp(magic, "GGUF", 4) != 0) throw GgufError("not a GGUF file: " + source.path().string());
+  if (std::memcmp(magic, "GGUF", 4) != 0) throw GgufError("not a GGUF file");
   const uint32_t version = reader.scalar<uint32_t>();
   if (version != 3) throw GgufError("unsupported GGUF version " + std::to_string(version));
   const uint64_t tensorCount = reader.scalar<uint64_t>();
@@ -188,7 +194,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
       if (key == "split.no") {
         if (type != kUint16 && type != kUint32) throw GgufError("invalid split.no");
         const uint64_t number = type == kUint16 ? reader.scalar<uint16_t>() : reader.scalar<uint32_t>();
-        if (number != file) throw GgufError("GGUF split file " + source.path().string() + " is out of order");
+        if (number != file) throw GgufError("GGUF split file is out of order");
       } else {
         skipValue(reader, type, 0);
       }

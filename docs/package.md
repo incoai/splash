@@ -40,7 +40,10 @@ public tap, including a real model request and preservation of user data. Run
 `make -o build/splash package` ships an engine built on another Mac as it is, as
 do `app`, `dmg` and `release-app` with that option: without it `make` compiles
 the engine again where this Mac lacks its SDK. Each stops where the engine was
-not built from this checkout's sources.
+not built from this checkout's sources, but looks at `build/splash` alone: compare
+the SHA-256 of `splash.metallib` and `host-step.metallib` in the archive and in
+the app with those of the Mac that built them. Kernels of another version, or a
+missing `host-step.metallib`, go unnoticed.
 
 Before publishing, verify that the models the README names and the draft
 repositories of `families.FAMILIES` are publicly accessible. Check the installed
@@ -104,7 +107,9 @@ start after an update takes a couple of minutes
 is Ctrl+C's SIGINT to the group. When a server ends unasked, as a start that
 fails or a server that stops restarting its engine does, the app shows the
 failure its serve record names. Switching models stops one server and starts
-the next. The app starts nothing by itself: its window opens on the Server,
+the next. The app starts nothing by itself, unless **Start when Splash opens**,
+off by default among the launch options, has it start the last model picked:
+its window opens on the Server,
 where models download, start and switch, beside the Chat; the menu bar's panel
 and the Chat's composer start and switch them too. The toolbar's switch
 opens the Chat, whose sidebar of conversations ⌘B hides, and the Server's

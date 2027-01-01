@@ -36,8 +36,7 @@ TURNS_TEMPLATE = (
 
 
 def byte_tokenizer(template):
-    """A byte-level BPE tokenizer for `template` with Qwen's turn tokens; it refuses a
-    lone surrogate, and splits after the last <|im_end|>."""
+    """Qwen's turn tokens; it refuses a lone surrogate, and splits after <|im_end|>."""
     vocabulary = {char: byte for byte, char in byte_alphabet().items()}
     backend = Tokenizer(models.BPE(vocabulary, []))
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -52,8 +51,7 @@ def byte_tokenizer(template):
 
 
 class BoundaryCountingTokenizer(CharTokenizer):
-    """Counts whole-prompt tokenizations, from `serving` on, as a frontend's startup
-    probe makes some; its clock can expire a deadline."""
+    """Counts whole-prompt tokenizations from `serving` on; its clock can expire."""
 
     def __init__(self, clock=None, step=0.0):
         super().__init__()
@@ -76,8 +74,7 @@ class BoundaryCountingTokenizer(CharTokenizer):
         return super().encode(text, **kwargs)
 
     def serving(self, app):
-        """`app`, the frontend or harness built over this tokenizer, with
-        the count at zero."""
+        """`app`, built over this tokenizer, with the count at zero."""
         self.prompt_encodes = 0
         return app
 
@@ -112,8 +109,7 @@ class JudgmentTests(HarnessTestCase):
         )
 
         request = runtime.requests[0].frame
-        # The rendered prompt plus one slot token is exactly the boundary the
-        # engine scores; verify it against the tokenizer, not the response.
+        # The prompt plus one slot token is the boundary the engine scores.
         prompt_text = harness.tokenizer.decode(request.prompt_tokens)
         self.assertEqual(
             response["prompt_sha256"],
@@ -131,8 +127,7 @@ class JudgmentTests(HarnessTestCase):
         harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
         for salt in ("run-1", "run-1", "run-2", None):
             body = judgment_body() if salt is None else judgment_body(cache_salt=salt)
-            status, _, payload = harness.request("POST", "/v1/judgments", body)
-            self.assertEqual(status, 200, payload)
+            harness.post("/v1/judgments", body)
         first, again, other, unsalted = (
             request.frame.cache_salt for request in runtime.requests
         )
@@ -200,8 +195,7 @@ class JudgmentTests(HarnessTestCase):
         self.assertEqual(runtime.requests, [])
 
     def test_scoring_reads_a_lone_surrogate_as_a_replacement_character(self):
-        # As any request's text does, whether the prompt's end encodes on its own or the
-        # whole prompt does.
+        # Whether the prompt's end encodes on its own or the whole prompt does.
         for template in (TURNS_TEMPLATE, TURNS_TEMPLATE.replace("<|im_end|>", "")):
             split = "<|im_end|>" in template
             with self.subTest(split=split):
@@ -211,11 +205,8 @@ class JudgmentTests(HarnessTestCase):
                 )
                 digests = []
                 for state in ("half an emoji: \ud83d", "half an emoji: \ufffd"):
-                    status, _, payload = harness.request(
-                        "POST", "/v1/judgments", judgment_body(state=state)
-                    )
-                    self.assertEqual(status, 200, payload)
-                    digests.append(json.loads(payload)["prompt_sha256"])
+                    payload = harness.post("/v1/judgments", judgment_body(state=state))
+                    digests.append(payload["prompt_sha256"])
                 tokens = [request.frame.prompt_tokens for request in runtime.requests]
                 self.assertEqual(tokens[0], tokens[1])
                 prompt = harness.tokenizer.decode(tokens[0])
@@ -224,8 +215,7 @@ class JudgmentTests(HarnessTestCase):
                 self.assertEqual(digests, [digest, digest])
                 prompt_tokenizer = harness.app.prompt_tokenizer
                 self.assertEqual(bool(prompt_tokenizer.split(prompt)[0]), split)
-                status, _, payload = harness.request(
-                    "POST",
+                harness.post(
                     "/v1/systemone",
                     {
                         "model": "test-model",
@@ -238,7 +228,6 @@ class JudgmentTests(HarnessTestCase):
                         },
                     },
                 )
-                self.assertEqual(status, 200, payload)
 
     def test_judgments_requires_auth_when_configured(self):
         runtime = FakeRuntime(Plan(logits=(0.0, 1.0)))
@@ -248,8 +237,7 @@ class JudgmentTests(HarnessTestCase):
             max_context=8192,
             api_key="secret",
         )
-        status, _, _ = harness.request("POST", "/v1/judgments", judgment_body())
-        self.assertEqual(status, 401)
+        harness.post("/v1/judgments", judgment_body(), status=401)
         status, _, payload = harness.request(
             "POST",
             "/v1/judgments",
@@ -270,16 +258,13 @@ class JudgmentTests(HarnessTestCase):
             max_context=8192,
             timeout=0.05,
         )
-        status, _, payload = harness.request("POST", "/v1/judgments", judgment_body())
-        self.assertEqual(status, 504, payload)
+        harness.post("/v1/judgments", judgment_body(), status=504)
         self.assertEqual(runtime.cancel_count, 1)
 
     def test_judgment_deadline_stops_the_slot_boundary_pass(self):
         clock = [100.0]
         tokenizer = BoundaryCountingTokenizer(clock, 0.5)
-        app = tokenizer.serving(
-            make_frontend(tokenizer, None, "test-model", 8192, 10, 2, vision=True)
-        )
+        app = tokenizer.serving(make_frontend(tokenizer, max_context=8192, vision=True))
         body = judgment_body(
             options=[
                 {"id": f"opt{index}", "description": f"case {index}"}
@@ -303,9 +288,7 @@ class JudgmentTests(HarnessTestCase):
 
     def test_client_disconnect_stops_the_slot_boundary_pass(self):
         tokenizer = BoundaryCountingTokenizer()
-        app = tokenizer.serving(
-            make_frontend(tokenizer, None, "test-model", 8192, 10, 2, vision=True)
-        )
+        app = tokenizer.serving(make_frontend(tokenizer, max_context=8192, vision=True))
         body = judgment_body(
             options=[
                 {"id": f"opt{index}", "description": f"case {index}"}
@@ -324,9 +307,7 @@ class JudgmentTests(HarnessTestCase):
 
     def test_judgment_context_budget_precedes_the_slot_boundary_pass(self):
         tokenizer = BoundaryCountingTokenizer()
-        app = tokenizer.serving(
-            make_frontend(tokenizer, None, "test-model", 8, 10, 2, vision=True)
-        )
+        app = tokenizer.serving(make_frontend(tokenizer, max_context=8, vision=True))
         with self.assertRaises(api.APIError) as error:
             scoring.prepare_judgment(
                 app,
@@ -358,8 +339,7 @@ class JudgmentTests(HarnessTestCase):
             {"type": "noul", "criteria": {"yes": "supported"}},
         ):
             with self.subTest(question=invalid):
-                status, _, payload = harness.request(
-                    "POST",
+                payload = harness.post(
                     "/v1/systemone",
                     {
                         "model": "test-model",
@@ -369,13 +349,10 @@ class JudgmentTests(HarnessTestCase):
                             "invalid": invalid,
                         },
                     },
+                    status=422,
                 )
-                self.assertEqual(status, 422, payload)
                 self.assertTrue(
-                    any(
-                        "invalid" in error["loc"]
-                        for error in json.loads(payload)["detail"]
-                    )
+                    any("invalid" in error["loc"] for error in payload["detail"])
                 )
         self.assertEqual(runtime.requests, [])
 
@@ -389,21 +366,17 @@ class JudgmentTests(HarnessTestCase):
         unset = {"type": "noul", "instructions": None, "criteria": None, "assets": None}
         nulls = body | {"questions": questions | {"first": unset}}
         for sent in (body, body | {"temperature": 0.0}, nulls):
-            status, _, payload = harness.request("POST", "/v1/systemone", sent)
-            self.assertEqual(status, 200, payload)
-            self.assertEqual(json.loads(payload)["answers"].keys(), questions.keys())
-        status, _, payload = harness.request(
-            "POST", "/v1/systemone", body | {"images": []}
-        )
-        self.assertEqual(status, 422, payload)
-        [error] = json.loads(payload)["detail"]
+            payload = harness.post("/v1/systemone", sent)
+            self.assertEqual(payload["answers"].keys(), questions.keys())
+        [error] = harness.post("/v1/systemone", body | {"images": []}, status=422)[
+            "detail"
+        ]
         self.assertEqual(error["loc"], ["body", "images"])
 
     def test_systemone_singleton_domains_need_no_native_request(self):
         runtime = FakeRuntime()
         harness = self.harness(runtime, tokenizer=CharTokenizer())
-        status, _, payload = harness.request(
-            "POST",
+        response = harness.post(
             "/v1/systemone",
             {
                 "model": "test-model",
@@ -417,8 +390,6 @@ class JudgmentTests(HarnessTestCase):
                 },
             },
         )
-        self.assertEqual(status, 200, payload)
-        response = json.loads(payload)
         self.assertEqual(response["answers"]["choice"]["probabilities"], {"only": 1.0})
         self.assertEqual(response["answers"]["score"]["score"], 0.0)
         self.assertEqual(response["usage"], {"input_tokens": 0, "output_tokens": 0})
@@ -438,18 +409,17 @@ class JudgmentTests(HarnessTestCase):
                 harness = self.harness(
                     runtime, tokenizer=QuestionRenderFails(), max_context=8192
                 )
-                status, _, payload = harness.request(
-                    "POST",
+                payload = harness.post(
                     "/v1/systemone",
                     {
                         "model": "test-model",
                         "state": "Some evidence",
                         "questions": {"supported": {"type": "noul"}},
                     },
+                    status=400,
                 )
-                self.assertEqual(status, 400, payload)
                 self.assertEqual(
-                    json.loads(payload)["error"]["message"],
+                    payload["error"]["message"],
                     "question prompt could not be rendered",
                 )
                 self.assertEqual(runtime.requests, [])
@@ -465,8 +435,7 @@ class JudgmentTests(HarnessTestCase):
             timeout=1,
         )
         scoring.slot_labels(harness.tokenizer)
-        status, _, payload = harness.request(
-            "POST",
+        harness.post(
             "/v1/systemone",
             {
                 "model": "test-model",
@@ -477,8 +446,8 @@ class JudgmentTests(HarnessTestCase):
                     "never_started": {"type": "noul"},
                 },
             },
+            status=504,
         )
-        self.assertEqual(status, 504, payload)
         self.assertEqual(len(runtime.requests), 2)
         self.assertTrue(blocked.ended.is_set())
         self.assertEqual(runtime.cancel_count, 1)
@@ -493,17 +462,13 @@ class JudgmentTests(HarnessTestCase):
         }
         for salt in ("run-1", None):
             request = body if salt is None else body | {"cache_salt": salt}
-            status, _, payload = harness.request("POST", "/v1/systemone", request)
-            self.assertEqual(status, 200, payload)
+            harness.post("/v1/systemone", request)
         salted, unsalted = (request.frame.cache_salt for request in runtime.requests)
         self.assertNotEqual(salted, 0)
         self.assertEqual(unsalted, 0)
-        status, _, payload = harness.request(
-            "POST", "/v1/systemone", body | {"cache_salt": ""}
-        )
-        self.assertEqual(status, 422, payload)
+        payload = harness.post("/v1/systemone", body | {"cache_salt": ""}, status=422)
         self.assertEqual(
-            [error["loc"] for error in json.loads(payload)["detail"]],
+            [error["loc"] for error in payload["detail"]],
             [["body", "cache_salt"]],
         )
         self.assertEqual(len(runtime.requests), 2)
@@ -515,26 +480,20 @@ class JudgmentTests(HarnessTestCase):
             f"q{index}": {"type": "choice", "criteria": {"only": None}}
             for index in range(scoring.MAX_SYSTEMONE_QUESTIONS)
         }
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/systemone",
-            {"model": "test-model", "state": [], "questions": fitting},
+        payload = harness.post(
+            "/v1/systemone", {"model": "test-model", "state": [], "questions": fitting}
         )
-        self.assertEqual(status, 200, payload)
-        self.assertEqual(
-            len(json.loads(payload)["answers"]), scoring.MAX_SYSTEMONE_QUESTIONS
-        )
-        status, _, payload = harness.request(
-            "POST",
+        self.assertEqual(len(payload["answers"]), scoring.MAX_SYSTEMONE_QUESTIONS)
+        payload = harness.post(
             "/v1/systemone",
             {
                 "model": "test-model",
                 "state": [],
                 "questions": {**fitting, "extra": {"type": "noul"}},
             },
+            status=422,
         )
-        self.assertEqual(status, 422, payload)
-        self.assertIn("questions", json.loads(payload)["detail"][0]["loc"])
+        self.assertIn("questions", payload["detail"][0]["loc"])
         self.assertEqual(runtime.requests, [])
 
     def test_systemone_total_token_budget_rejects_before_inference(self):
@@ -549,20 +508,18 @@ class JudgmentTests(HarnessTestCase):
         harness = tokenizer.serving(
             self.harness(runtime, tokenizer=tokenizer, max_context=700_000)
         )
-        status, _, payload = harness.request(
-            "POST",
+        payload = harness.post(
             "/v1/systemone",
             {
                 "model": "test-model",
                 "state": "evidence",
                 "questions": {"a": {"type": "noul"}, "b": {"type": "noul"}},
             },
+            status=422,
         )
-        self.assertEqual(status, 422, payload)
-        self.assertIn("total prepared", json.loads(payload)["detail"][0]["msg"])
+        self.assertIn("total prepared", payload["detail"][0]["msg"])
         self.assertEqual(runtime.requests, [])
-        # Question a prepares and checks both slot boundaries; question b is
-        # rejected on its prepare pass. Before the fix b also ran both checks.
+        # Question a checks both slot boundaries; b is rejected as it is prepared.
         self.assertEqual(tokenizer.prompt_encodes, 4)
 
 
