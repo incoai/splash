@@ -997,7 +997,9 @@ The start chooses the least rows of a split command and of one with the outputs,
 which cost a short command more in its experts' tiles than they save
 (`engine::finishAneMixers`). It times whole commands of five layers on the GPU
 alone and in both forms, at 4,096 rows there and back, so that a Mac that slows
-down favors none, then down by halves while the split gains 5%. Where the outputs
+down favors none, then down by halves while the split gains 5%. It compares the
+outputs with what the inputs alone save in all layers, as the first layer's stay on
+the GPU: one of the five timed, but of 40 when they serve. Where the outputs
 lose at 4,096, it times 8,192 with them against two such commands. The result is
 remembered as below. The split takes its surfaces and the further chunks' scratch
 whole or not at all: it runs where the plan still holds the context asked for and

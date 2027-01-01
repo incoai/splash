@@ -580,21 +580,29 @@ AneSplitFinished finishAneMixers(const AneMixersModel &model, const AneSplitStar
     half.gpu = (time(pair, Form::Alone) + time(pair, Form::Alone)) / 2.0;
     half.inputs = (half.inputs + time(pair, Form::Inputs)) / 2.0;
     if (both) half.outputs = (half.outputs + time(pair, Form::Outputs)) / 2.0;
+    // Whether the outputs save at least as much more as the inputs alone do when these serve. The first layer's inputs
+    // stay on the GPU, as no layer runs before it: one of the few timed, but of all the target's then. By the timed
+    // layers as they are, an M3 Ultra took the outputs of Qwen3.6-35B-A3B's prompts of 3,300 tokens, which then ran 6 to
+    // 16% longer.
+    const auto outputsGain = [&](const Timed &at) {
+      const double timedPart = (layers - 1.0) / layers, servedPart = (model.layers - 1.0) / model.layers;
+      return at.gpu - at.outputs >= (layers == 1 ? 1.0 : servedPart / timedPart) * (at.gpu - at.inputs);
+    };
     // Where a third chunk costs that size more than the outputs save, they may pay in the longest command, which
     // without them is two of half its rows and takes as long.
     Timed top = half;
-    if (both && half.outputs > half.inputs)
+    if (both && !outputsGain(half))
       top = {longest, 2.0 * half.gpu, 2.0 * half.inputs, timeWarm(longest, Form::Outputs)};
     // The least rows from which every longer command gains, and those from which it gains most with the outputs.
     uint32_t least = 0, outputs = 0;
     const auto gains = [&](const Timed &at) {
-      both = both && at.outputs <= at.inputs;
+      both = both && outputsGain(at);
       if ((both ? at.outputs : at.inputs) > (1.0 - kMinimumMixersGain) * at.gpu) return false;
       least = at.rows;
       if (both) outputs = std::min(at.rows, pair + 1);
       return true;
     };
-    timed = fixed((both ? std::min(top.inputs, top.outputs) : top.inputs) / layers) + " ms per " +
+    timed = fixed((both && outputsGain(top) ? top.outputs : top.inputs) / layers) + " ms per " +
             std::to_string(top.rows) + "-row layer against " + fixed(top.gpu / layers) + " on the GPU alone";
     Timed last = top;
     while (gains(last) && last.rows > ops::AneMixers::kMinimumRows)

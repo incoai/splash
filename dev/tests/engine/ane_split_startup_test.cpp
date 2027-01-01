@@ -1793,19 +1793,25 @@ TEST(MixersCalibrate) {
 TEST(MixersOutputs) {
   FakeMixers fake;
   // Short commands lose what the third chunk costs them: they win from 3,600 rows on.
-  fake.both = [](uint32_t rows) { return rows / 48.0 + 15.0; };
+  fake.both = [](uint32_t rows) { return rows / 48.0 + 10.0; };
   const MixersRun longer = run(fake);
   require(longer.finished.outcome.kind == Kind::Split && fake.stored->minimumRows == 512 &&
               fake.stored->outputRows == 4096 && fake.stored->gpu[1].rows == 4096,
           "the outputs from other rows than 4,096: " + longer.log);
   require(longer.finished.outcome.reason.starts_with(
-              "for commands of 512 rows or more, with their outputs from 4096: 20.1 ms per 4096-row layer against "
+              "for commands of 512 rows or more, with their outputs from 4096: 19.1 ms per 4096-row layer against "
               "25.6 on the GPU alone"),
           "the start says " + longer.finished.outcome.reason);
   static_cast<void>(run(fake));
   require(fake.timed == std::vector<std::pair<uint32_t, AneMixersForm>>{{8192, AneMixersForm::Outputs}},
           "a remembered start ran other commands than its longest");
-  // From 4,800 rows on: every command that two chunks do not hold takes them, and none that two do.
+  // Quicker than the inputs alone at 4,096 rows as timed, but not once these serve: one of the few layers timed leaves
+  // its inputs to the GPU, and one of all 40 then.
+  fake.stored.reset();
+  fake.both = [](uint32_t rows) { return rows / 48.0 + 15.0; };
+  const MixersRun close = run(fake);
+  require(fake.stored && fake.stored->outputRows == 4097, "the timed layers' own inputs counted: " + close.log);
+  // From 7,200 rows on: every command that two chunks do not hold takes them, and none that two do.
   fake.stored.reset();
   fake.both = [](uint32_t rows) { return rows / 48.0 + 20.0; };
   const MixersRun longest = run(fake);
