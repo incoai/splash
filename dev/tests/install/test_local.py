@@ -39,7 +39,7 @@ from dev.tests.installer_fixtures import (
     write_gguf,
     write_target,
 )
-from install import assembly, families, hub, local, models, upstream
+from install import assembly, families, gguf, hub, local, models, upstream
 
 GGUF_REPO = "unsloth/Qwen3.6-35B-A3B-GGUF"
 
@@ -772,6 +772,89 @@ class LocalModelTest(unittest.TestCase):
         for key in ("family", "target_format", "vision_format", "metadata", "files"):
             self.assertEqual(prepared[key], installed[key], key)
         self.assertEqual(prepared["sources"]["draft"], installed["sources"]["draft"])
+
+    def test_a_target_is_described_without_the_folders_of_a_local_one(self):
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            GGUF_REPO, "a" * 40, lambda root: self.gguf(root / "model-Q4_K_M.gguf")
+        )
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        chosen = selection(self.root, GGUF_REPO + ":Q4_K_M", language_only=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            upstream.prepare(chosen)
+        draft = draft_dir(self.root / "draft", MOE)
+        file = self.gguf(self.root / "mine" / "model-Q4_K_M.gguf")
+        folder = self.root / "mlx-model"
+        mlx_target(folder, DENSE)
+        shares = gguf.type_shares([file])
+        for prepared, repo, revision, kind, files in (
+            (chosen.link, GGUF_REPO, "a" * 40, "gguf", ["model-Q4_K_M.gguf"]),
+            (self.prepare(file, draft), file.name, None, "gguf", [file.name]),
+            (
+                self.prepare(
+                    folder, draft_dir(self.root / "dense", DENSE), language_only=True
+                ),
+                "mlx-model",
+                None,
+                "mlx-affine",
+                sorted(path.name for path in folder.glob("*.safetensors")),
+            ),
+        ):
+            with self.subTest(repo=repo):
+                described = assembly.target(prepared, "original")
+                self.assertEqual(
+                    described,
+                    {
+                        "repo": repo,
+                        "revision": revision,
+                        "format": kind,
+                        "files": files,
+                        "quantization": shares if kind == "gguf" else None,
+                        "weights": "original",
+                        "weights_converted": False,
+                    },
+                )
+                self.assertNotIn(str(self.root), json.dumps(described))
+
+    def test_a_gguf_s_quantization_is_each_type_s_share_of_all_its_parts(self):
+        self.root.joinpath("parts").mkdir()
+        parts = [self.root / "parts" / f"{n}.gguf" for n in (1, 2)]
+        for path, tensors in zip(
+            parts,
+            (
+                [("a", [256, 6], GGML["Q4_K"]), ("b", [256, 1], GGML["F32"])],
+                [("c", [256, 3], GGML["Q6_K"])],
+            ),
+            strict=True,
+        ):
+            write_target(path, {}, tensors)
+        shares = gguf.type_shares(parts)
+        self.assertEqual(
+            list(shares.items()), [("Q4_K", 0.6), ("Q6_K", 0.3), ("F32", 0.1)]
+        )
+
+    def test_a_target_s_weights_are_converted_where_auto_changes_any(self):
+        prepared = self.prepare(
+            self.gguf(self.root / "model-F16.gguf"), draft_dir(self.root / "draft", MOE)
+        )
+        record = assembly.recorded(prepared)
+        for changes, mode, converted in (
+            (True, "auto", True),
+            (False, "auto", False),
+            (None, "auto", None),
+            (True, "original", False),
+        ):
+            with (
+                self.subTest(changes=changes, mode=mode),
+                mock.patch.object(
+                    assembly,
+                    "recorded",
+                    return_value=record | {"quantizable_weights": changes},
+                ),
+            ):
+                described = assembly.target(prepared, mode)
+                self.assertEqual(described["weights"], mode)
+                self.assertIs(described["weights_converted"], converted)
 
 
 if __name__ == "__main__":

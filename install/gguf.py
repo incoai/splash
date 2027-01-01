@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import math
 import struct
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -969,7 +970,7 @@ def processor_config(vision):
     }
 
 
-# ggml_type -> its name, for refusals: not which types the engine loads.
+# ggml_type -> its name, for refusals and type_shares: not which types the engine loads.
 TENSOR_TYPES = {
     0: "F32",
     1: "F16",
@@ -998,6 +999,20 @@ TENSOR_TYPES = {
     42: "Q2_0",
     142: "PQ2_0",
 }
+
+
+def type_shares(paths):
+    """Each tensor type's share of the parameters of the GGUF files paths, the largest
+    first, from their headers alone."""
+    parameters = Counter()
+    for path in paths:
+        header = Metadata(path, tensors=True, values=False)
+        for name, kind in header.tensors.items():
+            parameters[TENSOR_TYPES.get(kind, str(kind))] += math.prod(
+                header.extents[name]
+            )
+    total = parameters.total()
+    return {kind: round(n / total, 4) for kind, n in parameters.most_common()}
 
 
 @dataclass(frozen=True)

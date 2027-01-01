@@ -876,6 +876,7 @@ class ServerMainTests(unittest.TestCase):
                 runtime={"side_effect": start},
             ),
             mock.patch.object(api.assembly, "family", return_value=family),
+            mock.patch.object(api.assembly, "target") as target,
         ):
             api.main()
             tokenizer = transformers.AutoTokenizer.from_pretrained
@@ -892,6 +893,8 @@ class ServerMainTests(unittest.TestCase):
         command = runtime_type.call_args.args[0]
         relaunch = runtime_type.call_args.kwargs["relaunch_command"]
         self.assertEqual(command[2], str(served))
+        target.assert_called_once_with(served, "original")
+        self.assertIs(frontend.call_args.kwargs["target"], target.return_value)
         self.assertEqual(relaunch(runtime.capabilities)[2], str(served))
         self.assertEqual(
             frontend.call_args.kwargs["sampling_defaults"],

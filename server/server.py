@@ -1387,6 +1387,7 @@ def main():
                 f"{args.model} is not prepared as a model of a family this "
                 "release serves: prepare it again"
             )
+        target = assembly.target(model_root, args.weights)
         vocabulary = assembly.vocabulary(model_root)
         if args.loop_adapter is not None:
             named = args.loop_adapter
@@ -1507,6 +1508,7 @@ def main():
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
+            target=target,
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.
