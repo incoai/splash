@@ -223,8 +223,8 @@ reads the first 24 and writes nine rows, for the tokens 24 to 32, to
   the forced tokens fill the step, and write its candidates, scores and edges to
   `OUTPUT-END.draft.json`;
 - `--captured-rows FILE`: use these rows in place of the target's. Pass the
-  `.captures.f32` file unchanged. Each fp32 value must be exactly representable
-  as bf16.
+  `.captures.f32` file unchanged. Each fp32 value must be finite and exactly
+  representable as bf16.
 
 A reference's residuals compare with the captures
 (`dev/tools/flint_reference.py` writes Flint's,

@@ -40,4 +40,16 @@ if [ "$status" -ne 1 ] ||
     cat "$work/err" >&2
     exit 1
 fi
+# These fp32 values have zero low halves, but none is a finite bf16.
+for bits in '\0000\0000\0300\0177' '\0000\0000\0200\0177' '\0000\0000\0200\0377'; do
+    printf '%b' "$bits" > "$work/nonfinite.f32"
+    run --window 64:8 --captured-rows "$work/nonfinite.f32"
+    if [ "$status" -ne 1 ] ||
+        ! grep -Fqx 'teacher-logits: --captured-rows holds a non-finite value' "$work/err" ||
+        [ -s "$work/out" ]; then
+        echo 'teacher-logits did not refuse a non-finite capture' >&2
+        cat "$work/err" >&2
+        exit 1
+    fi
+done
 echo 'teacher-logits CLI validation: PASS'
