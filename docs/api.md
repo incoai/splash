@@ -705,7 +705,7 @@ started.
 | `verify_rows`, `step_residual_ms` | `--verify-rows`, and under `auto` how far steps take longer than their predicted cost, for each number of requests (`b1` to `b32`). |
 | `gpu_share.percent`, `gpu_share.paused_ms` | `--gpu-share`, and the time paused for it. |
 | `thermal_state` | `nominal`, `fair`, `serious` or `critical`. A hot Mac slows down, some already at `fair`. |
-| `ane_ffn.state`, `share`, `minimum_rows`, `reason` | The [Neural Engine's](internals.md#neural-engine-prefill) part in reading prompts: `split`, `off` or `stopped`, its largest share, the tokens from which it helps, and why. |
+| `ane_ffn.state`, `work`, `share`, `minimum_rows`, `reason` | The [Neural Engine's](internals.md#neural-engine-prefill) part in reading prompts: `split`, `off` or `stopped`, of the FFNs (`ffn`) or a MoE model's `mixers`, its largest share (1 for mixers), the tokens from which it helps, and why. |
 | `ane_ffn.split_commands`, `evaluations`, `ane_ms`, `reruns` | Its commands, evaluations, time, and chunks the GPU ran again after a failure. |
 | `loop.max_tick_ms`, `loop.stall_budget_ms`, `loop.tick_host_ms` | The engine loop's longest turn, the 30 s after which it counts as hung, and its host time before each command. |
 | `metal.pipelines_created_while_serving` | GPU programs compiled after the start, each a possible pause of up to seconds. |

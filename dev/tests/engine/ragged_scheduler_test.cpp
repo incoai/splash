@@ -778,6 +778,53 @@ TEST(WaitingMaskBoundsPeerPrefill) {
 
 // --- Contention --------------------------------------------------------------------------------------------
 
+// Two chunks that overlap make one command while no lane of its priority decodes: a long prompt's next two, or two short
+// prompts whole. Beside a decoder, and once the split pauses, a command holds a chunk.
+TEST(OverlappedChunksFillACommandAlone) {
+  model::CommandLimits overlapped = limits(2 * kChunk);
+  overlapped.overlapRows = 2 * kChunk;
+  {
+    Sim sim(test::k48GQwen4, overlapped, 0.5);
+    sim.lane(1, 0, 6000);
+    const BatchPlan first = sim.plan();
+    require(first.passes == 1 && first.width() == 1 && first.items[0].tokenCount == 2 * kChunk,
+            "a lone prompt did not take two chunks");
+    sim.run(first);
+    require(sim.plan().items[0].tokenCount == 6000 - 2 * kChunk, "the rest of a prompt did not follow in one command");
+    sim.commandLimits.overlapRows = kChunk;
+    sim.lane(2, 0, 6000);
+    require(sim.plan().items[0].tokenCount <= kChunk, "a paused split's command took two chunks");
+  }
+  {
+    Sim sim(test::k48GQwen4, overlapped, 0.5);
+    sim.lane(1, 0, 2000);
+    sim.lane(2, 0, 1990);
+    sim.lane(3, 0, 1980);
+    const BatchPlan pair = sim.plan();
+    require(pair.width() == 2 && std::ranges::all_of(pair.items, [](const BatchItem &item) {
+              return item.tokenCount == 2010 - 10 * item.requestId;
+            }), "two short prompts did not share a command whole");
+  }
+  // One whose split takes no chunk is cut as if it had none.
+  uint32_t alone = 0;
+  for (const uint32_t least : {1u, 2 * kChunk}) {
+    DenseSim sim;
+    sim.commandLimits.overlapRows = 2 * kChunk;
+    sim.commandLimits.commandRows = 2 * kChunk;
+    sim.commandLimits.minimumUnitRows = least;
+    sim.scheduler.setLimits(sim.commandLimits);
+    sim.lane(1, 0, 20'000);
+    sim.step();
+    sim.decoder(2);
+    completeDecode(sim);
+    const BatchPlan plan = sim.plan();
+    require(plan.kind == WorkKind::Prefill && plan.items[0].tokenCount < kChunk,
+            "a command beside a decoder was not cut: " + std::to_string(plan.items[0].tokenCount) + " rows");
+    require(!alone || plan.items[0].tokenCount == alone, "a split of two chunks alone changed a cut");
+    alone = plan.items[0].tokenCount;
+  }
+}
+
 // Uncontended work runs whole; beside a decoder of its priority it is
 // bounded, and once the decoder ends it runs whole again.
 TEST(OnlyContendedUnitsAreBounded) {
@@ -882,6 +929,15 @@ TEST(APromptLeadsBesideItsReads) {
   sim.lane(8, 0, kChunk + 40);
   require(!leads(80.0) && sim.plan().width() == 2, "a command of two lanes leads");
   sim.scheduler.finish(8);
+  // Chunks that overlap take no lead, a command below their least rows does.
+  model::CommandLimits overlapped = sim.commandLimits;
+  overlapped.overlapRows = 2 * kChunk;
+  for (const uint32_t least : {1024u, kChunk}) {
+    overlapped.minimumUnitRows = least;
+    sim.scheduler.setLimits(overlapped);
+    require(static_cast<bool>(leads(80.0)) == (least > 2000), "chunks that overlap lead, or a chunk alone does not");
+  }
+  sim.scheduler.setLimits(sim.commandLimits);
   // A command with a lead prices no other.
   const model::PrefillLead priced = leads(80.0);
   for (uint32_t round = 0; round < 10; ++round) {

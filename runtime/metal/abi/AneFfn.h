@@ -1,6 +1,6 @@
 #pragma once
 
-// Parameter layouts and constants of the GPU side of the ANE FFN split (ops/AneFfn.cpp).
+// Parameter layouts and constants of the GPU side of the ANE splits (ops/AneFfn.cpp, ops/AneMixers.cpp).
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
@@ -57,7 +57,31 @@ struct AneFfnJoinParams {
   uint32_t rows;
 };
 
+// The GPU side of the mixers' input projections on the ANE (ops/AneMixers.cpp).
+// Output rows [row, row + rows), inputs [input, input + width), times `factor`, into fp16 rows of `stride` halves;
+// `groups` of 32 inputs in a row's block planes, or the values of a plain row.
+struct AneMixerWeightParams {
+  uint32_t groups;
+  uint32_t row;
+  uint32_t input;
+  uint32_t width;
+  uint32_t stride;
+  uint32_t rows;
+  float factor;
+};
+
+// Rows [rows][width], whose values from `channel` on are the channels of a surface of `stride` halves a channel.
+struct AneMixerRowsParams {
+  uint32_t width;
+  uint32_t rows;
+  uint32_t stride;
+  uint32_t channel;
+  float factor;  // of the channels
+};
+
 static_assert(sizeof(AneFfnRotateParams) == 4, "ANE FFN rotate parameters are 4 bytes");
 static_assert(sizeof(AneFfnPackParams) == 12, "ANE FFN pack parameters are 12 bytes");
 static_assert(sizeof(AneFfnWeightParams) == 28, "ANE FFN weight parameters are 28 bytes");
 static_assert(sizeof(AneFfnJoinParams) == 12, "ANE FFN join parameters are 12 bytes");
+static_assert(sizeof(AneMixerWeightParams) == 28, "ANE mixer weight parameters are 28 bytes");
+static_assert(sizeof(AneMixerRowsParams) == 20, "ANE mixer rows parameters are 20 bytes");

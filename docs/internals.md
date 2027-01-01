@@ -471,10 +471,12 @@ or part divides the history among splits, whose partial sums a reduce combines.
 The number of splits comes from costs fitted on each class
 (`AttentionPlanning.hpp`): enough to fill the threadgroups that the GPU keeps
 resident, without a short last wave. A prompt's sequences in tiles choose as if
-each ran alone. A decode step's lanes share the GPU, and the host does not know
-their rows, so the device chooses (`PagedAttention::addStepSplits`): against
-splits that each lane chose alone this took 15 to 34% off a layer. A lane's sums
-therefore follow its step's lanes.
+each ran alone. One of more than 1,024 rows runs them in two dispatches, as one
+lists too few splits for two a tile. A decode step's lanes share the GPU, and
+the host does not know their rows, so the device chooses
+(`PagedAttention::addStepSplits`): against splits that each lane chose alone
+this took 15 to 34% off a layer. A lane's sums therefore follow its step's
+lanes.
 
 Histories longer than the GPU's caches are read in passes of `chunkPassBytes`,
 so that all parts read a stretch while it is cached. INT8 pages are scored with
@@ -912,11 +914,13 @@ positions of IQ3_XXS the bf16 did not move the loss by 0.001.
 For a dense target, a prompt's FFN can run on the GPU and the Neural Engine
 (ANE) at once (`runtime/ops/AneFfn.cpp`). The FFN is split by intermediate
 channel: the GPU runs the leading channels on its usual tiles, the ANE the rest,
-and the GPU adds the two parts of the down projection. MoE targets, mixers,
+and the GPU adds the two parts of the down projection. A dense target's mixers,
 decode and the last layer of a prompt stay on the GPU, and so does the whole FFN
 if a [LoRA adapter](#lora-updates) changes one of its projections. Where the
 FFN's output passes a post norm (Muse Glimmer), the norm runs in the join, as it
-needs the whole output.
+needs the whole output. A MoE target gives the ANE its [mixers' input
+projections](#mixers-of-moe-targets) instead. Both are an `ops::AneSplit`, which
+holds the programs, the hand-over, the breaker and the pause.
 
 The ANE is driven through a private framework (`runtime/ane/Program.mm`), so
 everything about it can be missing or can fail, and nothing may depend on it:
@@ -943,9 +947,54 @@ client takes at most 127 in flight, which limits a model to 128 layers in one
 step or 64 in two (`AneFfn::fits`). Metal fails a buffer that waits more than 5
 s for an event, so an evaluation gets 2 s.
 
+### Mixers of MoE targets
+
+The rows of an expert tile route apart, so the experts leave the ANE nothing to
+split. Every mixer of a Qwen MoE target begins with one dense projection of all
+rows, which the ANE takes whole (`runtime/ops/AneMixers.cpp`). Its layer waits
+for it, so one chunk alone would leave the GPU waiting too. A command therefore
+holds two chunks, the halves of its rows, at most 4,096, in whole attention
+tiles, which take turns at each layer (`QwenTarget::addOverlappedLayers`): while the ANE projects
+one chunk's next input, the GPU runs the other's mixer and experts. The second
+chunk finds the state and K/V that the first left at that layer. The first
+layer's projection runs on the GPU, as nothing could run beside it.
+
+- The ANE computes in fp16 and takes values under 2^-14 for zero. Each layer's
+  weights are therefore scaled by the largest power of two that keeps every sum
+  in range, and rows by their largest magnitude; the join undoes both.
+- A row's result depends neither on its place nor on its neighbours.
+- The chunks share the prefill scratch except for the few tensors that live
+  across a turn (`ownsRows` in `Qwen4Steps.cpp`), and such a command has no lead.
+- Beside decoding lanes a command holds one chunk at most, so that the
+  [gap](#units-and-passes) stays what it is; its halves take turns where it
+  reaches the split's least rows.
+- Targets whose experts stream, whose layers wait for the SSD, and Inkling 2,
+  Flint and Mistral 5, whose mixers start with other work, stay on the GPU
+  (`QwenHybridLayout::overlapsMixers`), as does an adapter's input projection.
+
+macOS turns the ANE off after about 5 s without work, a reply being written
+included, and after about 10 s it maps a program's functions again at their first
+use. On an M3 Ultra a prompt after a pause then took 250 ms longer
+(Qwen3.6-35B-A3B), more than the split saves of 3,300 tokens. Two rules keep that
+from it. Each function size is a program of its own, as a function takes the
+longer to map, the more its program has. And the loop queues two tiny jobs a
+second before it waits (`ane::Awake`), until the idle release; they run on the
+loop's thread as the split's do, since calls that overlap make macOS cancel a job.
+
+The split only has its least rows to choose. The start times whole commands of
+five layers with it and without, from 4,096 rows down by halves while it gains 5%
+(`engine::finishAneMixers`), and remembers the result as below. The split takes
+its surfaces and the second chunk's scratch whole or not at all: it runs where
+the plan still holds the context asked for and as many requests at once.
+
+Against the products in fp64 the ANE errs as much as the GPU's bf16 outputs do,
+0.17%. It moves the next token's distribution as far as a prompt cut at other
+rows moves it on the GPU alone: a KL of 7e-3 to 1.6e-2 against 6e-3 to 1.4e-2 on
+Qwen4-35B-A3B and Qwen3.8-Flash-Next.
+
 ### Set-up
 
-`runtime/engine/AneFfnStartup.cpp` sets the split up in two parts. Before the KV
+`runtime/engine/AneSplitStartup.cpp` sets the split up in two parts. Before the KV
 pool is allocated, it decides whether a split may run and reserves its memory.
 As the last step of the warm-up it finds the share, builds the program and
 checks it.
@@ -1030,9 +1079,10 @@ given share.
 
 ### Tests of the split
 
-`ane-ffn-calibration`, `ane-ffn-breaker` and `ane-ffn-startup` play timings,
+`ane-ffn-calibration`, `ane-ffn-breaker` and `ane-split-startup` play timings,
 failures and starts without an ANE. `ane-ffn` compares the split with the GPU
-alone and injects each fault of an evaluation; `handoff` and
+alone and injects each fault of an evaluation, `ane-mixers` does so for the
+mixers', and `overlap` runs whole commands of two chunks; `handoff` and
 `ane-program-faults` do the same for the event handoff and the private client.
 The ANE cannot share Metal's shared events under the validation layer, so the
 parts of `ane-ffn` that evaluate run without it.

@@ -90,8 +90,10 @@ public:
 
   [[nodiscard]] ModelTelemetry
   telemetry() const noexcept override;
-  void setAneFfn(ops::AneFfn *split) override;
+  void setAneSplit(ops::AneSplit *split) override;
   void withPrefillFfn(const PrefillFfnUse &use) override;
+  void withPrefillMixer(const PrefillMixerUse &use) override;
+  [[nodiscard]] double timePrefill(uint32_t rows, uint32_t layers, ops::AneSplit *split) override;
 
 private:
   // A resident request's state lane, once the storage checked that its committed state can be cached.

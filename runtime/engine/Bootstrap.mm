@@ -184,7 +184,7 @@ std::string ServingRuntime::statusJson() {
                       .metalFailureReason = healthy ? std::string{} : backend.unhealthyReason(),
                       .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
                       .memoryGovernor = resources_->memoryGovernor().snapshot(),
-                      .aneFfn = resources_->aneFfnSnapshot(),
+                      .aneFfn = resources_->aneSplitSnapshot(),
                       .thermalState = thermalState_.state(),
                       .loopMaxTickMilliseconds = loopMaxTick_(),
                       .streamedTable = resources_->streamedTableStats(),
@@ -327,7 +327,7 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
       const auto started = AwakeClock::now();
       if (const uint32_t rows = setUp(mostRowsMilliseconds)) {
         const KvPool::RunwayHold runway(kvPool, kv::pagesOf(rows) * memoryPlan.model().targetKvLayout.blockPages());
-        return modelRuntime.warmupPrefill(rows);
+        return modelRuntime.warmupPrefill(std::min(rows, model::ExecutionLimits::prefillTokenBudget));
       }
       // More than zero even where the clock did not advance, as run() requires a measured time.
       return model::WarmupStepResult{"the GPU alone", std::max(millisecondsSince(started) / 1000.0, 1e-9), {}};
@@ -367,7 +367,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
               relaunchContext, " the server's first engine served.");
     config.nativeLoop.engine.maxContext = std::min(relaunchContext, planContext);
   } else if (!config.nativeLoop.engine.maxContext) {
-    config.nativeLoop.engine.maxContext = resources->aneFfnOutcome().context;
+    config.nativeLoop.engine.maxContext = resources->aneSplitOutcome().context;
   }
   config.nativeLoop.engine.vocabularySize =
       config.resources.model.capabilities.vocabularySize;
@@ -383,6 +383,8 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       return plan.residentTokensBeside(bytes, true);
     };
   }
+
+  config.nativeLoop.beforeWait = [held = resources.get()] { return held->keepAneAwake(); };
 
   std::unique_ptr<model::RuntimeModel> modelRuntime;
   try {
@@ -446,10 +448,10 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   NativeRuntime *loopPointer = nativeLoop.get();
   // Given the GPU time of the warmup's full-chunk prefill; returns the fewest rows the split takes.
   std::function<uint32_t(double)> aneFfn;
-  if (resources->aneFfnPending())
+  if (resources->aneSplitPending())
     aneFfn = [resourcesPointer, modelPointer](double gpuMilliseconds) {
-      resourcesPointer->finishAneFfn(gpuMilliseconds, *modelPointer);
-      return resourcesPointer->aneFfnMinimumRows();
+      resourcesPointer->finishAneSplit(gpuMilliseconds, *modelPointer);
+      return resourcesPointer->aneSplitMinimumRows();
     };
   RuntimeBootstrapReport report = requireWarmup(
       resources->memoryPlan(), modelRuntime->prefillRowClasses(), *modelRuntime, resources->kvPool(),
@@ -485,7 +487,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
           " (--kv-format), cached states ",
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",
           modelRuntime->activationsDescription(config.nativeLoop.engine.maxContext), " (--activations)",
-          resources->aneFfnMinimumRows() ? "; the Neural Engine FFN split multiplies its share in int8" : "", ".");
+          resources->aneSplitArithmetic(), ".");
   // The pools start at their floors. A memory warning that began during the start keeps them there.
   resources->memoryGovernor().growToTargets(nativeLoop->monotonicMilliseconds(),
                                             config.resources.memoryPressure ? config.resources.memoryPressure()

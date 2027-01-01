@@ -21,8 +21,10 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <cstring>
 #include <functional>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -102,6 +104,15 @@ reading(std::optional<engine::DiskVolume> volume) {
   return [volume](const std::filesystem::path &) { return volume; };
 }
 
+// The least memory of a start like `plan`'s: one short of it joins no experts and leaves the Neural Engine's split out
+// before it streams a part.
+inline uint64_t leastBytes(const engine::EngineMemoryPlan &plan) {
+  const engine::EngineMemoryBreakdown &budget = plan.breakdown();
+  const model::ModelMemoryPlan &runtime = plan.model().footprint.runtime;
+  return budget.minimumRequiredBytes - budget.aneFfnBytes - (runtime.joinsExperts ? runtime.joinedExpertBytes : 0) -
+         (runtime.overlapsChunks ? runtime.overlapBytes : 0);
+}
+
 // The routed experts of each layer of the MoE model below.
 inline constexpr uint32_t kMoeExperts = 128;
 inline constexpr uint32_t kMoeLayers = 8;
@@ -132,13 +143,17 @@ inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const 
   return config;
 }
 
-// A Qwen3.8-Flash-Next model under root whose weights load, whose K/V spills: its family's heads, but a hidden state of
-// 256, eight layers and a PLE table of `pleRows` rows; no vision tower.
+// A Qwen3.8-Flash-Next model under root whose weights load, whose K/V spills: its family's heads, but eight layers, a
+// PLE table of `pleRows` rows, a hidden state of 256 and four experts, which load but have no kernels: 2048 or 2560
+// values and experts by the eight run. No vision tower. Hashed weights are random and small, so that every layer stays
+// finite.
 inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, const std::filesystem::path &root,
-                                                      uint64_t pleRows = gguf_fixtures::kPleTableRows) {
+                                                      uint64_t pleRows = gguf_fixtures::kPleTableRows,
+                                                      uint32_t hiddenSize = 256, uint32_t experts = 4,
+                                                      SyntheticFill fill = SyntheticFill::Zeros) {
   model::Qwen4ExpLayout target;
   target.layers = 8;
-  target.hiddenSize = 256;
+  target.hiddenSize = hiddenSize;
   target.vocabularySize = 256;
   target.fullAttentionPeriod = 2;
   target.maskToken = 252;
@@ -148,7 +163,7 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   target.narrowDraftVocabulary = {};
   target.pleEosToken = 250;
   target.pleImageToken = 253;
-  target.experts = 4;
+  target.experts = experts;
   target.expertsPerToken = 2;
   target.expertIntermediateSize = 256;
   target.pleLayer = 0;
@@ -169,9 +184,24 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   keys.push_back(test::gguf::int32ArrayKey(ple + "head_offsets", offsets));
   keys.push_back(test::gguf::int32ArrayKey(ple + "head_vocab_sizes", rows));
   keys.push_back(test::gguf::uint32Key(ple + "eos_token_id", target.pleEosToken));
+  std::vector<gguf_fixtures::Tensor> tensors = gguf_fixtures::targetTensors(target, types, pleRows);
+  std::mt19937 random(700);
+  for (gguf_fixtures::Tensor &tensor : tensors) {
+    if (fill == SyntheticFill::Zeros) break;
+    // Q8_0's blocks, a half of scale and 32 codes, at 2^-11 a code; and floats of 2^-6 to 2^-4 that bf16 holds.
+    const bool blocks = tensor.type == gguf_fixtures::kQ8_0;
+    for (size_t at = 0; at < tensor.data.size(); at += blocks ? 34 : 4) {
+      if (blocks) {
+        for (size_t code = 0; code < 32; ++code) tensor.data[at + 2 + code] = static_cast<uint8_t>(random());
+        tensor.data[at] = 0x00, tensor.data[at + 1] = 0x10;
+      } else {
+        const uint32_t bits = (random() & 0x80FF'0000u) | 0x3C80'0000u;
+        std::memcpy(tensor.data.data() + at, &bits, sizeof(bits));
+      }
+    }
+  }
   std::filesystem::create_directories(root / "target");
-  test::writeFile(root / "target" / "model.gguf",
-                  test::gguf::file(keys, gguf_fixtures::targetTensors(target, types, pleRows)));
+  test::writeFile(root / "target" / "model.gguf", test::gguf::file(keys, tensors));
   constexpr std::array<uint32_t, 4> draftReads{1, 3, 5, 7};
   const model::DFlashDraftLayout draft =
       model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads, {},

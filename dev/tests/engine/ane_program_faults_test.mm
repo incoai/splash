@@ -2,6 +2,7 @@
 #include "AneProgramFixture.hpp"
 #include "AwakeClock.hpp"
 #include "TestFiles.hpp"
+#include "ane/Awake.hpp"
 #include "ane/ProgramInstrumentation.hpp"
 #include "metal/MetalBackend.hpp"
 
@@ -91,6 +92,33 @@ void evaluations(AneSum &sum, const std::filesystem::path &cache) {
   std::cout << "evaluations: an exception raised, a throwing enqueue(), a failed, a stalled and a late evaluation\n";
 }
 
+// Tiny jobs run a second after the last work and a second apart; an engine that slept, or one of which a job failed, is
+// left alone.
+void awake(metal::MetalBackend &backend) {
+  using std::chrono::milliseconds;
+  ProgramInstrumentation::arm({});
+  ane::Awake awake(backend);
+  check(!awake.keep(), "an engine that did no work is woken");
+  awake.worked();
+  const std::optional<AwakeClock::duration> first = awake.keep();
+  check(first && *first > milliseconds(500) && *first <= milliseconds(1000), "the first jobs aren't due a second on");
+  for (int turn = 0; turn < 6; ++turn) {
+    std::this_thread::sleep_for(milliseconds(1010));
+    check(awake.keep().has_value(), "the engine is not kept on after " + std::to_string(turn) + " turns");
+  }
+  std::this_thread::sleep_for(milliseconds(4100));
+  check(!awake.keep(), "an engine that may have slept is woken by its caller");
+  ProgramInstrumentation::arm({.failingEvaluation = 1});
+  ane::Awake failing(backend);
+  failing.worked();
+  std::this_thread::sleep_for(milliseconds(1010));
+  static_cast<void>(failing.keep());
+  std::this_thread::sleep_for(milliseconds(1010));
+  check(!failing.keep(), "a job that failed does not end the keep-awake");
+  ProgramInstrumentation::arm({});
+  std::cout << "awake: jobs a second apart, none for an engine that slept or failed\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -104,6 +132,7 @@ int main(int argc, char **argv) {
     const test::TemporaryDirectory cache("splash-ane-faults");
     construction(sum, cache.path());
     evaluations(sum, cache.path());
+    awake(backend);
   } catch (const std::exception &error) {
     std::cout << "FAIL " << error.what() << '\n';
     return 1;

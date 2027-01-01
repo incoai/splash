@@ -1939,6 +1939,24 @@ TEST(EventSteps) {
     require(*value == 11, "the work after a wait did not run once the event reached it");
 }
 
+// Two agents start on the same work: their signals end one command buffer.
+TEST(SignalsAfterTheSameWorkShareABuffer) {
+    MetalBackend backend(metallib);
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    *value = 0;
+    const SharedEvent first = backend.newSharedEvent(), second = backend.newSharedEvent();
+    const uint32_t count = 1, one = 1, ten = 10;
+    const std::vector<ComputeDispatch> dispatches{addition(buffer, count, one), addition(buffer, count, ten)};
+    const std::vector<EventStep> events{{1, first, 1, EventStep::Kind::Signal}, {1, second, 1, EventStep::Kind::Signal}};
+    const CommandTiming timing = backend.submitCommandAsync(Command{dispatches, events}).wait();
+    const auto raised = [](const SharedEvent &event) {
+        return ((__bridge id<MTLSharedEvent>)event.nativeHandle()).signaledValue == 1;
+    };
+    require(raised(first) && raised(second) && *value == 11 && timing.bufferSeconds.size() == 2,
+            "two signals after the same work took " + std::to_string(timing.bufferSeconds.size()) + " command buffers");
+}
+
 // Before it submits anything, and a command of the most signals the queue takes still runs.
 TEST(MalformedEventStepsRefused) {
     using enum EventStep::Kind;

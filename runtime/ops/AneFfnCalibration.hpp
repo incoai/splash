@@ -89,6 +89,7 @@ struct ChunkTimings final {
 // The split a calibration found, which later starts take again; units of zero where one or two steps do not gain.
 // `refusals` counts starts in a row whose split the Neural Engine refused; kRefusals leave the GPU alone.
 // `alone` is the longer of the two timings of the GPU alone its units rest on, `verified` what verify() took the ANE.
+// The mixers' split keeps its longest command's milliseconds a layer there, alone and split.
 struct Calibration final {
   static constexpr uint32_t kRefusals = 2;
   uint32_t aneUnits = 0, minimumRows = 0;

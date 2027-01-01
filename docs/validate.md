@@ -30,9 +30,9 @@ cannot compile some kernels ("expression could not be resolved to a constant at
 device compile time"); run the tests there with `METAL_TEST_ENV=`. Without
 validation `check-native-metal` runs once more what validation changes: the memory
 audits (`runtime-resources`, `pressure-serving`), the Neural Engine's checks
-(`ane-ffn`, `ane-program-faults`), `relative-attention`, and the bitwise sections of
-`gguf-projection` (`GGUF_PROJECTION_ONLY=unjudged`), `dense-linear`, `lora-peft`,
-`paged-attention-plan`, `qwen4-kernels`, `inkling2-target`, `muse-glimmer-target`,
+(`ane-ffn`, `ane-mixers`, `overlap`, `ane-program-faults`), `relative-attention`, and the
+bitwise sections of `gguf-projection` (`GGUF_PROJECTION_ONLY=unjudged`), `dense-linear`,
+`lora-peft`, `paged-attention-plan`, `qwen4-kernels`, `inkling2-target`, `muse-glimmer-target`,
 `nemochonk-target` and `convolution-mix-kernels`.
 
 **Kernel memory.** One threadgroup sees what another of its dispatch wrote only

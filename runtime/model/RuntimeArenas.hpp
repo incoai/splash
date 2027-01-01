@@ -61,12 +61,12 @@ struct RuntimeGeometry final {
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
                                             bool shardedSelection = true,
                                             ops::FloatOutput streamElement = ops::FloatOutput::Float32,
-                                            bool joinsExperts = false) {
+                                            bool joinsExperts = false, bool overlapsChunks = false) {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
                 std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
                            model.target),
-                kvFormat, stateFormat, parts, lanes, shardedSelection, streamElement, joinsExperts);
+                kvFormat, stateFormat, parts, lanes, shardedSelection, streamElement, joinsExperts, overlapsChunks);
   }
   // The same, with the cached states in the form `states` holds them.
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
@@ -74,9 +74,9 @@ struct RuntimeGeometry final {
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
                                             bool shardedSelection = true,
                                             ops::FloatOutput streamElement = ops::FloatOutput::Float32,
-                                            bool joinsExperts = false) {
+                                            bool joinsExperts = false, bool overlapsChunks = false) {
     RuntimeGeometry result =
-        from(model, kvFormat, states.format, parts, lanes, shardedSelection, streamElement, joinsExperts);
+        from(model, kvFormat, states.format, parts, lanes, shardedSelection, streamElement, joinsExperts, overlapsChunks);
     result.target.stateLayout.cachedCodes = states.cachedCodes;
     return result;
   }
@@ -87,7 +87,7 @@ struct RuntimeGeometry final {
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
                                             bool shardedSelection = true,
                                             ops::FloatOutput streamElement = ops::FloatOutput::Float32,
-                                            bool joinsExperts = false) {
+                                            bool joinsExperts = false, bool overlapsChunks = false) {
     if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
       throw std::invalid_argument("invalid model runtime lanes");
     if (const std::optional<std::string> refusal = kvFormatRefusal(descriptor, kvFormat))
@@ -105,12 +105,16 @@ struct RuntimeGeometry final {
     result.streamedExperts = parts.experts;
     result.streamedTable = parts.tableRowBytes != 0;
     const bool mixture = result.target.ffnKind == QwenFfnKind::SparseMoe;
+    result.target.overlapsChunks = overlapsChunks;
     if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
       result.target.commandRows = kPrefillGroupChunks * kPrefillRows;
       if (mixture && joinsExperts) result.target.expertRows = SPLASH_PREFILL_EXPERT_ROWS;
     } else if (!mixture) {
       result.prefillChunks = 2;
+    } else if (overlapsChunks) {
+      result.prefillChunks = ops::AneMixers::kChunks;
+      result.target.commandRows = ops::AneMixers::kMaximumRows;
     }
     if (!result.target.valid() || !result.draft.stateLayout().valid() ||
         (parts.kv && !result.target.kvLayout.spillable()) ||
@@ -137,15 +141,18 @@ struct RuntimeGeometry final {
   }
 };
 
-// What one prefill command may hold; the Neural Engine split takes commands from `aneFfnRows` rows, 0 without it.
-[[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t aneFfnRows) noexcept {
+// What one prefill command may hold; the Neural Engine split takes commands from `splitRows` rows, 0 without it, and
+// overlaps the chunks of up to `overlapRows`.
+[[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t splitRows,
+                                                 uint32_t overlapRows = kPrefillRows) noexcept {
   return {.commandRows = geometry.target.commandRows,
           .layers = geometry.target.layers,
           // The chunks of streamed experts' commands lead only over scratch of their own.
           .tableLayer = geometry.streamedTable && (geometry.target.joinsExperts() || !geometry.streamedExperts)
                             ? geometry.target.pleLayer
                             : 0,
-          .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
+          .minimumUnitRows = splitRows ? splitRows : 1u,
+          .overlapRows = overlapRows,
           .lanes = geometry.target.lanes,
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
           .streamsWeights = geometry.streamedExperts,

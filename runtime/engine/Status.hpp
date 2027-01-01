@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/AneFfnStartup.hpp"
+#include "engine/AneSplitStartup.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryAudit.hpp"
 #include "engine/MemoryGovernor.hpp"
@@ -63,7 +63,7 @@ struct StatusSample final {
   std::string metalFailureReason;
   uint64_t pipelinesCreatedWhileServing = 0;
   MemoryGovernorSnapshot memoryGovernor;
-  AneFfnSnapshot aneFfn;
+  AneSplitSnapshot aneFfn;
   ThermalState thermalState = ThermalState::Nominal;
   double loopMaxTickMilliseconds = 0.0;
   std::optional<model::SparseRowStats> streamedTable;

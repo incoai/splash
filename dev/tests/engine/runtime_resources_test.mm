@@ -20,6 +20,7 @@
 #include "model/SsdReaders.hpp"
 #include "model/WorkFormulas.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMixers.hpp"
 #include "tools/LoadOptions.hpp"
 
 #import <Foundation/Foundation.h>
@@ -99,9 +100,7 @@ StreamedStart startStreamed(const RuntimeResourcesConfig &config, uint32_t reque
     auto resources = RuntimeResources::create(config, requestedContextTokens);
     const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
     started.context = resources->memoryPlan().maximumContextTokens();
-    const model::ModelMemoryPlan &plan = resources->memoryPlan().model().footprint.runtime;
-    // Of the plan that joins no experts, as the least a start takes.
-    started.minimumRequired = budget.minimumRequiredBytes - (plan.joinsExperts ? plan.joinedExpertBytes : 0);
+    started.minimumRequired = test::leastBytes(resources->memoryPlan());
     started.arenaBytes = budget.sharedPrefillBytes + budget.sharedDecodeBytes;
     started.dynamicBudget = budget.dynamicBudgetBytes;
     started.table = budget.streamedTableBytes;
@@ -534,7 +533,7 @@ void testPersistentCacheNamespace() {
     require(persistentCacheNamespace(bf16, model.stateLayout) != persistentCacheNamespace(automatic, model.stateLayout) &&
                 persistentCacheNamespace(bf16, model.stateLayout) == persistentCacheNamespace(otherBuild, model.stateLayout),
             "bf16 activations shared auto's cache namespace, or the build changed theirs");
-    // As does a dense model whose prompts the GPU read alone, under either activations.
+    // As does a model whose prompts the GPU read alone, where the Neural Engine could share them, under either.
     for (const RuntimeCacheIdentity &split : {automatic, bf16}) {
       RuntimeCacheIdentity alone = split;
       alone.aneOff = true;
@@ -1290,7 +1289,7 @@ void testARelaunchKeepsTheLanesNote(const char *metallibPath) {
   const auto start = [&] {
     std::unique_ptr<RuntimeResources> resources;
     static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
-    return std::pair(resources->aneFfnOutcome().context, resources->memoryPlan().breakdown());
+    return std::pair(resources->aneSplitOutcome().context, resources->memoryPlan().breakdown());
   };
   // A budget whose memory, not the window, bounds the context.
   config.maximumMemoryBytes = start().second.minimumRequiredBytes + 64 * kMiB;
@@ -1324,7 +1323,10 @@ void testALongRequestAfterTheWarmupsCreatesNothing(const char *metallibPath, Lon
   // not matter here.
   constexpr uint32_t history = 4 * model::ExecutionLimits::prefillTokenBudget;
   const uint32_t rows = runtime->commandLimits().commandRows;
-  require(rows == (streams ? history : model::ExecutionLimits::prefillTokenBudget),
+  const bool overlaps = resources->memoryPlan().model().footprint.runtime.overlapsChunks;
+  require(rows == (streams    ? history
+                   : overlaps ? ops::AneMixers::kMaximumRows
+                              : model::ExecutionLimits::prefillTokenBudget),
           "the long request's commands hold " + std::to_string(rows) + " rows");
   const std::vector<uint32_t> prompt(history, 7);
   std::vector<uint32_t> pages((history + model::ExecutionLimits::targetVerifyRows + kv::kPageTokens - 1) /
@@ -1706,7 +1708,7 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
     Started started;
     started.log = test::capturedStderr([&] {
       auto resources = RuntimeResources::create(config, 0);
-      started.context = resources->aneFfnOutcome().context;
+      started.context = resources->aneSplitOutcome().context;
       started.planContext = resources->memoryPlan().maximumContextTokens();
       started.staging = resources->memoryPlan().breakdown().stateStagingBytes;
       started.minimumRequired = resources->memoryPlan().breakdown().minimumRequiredBytes;
@@ -2717,7 +2719,7 @@ void testJoinedExpertsCostNoRequestItsPlace(const char *metallibPath) {
   require(!joinsExperts(*RuntimeResources::create(config, 0)), "joined experts cost a request its place");
   config.maximumMemoryBytes = asMany;
   const std::unique_ptr<RuntimeResources> first = RuntimeResources::create(config, 0);
-  config.relaunchContext = first->aneFfnOutcome().context;
+  config.relaunchContext = first->aneSplitOutcome().context;
   require(joinsExperts(*first) && joinsExperts(*RuntimeResources::create(config, 0)),
           "a start whose requests keep their places, or its relaunch, did not join two chunks' experts");
 }

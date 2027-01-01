@@ -410,7 +410,7 @@ int printFamilies(int argc) {
             .field("recurrent_state", facts.recurrentState)
             .field("streamed_table", facts.streamedTable)
             .field("sparse_kv", facts.sparseKv)
-            .field("dense_ffn", facts.denseFfn)
+            .field("ane_split", facts.aneSplit)
             .field("context_tokens", facts.contextTokens)
             .field("max_context_tokens", facts.maximumContextTokens)
             .field("activations", facts.activations)

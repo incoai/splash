@@ -80,7 +80,7 @@ std::string familyValues() {
     require(own.family == family.family, std::string(family.family) + "'s facts are another family's");
     out << "family " << family.family << '\n'
         << "facts experts " << own.experts << " recurrent-state " << own.recurrentState << " streamed-table "
-        << own.streamedTable << " sparse-kv " << own.sparseKv << " dense-ffn " << own.denseFfn << " context "
+        << own.streamedTable << " sparse-kv " << own.sparseKv << " ane-split " << own.aneSplit << " context "
         << own.contextTokens << ".." << own.maximumContextTokens << " activations " << own.activations << '\n'
         << "kv layers " << kv.attentionLayers << " heads " << kv.kvHeads << " dimension " << kv.headDimension
         << " index " << kv.indexDimension << (kv.valuesTokenMajor ? " values-token-major" : "");

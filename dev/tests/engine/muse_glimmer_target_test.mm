@@ -186,7 +186,7 @@ public:
   // The first of a start's prefill warmups, with a split given before it.
   void warm(ops::AneFfn &split) {
     model::RuntimeContext context = this->context();
-    context.aneFfn = &split;
+    context.aneSplit = &split;
     static_cast<void>(model::Runtime(context).warmupPrefill(kCommandRows, model::PrefillWarmup::RunFirstLayers));
   }
 
@@ -196,7 +196,7 @@ public:
           model::VerifyRows verifyRows = model::VerifyRows::Auto) {
     model::RuntimeContext context = this->context();
     context.verifyRows = verifyRows;
-    context.aneFfn = split;
+    context.aneSplit = split;
     model::Runtime executor(context);
     model::RuntimeInstrumentation::captureTargetLogits(executor, true);
     EngineRequest request;

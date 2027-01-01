@@ -1907,6 +1907,8 @@ struct MetalBackend::Impl {
                 [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
                     if (ended.status == MTLCommandBufferStatusError) signaled.signal(value);
                 }];
+                // Signals with no work between them end one buffer.
+                if (events.size() > 1 && events[1].before == index && events[1].kind == EventStep::Kind::Signal) continue;
                 handOnLeading();
                 open();
             }

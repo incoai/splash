@@ -91,8 +91,8 @@ ops::EmbeddingWeights NemoChonkTarget::tokenTable(metal::CommandGraph &graph, me
 std::vector<metal::MetalBuffer> NemoChonkTarget::addPrefill(metal::CommandGraph &graph,
                                                             std::span<const QwenTargetPrefillChunk> chunks,
                                                             const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
-  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
+                                                            QwenPrefillLayers layers, ops::AneSplit *aneSplit) {
+  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneSplit);
   if (pairsExperts_ && steps.front().decode) graph.overlap();
   for (uint32_t index = 0; index < steps.size(); ++index) {
     PrefillStep &step = steps[index];
