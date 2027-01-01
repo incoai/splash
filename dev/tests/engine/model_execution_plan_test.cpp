@@ -551,7 +551,7 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
 // A stream of experts whose loads add nothing.
 struct NoLoads final : ops::MoeExpertStream {
   void addLoad(metal::CommandGraph &, std::span<const ops::MoeLoadPart>, uint32_t,
-               std::span<const std::function<void()>>) const override {}
+               std::span<const std::function<void()>>, uint32_t) const override {}
   bool whole() const override { return false; }
 };
 

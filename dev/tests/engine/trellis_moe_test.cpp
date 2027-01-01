@@ -419,7 +419,7 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
 void checkStreamed(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified, bool staged) {
   struct Stream final : MoeExpertStream {
     void addLoad(metal::CommandGraph &, std::span<const MoeLoadPart>, uint32_t,
-                 std::span<const std::function<void()>> beside) const override {
+                 std::span<const std::function<void()>> beside, uint32_t) const override {
       for (const auto &resident : beside) resident();
     }
     bool whole() const override { return false; }

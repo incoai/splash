@@ -2197,7 +2197,7 @@ void streamedAlternates(MetalBackend &backend) {
   struct Stream final : splash::ops::MoeExpertStream {
     explicit Stream(bool all) : all(all) {}
     void addLoad(CommandGraph &, std::span<const splash::ops::MoeLoadPart>, uint32_t,
-                 std::span<const std::function<void()>>) const override {}
+                 std::span<const std::function<void()>>, uint32_t) const override {}
     bool whole() const override { return all; }
     bool all;
   };

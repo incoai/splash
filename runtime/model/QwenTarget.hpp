@@ -643,10 +643,17 @@ protected:
       if (pairs) graph.beside(route);
       else route();
       // One chunk's load mostly reads all it lacks in its first round.
-      if (streams)
+      if (streams) {
+        uint32_t nextBlock = ops::MoeExpertStream::kNoNextBlock;
+        if (index + 1 < range.end) {
+          if (const ops::BlockMoeWeights *nextFfn = layers.moe(index + 1); nextFfn && nextFfn->stream == ffn->stream)
+            nextBlock = nextFfn->streamBlock;
+        }
         ffn->stream->addLoad(graph, parts, ffn->streamBlock,
                              steps.size() > 1 ? std::span<const std::function<void()>>(beside)
-                                              : std::span(&together, 1));
+                                              : std::span(&together, 1),
+                             nextBlock);
+      }
       else together();
       for (size_t run = 0, at = 0; run < runs.size(); ++run) {
         if (streams && run) ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
