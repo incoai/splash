@@ -323,10 +323,11 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   std::array<uint64_t, SPLASH_MAXIMUM_BATCH_WIDTH> sequencePages{};
   for (const kv::ChunkedPrefillParams &chunk : sequences) {
     const uint32_t tiles = kv::attentionTiles(chunk.chunk_tokens);
-    // Sparse parts read only their lists' blocks, so several tiles keep the shared splits. One tile splits by its
-    // selected blocks where their number is known.
+    // A sparse step's lanes of several tiles keep the shared splits, which the command's tiles then bound. One tile
+    // splits by its selected blocks where their number is known.
     const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
-    const uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
+    const uint64_t pages =
+        sparse && tiles > 1 && step == StepKind::Decode ? 0 : readPages(visible, variant.windowTokens);
     uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens);
     if (sparse && tiles == 1 && variant.selectedBlocks) {
       const uint64_t blocks = listBlocks(visible, chunk.chunk_tokens, variant.selectedBlocks);
@@ -336,7 +337,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     // over 64,000 tokens took 17% longer than 1,024. Two dispatches, each of as many splits as its tiles may take, do not.
     uint32_t tailSplits = 0;
     if (const uint32_t head = attentionSplits(kSplitTiles, pages, variant.windowTokens);
-        step == StepKind::Prefill && !sparse && !inParts && tiles > kSplitTiles && head > splits) {
+        step == StepKind::Prefill && !inParts && tiles > kSplitTiles && head > splits) {
       splits = head;
       tailSplits = attentionSplits(tiles - kSplitTiles, pages, variant.windowTokens);
     }

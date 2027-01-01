@@ -279,7 +279,9 @@ void checkTwoParts(const ops::AttentionPlan &plan, uint32_t rows, uint32_t split
     const auto groups = plan.splitGroups(part), reduced = plan.reduceGroups(part);
     require(part.partial && !part.first && part.sequences == 1 && part.firstTile == first && part.splits == own &&
                 own >= 2 && part.slots == part.tiles * own && part.slots <= SPLASH_ATTENTION_DISPATCH_SPLITS &&
-                groups.x == plan.layout.kvHeads && groups.y == ((end - first * 8 - 1) / partRows + 1) * own &&
+                (plan.sparse ? groups.x == plan.layout.kvHeads * SPLASH_SPARSE_PARTS * own && groups.y == part.tiles
+                             : groups.x == plan.layout.kvHeads &&
+                                   groups.y == ((end - first * 8 - 1) / partRows + 1) * own) &&
                 groups.z == 1 && reduced.z == part.tiles,
             "a part of " + std::to_string(rows) + " rows is not its tiles' and splits'");
     first += part.tiles;
@@ -298,7 +300,7 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
     for (const uint32_t history : {0U, 4000U, 8192U, 32768U, 131072U, 1'000'000U}) {
       const auto plan = planOf(sequenceOf(history, rows), queryHeads, layout);
       const uint32_t tiles = kv::attentionTiles(rows);
-      const auto [splits, tail] = test::attentionParts(rows, history, sparse);
+      const auto [splits, tail] = test::attentionParts(rows, history);
       const std::string split = pipelineName(true, queryHeads, layout);
       require(plan.sequences().size() == 1 && plan.sequences()[0].rows == rows &&
                   plan.sequences()[0].historyTokens == history && plan.sequences()[0].firstTile == 0 &&
@@ -419,7 +421,7 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
   const kv::ChunkedPrefillParams longest = sequenceOf(0, kv::kChunkedPrefillMaximumRows);
   const std::array chunks{longest, longest};
   const auto filled = planOf(chunks, kPrompt, queryHeads, layout, kBf16, 4 * ops::kAttentionSequenceSplits, kTileRow);
-  const uint32_t parts = sparse ? 1 : 2;
+  constexpr uint32_t parts = 2;
   require(filled.dispatches().size() == 2 * parts &&
               std::ranges::all_of(filled.dispatches(),
                                   [&](const ops::AttentionPlan::Dispatch &dispatch) {
@@ -489,7 +491,7 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
     for (const uint32_t history : {0U, 2048U, 7161U, 65'536U, 1'000'000U}) {
       const std::array one{sequenceOf(history, rows)};
       const uint32_t tiles = kv::attentionTiles(rows), pages = (history + rows + 31) / 32;
-      const uint32_t splits = sparse ? plan(one, ops::StepKind::Prefill).sequences()[0].splits
+      const uint32_t splits = sparse ? plan(one, ops::StepKind::Decode).sequences()[0].splits
                                      : std::min(pages, kv::kAttentionMaximumSplits);
       for (const uint32_t lanes : test::checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
         for (const uint32_t cores : {10U, kCores, 60U, 64U, 80U}) {

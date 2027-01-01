@@ -607,7 +607,7 @@ void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPla
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
     const auto pages = static_cast<uint32_t>(pagesOf(data, staging, lane));
     const uint32_t own = listed ? std::min(pages, kv::kAttentionMaximumSplits)
-                                : test::attentionSplits(staging.rows, data.histories[lane] + staging.first, false,
+                                : test::attentionSplits(staging.rows, data.histories[lane] + staging.first,
                                                         data.variant.windowTokens);
     require(plan.sequences()[lane].splits == own && (!listed || plan.stepSplits()->pages[lane] == pages),
             "a lane's splits are not its rows' and window's");

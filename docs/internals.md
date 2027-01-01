@@ -843,8 +843,9 @@ enters the index until acceptance:
 
 Four rows attend through one list, the union of their blocks in block order,
 with a mark for the rows that attend each (`PagedAttention::addBlockLists`). The
-splits divide the list and mask each row's product. On Apple10 and Apple11 a
-prompt chunk runs kernels of its own, in the form of a dense chunk's parts
+splits divide the list and mask each row's product. A prompt takes as many as a
+dense one over the same history. On Apple10 and Apple11 a prompt chunk runs
+kernels of its own, in the form of a dense chunk's parts
 (`kernels/common/sparse_chunk_tile.h`).
 
 The union of four rows grows with the history, from 1.2 times a row's 512 blocks
