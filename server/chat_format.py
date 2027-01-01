@@ -11,6 +11,10 @@ THINK_START = "<think>"
 THINK_END = "</think>"
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
+# The token DeepSeek's DSML opens each of its tags with, after their < or </.
+DSML = "｜DSML｜"
+# The placeholder DeepSeek's template writes for an image.
+DEEPSEEK_IMAGE = "<｜deepseek_image｜>"
 # Least first.
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -64,6 +68,23 @@ class ToolCallSyntax:
     # The keys of a "json" call's object: its function's name's and its arguments'.
     json_name_key: str | None = None
     json_arguments_key: str | None = None
+    # The token every call's opening holds, which text outside calls cannot spell,
+    # where it is not call_tag: DSML's, whose calls have no tags of their own.
+    marker: str | None = None
+    # The key close before a value the template writes as JSON, where it marks such
+    # values apart from text (DSML's string="false"); key_close is then a text's.
+    json_key_close: str | None = None
+    # What the template writes as the arguments of a call that has none, where that
+    # is not nothing (DSML's empty line).
+    empty_arguments: str = ""
+    # The tags around all of a turn's calls, and what follows each, where the
+    # template writes them in one block (DSML's).
+    calls_open: str = ""
+    calls_close: str = ""
+    call_end: str = ""
+    # What sets a function's namespace apart from its name where the template reads
+    # one from the name, as DeepSeek's reads the text before its first "::".
+    namespace_separator: str | None = None
     # The tags around the name where a "tags" call writes it again after name_close.
     # Reading takes this one first, unless the other is a declared tool's own name.
     invoke_open: str = ""
@@ -78,6 +99,46 @@ class ToolCallSyntax:
     layout_space_optional: bool = False
     # Whether the template writes a namespace's function as NAMESPACE.NAME.
     namespaces: bool = False
+
+    def __post_init__(self):
+        """A call opens with a tag or, in a block of calls, with its marker."""
+        if not self.call_marker:
+            raise ValueError("a call opens with a tag or a marker")
+
+    @property
+    def call_marker(self):
+        """The token every call's opening holds: marker, or call_tag."""
+        return self.marker or self.call_tag
+
+    def opening(self, name):
+        """The text a turn's first call opens with when it calls tool `name`, up to its
+        arguments."""
+        return self.calls_open + self.call_tag + self.function_opening(name)
+
+    def refuses_name(self, name):
+        """Whether the template refuses a function's `name`: where it reads a
+        namespace from the name, one that holds namespace_separator twice."""
+        separator = self.namespace_separator
+        return separator is not None and name.count(separator) > 1
+
+    @property
+    def block_tags(self):
+        """The tags around a block of calls as text outside calls holds them: its
+        opening with or without the space the template sets before it, and its
+        close."""
+        if not self.calls_open:
+            return ()
+        return (
+            self.calls_open.rstrip(),
+            self.calls_open.strip(),
+            self.calls_close.strip(),
+        )
+
+    @property
+    def key_closes(self):
+        """Where a parameter's name ends: before a text or, where the template
+        marks values written as JSON, before one."""
+        return tuple(close for close in (self.key_close, self.json_key_close) if close)
 
     @property
     def call_open(self):
@@ -231,6 +292,29 @@ MUSE_ATEM = ToolCallSyntax(
     layout_space_optional=True,
     namespaces=True,
 )
+# DeepSeek-V4.1's DSML: a turn's calls in one block after its text, an invoke tag
+# around each call, and a parameter tag around each argument whose string attribute
+# says whether the value is text or JSON. Each tag opens with < or </ and DSML, one
+# token; the rest is text.
+DEEPSEEK_DSML = ToolCallSyntax(
+    name_open=f'<{DSML} invoke name="',
+    name_close='">\n',
+    key_open=f'<{DSML} parameter name="',
+    key_close='" string="true">',
+    value_open="",
+    value_close=f"</{DSML} parameter>\n",
+    arguments_close=f"</{DSML} invoke>",
+    tags_are_tokens=False,
+    call_tag="",
+    call_close="",
+    marker=DSML,
+    json_key_close='" string="false">',
+    empty_arguments="\n",
+    calls_open=f"\n\n<{DSML} calls>\n",
+    calls_close=f"</{DSML} calls>",
+    call_end="\n",
+    namespace_separator="::",
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -297,6 +381,10 @@ class ChatFormat:
     # What opens a message of a role outside a prompt's head: the user's, the assistant's and a tool
     # result's. The head, the system messages and tools, ends where the first of these begins.
     turn_openings: tuple[str, ...]
+    # The placeholder the template writes for an image where it refuses any message
+    # whose text holds it, as DeepSeek's does: quoting a request's text breaks it up
+    # (tokenization.PromptTokenizer.quote). None where it refuses no such text.
+    refused_placeholder: str | None = None
     # What may close the message before the assistant's, where nothing opens the assistant's own.
     turn_follows: tuple[str, ...] = ()
     # The placeholder token for one image, widened to the image's tokens; None without images.
@@ -325,9 +413,9 @@ class ChatFormat:
     def call_mark(self):
         """What follows only a call's tag, or the tag itself where it opens nothing else."""
         call = self.call_syntax
-        if self.think_open.startswith(call.call_tag):
+        if call.call_tag and self.think_open.startswith(call.call_tag):
             return call.name_close + call.block_open
-        return call.call_tag
+        return call.call_marker
 
     @property
     def frames(self):
@@ -369,7 +457,7 @@ class ChatFormat:
         tags = [
             self.think_open,
             self.think_close,
-            syntax.call_tag,
+            syntax.call_marker,
             syntax.call_close,
             *self.visible_tags,
         ]
@@ -384,6 +472,13 @@ class ChatFormat:
                 syntax.arguments_close,
             ]
         return tuple(dict.fromkeys(tag for tag in tags if tag))
+
+    @property
+    def inner_tags(self):
+        """The tags of `tags` that the format writes inside longer tags, after text
+        of theirs: DSML's marker, which follows < or </ in each of its tags."""
+        marker = self.call_syntax.marker
+        return (marker,) if marker else ()
 
     @property
     def implied_closes(self):
@@ -434,6 +529,23 @@ FLINT = ChatFormat(
     message_boundary="<|assistant|>",
     turn_openings=("<|user|>", "<|assistant|>", "<|observation|>"),
     image_pad=None,
+)
+# DeepSeek-V4.1-Flash's: the generation prompt opens the think block when the request
+# thinks and closes it when not, and calls are in DSML.
+DEEPSEEK = ChatFormat(
+    stop_tokens=("<｜end▁of▁sentence｜>",),
+    think_end_id=128822,
+    think_start_ids=(),
+    call_open_id=128825,
+    call_syntax=DEEPSEEK_DSML,
+    reasoning_switch=True,
+    efforts=("none", "low", "high", "max"),
+    calls_in_reasoning=False,
+    message_boundary="<｜Assistant｜>",
+    # A tool's result is part of the user's turn after it.
+    turn_openings=("<｜User｜>", "<｜Assistant｜>", "<｜latest_reminder｜>"),
+    image_pad=None,
+    refused_placeholder=DEEPSEEK_IMAGE,
 )
 # Inkling 2's. The model opens each message with <|message_model|> and a content kind, and
 # may write a name between the two. Its template tells the model the request's effort.

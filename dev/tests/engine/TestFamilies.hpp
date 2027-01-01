@@ -87,7 +87,8 @@ struct AttentionGeometry final {
 
 // Whether a family attends through ops::PagedAttention, not an operator of its own.
 template <class Family> [[nodiscard]] bool attendsPages(const Family &family) {
-  return family.relativeAttention().empty() && family.kvLayout().reads != kv::Reads::SelectedTokens;
+  return family.relativeAttention().empty() && !family.deepseek.present() &&
+         family.kvLayout().reads != kv::Reads::SelectedTokens;
 }
 // A family's attention geometry.
 template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const Family &family) {

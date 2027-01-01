@@ -27,7 +27,8 @@ public:
 
 // The ggml type ids production names.
 namespace ggml {
-inline constexpr uint32_t kF32 = 0, kF16 = 1, kBF16 = 30, kNVFP4 = 40, kPQ2_0 = 142;
+inline constexpr uint32_t kF32 = 0, kF16 = 1, kIQ4_NL = 20, kI32 = 26, kI64 = 27, kBF16 = 30, kNVFP4 = 40,
+                          kPQ2_0 = 142;
 }
 
 struct GgmlTypeTraits {

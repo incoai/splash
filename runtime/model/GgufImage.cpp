@@ -1,6 +1,7 @@
 #include "model/GgufImage.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/ManifoldHyperConnection.h"
 #include "metal/abi/QuantFormat.h"
 #include "model/GgufImageLayout.hpp"
 #include "model/QwenHybridSections.hpp"
@@ -430,6 +431,45 @@ public:
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
 
+  // A DeepSeek-V4.1 compressor or indexer projection [rows, columns] as
+  // stored, which the float projection runs in fp32: F32 or BF16, or a
+  // quantized type's native rows, of whose decoded values it gives the
+  // outputs bit for bit.
+  void qsaProjection(const std::string &name, uint64_t rows, uint64_t columns) {
+    const GgufTensor *tensor = find(name, routerType);
+    if (!tensor) return;
+    if (tensor->rows() != rows || tensor->columns() != columns)
+      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) +
+                      "] compressor or indexer projection: " + name);
+    copiedRows(*tensor, storedRowBytes(*tensor));
+  }
+
+  // Quantized rows [groups * N, K] repacked as `groups` tensors [N, K] of
+  // their own, group g's rows from row g * N on: DeepSeek-V4.1's grouped
+  // output projection, whose 3-D tensor holds a projection per group.
+  void quantizedGroups(const std::string &name, uint32_t groups, uint64_t rows, uint64_t columns) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    if (!tensor) return;
+    if (tensor->rows() != groups * rows || tensor->columns() != columns)
+      throw GgufError("unexpected shape for " + name);
+    const uint32_t format = imageFormat(tensor->type);
+    const TensorRows all = tensorRows(*tensor, groups * rows, ggufRowBytes(kQuantFormats[format], columns));
+    for (uint32_t group = 0; group < groups; ++group) {
+      Repack repack = image_.planes(format, rows, columns, name);
+      TensorRows source = all;
+      source.first = group * rows;
+      source.rows = rows;
+      repack.sources.push_back(std::move(source));
+      image_.repack(std::move(repack));
+    }
+  }
+
+  // A tensor a GGUF may hold for what the target does not serve, which no
+  // block reads and changes nothing it computes.
+  void notServed(const std::string &name) {
+    if (const GgufTensor *tensor = file_.find(name)) problems_.read(*tensor);
+  }
+
   // Value heads of headRows rows from row `from` on, in grouped order.
   RowOrder grouped(uint64_t from, uint32_t headRows) const {
     return {from, headRows, geometry_.gdnKeyHeads, geometry_.gdnValueHeads / geometry_.gdnKeyHeads};
@@ -547,6 +587,59 @@ private:
   ImageBuilder image_;
 };
 
+std::string prefix(uint32_t layer) { return "blk." + std::to_string(layer) + "."; }
+
+// A DeepSeek-V4.1 sublayer's manifold hyper-connection mix
+// (DeepSeek41MixWeights): its projection's F32 rows, then its scale and base.
+void mixImage(Builder &b, const std::string &stem, uint64_t streams) {
+  b.floatRows(stem + "_fn.weight", MHC_MIXES, streams, false);
+  b.floatNorm(stem + "_scale.weight", 3);
+  b.floatNorm(stem + "_base.weight", MHC_MIXES);
+}
+
+// DeepSeek-V4.1's GGUFs (deepseek41, model/DeepSeek41.hpp), each layer in its weights' order (DeepSeek41LayerWeights).
+// The image router's selection bias (exp_probs_b_vl) is not read. The head holds the output norm before the logits.
+// The Engram hash lies in the metadata (engram.token_map and the ple.* arrays) and the Engram's tables in a part of the
+// split (per_layer_token_embd), which stream (DeepSeek41.cpp).
+void deepSeek41Layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+  const DeepSeek41Dimensions &d = g.deepseek;
+  const std::string p = prefix(index);
+  const uint64_t latent = g.attentionHeadDimension, streams = uint64_t{MHC_STREAMS} * g.hiddenSize;
+  if (d.has(d.engramLayers, index)) {
+    b.projection(p + "engram_kv.weight", uint64_t{MHC_STREAMS + 1} * g.hiddenSize, d.engramWidth());
+    b.floatRows(p + "engram_gate.weight", MHC_STREAMS, g.hiddenSize, false);
+  }
+  mixImage(b, p + "hc_attn", streams);
+  b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+  b.projection(p + "attn_q_a.weight", d.queryRank, g.hiddenSize);
+  b.floatNorm(p + "attn_q_a_norm.weight", d.queryRank);
+  b.projection(p + "attn_q_b.weight", g.attentionWidth, d.queryRank);
+  b.projection(p + "attn_kv.weight", latent, g.hiddenSize);
+  b.floatNorm(p + "attn_kv_a_norm.weight", latent);
+  b.floatNorm(p + "attn_sinks.weight", g.attentionQueryHeads);
+  if (d.has(d.compressorLayers, index)) {
+    b.qsaProjection(p + "attn_compressor_kv.weight", latent, g.hiddenSize);
+    if (d.has(d.pairedLayers, index)) b.qsaProjection(p + "attn_compressor_gate.weight", latent, g.hiddenSize);
+    b.floatNorm(p + "attn_compressor_norm.weight", latent);
+    b.qsaProjection(p + "indexer.attn_k.weight", d.indexerHeadDimension, latent);
+    b.floatNorm(p + "indexer.k_norm.weight", d.indexerHeadDimension);
+  }
+  if (d.has(d.indexerLayers, index)) {
+    b.qsaProjection(p + "indexer.attn_q_b.weight", uint64_t{d.indexerHeads} * d.indexerHeadDimension, d.queryRank);
+    b.qsaProjection(p + "indexer.proj.weight", d.indexerHeads, g.hiddenSize);
+  }
+  b.quantizedGroups(p + "attn_output_a.weight", d.outputGroups, d.outputRank, d.groupWidth(g.attentionWidth));
+  b.projection(p + "attn_output_b.weight", g.hiddenSize, uint64_t{d.outputGroups} * d.outputRank);
+  mixImage(b, p + "hc_ffn", streams);
+  b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
+  // The order readMoeBlock reads: router, routed and shared experts, then the router's selection bias.
+  b.router(p + "ffn_gate_inp.weight", g.experts, g.hiddenSize);
+  b.routedExperts(p, g.experts, g.expertIntermediateSize, g.hiddenSize);
+  b.sharedExpert(p, g.sharedExpertSlices, g.expertIntermediateSize, g.hiddenSize);
+  b.floatNorm(p + "exp_probs_b.bias", g.experts);
+  b.notServed(p + "exp_probs_b_vl.bias");
+}
+
 // The layers' images, then the head's, the embedding's and a PLE table's.
 template <class Layer, class Head>
 std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions &g, uint32_t layerImages,
@@ -576,6 +669,12 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
     images.push_back(b.finish());
     if (options.streamTable && problems.empty())
       images.back().streamedRows = tableRows(file, table, g.pleHeadDimension);
+  }
+  // DeepSeek-V4.1's Engram tables lie in no image, as they stream from the part of the split that holds them
+  // (deepSeek41EngramTables); they are checked as a family's table is.
+  if (g.deepseek.engramNgram) {
+    Builder b(file, g, problems, "engram.bin", g.layers, kTableImageType, options);
+    b.storedTable("per_layer_token_embd.weight", g.deepseek.engramHeadDimension);
   }
   const GgufMetadata &metadata = file.metadata();
   problems.addUnread(file, layerImages,
@@ -994,6 +1093,70 @@ void requireFlintMetadata(MetadataCheck &check, const QwenTargetDimensions &g) {
   check.expectArray("attention.rope_pattern", pattern(~g.unrotatedLayers));
 }
 
+// The expert_gating_func of DeepSeek-V4.1's sqrt(softplus) router, as its GGUFs state it.
+constexpr uint64_t kSqrtSoftplusGating = 4;
+
+// Its arrays: each layer's compress ratio (the array also holds its draft layers'), the layers of each role, and one
+// SwiGLU clamp for every expert. Its norms take its own epsilon and its RoPE YaRN's scaling.
+void requireDeepSeek41Metadata(MetadataCheck &check, const QwenTargetDimensions &g) {
+  const DeepSeek41Dimensions &d = g.deepseek;
+  check.expectArray("attention.compress_ratios", [&](std::span<const double> ratios) {
+    bool matches = ratios.size() >= g.layers;
+    for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+      matches = ratios[layer] == (!d.has(d.compressedLayers, layer) ? 0.0 : d.has(d.pairedLayers, layer) ? 2.0 : 1.0);
+    return matches;
+  });
+  const auto layersOf = [&](uint64_t bits) {
+    return [&g, bits](std::span<const double> ids) {
+      uint64_t found = 0;
+      for (const double id : ids) {
+        if (id < 0 || id >= g.layers || id != std::floor(id)) return false;
+        found |= uint64_t{1} << static_cast<uint32_t>(id);
+      }
+      return ids.size() == static_cast<size_t>(std::popcount(bits)) && found == bits;
+    };
+  };
+  check.expectArray("attention.kv_source_layers", layersOf(d.compressorLayers));
+  check.expectArray("attention.indexer.source_layers", layersOf(d.indexerLayers));
+  check.expectArray("ple.layers", layersOf(d.engramLayers));
+  const auto clamped = [&](std::span<const double> clamps) {
+    bool same = clamps.size() >= g.layers;
+    for (uint32_t layer = 0; same && layer < g.layers; ++layer) same = clamps[layer] == double(d.swigluLimit);
+    return same;
+  };
+  check.expectArray("swiglu_clamp_exp", clamped);
+  check.expectArray("swiglu_clamp_shexp", clamped);
+  check.expect("attention.q_lora_rank", d.queryRank);
+  check.expect("attention.output_lora_rank", d.outputRank);
+  check.expect("attention.output_group_count", d.outputGroups);
+  check.expect("attention.sliding_window", g.slidingWindow);
+  check.expect("attention.indexer.head_count", d.indexerHeads);
+  check.expect("attention.indexer.key_length", d.indexerHeadDimension);
+  check.expect("attention.indexer.top_k", d.indexerTopGroups);
+  check.expect("attention.indexer.candidate_source_layer", d.candidateLayer);
+  check.expect("attention.indexer.candidate_block_size", d.candidateBlockGroups);
+  check.expect("attention.indexer.candidate_top_k_blocks", d.candidateTopBlocks);
+  check.expect("hyper_connection.count", MHC_STREAMS);
+  check.expect("hyper_connection.sinkhorn_iterations", d.sinkhornIterations);
+  check.expect("expert_shared_count", g.sharedExpertSlices);
+  check.expect("expert_gating_func", kSqrtSoftplusGating);
+  check.expect("expert_weights_norm", 1);
+  // No layer routes by token hashes, which its MoE would not apply.
+  check.expect("hash_layer_count", 0);
+  check.expect("ple.heads_per_ngram", d.engramHeads);
+  check.expect("embedding_length_per_layer_input", d.engramHeadDimension);
+  check.expect("ple.ngram_size", d.engramNgram);
+  check.expect("engram.pad_token_id", d.engramPadToken);
+  check.expect("rope.scaling.original_context_length", d.yarnOriginalContextTokens);
+  check.expectFloat("attention.layer_norm_rms_epsilon", d.normEpsilon);
+  check.expectFloat("hyper_connection.epsilon", d.hcEpsilon);
+  check.expectFloat("expert_weights_scale", d.routeScale);
+  check.expectFloat("attention.compress_rope_freq_base", d.compressRopeTheta);
+  check.expectFloat("rope.scaling.factor", d.yarnFactor);
+  check.expectFloat("rope.scaling.yarn_beta_fast", d.yarnBetaFast);
+  check.expectFloat("rope.scaling.yarn_beta_slow", d.yarnBetaSlow);
+}
+
 // Throws GgufError naming every key that differs from the target's geometry.
 void requireMetadata(const GgufFile &file, std::string_view architecture, const QwenTargetDimensions &geometry) {
   const GgufMetadata &metadata = file.metadata();
@@ -1010,9 +1173,13 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     check.expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
   check.expectFloat("rope.freq_base", geometry.rotaryTheta);
-  check.expectFloat("attention.layer_norm_rms_epsilon", geometry.rmsEpsilon);
-  if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
-    check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
+  // DeepSeek-V4.1's norms take an epsilon of their own (requireDeepSeek41Metadata) and its RoPE YaRN's scaling.
+  const bool deepseek = geometry.deepseek.present();
+  if (!deepseek) check.expectFloat("attention.layer_norm_rms_epsilon", geometry.rmsEpsilon);
+  const std::string scaled = deepseek ? "yarn" : "none";
+  if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type");
+      scaling ? *scaling != scaled : deepseek)
+    check.mismatch("rope.scaling.type " + scaling.value_or("missing") + " (expected " + scaled + ")");
   if (geometry.gdnLayerCount()) {
     check.expect("full_attention_interval", geometry.fullAttentionPeriod);
     check.expect("ssm.conv_kernel", kGdnConvolutionTaps);
@@ -1023,13 +1190,16 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   }
   if (arch == "qwen4exp") requireQwen4Metadata(check, geometry);
   else if (arch == "flint") requireFlintMetadata(check, geometry);
+  else if (arch == "deepseek41") requireDeepSeek41Metadata(check, geometry);
   else if (arch != "qwen35" && arch != "qwen35moe") throw GgufError("no GGUF family plans architecture " + arch);
   if (geometry.ffnKind == QwenFfnKind::SparseMoe) {
     check.expect("expert_count", geometry.experts);
     check.expect("expert_used_count", geometry.expertsPerToken);
     check.expect("expert_feed_forward_length", geometry.expertIntermediateSize);
-    check.expect("expert_shared_feed_forward_length",
-                 uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
+    // DeepSeek-V4.1's GGUFs state their shared experts as a count of routed widths (expert_shared_count).
+    if (!deepseek)
+      check.expect("expert_shared_feed_forward_length",
+                   uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
   } else {
     check.expect("feed_forward_length", geometry.intermediateSize);
   }
@@ -1081,10 +1251,89 @@ std::vector<Image> planImages(const GgufFile &file, std::string_view architectur
   std::vector<Image> images = targetImages(
       file, geometry, geometry.layers, options,
       [&](Builder &b, uint32_t index) {
+        if (geometry.deepseek.present()) return deepSeek41Layer(b, geometry, index);
         hybrid::layerSections(b, geometry, "blk." + std::to_string(index) + ".", index);
       },
-      [&](Builder &b) { hybrid::headSections(b, geometry, ""); });
+      [&](Builder &b) {
+        if (geometry.deepseek.present()) return b.floatNorm("output_norm.weight", geometry.hiddenSize);
+        hybrid::headSections(b, geometry, "");
+      });
   if (file.rotation()) requireRotation(file, geometry, images);
+  return images;
+}
+
+std::vector<Image> planDSparkImages(const GgufFile &file, const QwenTargetDimensions &g, uint32_t mainLayers,
+                                    uint32_t markovRank) {
+  const GgufMetadata &metadata = file.metadata();
+  const std::string arch = "dflash";
+  if (metadata.architecture() != arch)
+    throw GgufError("GGUF architecture is " + metadata.architecture() + ", but a DSpark draft's is " + arch);
+  const DeepSeek41Dimensions &d = g.deepseek;
+  std::string mismatched;
+  const auto mismatch = [&](std::string_view key) { mismatched += (mismatched.empty() ? "" : ", ") + std::string(key); };
+  const auto expect = [&](const char *key, uint64_t value) {
+    if (metadata.unsignedValue(arch + "." + key) != value) mismatch(key);
+  };
+  const auto expectFloat = [&](const char *key, double value) {
+    const std::optional<double> found = metadata.floatValue(arch + "." + key);
+    if (!found || std::abs(*found - value) > value * 1e-6) mismatch(key);
+  };
+  expect("block_count", g.layers);
+  expect("embedding_length", g.hiddenSize);
+  expect("attention.head_count", g.attentionWidth / g.attentionHeadDimension);
+  expect("attention.head_count_kv", g.attentionKvHeads);
+  expect("attention.key_length", g.attentionHeadDimension);
+  expect("attention.value_length", g.attentionHeadDimension);
+  expect("rope.dimension_count", 2ull * g.rotaryPairs);
+  expect("attention.q_lora_rank", d.queryRank);
+  expect("attention.output_lora_rank", d.outputRank);
+  expect("attention.output_group_count", d.outputGroups);
+  expect("attention.sliding_window", g.slidingWindow);
+  expect("hyper_connection.count", MHC_STREAMS);
+  expect("hyper_connection.sinkhorn_iterations", d.sinkhornIterations);
+  expect("expert_count", g.experts);
+  expect("expert_used_count", g.expertsPerToken);
+  expect("expert_feed_forward_length", g.expertIntermediateSize);
+  expect("expert_shared_count", g.sharedExpertSlices);
+  expect("expert_gating_func", kSqrtSoftplusGating);
+  expect("expert_weights_norm", 1);
+  expectFloat("rope.freq_base", g.rotaryTheta);
+  expectFloat("attention.layer_norm_rms_epsilon", d.normEpsilon);
+  expectFloat("hyper_connection.epsilon", d.hcEpsilon);
+  expectFloat("expert_weights_scale", d.routeScale);
+  // Every layer attends its window alone, and clamps every SwiGLU.
+  const auto every = [&](const char *key, double value) {
+    const auto values = file.numericArray(arch + "." + key);
+    bool same = values && values->size() == g.layers;
+    for (uint32_t layer = 0; same && layer < g.layers; ++layer) same = (*values)[layer] == value;
+    if (!same) mismatch(key);
+  };
+  every("attention.compress_ratios", 0.0);
+  every("swiglu_clamp_exp", d.swigluLimit);
+  every("swiglu_clamp_shexp", d.swigluLimit);
+  if (!mismatched.empty()) throw GgufError("DSpark GGUF metadata does not match its target: " + mismatched);
+
+  Problems problems;
+  std::vector<Image> images;
+  for (uint32_t index = 0; index < g.layers; ++index) {
+    Builder layer(file, g, problems, "dspark-layer-" + std::to_string(index) + ".bin", index, 1);
+    deepSeek41Layer(layer, g, index);
+    images.push_back(layer.finish());
+  }
+  Builder head(file, g, problems, "dspark-head.bin", g.layers, 2);
+  head.floatNorm("enc.output_norm.weight", g.hiddenSize);
+  head.projection({"fc.weight"}, g.hiddenSize, uint64_t{mainLayers} * g.hiddenSize);
+  head.floatNorm("output_norm.weight", g.hiddenSize);
+  head.floatTensor("markov_w2.weight", g.vocabularySize, markovRank);
+  head.floatNorm("conf_proj.weight", uint64_t{g.hiddenSize} + markovRank);
+  images.push_back(head.finish());
+  Builder markov(file, g, problems, "dspark-markov.bin", g.vocabularySize, markovRank);
+  if (const GgufTensor *rows = file.find("markov_w1.weight"); rows && rows->rows() != g.vocabularySize)
+    throw GgufError("unexpected shape for markov_w1.weight");
+  markov.storedTable("markov_w1.weight", markovRank);
+  images.push_back(markov.finish());
+  problems.addUnread(file, g.layers, 0);
+  if (!problems.empty()) throw GgufError("DSpark GGUF tensors this build cannot load: " + problems.text());
   return images;
 }
 

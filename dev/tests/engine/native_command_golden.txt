@@ -65,4 +65,6 @@ expert_memory_off | --expert-memory off | auto auto --expert-memory off
 expert_memory_auto | --expert-memory auto --ple-memory auto | auto auto
 expert_file_cache | --expert-file-cache on | auto auto --expert-file-cache on
 expert_file_cache_off | --expert-file-cache off | auto auto
+route_prior | --route-prior 0.1 --route-protect 2 | auto auto --route-prior 0.1 --route-protect 2
+route_prior_default | --route-prior 0 --route-protect 0 | auto auto
 sparse_kv_memory | --sparse-kv-memory 1200M | auto auto --sparse-kv-memory 1258291200

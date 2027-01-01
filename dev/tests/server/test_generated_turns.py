@@ -149,6 +149,10 @@ class GeneratedTurnsTests(HarnessTestCase):
     def test_a_changed_call_keeps_the_tokens_before_it(self):
         for self.family in served():
             chat_format = self.family.chat_format
+            # DSML's marker opens every tag of a block of calls, so it marks no one
+            # call's start.
+            if chat_format.call_syntax.calls_open:
+                continue
             opens = self.family.added[chat_format.call_syntax.call_tag]
             allowed = chat_format.calls_in_reasoning
             for message in [CALL_IN_REASONING] * allowed + [CALL]:
@@ -292,6 +296,10 @@ class GeneratedTurnsTests(HarnessTestCase):
 
     def test_a_count_that_ends_with_the_reply_keeps_its_tokens(self):
         for self.family in served():
+            # DeepSeek's template writes no generation prompt after a reply's call, so
+            # a count that ends with one is refused.
+            if self.family.chat_format.refused_placeholder is not None:
+                continue
             with self.subTest(self.family.name):
                 conversation = Conversation(self, self.family, messages=LONG)
                 _, held = conversation.turn(CALL)

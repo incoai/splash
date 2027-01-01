@@ -219,6 +219,9 @@ void testServerCommandLines(const char *path) {
       {"expert_file_cache", [](NativeArguments &read) { read.resources.expertFileCache = true; }},
       {"expert_file_cache_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"route_prior", [](NativeArguments &read) { read.resources.routePrior = {0.1f, 2}; }},
+      // No prior is the engine's default, which the server leaves out.
+      {"route_prior_default", [](NativeArguments &read) { read.resources.routePrior = {0.0f, 0}; }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -240,7 +243,7 @@ void testServerCommandLines(const char *path) {
            a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
            a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
-           a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
+           a.routePrior == b.routePrior && a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
            a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
            a.weights == b.weights && a.lanes == b.lanes;
   };
@@ -391,6 +394,10 @@ void testRefusals() {
             "--expert-memory requires a positive byte count, auto or off");
   for (const char *size : {"0", "off", "1200M", ""})
     refuses({"auto", "auto", "--sparse-kv-memory", size}, "--sparse-kv-memory requires a positive byte count or auto");
+  for (const char *prior : {"1", "1.5", "-0.1", "nan", "inf", "low", ""})
+    refuses({"auto", "auto", "--route-prior", prior}, "--route-prior requires a number in [0, 1)");
+  for (const char *ranks : {"-1", "1.5", "two", ""})
+    refuses({"auto", "auto", "--route-protect", ranks}, "--route-protect requires a nonnegative integer");
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
   refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");
@@ -464,9 +471,10 @@ void testRefusals() {
                  "serve-native requires MODEL_DIRECTORY, MAX_CONTEXT and MAX_MEMORY_BYTES");
   commandRefused({"serve-native", (model.path() / "missing").string(), "auto", "auto"},
                  "MODEL_DIRECTORY must name an existing directory");
+  // A model installed without a draft holds target/ alone.
   const test::TemporaryDirectory empty("splash-native-arguments-empty");
   commandRefused({"serve-native", empty.path().string(), "auto", "auto"},
-                 "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+                 "MODEL_DIRECTORY must hold the model's target/ directory");
 }
 
 } // namespace

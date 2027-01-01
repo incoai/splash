@@ -122,6 +122,9 @@ struct RuntimeResourcesConfig {
   model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // Streams the routed experts through a store of a fixed size, or loads them; ignored for a dense target.
   StreamedSetting expertMemory;
+  // --route-prior, --route-protect: a decode step's prior for the routed experts the store holds
+  // (model::ExpertStoreOptions::routePrior).
+  ops::MoeRoutePrior routePrior;
   // Allows cached reads of streamed experts during decode.
   bool expertFileCache = false;
   // The target size of the hot block cache for spilled KV; none keeps its floor.
@@ -152,6 +155,7 @@ struct ModelFiles final {
   model::LoadedModel target;
 };
 [[nodiscard]] ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesConfig &config,
+                                        const ops::ExecutionPlans &operators,
                                         const std::shared_ptr<model::SsdReaders> &readers);
 // What a start of `lanes` lanes plans its stores from, as if no SSD cache took writes.
 [[nodiscard]] StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, const ModelFiles &files,

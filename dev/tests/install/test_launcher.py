@@ -471,6 +471,9 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
+            # The command line's alone, off until long sessions prove it.
+            "--route-prior",
+            "--route-protect",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
@@ -1233,7 +1236,7 @@ class LauncherTests(unittest.TestCase):
                 with self.subTest(value=value):
                     self.assertIn(
                         "argument --draft-model: must be a local DFlash2 draft "
-                        "directory or a Hugging Face repository ID",
+                        "directory, a local DSpark GGUF, a Hugging Face repository ID",
                         self.misused(*SERVE, "--draft-model", value),
                     )
 

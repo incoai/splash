@@ -254,6 +254,10 @@ public:
   void updateLengths(uint32_t lane, QwenLogicalLengths lengths);
   void swapParity(uint32_t lane);
   void swapDecodeParity(uint32_t lane, uint32_t path);
+  // Runs `encode` with the lane as swapDecodeParity(lane, 1) will leave it, and leaves the lane as it was: what encodes
+  // the decode step after one whose command still runs, where that one can only accept its anchor's row
+  // (Runtime::Impl::encodeOpeningAhead).
+  void aheadOfSwap(uint32_t lane, const std::function<void()> &encode);
 
   // Null on capacity pressure, with nothing allocated. Throws for a lane with pending rows.
   [[nodiscard]] std::shared_ptr<const QwenCompositeState>

@@ -1034,6 +1034,8 @@ def main_args(**overrides):
         **{
             "model_root": "model",
             "model": "test-model",
+            "route_prior": 0.0,
+            "route_protect": 0,
             "served_model_name": [],
             "announce_served_name": False,
             "reasoning_effort": None,

@@ -793,8 +793,10 @@ def parse_args(argv=None):
         "--draft-model",
         type=model_artifacts.parse_draft_model,
         metavar="DRAFT",
-        help="override the family's default DFlash2 draft with a repository or local "
-        "directory containing compatible draft weights (a local directory with --model-dir)",
+        help="override the family's default draft with a repository or local "
+        "directory containing compatible draft weights (a local directory with "
+        "--model-dir); for DeepSeek-V4.1-Flash also its DSpark GGUF, or none to "
+        "decode without a draft",
     )
     model.add_argument(
         "--draft-revision",
@@ -850,9 +852,13 @@ def parse_args(argv=None):
             ):
                 if value is not None:
                     parser.error(f"{flag} cannot be used with --model-dir")
-            if args.draft_model is not None and not Path(args.draft_model).is_dir():
+            if (
+                args.draft_model not in (None, model_artifacts.NO_DRAFT)
+                and not Path(args.draft_model).is_dir()
+            ):
                 parser.error(
-                    "--draft-model must be a local DFlash2 draft directory with --model-dir"
+                    "--draft-model must be a local DFlash2 draft directory or "
+                    f"{model_artifacts.NO_DRAFT} with --model-dir"
                 )
         elif args.mmproj is not None:
             parser.error("--mmproj requires --model-dir")

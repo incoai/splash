@@ -70,7 +70,8 @@ reason. In Anthropic Messages, use `thinking`.
 
 ## Models
 
-Splash automatically selects a matching DFlash2 draft for each model below.
+Splash automatically selects a matching DFlash2 draft for each model below,
+and [DeepSeek-V4.1-Flash](docs/models.md#deepseek-v41-flash)'s DSpark drafter.
 
 | Model | GGUF example | MLX example |
 | --- | --- | --- |
@@ -78,6 +79,7 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 | Qwen3.8-Flash-Next | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main) | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/main) |
 | Muse-Glimmer-1.5-30B | [`meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/main) | [`mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/tree/main) |
 | Mistral-5-Nano | [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/main) | [`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp/tree/main) |
+| DeepSeek-V4.1-Flash | [`AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M`](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ1_M) | (none) |
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
 [More models](docs/models.md#more-models): Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B and Flint.

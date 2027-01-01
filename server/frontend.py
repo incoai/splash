@@ -790,6 +790,7 @@ class Frontend:
             body.get("parallel_tool_calls", True),
             responses_tools,
             declarations=[*leading, *(message["tools"] for message in later)],
+            syntax=self.chat_format.call_syntax,
         )
         # A call that opens like one of the format's own frames would never be read as a call.
         for name in sorted(tool_policy.names if tool_policy is not None else ()):
@@ -825,7 +826,7 @@ class Frontend:
         # Render PDFs only after every check: a render can hold the only PDF worker for a long time.
         messages = render_files(messages, deadline=deadline, without_slot=without_slot)
         if self.chat_format.call_syntax.arguments != "object":
-            messages = template_messages(messages)
+            messages = template_messages(messages, syntax=self.chat_format.call_syntax)
         return Prompt(
             messages=messages,
             tools=tools,
@@ -1218,8 +1219,7 @@ class Frontend:
             (
                 reasoning
                 + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
+                    chat_format.call_syntax.opening(name),
                 ),
                 f"tool {name} has too many parameters to constrain",
             )

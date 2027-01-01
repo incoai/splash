@@ -190,10 +190,14 @@ struct EventStep {
   std::vector<MetalBuffer> writes{};
 };
 
-// In submission order; events by their `before`.
+// In submission order; events by their `before`. A command's second part (MetalBackend::submitCommandPartsAsync) may
+// name with `ready` the end of host work whose results its dispatches read, such as reads begun before it was built. It
+// runs once, on the submitting thread, before any buffer of the part is committed, so that what it writes is visible to
+// all of them, and, but for a part that event steps split, behind the part's encoding, which the work then overlaps.
 struct Command {
   std::span<const ComputeDispatch> dispatches;
   std::span<const EventStep> events;
+  std::function<void()> ready{};
 };
 
 struct CommandTiming {
@@ -331,10 +335,27 @@ public:
   // The GPU starts on `first` while `rest` and then `tail` run, once each, on this thread. They may not submit, read
   // what a running part writes or write a 128-byte line it uses. What they throw is thrown once running parts ended.
   // `firstEnded` runs as `completion` does once `first` ended: whether it succeeded, and when in AwakeClock seconds.
+  //
+  // `kept`, where given beside `tail`, runs once after it, on the submitting thread like it, and gives the rest of the
+  // command that is to continue that tail: dispatches without event steps, which the backend prepares and encodes into
+  // a buffer of its own while the GPU runs this command, and keeps, not committed (keepsRest). submitKeptAsync commits
+  // it, or the backend drops it, without a trace on the GPU: with its tail, or once a table's reach changes
+  // (setTableReach), as what it declared resident may then lack memory it reaches. Its dispatches read the buffers they
+  // bind as the host leaves them before that submission, and hold the bytes and the grids they are encoded with. It
+  // fails, and is left out, as a tail is; the tail stays in flight either way.
   [[nodiscard]] CommandTicket
   submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
                           CommandCompletion completion = {}, const std::function<Command()> &tail = {},
-                          bool continuesTail = false, std::function<void(bool, double)> firstEnded = {});
+                          bool continuesTail = false, std::function<void(bool, double)> firstEnded = {},
+                          const std::function<Command()> &kept = {});
+  // Submits the command that continues the tail in flight with the rest the backend kept for it: nothing of it is built
+  // or encoded any more. Its `tail` and `kept` are the next command's, as submitCommandPartsAsync's. MetalBackendError
+  // where the backend keeps none.
+  [[nodiscard]] CommandTicket submitKeptAsync(CommandCompletion completion = {},
+                                              const std::function<Command()> &tail = {},
+                                              const std::function<Command()> &kept = {});
+  // Whether the rest of the command that continues the tail in flight is kept.
+  [[nodiscard]] bool keepsRest() const noexcept;
   // The tail runs on after its command's ticket completes. This is the submission it follows, or 0 without a tail.
   [[nodiscard]] uint64_t tailFollows() const noexcept;
   // Call it before the host touches a buffer the tail uses. It drops a tail that still waits behind a host step or a

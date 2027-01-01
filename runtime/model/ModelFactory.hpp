@@ -2,6 +2,7 @@
 
 #include "ops/Vision.hpp"
 #include "DFlashDraft.hpp"
+#include "DSpark.hpp"
 #include "ExpertChunkLayout.hpp"
 #include "GgufImage.hpp"
 #include "ModelDescriptor.hpp"
@@ -33,7 +34,7 @@ class QwenStateStorage;
 class SsdReaders;
 
 using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
-                                   Inkling2LoopWeights, MuseGlimmerWeights, NemoChonkWeights>;
+                                   Inkling2LoopWeights, MuseGlimmerWeights, NemoChonkWeights, DeepSeek41Weights>;
 
 // How a decode cycle chooses its rows (--verify-rows), within each lane's retention limit.
 enum class VerifyRows : uint8_t {
@@ -52,6 +53,10 @@ struct ModelLoadOptions final {
   uint64_t expertLentBytes = 0;
   double expertFloorShare = 1.0;
   bool expertFileCache = false;
+  // The sizes the store's streamed layouts share (ExpertStoreOptions::slotSizes).
+  uint32_t expertSlotSizes = 0;
+  // The expert store's routing prior (ExpertStoreOptions::routePrior).
+  ops::MoeRoutePrior expertRoutePrior;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
   VerifyRows verifyRows = VerifyRows::Auto;
@@ -63,18 +68,17 @@ struct LoadedModel final {
   // The memory of every image the weights below are views of.
   std::shared_ptr<WeightImages> images;
   TargetWeights target;
+  // The draft's layout, files and memory; a DFlash2 draft's weights there,
+  // DSpark's in dspark (DFlashDraftLayout::kind).
   DFlashDraftWeights draft;
+  std::optional<DSparkWeights> dspark;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
 
   [[nodiscard]] const std::string &name() const noexcept {
     return descriptor.name;
   }
-  [[nodiscard]] kv::Layout targetKvLayout(kv::Format format) const noexcept {
-    auto layout = descriptor.targetKvLayout;
-    layout.format = format;
-    return layout;
-  }
+  [[nodiscard]] kv::Layout targetKvLayout(kv::Format format) const noexcept { return descriptor.kvLayout(format); }
   [[nodiscard]] CompositeStateLayout stateLayout(ops::GdnStateFormat format, bool cachedCodes = true) const noexcept {
     auto layout = descriptor.stateLayout;
     layout.target.format = format;
@@ -156,10 +160,12 @@ loadModel(metal::MetalBackend &backend,
                  const ModelDescriptor &descriptor,
                  const ModelLoadOptions &options = {});
 // The target as its files' headers give it, before any weight loads: its images are reserved, of no memory.
-// A table past the largest buffer needs its row cache's streamedTableBytes.
+// A table past the largest buffer needs its row cache's streamedTableBytes. A DSpark draft's are read so too.
 [[nodiscard]] LoadedModel plannedTarget(metal::MetalBackend &backend, const std::filesystem::path &root,
                                         const ModelDescriptor &descriptor, const ModelLoadOptions &options);
-[[nodiscard]] QwenTargetGeometry targetGeometry(const LoadedModel &model);
+// With `operators`, the geometry holds the scratch of a draft that keeps its own (DSpark's).
+[[nodiscard]] QwenTargetGeometry targetGeometry(const LoadedModel &model,
+                                                const ops::ExecutionPlans *operators = nullptr);
 
 // The FFN layers of a target whose every layer's FFN is dense, else none.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);

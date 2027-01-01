@@ -114,3 +114,10 @@ template [[host_name("gguf_moe_test_m8_up_s0_softcap4_25")]] kernel GgufMoeTestP
 template [[host_name("gguf_moe_test_m32_gate_s0_softcap4_25")]] kernel GgufMoeTestPass gguf_moe_test_pass<32, 0, false>;
 template [[host_name("gguf_moe_test_m32_up_s0_softcap4_25")]] kernel GgufMoeTestPass
     gguf_moe_test_pass<32, 0, true, SoftcappedSwiglu<4, 25>>;
+// DeepSeek-V4.1's clamped routing: its up passes; its gate passes are the plain ones.
+template [[host_name("gguf_moe_test_m8_up_clamp10")]] kernel GgufMoeTestPass
+    gguf_moe_test_pass<8, 1, true, ClampedSwiglu<10>>;
+template [[host_name("gguf_moe_test_m16_up_clamp10")]] kernel GgufMoeTestPass
+    gguf_moe_test_pass<16, 1, true, ClampedSwiglu<10>>;
+template [[host_name("gguf_moe_test_m32_up_clamp10")]] kernel GgufMoeTestPass
+    gguf_moe_test_pass<32, 1, true, ClampedSwiglu<10>>;

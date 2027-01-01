@@ -32,3 +32,4 @@ unsloth/Inkling-2-Mini-GGUF:UD-Q2_K_XL	Inkling-2-Mini	16	11	Agentic all-rounder
 unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL	Ornith-1.5-122B	128	82	Largest model
 ornith-ai/Ornith-1.5-122B-MLX-4bit	Ornith-1.5-122B	128	71	Largest model
 prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0	Ternary-Bonsai-2.5-27B	24	12	Agentic, smallest download
+AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M	DeepSeek-V4.1-Flash	48	232	Most knowledge, streams from the SSD

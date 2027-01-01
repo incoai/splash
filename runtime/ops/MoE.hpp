@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/MoeFewRoutes.h"
 #include "metal/abi/Trellis.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -20,9 +21,12 @@
 
 namespace splash::ops {
 
+class FixedShapes;
+
 // Both select by score, the lower expert id among equals. SigmoidNormalized weighs by sigmoid(score)
-// over the selected experts' sum plus 1e-20, in fp32.
-enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized };
+// over the selected experts' sum plus 1e-20, in fp32. SqrtSoftplusNormalized (DeepSeek-V4.1's) is always biased: it
+// takes sqrt(softplus(score)) where the biased sigmoid takes the sigmoid, to rank and to weigh.
+enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized, SqrtSoftplusNormalized };
 // SwiGlu: down(silu(gate x) * up x). ClampedSquare: down(relu(16 tanh(up x / 16))^2), an expert without a gate.
 enum class ExpertActivation : uint8_t { SwiGlu, ClampedSquare };
 
@@ -40,6 +44,7 @@ struct CompiledMoeRouting final {
   uint32_t upSoftcap = 0;
   std::string_view activationSuffix = "";
   ExpertActivation activation = ExpertActivation::SwiGlu;
+  uint32_t swigluLimit = 0;
 };
 inline constexpr std::array kCompiledMoeRoutings{
     CompiledMoeRouting{MoeRouter::Softmax, 1, true, SPLASH_MOE_WIDE_EXPERT_SLOTS, "", ""},
@@ -49,15 +54,20 @@ inline constexpr std::array kCompiledMoeRoutings{
                        true, 4, 25, "_softcap4_25"},
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sigmoid_biased_s0",
                        "_s0", true, 0, 0, "_relu2c16", ExpertActivation::ClampedSquare},
+    // DeepSeek-V4.1's: an ungated shared expert of the routed experts' width, and SwiGLUs clamped at 10.
+    CompiledMoeRouting{MoeRouter::SqrtSoftplusNormalized, 1, false, SPLASH_MOE_WIDE_EXPERT_SLOTS,
+                       "_sqrtsoftplus_biased_s1", "", true, 0, 0, "_clamp10", ExpertActivation::SwiGlu, 10},
 };
 
 static_assert(std::ranges::all_of(kCompiledMoeRoutings,
                                   [](const CompiledMoeRouting &compiled) {
-                                    return !compiled.selectionBias ||
-                                           (compiled.router == MoeRouter::SigmoidNormalized &&
-                                            !compiled.sharedSlices && !compiled.sharedGate);
+                                    return compiled.router == MoeRouter::SqrtSoftplusNormalized
+                                               ? compiled.selectionBias && !compiled.sharedGate
+                                               : !compiled.selectionBias ||
+                                                     (compiled.router == MoeRouter::SigmoidNormalized &&
+                                                      !compiled.sharedSlices && !compiled.sharedGate);
                                   }),
-              "a biased selection is a sigmoid router's without a shared expert");
+              "a biased selection is a sigmoid router's without a shared expert, or a sqrt-softplus router's");
 
 // Shared slice s is expert id experts + s, which every row visits; the shared expert is the slices'
 // sum. With sharedGate a slice's weight is the sigmoid of the row times the scalar gate, else 1.
@@ -67,6 +77,9 @@ struct MoeShape final {
   uint32_t expertsPerToken = 0;
   uint32_t expertIntermediateSize = 0;
   MoeRouter router = MoeRouter::Softmax;
+  // The SwiGLU clamp of every expert: up to [-limit, limit] and the gate to at most limit before silu(gate) * up
+  // (DeepSeek-V4.1's 10); 0 for none.
+  float swigluLimit = 0.0f;
   uint32_t sharedSlices = 1;
   bool sharedGate = true;
   // The average routes an expert from which a chunk's int8 passes pay, 0 where none may run (moeInt8Routes).
@@ -99,6 +112,7 @@ struct MoeShape final {
       if (compiled.router == router && compiled.sharedSlices == sharedSlices && compiled.sharedGate == sharedGate &&
           compiled.selectionBias == selectionBias && compiled.gateSoftcap == gateSoftcap &&
           compiled.upSoftcap == upSoftcap && compiled.activation == activation &&
+          float(compiled.swigluLimit) == swigluLimit &&
           experts <= compiled.maximumExperts)
         return &compiled;
     return nullptr;
@@ -137,10 +151,12 @@ public:
   ExpertChunks() = default;
   // Throws unless the planes, MOE_EXPERT_CHUNK_ADDRESSES views a chunk, hold `slots` slots of the
   // segments. A format without plane1 has its meta view in plane1's entry. The last planes hold `guests` slots more,
-  // in chunks of chunkSlots, for experts that one load's passes alone read.
+  // in chunks of chunkSlots, for experts that one load's passes alone read. With slotBytes (a store's uniform slots,
+  // GGUF planes alone), local slot l's planes start l * slotBytes bytes into each view.
   [[nodiscard]] static ExpertChunks of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots,
                                        uint32_t chunkSlots, uint32_t slots, const QuantizedSegment &gate,
-                                       const QuantizedSegment &up, const QuantizedSegment &down, uint32_t guests = 0);
+                                       const QuantizedSegment &up, const QuantizedSegment &down, uint32_t guests = 0,
+                                       uint64_t slotBytes = 0);
   static constexpr uint32_t kMostGuestChunks = 8;
 
   // The live chunks' alone; null for a default value.
@@ -156,6 +172,8 @@ public:
   [[nodiscard]] uint32_t firstGuest() const noexcept { return floorSlots_ + (liveChunks() - 1) * chunkSlots_; }
   [[nodiscard]] uint32_t floorSlots() const noexcept { return floorSlots_; }
   [[nodiscard]] uint32_t chunkSlots() const noexcept { return chunkSlots_; }
+  // The bytes between consecutive slots of a view, zero for rows in order.
+  [[nodiscard]] uint32_t slotBytes() const noexcept { return slotBytes_; }
   [[nodiscard]] bool empty() const noexcept { return !live_; }
   [[nodiscard]] uint32_t chunks() const noexcept { return live_ ? static_cast<uint32_t>(live_->planes.size()) : 0; }
   [[nodiscard]] uint32_t liveChunks() const noexcept {
@@ -190,6 +208,7 @@ private:
   uint32_t floorSlots_ = 0;
   uint32_t chunkSlots_ = 0;
   uint32_t slots_ = 0;
+  uint32_t slotBytes_ = 0;
   std::array<Routed, 3> routed_{}; // gate, up, down
 };
 
@@ -197,6 +216,17 @@ struct MoeScratch;
 struct MoeBuffers;
 class MoePlan;
 class MoeExpertStream;
+
+// A streamed block's prior for the experts it holds: a decode step's biased selection adds it to the score of each
+// expert the slot table holds, from rank protectedRanks on. It trades routing accuracy for SSD reads; zero leaves the
+// selection exact.
+struct MoeRoutePrior final {
+  float prior = 0.0f;
+  uint32_t protectedRanks = 0;
+
+  [[nodiscard]] constexpr bool active() const noexcept { return prior > 0.0f; }
+  bool operator==(const MoeRoutePrior &) const = default;
+};
 
 // One sparse block's weights, which the loaded model owns.
 struct BlockMoeWeights final {
@@ -217,6 +247,8 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // F32 [experts] (MoeShape::selectionBias).
   metal::MetalBuffer selectionBias = {};
+  // None for a prompt chunk's selection.
+  MoeRoutePrior routePrior = {};
   // Views of the shared expert for a layer whose adapter updates it.
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
@@ -418,6 +450,12 @@ struct MoeBuffers final {
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
   metal::MetalBuffer routerInput{}; // none: input
+  // A decode step whose lanes' rows all lie in its first `liveRows`, and a counter, zero before and after each
+  // dispatch: its routing may then take MoE::addFewRoutes. 0 and none for any other step.
+  uint32_t liveRows = 0;
+  metal::MetalBuffer arrivals{};
+  // The records of the kernels with their shapes in their code, for a step that runs them.
+  FixedShapes *fixed = nullptr;
 };
 
 // What moe_combine reads (kernels/shared/moe.metal).
@@ -429,6 +467,16 @@ struct MoeCombine final {
   MoeCombineParams params{};
 };
 
+// What MoE::addFewRoutes reads, a step's rows and lane rows (MoeBuffers) with its block's BF16 router and selection
+// bias; the scratch it takes, the parts' sums (moe_few_partials fp32 values) and a counter, zero before and after; and
+// what it writes, the scores in rows of SPLASH_MOE_WIDE_EXPERT_SLOTS and the selection's and the grouping's outputs
+// (MoeScratch).
+struct MoeFewRoutes final {
+  metal::MetalBuffer input, router, selectionBias, laneRows;
+  metal::MetalBuffer partials, arrivals;
+  metal::MetalBuffer scores, selectedExperts, routingWeights, tileDescriptors, tileCount, groupedRoutes, routeRows;
+  MoeFewRoutesParams params{};
+};
 struct MoE final {
   // 1 to SPLASH_PREFILL_EXPERT_ROWS rows.
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
@@ -438,6 +486,15 @@ struct MoE final {
                          const BlockMoeWeights &weights, const MoePlan &plan);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
+  // The routing of a decode step of at most MOE_FEW_ROWS rows by a router of
+  // MOE_FEW_EXPERTS experts over MOE_FEW_INPUTS inputs
+  // (SqrtSoftplusNormalized, one ungated shared slice), in one dispatch: the
+  // bits addRoutes and the verified grouping write for every row in a lane
+  // and every row's shared expert. Only the first params.live rows may lie in
+  // a lane; the selected experts and weights of the other rows' routed
+  // routes, which no pass reads, stay unwritten. With `fixed`, one lane's one
+  // row runs by moe_few_routes_fixed, which has it in its code.
+  static void addFewRoutes(metal::CommandGraph &graph, const MoeFewRoutes &routes, FixedShapes *fixed = nullptr);
   // Separate steps for callers that supply a computed expert result before combining.
   static void addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers,
                                const BlockMoeWeights &weights, const MoePlan &plan);
@@ -451,12 +508,14 @@ struct MoE final {
   static void addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &combine,
                                     const ShortConvVerify &convolution);
   // scores: fp32 [rows][routerWidth()]; selected, routingWeights: [rows][routesPerToken()]. The scalar
-  // gate and the bias are unread unless the shape has them.
+  // gate and the bias are unread unless the shape has them. An active `prior`, which only a biased selection takes,
+  // favours the experts `slotTable` holds.
   static void addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatPlan routerPlan);
+                        MoeShape shape, FloatPlan routerPlan, MoeRoutePrior prior = {},
+                        const metal::MetalBuffer &slotTable = {});
   // Repacks job j's projection z, whose plane s is at byte sources[(3j + z) * params.source_planes + s] of
   // `staging`, into slot slots[j]. The host step before it writes sources, slots and grid.
   static void addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,

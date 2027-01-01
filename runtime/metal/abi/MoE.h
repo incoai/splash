@@ -34,6 +34,17 @@ struct MoeBiasedRouteParams {
 static_assert(sizeof(MoeBiasedRouteParams) == 20,
               "biased MoE routing parameters are 20 bytes on both sides");
 
+// A biased selection that favours the experts a streamed block's slot table holds (ops::MoeRoutePrior): from rank
+// protected_ranks on, a held expert ranks by its score plus `prior`. The routing weights are the experts' own.
+struct MoePriorRouteParams {
+  MoeBiasedRouteParams biased;
+  float prior;
+  uint32_t protected_ranks;
+};
+
+static_assert(sizeof(MoePriorRouteParams) == 28,
+              "prior MoE routing parameters are 28 bytes on both sides");
+
 // At most tile_rows routes of one expert: grouped rows [first_row, first_row + rows). Ids from
 // `experts` on are slices of the shared expert.
 struct MoeTileDescriptor {
@@ -125,7 +136,7 @@ inline uint32_t moe_end_tile(Count count, uint32_t tiles) {
   return count[tiles == MOE_TILES_RESIDENT ? 1 : 0];
 }
 
-// The slot-table entry of an expert no slot holds.
+// The slot-table entry of an expert no slot holds, which the grouping and a prior selection read.
 #define MOE_SLOT_ABSENT 0x80000000u
 
 struct MoeGatherParams {
@@ -163,10 +174,13 @@ struct MoeGgufExpertParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t tiles; // MOE_TILES_*
+  // A store's uniform slots: local slot l's planes start l * routed_slot_bytes bytes into each region, whose views
+  // begin at the plane's place in a slot; zero for rows in order (row local * output_size).
+  uint32_t routed_slot_bytes;
 };
 
-static_assert(sizeof(MoeGgufExpertParams) == 32,
-              "MoE GGUF expert parameters are 32 bytes on both sides");
+static_assert(sizeof(MoeGgufExpertParams) == 36,
+              "MoE GGUF expert parameters are 36 bytes on both sides");
 
 // routes: the rows of the int8 intermediate.
 struct MoeInt8ExpertParams {
@@ -174,8 +188,8 @@ struct MoeInt8ExpertParams {
   uint32_t routes;
 };
 
-static_assert(sizeof(MoeInt8ExpertParams) == 36,
-              "MoE int8 expert parameters are 36 bytes on both sides");
+static_assert(sizeof(MoeInt8ExpertParams) == 40,
+              "MoE int8 expert parameters are 40 bytes on both sides");
 
 // Gate is a chunk's projection 0, up its projection 1. With input_rows, grouped row g is read in
 // place from row grouped_routes[g] / routes_per_row; 0 reads the gathered rows.
@@ -192,10 +206,11 @@ struct MoeGgufGateUpParams {
   uint32_t tiles; // MOE_TILES_*
   uint32_t input_rows;
   uint32_t routes_per_row;
+  uint32_t routed_slot_bytes; // as MoeGgufExpertParams', gate's and up's
 };
 
-static_assert(sizeof(MoeGgufGateUpParams) == 48,
-              "MoE GGUF gate/up parameters are 48 bytes on both sides");
+static_assert(sizeof(MoeGgufGateUpParams) == 52,
+              "MoE GGUF gate/up parameters are 52 bytes on both sides");
 
 // An ungated expert's first pass. The matrix tile reads grouped row g in place, from row
 // grouped_routes[g] / routes_per_row.
@@ -204,8 +219,8 @@ struct MoeGgufUpParams {
   uint32_t routes_per_row;
 };
 
-static_assert(sizeof(MoeGgufUpParams) == 36,
-              "MoE GGUF up parameters are 36 bytes on both sides");
+static_assert(sizeof(MoeGgufUpParams) == 40,
+              "MoE GGUF up parameters are 40 bytes on both sides");
 
 // The same where it or the down pass takes int8 rows; routes: the rows of the intermediate; coded: as in
 // MoeInt8GateUpParams.
@@ -215,8 +230,8 @@ struct MoeInt8UpParams {
   uint32_t coded;
 };
 
-static_assert(sizeof(MoeInt8UpParams) == 44,
-              "MoE int8 up parameters are 44 bytes on both sides");
+static_assert(sizeof(MoeInt8UpParams) == 48,
+              "MoE int8 up parameters are 48 bytes on both sides");
 
 // coded: the down pass reads the intermediate as int8 codes [routes][I] with their scales after them, else as bf16.
 struct MoeInt8GateUpParams {
@@ -224,8 +239,8 @@ struct MoeInt8GateUpParams {
   uint32_t coded;
 };
 
-static_assert(sizeof(MoeInt8GateUpParams) == 52,
-              "MoE int8 gate/up parameters are 52 bytes on both sides");
+static_assert(sizeof(MoeInt8GateUpParams) == 56,
+              "MoE int8 gate/up parameters are 56 bytes on both sides");
 
 // Rows of the ungated passes in a byte an input, codes [rows][K] and then [rows][K / MOE_INT8_BLOCK] of what they stand
 // for: a code times `scale` is the input, and a column's products of codes, scaled, lack `shift`. moe_int8_position: the
@@ -251,8 +266,8 @@ struct MoeGgufChainedParams {
   uint32_t polls;
 };
 
-static_assert(sizeof(MoeGgufChainedParams) == 84,
-              "MoE GGUF chained parameters are 84 bytes on both sides");
+static_assert(sizeof(MoeGgufChainedParams) == 92,
+              "MoE GGUF chained parameters are 92 bytes on both sides");
 
 // Rows are staged natively, row_bytes each, or, where stored_bytes[0] is not 0, as an MLX tensor's
 // codes, scales and biases. slot_bytes: a slot's plane0, plane1 and meta.

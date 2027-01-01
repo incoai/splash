@@ -946,6 +946,45 @@ void testAttentionOnlyTarget(metal::MetalBackend &backend) {
           "an attention-only storage's buffers outlived it");
 }
 
+// A model without a draft has rings and a window of no bytes. A lane that finds its cells in the pool asks for no
+// memory, also after a state took the pool's window, and holds a window all the same, which its states store and
+// restore.
+void testALaneWithoutADraftStartsFromThePool(metal::MetalBackend &backend) {
+  constexpr model::CompositeStateLayout layout{gdnState(1, 0, 1), {}};
+  static_assert(layout.valid() && layout.draft.ringBytes() == 0 && layout.draft.windowBytes() == 0);
+  const model::QwenLogicalLengths lengths = published(4096);
+  MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
+  const test::ClaimScope start(governor, ClaimClass::Floor);
+  uint32_t admissions = 0;
+  const metal::AllocationAdmission admit = [admit = governor.allocationAdmission(), &admissions](
+                                               uint64_t bytes, const std::function<void()> &allocate) {
+    ++admissions;
+    return admit(bytes, allocate);
+  };
+  model::QwenStateStorage storage(backend, admit, layout, nullptr);
+  require(static_cast<bool>(storage.tryActivateLane(0, 1)) && static_cast<bool>(storage.tryActivateLane(1, 2)),
+          "two lanes without a draft did not start");
+  fillState(storage.current(1), layout.target, 41);
+  storage.updateLengths(1, lengths);
+  storage.releaseLane(0, 1);
+  const auto taken = storage.snapshot(1);
+  require(taken && storage.idleCells() == 2 && storage.idleWindows() == 0,
+          "a state without a draft did not take the released lane's window alone");
+  const uint32_t admitted = admissions;
+  require(static_cast<bool>(storage.tryActivateLane(0, 3)) && admissions == admitted && !storage.window(0),
+          "a lane without a draft did not start from the pool's cells, or its window has bytes");
+  fillState(storage.current(0), layout.target, 42);
+  storage.updateLengths(0, lengths);
+  const auto state = storage.snapshot(0);
+  require(state != nullptr, "a lane without a draft that started from the pool stored no state");
+  // As stored: a snapshot rounds the lane's own cell to its codes.
+  const std::vector<uint8_t> cell = bytesOf(storage.current(0).stateBase);
+  fillState(storage.current(0), layout.target, 43);
+  require(!storage.beginRestore(0, *state, true, {}, [] {}) && sameBytes(storage.current(0).stateBase, cell) &&
+              storage.metadata(0).lengths == lengths,
+          "a state without a draft did not restore its cell");
+}
+
 // A cell is pooled, counted and released with its tape, and an activation leaves the tapes as they were: no step reads
 // rows it did not write.
 void testTapesRideWithTheirCells(metal::MetalBackend &backend) {
@@ -1218,6 +1257,7 @@ void run(const std::string &metallib) {
   testPersistKeepsTheRamCopy(backend);
   testReservations(backend);
   testAttentionOnlyTarget(backend);
+  testALaneWithoutADraftStartsFromThePool(backend);
   testTapesRideWithTheirCells(backend);
   testKeptLaneBesideALaneInService(backend);
   testAccountingAcrossCapturesAndRestores(backend);

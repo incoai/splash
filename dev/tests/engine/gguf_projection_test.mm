@@ -13,6 +13,7 @@
 #include "ops/KernelCalibration.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <dispatch/dispatch.h>
 
@@ -535,6 +536,68 @@ bool takesSplits(LinearTile tile, Fmt format, uint32_t K, uint32_t splits) {
 constexpr uint32_t kDecodeInputs = 2048;
 LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilogue) {
   return {matrix, lanes * kLaneRows, epilogue};
+}
+
+// DeepSeek 1214 output A. Compare the joined output directly against the serial path in
+// DeepSeek41Target::addAttention, including both strided copies and the device's default K split.
+void groupedOutput(MetalBackend &backend, uint32_t live) {
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  constexpr uint32_t groups = 8, rows = 8, storage = 16, K = 4096, rank = 1024;
+  constexpr uint32_t width = groups * K, joined = groups * rank;
+  for (const Fmt f : {Q80, Q4K, IQ2XXS, Q6K}) {
+    std::vector<Projection> weights;
+    for (uint32_t g = 0; g < groups; ++g) {
+      const Tensor t = tensor(backend, f, rank, K);
+      weights.push_back(projection({&t}, rank));
+    }
+    const auto plan = linear.plan(weights.front(), rows);
+    const uint32_t splits = plan.configuration().splits;
+    const std::string label = std::string("grouped output ") + fmtName(f) + " S=" + std::to_string(splits) +
+                              " live=" + std::to_string(live);
+    if (plan.configuration().tile != LinearTile::GgufMatrix || plan.storageRows() != storage) {
+      fail(label + ": expected m16");
+      continue;
+    }
+    auto size = plan.scratchSize();
+    size.partials *= groups;
+    size.counters *= groups;
+    const Scratch serial(backend, plan.scratchSize()), parallel(backend, size);
+    const Guarded partIn(backend, storage * K * 2, 0xFF), partOut(backend, storage * rank * 2, 0xFF);
+    for (const Inputs kind : {Inputs::Dense, Inputs::Sparse}) {
+      const auto x = storageRows(activations(kind, rows, width), width, rows, storage);
+      const Guarded input = bfloats(backend, x);
+      const Guarded expected(backend, storage * joined * 2, 0xFF), actual(backend, storage * joined * 2, 0xFF);
+      serial.poison(kPoisonFinite);
+      parallel.poison(kPoisonNaN);
+      CommandGraph reference, candidate;
+      for (uint32_t g = 0; g < groups; ++g) {
+        RowCopy::add(reference, input.view, {0, width, g * K}, partIn.view, {0, K, 0}, rows, K);
+        linear.addProjection(reference, partIn.view, weights[g], partOut.view, rows, serial.bindings());
+        RowCopy::add(reference, partOut.view, {0, rank, 0}, expected.view, {0, joined, g * rank}, rows, rank);
+      }
+      if (!linear.addGroupedOutput(candidate, input.view, weights, actual.view, live, parallel.bindings(), rows) ||
+          candidate.dispatches().size() != 1 ||
+          candidate.dispatches().front().pipelineName != "gguf_matrix_output8_m16") {
+        fail(label + ": grouped dispatch missing");
+        continue;
+      }
+      static_cast<void>(backend.submitCommandAsync(reference.dispatches()).wait());
+      static_cast<void>(backend.submitCommandAsync(candidate.dispatches()).wait());
+      if (!serial.intact() || !parallel.intact() || !input.intact() || !expected.intact() ||
+          !actual.intact() || !partIn.intact() || !partOut.intact() || input.halves() != x)
+        fail(label + ": a guard, input or split counter changed");
+      const auto a = expected.halves(), b = actual.halves();
+      for (size_t i = 0; i < a.size(); ++i) {
+        if ((i < live * joined ? a[i] != b[i] : b[i] != kUnwritten) ||
+            (i < rows * joined ? !std::isfinite(bf16ToFloat(a[i])) : a[i] != kUnwritten)) {
+          fail(label + ": mismatch, invalid result or padding write at row " + std::to_string(i / joined) +
+               " group " + std::to_string(i % joined / rank) + " column " + std::to_string(i % rank));
+          break;
+        }
+      }
+    }
+    section(label + ": joined BF16 bits equal to eight serial projections for dense and sparse inputs");
+  }
 }
 
 // ---------------------------------------------------------------- decode
@@ -2710,6 +2773,12 @@ int main(int argc, char **argv) {
         decodeTile(backend, linear, tile, kDecodeInputs, tileFormats(tile));
         fusedDecode(backend, linear, tile);
         gateUpPairs(backend, linear, tile);
+      }
+      if (wants("grouped-output")) {
+        if (matrixRuns(linear)) {
+          for (uint32_t live : {1u, 3u, 7u, 8u}) groupedOutput(backend, live);
+        }
+        else section("grouped output: skipped, the family does not plan the matrix tile");
       }
       if (wants("matrix")) {
         if (matrixRuns(linear)) {

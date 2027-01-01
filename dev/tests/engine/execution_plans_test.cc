@@ -461,6 +461,10 @@ void invalidLookupsAndContextEdges() {
               "invalid attention sequences", "an attention of no sequences or past a batch was accepted");
     rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, {}, workspace, step); },
             "no KV store kernel for layout", "an attention plan of an empty KV layout was accepted");
+    rejects([&] {
+      (void)plans.attention(lanesAfter(std::span(histories).first(1)), 64, model::DeepSeek41Layout{}.kvLayout(),
+                            workspace, step);
+    }, "no KV store kernel for layout", "the shared attention took DeepSeek-V4.1's pages");
     rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, kvLayout, {}, step); },
             step == StepKind::Decode ? "the attention workspace holds no split of every lane's tiles"
                                      : "the attention workspace holds no sequence's splits",
@@ -602,9 +606,11 @@ void precisionLineNamesWhatThePlansSelect() {
                     (queries || pairs || before == "auto, bf16 throughout for this model on this GPU") &&
                     off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
                 where + "the precision line named what no plan selected: " + before);
-        const Projection af4(model.packedFullWidth, model.hiddenSize,
-                             BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, model.packedFullWidth,
-                                                                    model.hiddenSize, {}, {}, {})}});
+        // DeepSeek-V4.1 packs no q, k and v in one projection.
+        const uint32_t width = model.packedFullWidth ? model.packedFullWidth : model.attentionWidth;
+        const Projection af4(width, model.hiddenSize,
+                             BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, width, model.hiddenSize, {}, {},
+                                                                    {})}});
         const bool tile =
             plans.linear().plan(af4, 2048, LinearEpilogue::None).configuration().tile == LinearTile::GgufPrefillInt8;
         static_cast<void>(off.linear().plan(af4, 2048, LinearEpilogue::None));

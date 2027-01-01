@@ -14,6 +14,7 @@ from unittest import mock
 from dev.tests import fixture_files
 from dev.tests.fixture_files import GGUF_TYPE_ARRAY, GGUF_TYPE_STRING
 from dev.tests.install import (
+    test_gguf_deepseek41,
     test_gguf_flint,
     test_gguf_inkling2,
     test_gguf_muse_glimmer,
@@ -495,6 +496,7 @@ class GgufMetadataTests(unittest.TestCase):
             (muse.header_values(), muse_vision.metadata(), muse_vision.tensors()),
             (muse.changed("tokenizer.ggml.pre", "llama4"),),
             (test_gguf_nemochonk.header_values(),),
+            (test_gguf_deepseek41.header_values(),),
         )
         for key, known in (
             ("general.architecture", gguf.ARCHITECTURES),
@@ -513,7 +515,7 @@ class GgufMetadataTests(unittest.TestCase):
             (gguf.ADAPTER[:8], derived.hexdigest()),
             (
                 "5a8c1411",
-                "dd100cfd39ca63d73e09c43531393ad743f3c81d69fc969223c52be086f1b77a",
+                "9ee602527973bbedd5195a2286f91af36744f39ef81500c0bec3a17362d2307d",
             ),
         )
 
@@ -761,6 +763,18 @@ class GgufMetadataTests(unittest.TestCase):
                 record = assembly.verify(chosen.link, full=True)
                 self.assertEqual(record["family"], MOE.name)
                 self.assertIs(record["quantizable_weights"], True)
+
+    def test_a_family_without_a_released_draft_installs_without_one(self):
+        self.gguf_repository(vision=False)
+        unreleased = dataclasses.replace(MOE, draft_repo=None)
+        chosen = selection(self.root, GGUF_REPO + ":Q4_K_M")
+        with mock.patch.object(families, "FAMILIES", (unreleased,)):
+            self.prepare(chosen)
+        record = assembly.verify(chosen.link, full=True)
+        self.assertEqual(
+            record["sources"]["draft"], {"repo": models.NO_DRAFT, "revision": None}
+        )
+        self.assertFalse((chosen.link / "draft").exists())
 
     def test_an_unsupported_projector_normalization_is_rejected_before_download(self):
         fake = self.gguf_repository(vision=False)

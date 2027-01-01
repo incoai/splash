@@ -87,11 +87,9 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
       std::filesystem::canonical(std::filesystem::path(argument), error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
-  for (const char *role : {"target", "draft"}) {
-    if (!std::filesystem::is_directory(root / role, error))
-      throw ModelRootError(
-          "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
-  }
+  // A model installed without a draft (--draft-model none) holds no draft/.
+  if (!std::filesystem::is_directory(root / "target", error))
+    throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ directory");
   return root;
 }
 
@@ -179,6 +177,16 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
                                                  : model::TableFileCache::Off;
     } else if (option == "--expert-memory") {
       resources.expertMemory = parseStreamedSetting(option, value);
+    } else if (option == "--route-prior") {
+      double prior = 0.0;
+      if (!parseFinite(value, prior) || prior < 0.0 || prior >= 1.0)
+        throw UsageError("--route-prior requires a number in [0, 1)");
+      resources.routePrior.prior = static_cast<float>(prior);
+    } else if (option == "--route-protect") {
+      const char *last = value.data() + value.size();
+      const auto [end, error] = std::from_chars(value.data(), last, resources.routePrior.protectedRanks);
+      if (error != std::errc{} || end != last)
+        throw UsageError("--route-protect requires a nonnegative integer");
     } else if (option == "--expert-file-cache") {
       resources.expertFileCache = isFirst("on", "off");
     } else if (option == "--sparse-kv-memory") {

@@ -148,3 +148,16 @@ namespace bf16 fp32 7c9c530009aa5cc71d1ee3d970d46781
 state bf16 cell 16252928 lane 109838336 cached 14024704
 namespace int8 bf16 4f60ab7ce47d132386092fbc88422b30
 namespace bf16 bf16 7c9c530009aa5cc71d1ee3d970d46781
+family DeepSeek-V4.1-Flash
+facts experts 1 recurrent-state 0 streamed-table 1 sparse-kv 0 dense-ffn 0 context 1048576..1048576 activations auto
+kv layers 4 heads 1 dimension 512 index 0 values-token-major
+kv int8 page 262144 index-page 0 alignment 2 extents 256..768
+kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:510 512:256 1000:500 4095:372 4096:256 10000:500 65535:434 65536:256 100000:500 262144:256 1000000:500
+kv bf16 page 262144 index-page 0 alignment 2 extents 256..768
+kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:510 512:256 1000:500 4095:372 4096:256 10000:500 65535:434 65536:256 100000:500 262144:256 1000000:500
+state fp32 cell 5259264 lane 10518528 cached 5259264
+namespace int8 fp32 33d05d970ea26acec58b7ebba3577bdf
+namespace bf16 fp32 33d05d970ea26acec58b7ebba3577bdf
+state bf16 cell 5259264 lane 10518528 cached 5259264
+namespace int8 bf16 33d05d970ea26acec58b7ebba3577bdf
+namespace bf16 bf16 33d05d970ea26acec58b7ebba3577bdf

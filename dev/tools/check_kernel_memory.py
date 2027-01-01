@@ -52,8 +52,8 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread adds to or multiplies its own elements",
     ),
     (
-        "hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* ngram_embedding_conv*"
-        " stream_mix stream_mix_f32",
+        "engram_gate* hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* mhc_post"
+        " ngram_embedding_conv* stream_mix stream_mix_f32",
         "streams",
         "each thread rewrites its own elements",
     ),
@@ -61,6 +61,16 @@ OWN: tuple[tuple[str, str, str], ...] = (
     (
         "muse_glimmer_vision_rope",
         "qk",
+        "each thread rewrites the two values of its own pair",
+    ),
+    (
+        "latent_index_lists* latent_index_scores_tiles*",
+        "unknown",
+        "a lane hands its simdgroup the address of a page's keys, which this kernel only reads",
+    ),
+    (
+        "latent_query_rotate",
+        "q",
         "each thread rewrites the two values of its own pair",
     ),
     (
@@ -85,6 +95,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a floor another threadgroup has raised since is a floor still; the norms are of the dispatch before",
     ),
     ("logit_finish", "ranks", "one thread rewrites its row's floor"),
+    (
+        "latent_attention_softmax",
+        "scores",
+        "each simdgroup rewrites its own head's keys",
+    ),
     (
         "decode_accept_tree decode_sample_thinking_cutoff",
         "tokens",
@@ -223,7 +238,13 @@ COMPUTES = frozenset(
     " sdiv sitofp srem switch udiv uitofp unreachable urem xor".split()
 )
 # Metal's and LLVM's functions that use no memory of a kernel's.
-NO_USE = ("air.is_function_constant", "llvm.assume", "llvm.exper", "llvm.lifetime")
+NO_USE = (
+    "___metal_frexp_",
+    "air.is_function_constant",
+    "llvm.assume",
+    "llvm.exper",
+    "llvm.lifetime",
+)
 SCALARS = {"i1": 1, "i8": 1, "i16": 2, "half": 2, "bfloat": 2}
 SCALARS |= {"i32": 4, "float": 4, "i64": 8, "double": 8}
 

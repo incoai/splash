@@ -111,6 +111,18 @@ class InstallerTest(unittest.TestCase):
         with self.assertRaises(argparse.ArgumentTypeError):
             serve_options.parse_model_id("short-name")
 
+    def test_draft_model_none_selects_its_own_installation(self):
+        args = installer.parse_args(
+            ["--model", self.MODEL_ID, "--draft-model", installer.NO_DRAFT, "prepare"]
+        )
+        self.assertEqual(args.draft_model, installer.NO_DRAFT)
+        alone = installer.Selection.of(
+            self.root, self.MODEL_ID, draft_model=installer.NO_DRAFT
+        )
+        self.assertNotEqual(
+            alone.link, installer.Selection.of(self.root, self.MODEL_ID).link
+        )
+
     def test_prepare_json_progress_has_downloads_report_their_progress(self):
         reporting = []
         base = ["--models", str(self.root), "--model", self.MODEL_ID, "prepare"]

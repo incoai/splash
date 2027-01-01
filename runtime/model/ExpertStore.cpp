@@ -24,6 +24,7 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -157,9 +158,24 @@ struct Geometry final {
   // experts that its passes alone read.
   uint32_t chunkPlaces = 0;
   uint32_t guests = 0;
+  // The store's sizes (Impl::Size): each layout's own, or, for shared slot sizes (ExpertStoreOptions::slotSizes),
+  // groups of the streamed GGUF layouts. A group of several is one size of uniform slots, each of slotBytes[size], the
+  // most a slot of any of them takes, each plane at inSlot[layout][z][p] of it. A size of one layout has slotBytes 0,
+  // its planes in regions.
+  std::vector<uint32_t> sizeOf;                   // per layout
+  std::vector<std::vector<uint32_t>> sizeLayouts; // per size
+  std::vector<uint64_t> slotBytes;                // per size
+  std::vector<std::array<std::array<uint64_t, 3>, 3>> inSlot; // per layout
 
   // A layout of one block holds every expert, but where guests let it hold fewer.
   [[nodiscard]] bool streams(uint32_t layout) const noexcept { return blocks[layout] > 1 || guests; }
+  // A size streams where its layouts do (a size of several holds streamed layouts alone).
+  [[nodiscard]] bool sizeStreams(uint32_t size) const noexcept { return streams(sizeLayouts[size].front()); }
+  [[nodiscard]] uint32_t sizeBlocks(uint32_t size) const noexcept {
+    uint32_t count = 0;
+    for (const uint32_t layout : sizeLayouts[size]) count += blocks[layout];
+    return count;
+  }
 };
 
 // The most experts that a cycle's rows route.
@@ -187,7 +203,110 @@ bool guestsFit(const ExpertLayout &layout, uint64_t slots, const Places &staging
   return true;
 }
 
-Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
+// A layout's planes in a uniform slot, each aligned to kWeightFileAlignment at its place, and the bytes they take.
+uint64_t uniformSlot(Geometry &g, uint32_t layout) {
+  uint64_t at = 0;
+  for (size_t z = 0; z < 3; ++z)
+    for (size_t p = 0; p < 3; ++p) {
+      g.inSlot[layout][z][p] = at;
+      at += alignWeightOffset(g.layouts[layout][z].planes[p]);
+    }
+  return alignWeightOffset(at);
+}
+
+// The streamed GGUF layouts in at most `count` groups, each of consecutive uniform slot bytes (uniformSlot), layouts of
+// equal bytes in one: those of the fewest bytes at the same slots per block, the least sum over the groups of their
+// blocks times their largest slot. Ties take the fewer groups, then the earlier split. None for fewer than two such
+// layouts.
+std::vector<std::vector<uint32_t>> slotGroups(Geometry &g, uint32_t count) {
+  struct Class final {
+    uint64_t bytes = 0, blocks = 0;
+    std::vector<uint32_t> layouts;
+  };
+  std::vector<Class> classes;
+  uint32_t candidates = 0;
+  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout) {
+    if (g.blocks[layout] < 2 || g.layouts[layout].front().trellisCode) continue;
+    ++candidates;
+    const uint64_t bytes = uniformSlot(g, layout);
+    auto found = std::ranges::find(classes, bytes, &Class::bytes);
+    if (found == classes.end()) found = classes.insert(classes.end(), Class{.bytes = bytes});
+    found->blocks += g.blocks[layout];
+    found->layouts.push_back(layout);
+  }
+  if (candidates < 2 || !count) return {};
+  std::ranges::sort(classes, {}, &Class::bytes);
+  // cost[n][j]: the fewest bytes of classes [0, j] in n + 1 groups, the last of them classes [from[n][j], j].
+  const size_t k = classes.size(), groups = std::min<size_t>(count, k);
+  std::vector<uint64_t> before(k + 1, 0); // the blocks of classes [0, j)
+  for (size_t j = 0; j < k; ++j) before[j + 1] = before[j] + classes[j].blocks;
+  constexpr uint64_t kNone = std::numeric_limits<uint64_t>::max();
+  std::vector<std::vector<uint64_t>> cost(groups, std::vector<uint64_t>(k, kNone));
+  std::vector<std::vector<size_t>> from(groups, std::vector<size_t>(k, 0));
+  for (size_t n = 0; n < groups; ++n)
+    for (size_t j = n; j < k; ++j)
+      for (size_t i = n; i <= (n ? j : 0); ++i) {
+        const uint64_t total = (n ? cost[n - 1][i - 1] : 0) + (before[j + 1] - before[i]) * classes[j].bytes;
+        if (total < cost[n][j]) {
+          cost[n][j] = total;
+          from[n][j] = i;
+        }
+      }
+  size_t last = 0;
+  for (size_t n = 1; n < groups; ++n)
+    if (cost[n][k - 1] < cost[last][k - 1]) last = n;
+  std::vector<std::vector<uint32_t>> result(last + 1);
+  for (size_t n = last + 1, end = k; n-- > 0; end = from[n][end - 1]) {
+    for (size_t c = from[n][end - 1]; c < end; ++c)
+      result[n].insert(result[n].end(), classes[c].layouts.begin(), classes[c].layouts.end());
+    std::ranges::sort(result[n]);
+  }
+  return result;
+}
+
+// The sizes of `groups` of layouts: a group of several is one size of uniform slots, the largest slot of its layouts, at
+// its first layout's place; every other layout a size of its own. Whether any size is shared.
+bool setSizes(Geometry &g, const std::vector<std::vector<uint32_t>> &groups) {
+  g.sizeOf.assign(g.layouts.size(), 0);
+  g.sizeLayouts.clear();
+  g.slotBytes.clear();
+  bool shared = false;
+  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout) {
+    const auto group = std::ranges::find_if(groups, [&](const auto &members) {
+      return members.size() > 1 && std::ranges::find(members, layout) != members.end();
+    });
+    if (group != groups.end() && group->front() != layout) continue;
+    const std::vector<uint32_t> members = group != groups.end() ? *group : std::vector<uint32_t>{layout};
+    uint64_t slot = 0;
+    for (const uint32_t member : members) {
+      g.sizeOf[member] = static_cast<uint32_t>(g.sizeLayouts.size());
+      if (members.size() > 1) slot = std::max(slot, uniformSlot(g, member));
+    }
+    shared = shared || slot != 0;
+    g.sizeLayouts.push_back(members);
+    g.slotBytes.push_back(slot);
+  }
+  return shared;
+}
+
+// The planes of a slot of size `size`: its layout's, each in a region of its own, or a uniform slot's, all of its bytes
+// one plane.
+ExpertSlotPlanes slotPlanesOf(const Geometry &g, uint32_t size) {
+  if (g.slotBytes[size]) return {{{g.slotBytes[size], 0, 0}, {}, {}}};
+  const ExpertLayout &layout = g.layouts[g.sizeLayouts[size].front()];
+  return {layout[0].planes, layout[1].planes, layout[2].planes};
+}
+
+// The bytes of a chunk of `slots` slots of size `size`.
+uint64_t sizeArenaBytes(const Geometry &g, uint32_t size, uint64_t slots) noexcept {
+  if (g.slotBytes[size]) return alignWeightOffset(slots * g.slotBytes[size]);
+  return arenaBytes(g.layouts[g.sizeLayouts[size].front()], slots);
+}
+
+Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape, uint32_t slotSizes, uint64_t memoryBytes);
+
+// The geometry of a size per layout.
+Geometry layoutsOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
   if (!shape.valid() || streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
   Geometry g;
   for (const gguf::StreamedExperts &experts : streamed.blocks) {
@@ -221,6 +340,8 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
   const Places staging = stagingOf(g, shape);
   for (const ExpertLayout &layout : g.layouts)
     while (g.guests && !guestsFit(layout, g.guests, staging, staging.count - g.chunkPlaces)) --g.guests;
+  g.inSlot.assign(g.layouts.size(), {});
+  setSizes(g, {});
   return g;
 }
 
@@ -238,10 +359,47 @@ uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
 
 uint64_t storeBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape, bool whole) {
   uint64_t bytes = fixedBytesOf(g, blocks, shape);
-  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout)
-    bytes += arenaBytes(g.layouts[layout], whole ? uint64_t{g.blocks[layout]} * shape.experts
-                                                 : g.streams(layout) ? leastSlots(g, shape) : shape.experts);
+  for (uint32_t size = 0; size < g.sizeLayouts.size(); ++size)
+    bytes += sizeArenaBytes(g, size, whole ? uint64_t{g.sizeBlocks(size)} * shape.experts
+                                           : g.sizeStreams(size) ? leastSlots(g, shape) : shape.experts);
   return bytes;
+}
+
+// The geometry of a store of `memoryBytes` (zero for the smallest one): a size per layout, or, with `slotSizes`, the
+// streamed GGUF layouts in at most that many shared sizes (slotGroups). Several sizes need the memory that holds every
+// streamed size its blocks' share of slots and at least a block's experts (the share of the size of fewest blocks):
+// with less, a size's block of experts takes more than its share and leaves another's blocks fewer slots than fewer
+// sizes give them, so the store takes fewer sizes, down to one. On DeepSeek-V4.1-Flash-1214's IQ1_M GGUF two sizes
+// need 8,958 MiB. Shared slots take no guests: a guest's planes lie in regions.
+Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape, uint32_t slotSizes, uint64_t memoryBytes) {
+  Geometry g = layoutsOf(streamed, shape);
+  if (!slotSizes) return g;
+  const Geometry own = g;
+  g.guests = 0;
+  g.chunkPlaces = stagingOf(g, shape).count;
+  for (size_t z = 0; z < 3; ++z)
+    for (uint32_t layout = 0; layout < g.layouts.size(); ++layout)
+      if (g.streams(layout)) g.placeBytes[z] = std::max(g.placeBytes[z], g.layouts[layout][z].placeBytes());
+  const auto blocks = static_cast<uint32_t>(streamed.blocks.size());
+  for (uint32_t count = slotSizes; count; --count) {
+    const std::vector<std::vector<uint32_t>> groups = slotGroups(g, count);
+    if (groups.empty()) break;
+    const bool shared = setSizes(g, groups);
+    uint64_t fewest = UINT32_MAX;
+    for (const std::vector<uint32_t> &group : groups) {
+      uint64_t held = 0;
+      for (const uint32_t layout : group) held += g.blocks[layout];
+      fewest = std::min(fewest, held);
+    }
+    uint64_t needed = fixedBytesOf(g, blocks, shape);
+    for (uint32_t size = 0; size < g.sizeLayouts.size(); ++size) {
+      const uint64_t all = uint64_t{g.sizeBlocks(size)} * shape.experts;
+      needed += sizeArenaBytes(
+          g, size, g.sizeStreams(size) ? std::clamp<uint64_t>(all / fewest, leastSlots(g, shape), all) : all);
+    }
+    if (groups.size() < 2 || memoryBytes >= needed) return shared ? g : own;
+  }
+  return own;
 }
 
 } // namespace
@@ -267,24 +425,36 @@ struct ExpertStore::Impl {
     std::vector<Group> groups;
     std::vector<Piece> pieces;
   };
-  // The first chunks.liveChunks() buffers are live and the recycler holds their slots.
-  struct Size final {
+  // One layout's view of its size's chunks. A size of uniform slots (Geometry::slotBytes) holds the experts of several
+  // layouts in the same slots: each view's regions start at its planes' places in a slot, slotBytes apart.
+  struct View final {
+    uint32_t layoutIndex = 0;
     ExpertLayout layout;
-    uint32_t blocks = 0;
-    bool streams = false;
-    uint32_t slots = 0;
-    ExpertChunkLayout chunkLayout, withLoan;
     // Segments of the slots' format and size without planes (bind), and the chunks' regions as the
     // expert kernels reach them.
     std::array<ops::QuantizedSegment, 3> routed;
-    std::vector<metal::MetalBuffer> buffers;
     ops::ExpertChunks chunks;
     MoeExpertLoadParams load{};
     uint32_t loadGroups = 0;
+  };
+  // The first liveChunks() buffers are live and the recycler holds their slots.
+  struct Size final {
+    uint32_t blocks = 0;
+    bool streams = false;
+    // A uniform slot's bytes, zero for a size of one layout.
+    uint64_t slotBytes = 0;
+    uint32_t slots = 0;
+    ExpertChunkLayout chunkLayout, withLoan;
+    std::vector<metal::MetalBuffer> buffers;
+    std::vector<View> views;
     SlotRecycler recycling{0};
     std::vector<uint32_t> ownerBlock, ownerExpert; // kNoSlot when free
 
-    [[nodiscard]] uint32_t aboveFloor() const noexcept { return aboveFloor(chunks.liveChunks()); }
+    [[nodiscard]] uint32_t liveChunks() const noexcept { return views.front().chunks.liveChunks(); }
+    void keep(uint32_t chunks) {
+      for (View &view : views) view.chunks.keep(chunks);
+    }
+    [[nodiscard]] uint32_t aboveFloor() const noexcept { return aboveFloor(liveChunks()); }
     [[nodiscard]] uint32_t aboveFloor(uint32_t live) const noexcept {
       return chunkLayout.first(live) - chunkLayout.first(chunkLayout.floorChunks);
     }
@@ -296,13 +466,15 @@ struct ExpertStore::Impl {
   };
   struct Block final {
     uint32_t size = 0;
+    // Its layout's view of its size's chunks (Size::views).
+    uint32_t view = 0;
     gguf::StreamedExperts experts;
     std::vector<uint32_t> slot; // kNoSlot when not resident
     std::vector<uint32_t> promptLoads; // that routed each expert
     uint32_t resident = 0;
     // These predict the block's routes (bind).
     ops::QuantizedSegment router, scalarGate;
-    metal::MetalBuffer selectionBias;
+    metal::MetalBuffer selectionBias, table;
   };
   struct PartTiles final {
     metal::MetalBuffer descriptors, count;
@@ -359,6 +531,10 @@ struct ExpertStore::Impl {
     return static_cast<uint32_t>((routable(rows) + roundPlaces(size, rows) - 1) / roundPlaces(size, rows));
   }
   [[nodiscard]] bool streams(uint32_t block) const noexcept { return sizes[blocks[block].size].streams; }
+  [[nodiscard]] const View &viewOf(uint32_t block) const noexcept {
+    return sizes[blocks[block].size].views[blocks[block].view];
+  }
+  [[nodiscard]] const ExpertLayout &layoutOf(uint32_t block) const noexcept { return viewOf(block).layout; }
   [[nodiscard]] bool nextStreams(uint32_t block) const noexcept {
     return block + 1 < blocks.size() && streams(block + 1);
   }
@@ -367,7 +543,7 @@ struct ExpertStore::Impl {
                         const Places &staged, uint64_t pieceBytes) const;
   [[nodiscard]] uint64_t expertAt(const Group &group, uint32_t k, uint32_t z, uint32_t p) const noexcept {
     const Run &run = group.runs[z][p];
-    return run.at + run.inPage + k * sizes[blocks[group.block].size].layout[z].stagedBytes(p);
+    return run.at + run.inPage + k * layoutOf(group.block)[z].stagedBytes(p);
   }
   // Where expert k of `group` starts in the staging, per staged plane (MoE::addExpertLoad).
   void setSources(size_t job, const Group &group, uint32_t k) const {
@@ -375,7 +551,7 @@ struct ExpertStore::Impl {
     const Block &block = blocks[group.block];
     if (block.experts.trellis.front().source) {
       const uint64_t expert = group.expert + k;
-      const auto &layout = sizes[block.size].layout;
+      const auto &layout = layoutOf(group.block);
       for (uint32_t z = 0; z < 3; ++z) {
         const auto &part = block.experts.trellis[z];
         const auto &bytes = layout[z].planes;
@@ -389,8 +565,8 @@ struct ExpertStore::Impl {
       for (uint32_t p = 0; p < geometry.sourcePlanes; ++p) at[z * geometry.sourcePlanes + p] = expertAt(group, k, z, p);
   }
   // The threadgroups of a load of `experts` staged experts (MoE::addExpertLoad).
-  void writeGrid(const Size &size, uint32_t experts) const {
-    const std::array<uint32_t, 3> groups{size.loadGroups, experts, 3 - size.load.first_projection};
+  void writeGrid(const View &view, uint32_t experts) const {
+    const std::array<uint32_t, 3> groups{view.loadGroups, experts, 3 - view.load.first_projection};
     std::memcpy(grid.contents(), groups.data(), sizeof(groups));
   }
   void readPiece(const Group &group, const Piece &piece, bool cached = false) const;
@@ -431,6 +607,8 @@ struct ExpertStore::Impl {
   const ops::MoeShape shape;
   const Geometry geometry;
   const std::shared_ptr<SsdReaders> readers;
+  // A decode step's prior for the experts a streamed block holds (ExpertStoreOptions::routePrior).
+  ops::MoeRoutePrior routePrior;
   // Keeps the sources open (StreamedBlocks).
   std::shared_ptr<const void> files;
   // The same sources opened for cached reads; a failed or changed reopen keeps the original.
@@ -544,7 +722,7 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
   for (auto &[expert, slot] : pending) {
     waiting[expert] = 1;
     if (guest < guests && (block.resident >= share || !size.recycling.freeSlots())) {
-      slot = loadTable[expert] = size.chunks.firstGuest() + guest++;
+      slot = loadTable[expert] = size.views.front().chunks.firstGuest() + guest++;
       continue;
     }
     slot = size.recycling.claim(uint64_t{index} << 32 | expert, serial, chunk);
@@ -565,7 +743,7 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
   const Block &block = blocks[index];
   Group &group = reads.groups.emplace_back(Group{index, expert, place, {}});
   for (uint32_t z = 0; z < 3; ++z) {
-    const ProjectionLayout &projection = sizes[block.size].layout[z];
+    const ProjectionLayout &projection = layoutOf(index)[z];
     if (!projection.rows) continue;
     const gguf::Repack &repack = block.experts.projections[z];
     const uint64_t first = uint64_t{expert} * projection.rows;
@@ -645,7 +823,7 @@ void ExpertStore::Impl::readPiece(const Group &group, const Piece &piece, bool c
     const WeightSource *alternate = cached ? decodeFiles->sources.at(run.file).get() : nullptr;
     return (alternate ? alternate : run.file)->readFile(run.offset + piece.from, to);
   }
-  const ProjectionLayout &projection = sizes[blocks[group.block].size].layout[piece.z];
+  const ProjectionLayout &projection = layoutOf(group.block)[piece.z];
   readRepackRows(blocks[group.block].experts.projections[piece.z],
                  uint64_t{group.expert} * projection.rows + piece.from / projection.rowBytes,
                  to.size() / projection.rowBytes, to.data());
@@ -749,7 +927,7 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, uint32_t room, 
   if (!staged.empty())
     for (const std::function<void()> &check : checks) check();
   std::erase_if(pending, [&](const auto &entry) { return !waiting[entry.first]; });
-  writeGrid(sizes[blocks[index].size], static_cast<uint32_t>(staged.size()));
+  writeGrid(viewOf(index), static_cast<uint32_t>(staged.size()));
 }
 
 // The likeliest first: by summed routing weight where a step's rows predicted the block's routes, else by the prompts'
@@ -901,8 +1079,9 @@ void ExpertStore::Impl::fill() {
     if (streams(index)) continue;
     Block &block = blocks[index];
     Size &size = sizes[block.size];
+    const View &view = viewOf(index);
     std::array<uint64_t, 3> placeBytes;
-    for (size_t z = 0; z < 3; ++z) placeBytes[z] = size.layout[z].placeBytes();
+    for (size_t z = 0; z < 3; ++z) placeBytes[z] = view.layout[z].placeBytes();
     const uint64_t count = std::min<uint64_t>(shape.experts, places.bytes() / Places(placeBytes, 1).bytes());
     if (!count) throw std::invalid_argument("the expert staging holds less than one expert");
     const Places batch(placeBytes, static_cast<uint32_t>(count));
@@ -924,9 +1103,9 @@ void ExpertStore::Impl::fill() {
         block.slot[slot] = slot;
         table[slot] = slot;
       }
-      writeGrid(size, experts);
+      writeGrid(view, experts);
       metal::CommandGraph graph;
-      ops::MoE::addExpertLoad(graph, staging, size.chunks, jobs, sources, size.load, experts,
+      ops::MoE::addExpertLoad(graph, staging, view.chunks, jobs, sources, view.load, experts,
                               metal::IndirectGrid{grid, 0});
       static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
     }
@@ -949,7 +1128,7 @@ void ExpertStore::Impl::fillBlock(uint32_t index) {
   route(index, {&tiles, 1}, true, 0, use);
   stage(index, places.count, places.count, use, false);
   metal::CommandGraph graph;
-  ops::MoE::addExpertLoad(graph, staging, size.chunks, jobs, sources, size.load,
+  ops::MoE::addExpertLoad(graph, staging, viewOf(index).chunks, jobs, sources, viewOf(index).load,
                           static_cast<uint32_t>(staged.size()), metal::IndirectGrid{grid, 0});
   static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
   forgetRepack();
@@ -958,7 +1137,7 @@ void ExpertStore::Impl::fillBlock(uint32_t index) {
 
 uint32_t ExpertStore::Impl::shrinkingSize() const {
   std::vector<uint32_t> live;
-  for (const Size &size : sizes) live.push_back(size.chunks.liveChunks());
+  for (const Size &size : sizes) live.push_back(size.liveChunks());
   return shrinkingSize(live);
 }
 
@@ -979,7 +1158,7 @@ uint32_t ExpertStore::Impl::growingSize() const noexcept {
   for (uint32_t index = 0; index < sizes.size(); ++index) {
     const Size &size = sizes[index];
     // More than its chunks while a loan ends, which the sizes give back in turn.
-    if (size.chunks.liveChunks() >= size.chunkLayout.chunks) continue;
+    if (size.liveChunks() >= size.chunkLayout.chunks) continue;
     if (chosen == kNoSlot ||
         uint64_t{size.aboveFloor()} * sizes[chosen].slots < uint64_t{sizes[chosen].aboveFloor()} * size.slots)
       chosen = index;
@@ -991,7 +1170,7 @@ uint32_t ExpertStore::Impl::growingSize() const noexcept {
 uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live, const char *why) {
   const AwakeClock::time_point started = AwakeClock::now();
   Size &size = sizes[index];
-  const uint32_t chunks = size.chunks.liveChunks();
+  const uint32_t chunks = size.liveChunks();
   const uint32_t boundary = size.chunkLayout.first(live);
   uint32_t evicted = 0, moved = 0;
   size.recycling.compact(
@@ -1006,7 +1185,7 @@ uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live, const char *wh
       });
   requireBelow(index, boundary);
   forgetRepack();
-  size.chunks.keep(live);
+  size.keep(live);
   uint64_t bytes = 0;
   for (uint32_t chunk = chunks; chunk-- > live;) {
     backend.releaseMemory(size.buffers[chunk]);
@@ -1025,32 +1204,41 @@ uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live, const char *wh
 
 metal::AllocationResult ExpertStore::Impl::grow(uint32_t index, const metal::AllocationAdmission &admit) {
   Size &size = sizes[index];
-  const uint32_t chunk = size.chunks.liveChunks();
+  const uint32_t chunk = size.liveChunks();
   const metal::MetalBuffer &buffer = size.buffers[chunk];
   if (const metal::AllocationResult admitted = admit(buffer.sizeBytes(), [&] { backend.restoreMemory(buffer); });
       !admitted)
     return admitted;
   size.recycling.resize(size.chunkLayout.first(chunk + 1));
-  size.chunks.keep(chunk + 1);
+  size.keep(chunk + 1);
   return {};
 }
 
 void ExpertStore::Impl::move(Size &size, uint32_t from, uint32_t to) {
-  // Without plane1 its region is meta's and has no run of its own.
-  const std::vector<metal::MetalBuffer> &regions = *size.chunks.planes();
   const uint32_t fromChunk = size.chunkLayout.chunkOf(from), toChunk = size.chunkLayout.chunkOf(to);
   const uint64_t fromLocal = from - size.chunkLayout.first(fromChunk), toLocal = to - size.chunkLayout.first(toChunk);
-  for (uint32_t z = 0; z < 3; ++z)
-    for (uint32_t plane = 0; plane < 3; ++plane) {
-      const uint64_t bytes = size.layout[z].planes[plane];
-      if (!bytes) continue;
-      const uint64_t region = z * 3 + plane;
-      std::memcpy(
-          static_cast<uint8_t *>(regions[toChunk * MOE_EXPERT_CHUNK_ADDRESSES + region].contents()) + toLocal * bytes,
-          static_cast<const uint8_t *>(regions[fromChunk * MOE_EXPERT_CHUNK_ADDRESSES + region].contents()) +
-              fromLocal * bytes,
-          bytes);
-    }
+  if (size.slotBytes) {
+    // A uniform slot is one run of its chunk's buffer.
+    std::memcpy(static_cast<uint8_t *>(size.buffers[toChunk].contents()) + toLocal * size.slotBytes,
+                static_cast<const uint8_t *>(size.buffers[fromChunk].contents()) + fromLocal * size.slotBytes,
+                size.slotBytes);
+  } else {
+    // Without plane1 its region is meta's and has no run of its own.
+    const View &view = size.views.front();
+    const std::vector<metal::MetalBuffer> &regions = *view.chunks.planes();
+    for (uint32_t z = 0; z < 3; ++z)
+      for (uint32_t plane = 0; plane < 3; ++plane) {
+        const uint64_t bytes = view.layout[z].planes[plane];
+        if (!bytes) continue;
+        const uint64_t region = z * 3 + plane;
+        std::memcpy(
+            static_cast<uint8_t *>(regions[toChunk * MOE_EXPERT_CHUNK_ADDRESSES + region].contents()) +
+                toLocal * bytes,
+            static_cast<const uint8_t *>(regions[fromChunk * MOE_EXPERT_CHUNK_ADDRESSES + region].contents()) +
+                fromLocal * bytes,
+            bytes);
+      }
+  }
   const uint32_t owner = std::exchange(size.ownerBlock[from], kNoSlot);
   const uint32_t expert = std::exchange(size.ownerExpert[from], kNoSlot);
   size.ownerBlock[to] = owner;
@@ -1096,8 +1284,9 @@ void ExpertStore::Impl::countBounds() {
     const ExpertChunkLayout &layout = size.chunkLayout;
     counters.capChunks += layout.chunks;
     // Not the cap less the loan, which the last expert may cut.
-    counters.chargedBytes += arenaBytes(
-        size.layout, counters.lent ? layout.first(layout.floorChunks - layout.loanChunks) : layout.slotsWithoutLoan);
+    counters.chargedBytes += sizeArenaBytes(
+        geometry, static_cast<uint32_t>(&size - sizes.data()),
+        counters.lent ? layout.first(layout.floorChunks - layout.loanChunks) : layout.slotsWithoutLoan);
     for (uint32_t chunk = 0; chunk < layout.chunks; ++chunk) {
       const uint64_t bytes = size.buffers[chunk].sizeBytes();
       counters.capBytes += bytes;
@@ -1111,7 +1300,7 @@ void ExpertStore::Impl::countLive() {
   counters.chunks = counters.arenaBytes = counters.slots = counters.liveBytes = 0;
   if (released) return;
   for (const Size &size : sizes) {
-    const uint32_t live = size.chunks.liveChunks();
+    const uint32_t live = size.liveChunks();
     counters.chunks += live;
     for (uint32_t chunk = 0; chunk < live; ++chunk) counters.arenaBytes += size.buffers[chunk].sizeBytes();
     counters.slots += size.chunkLayout.first(live);
@@ -1126,12 +1315,12 @@ void ExpertStore::Impl::publish() {
   counters.releaseUnits.clear();
   if (shrinking != kNoSlot) {
     std::vector<uint32_t> live;
-    for (const Size &size : sizes) live.push_back(size.chunks.liveChunks());
+    for (const Size &size : sizes) live.push_back(size.liveChunks());
     for (uint32_t index = shrinking; index != kNoSlot; index = shrinkingSize(live))
       counters.releaseUnits.push_back(sizes[index].buffers[--live[index]].sizeBytes());
   }
   counters.growUnitBytes =
-      growing == kNoSlot ? 0 : sizes[growing].buffers[sizes[growing].chunks.liveChunks()].sizeBytes();
+      growing == kNoSlot ? 0 : sizes[growing].buffers[sizes[growing].liveChunks()].sizeBytes();
   const std::lock_guard lock(statsMutex);
   published = counters;
   published.failure = failure;
@@ -1210,10 +1399,19 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, std
 
 ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, ops::MoeShape shape,
                          ExpertStoreOptions options)
-    : impl_(std::make_shared<Impl>(backend, shape, geometryOf(streamed, shape), std::move(options.readers))) {
+    : impl_(std::make_shared<Impl>(backend, shape,
+                                   geometryOf(streamed, shape, options.slotSizes, options.memoryBytes),
+                                   std::move(options.readers))) {
   Impl &impl = *impl_;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
+  const ops::MoeRoutePrior &prior = options.routePrior;
+  if (prior.active() && !shape.selectionBias)
+    throw std::invalid_argument("a routing prior takes a MoE model whose router has a selection bias");
+  if (prior.prior < 0.0f || !(prior.prior < 1.0f) || prior.protectedRanks >= shape.expertsPerToken)
+    throw std::invalid_argument("a routing prior lies in [0, 1) and protects fewer ranks than a token routes (" +
+                                std::to_string(shape.expertsPerToken) + ")");
+  impl.routePrior = prior;
   impl.files = std::move(streamed.sources);
   impl.checks = std::move(streamed.checks);
   for (uint32_t block = 0; block < streamed.blocks.size(); ++block)
@@ -1232,10 +1430,24 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   const uint64_t largest = options.bufferBytes && options.bufferBytes < backend.capabilities().maxBufferLengthBytes
                                ? options.bufferBytes
                                : backend.capabilities().maxBufferLengthBytes;
-  for (uint32_t layout = 0; layout < geometry.layouts.size(); ++layout)
-    impl.sizes.push_back(
-        {.layout = geometry.layouts[layout], .blocks = geometry.blocks[layout], .streams = geometry.streams(layout)});
-  for (uint32_t block = 0; block < blocks; ++block) impl.blocks[block].size = geometry.layoutOf[block];
+  for (uint32_t index = 0; index < geometry.sizeLayouts.size(); ++index) {
+    Impl::Size &size = impl.sizes.emplace_back();
+    size.blocks = geometry.sizeBlocks(index);
+    size.streams = geometry.sizeStreams(index);
+    size.slotBytes = geometry.slotBytes[index];
+    for (const uint32_t layout : geometry.sizeLayouts[index]) {
+      Impl::View &view = size.views.emplace_back();
+      view.layoutIndex = layout;
+      view.layout = geometry.layouts[layout];
+    }
+  }
+  for (uint32_t block = 0; block < blocks; ++block) {
+    const uint32_t layout = geometry.layoutOf[block];
+    Impl::Block &entry = impl.blocks[block];
+    entry.size = geometry.sizeOf[layout];
+    const std::vector<Impl::View> &views = impl.sizes[entry.size].views;
+    entry.view = static_cast<uint32_t>(std::ranges::find(views, layout, &Impl::View::layoutIndex) - views.begin());
+  }
   // Every streamed size holds the same share of its experts, at least what its loads need and at most all.
   const uint32_t needed = leastSlots(geometry, shape);
   // The guests lie in chunks as large as the elastic ones, at most kMostGuestChunks.
@@ -1249,7 +1461,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   const auto bytesAt = [&](double share) {
     uint64_t bytes = 0;
     for (uint32_t size = 0; size < impl.sizes.size(); ++size)
-      bytes += arenaBytes(impl.sizes[size].layout, slotsAt(size, share));
+      bytes += sizeArenaBytes(geometry, size, slotsAt(size, share));
     return bytes;
   };
   const auto shareOf = [&](uint64_t memoryBytes) {
@@ -1265,7 +1477,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   const double plannedShare = shareOf(options.memoryBytes);
   const double capShare = shareOf(options.memoryBytes + options.lentBytes);
   const auto streamedBytes = [&](uint32_t size) {
-    return impl.sizes[size].streams ? double(arenaBytes(impl.sizes[size].layout, slotsAt(size, capShare))) : 0.0;
+    return impl.sizes[size].streams ? double(sizeArenaBytes(geometry, size, slotsAt(size, capShare))) : 0.0;
   };
   double allStreamed = 0.0;
   for (uint32_t size = 0; size < impl.sizes.size(); ++size) allStreamed += streamedBytes(size);
@@ -1274,7 +1486,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     Impl::Size &size = impl.sizes[index];
     const auto slots = static_cast<uint32_t>(slotsAt(index, capShare));
     const auto floorSlots = static_cast<uint32_t>(options.floorShare * double(slotsAt(index, plannedShare)));
-    const ExpertSlotPlanes slotPlanes{size.layout[0].planes, size.layout[1].planes, size.layout[2].planes};
+    const ExpertSlotPlanes slotPlanes = slotPlanesOf(geometry, index);
     if (size.streams) {
       const detail::ExpertSlotGroup group = detail::expertSlotGroup(slotPlanes);
       const uint64_t slotBytes = group.bytes / group.slots;
@@ -1294,16 +1506,20 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   };
   for (;;) {
     Impl::Size *least = nullptr;
+    uint32_t leastIndex = 0;
     for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
       Impl::Size &size = impl.sizes[index];
       const ExpertChunkLayout &chunks = size.chunkLayout;
       if (size.streams && chunks.floorChunks - chunks.loanChunks == 1 && chunks.chunks < MOE_EXPERT_MAX_CHUNKS &&
           chunks.slots + chunks.chunkSlots <= slotsAt(index, 1.0) &&
-          arenaBytes(size.layout, chunks.chunkSlots) <= loanLeft && (!least || loanShare(size) < loanShare(*least)))
+          sizeArenaBytes(geometry, index, chunks.chunkSlots) <= loanLeft &&
+          (!least || loanShare(size) < loanShare(*least))) {
         least = &size;
+        leastIndex = index;
+      }
     }
     if (!least) break;
-    loanLeft -= arenaBytes(least->layout, least->chunkLayout.chunkSlots);
+    loanLeft -= sizeArenaBytes(geometry, leastIndex, least->chunkLayout.chunkSlots);
     least->chunkLayout = least->chunkLayout.withLoanChunk();
   }
   impl.places = stagingOf(geometry, shape);
@@ -1313,70 +1529,106 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     Impl::Size &size = impl.sizes[index];
     const ExpertChunkLayout &chunks = size.withLoan = size.chunkLayout;
     size.slots = chunks.slots;
-    size.load.source_planes = geometry.sourcePlanes;
-    size.load.first_projection = shape.gated() ? 0 : 1;
-    for (size_t z = 0; z < 3; ++z) {
-      const ProjectionLayout &projection = size.layout[z];
-      if (!projection.rows) continue;
-      size.load.projections[z] = {projection.format,
-                                  static_cast<uint32_t>(projection.rows),
-                                  static_cast<uint32_t>(projection.columns),
-                                  static_cast<uint32_t>(projection.rowBytes),
-                                  {static_cast<uint32_t>(projection.stored[0]),
-                                   static_cast<uint32_t>(projection.stored[1]),
-                                   static_cast<uint32_t>(projection.stored[2])},
-                                  projection.trellisCode,
-                                  {projection.planes[0], projection.planes[1], projection.planes[2]}};
-      const auto rows = static_cast<uint32_t>(size.slots * projection.rows);
-      const auto columns = static_cast<uint32_t>(projection.columns);
-      if (projection.trellisCode)
-        size.routed[z] = {{}, {}, {}, rows, columns, 0, GGUF_FMT_COUNT, ops::QuantizedSegment::Layout::Trellis,
-                          projection.trellisCode, projection.rotIn, TRELLIS_OUTPUT_BLOCK};
-      else
-        size.routed[z] = ops::QuantizedSegment::planes(projection.format, rows, columns, {}, {}, {});
+    for (Impl::View &view : size.views) {
+      view.load.source_planes = geometry.sourcePlanes;
+      view.load.first_projection = shape.gated() ? 0 : 1;
+      for (size_t z = 0; z < 3; ++z) {
+        const ProjectionLayout &projection = view.layout[z];
+        if (!projection.rows) continue;
+        // A uniform slot's planes lie slotBytes apart.
+        const auto apart = [&](size_t plane) { return size.slotBytes ? size.slotBytes : projection.planes[plane]; };
+        view.load.projections[z] = {projection.format,
+                                    static_cast<uint32_t>(projection.rows),
+                                    static_cast<uint32_t>(projection.columns),
+                                    static_cast<uint32_t>(projection.rowBytes),
+                                    {static_cast<uint32_t>(projection.stored[0]),
+                                     static_cast<uint32_t>(projection.stored[1]),
+                                     static_cast<uint32_t>(projection.stored[2])},
+                                    projection.trellisCode,
+                                    {apart(0), apart(1), apart(2)}};
+        const auto rows = static_cast<uint32_t>(size.slots * projection.rows);
+        const auto columns = static_cast<uint32_t>(projection.columns);
+        if (projection.trellisCode)
+          view.routed[z] = {{}, {}, {}, rows, columns, 0, GGUF_FMT_COUNT, ops::QuantizedSegment::Layout::Trellis,
+                            projection.trellisCode, projection.rotIn, TRELLIS_OUTPUT_BLOCK};
+        else
+          view.routed[z] = ops::QuantizedSegment::planes(projection.format, rows, columns, {}, {}, {});
+      }
+      view.loadGroups = ops::MoE::expertLoadGroups(view.load);
     }
-    size.loadGroups = ops::MoE::expertLoadGroups(size.load);
     // plane1's region is meta's for a format without one. Only the floor's chunks take memory now.
-    std::vector<metal::MetalBuffer> planes;
-    // Views of slots [from, from + count) of the `held` whose planes of projection z lie from `at` on, a region each;
+    std::vector<std::vector<metal::MetalBuffer>> planes(size.views.size());
+    // A view of slots [from, from + count) of the `held` whose planes of projection z lie from `at` on, a region each;
     // returns the end of the last.
-    const auto addPlanes = [&](const metal::MetalBuffer &buffer, uint32_t z, uint64_t at, uint64_t held, uint64_t from,
+    const auto addPlanes = [&](const Impl::View &view, std::vector<metal::MetalBuffer> &into,
+                               const metal::MetalBuffer &buffer, uint32_t z, uint64_t at, uint64_t held, uint64_t from,
                                uint64_t count) {
-      if (!size.layout[z].rows) {
-        planes.insert(planes.end(), 3, buffer);
+      if (!view.layout[z].rows) {
+        into.insert(into.end(), 3, buffer);
         return at;
       }
       std::array<metal::MetalBuffer, 3> views;
       for (size_t plane = 0; plane < 3; ++plane) {
-        const uint64_t bytes = size.layout[z].planes[plane];
+        const uint64_t bytes = view.layout[z].planes[plane];
         if (bytes) views[plane] = backend.view(buffer, at + from * bytes, count * bytes);
         at += alignWeightOffset(held * bytes);
       }
       if (!views[1]) views[1] = views[2];
-      planes.insert(planes.end(), views.begin(), views.end());
+      into.insert(into.end(), views.begin(), views.end());
       return at;
     };
     for (uint32_t chunk = 0; chunk < chunks.chunks; ++chunk) {
-      const uint64_t held = chunks.held(chunk), bytes = arenaBytes(size.layout, held);
+      const uint64_t held = chunks.held(chunk), bytes = sizeArenaBytes(geometry, index, held);
       const std::string label = "experts/arena-" + std::to_string(index) + "-" + std::to_string(chunk);
       const metal::MetalBuffer &buffer = size.buffers.emplace_back(
           chunk < chunks.floorChunks ? backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label)
                                      : backend.reserveBuffer(bytes, metal::BufferStorage::Shared, label));
-      uint64_t at = 0;
-      for (uint32_t z = 0; z < 3; ++z) at = addPlanes(buffer, z, at, held, 0, held);
+      for (size_t v = 0; v < size.views.size(); ++v) {
+        const Impl::View &view = size.views[v];
+        if (!size.slotBytes) {
+          uint64_t at = 0;
+          for (uint32_t z = 0; z < 3; ++z) at = addPlanes(view, planes[v], buffer, z, at, held, 0, held);
+          continue;
+        }
+        // A region of a uniform slot's plane runs from its place in the first slot to the end of the chunk.
+        for (size_t z = 0; z < 3; ++z) {
+          std::array<metal::MetalBuffer, 3> views;
+          for (size_t plane = 0; plane < 3; ++plane) {
+            const uint64_t at = geometry.inSlot[view.layoutIndex][z][plane];
+            if (view.layout[z].planes[plane]) views[plane] = backend.view(buffer, at, bytes - at);
+          }
+          if (!views[1]) views[1] = views[2];
+          if (!view.layout[z].rows) views = {buffer, buffer, buffer};
+          planes[v].insert(planes[v].end(), views.begin(), views.end());
+        }
+      }
     }
-    // With guests every size streams.
+    // With guests every size streams, and none shares its slots.
     for (uint32_t from = 0; from < geometry.guests; from += chunks.chunkSlots)
       for (uint32_t z = 0; z < 3; ++z)
-        addPlanes(impl.staging, z, impl.places.at(geometry.chunkPlaces, z), geometry.guests, from,
-                  std::min(chunks.chunkSlots, geometry.guests - from));
-    size.chunks = ops::ExpertChunks::of(std::move(planes), chunks.floorSlots, chunks.chunkSlots, size.slots,
-                                        size.routed[0], size.routed[1], size.routed[2], geometry.guests);
-    size.chunks.keep(chunks.floorChunks);
+        addPlanes(size.views.front(), planes.front(), impl.staging, z, impl.places.at(geometry.chunkPlaces, z),
+                  geometry.guests, from, std::min(chunks.chunkSlots, geometry.guests - from));
+    for (size_t v = 0; v < size.views.size(); ++v) {
+      Impl::View &view = size.views[v];
+      view.chunks = ops::ExpertChunks::of(std::move(planes[v]), chunks.floorSlots, chunks.chunkSlots, size.slots,
+                                          view.routed[0], view.routed[1], view.routed[2], geometry.guests,
+                                          size.slotBytes);
+    }
+    size.keep(chunks.floorChunks);
     size.recycling = SlotRecycler(chunks.first(chunks.floorChunks));
     size.ownerBlock.assign(size.slots, kNoSlot);
     size.ownerExpert.assign(size.slots, kNoSlot);
   }
+  // The shared sizes, as "4 layouts of 24 blocks in slots of 6.86 MiB".
+  std::ostringstream shared;
+  for (const Impl::Size &size : impl.sizes)
+    if (size.slotBytes)
+      shared << (shared.tellp() ? ", " : "") << size.views.size() << " layouts of " << size.blocks
+             << " blocks in slots of " << std::fixed << std::setprecision(2)
+             << double(size.slotBytes) / double(1 << 20) << " MiB";
+  if (shared.tellp())
+    logLine("Routed experts share uniform slots, ", shared.str(), ": the store holds at least a block's experts of each "
+            "such size rather than of each layout, as a size per layout takes more than the memory plan leaves.");
   if (options.fileCache) impl.openDecodeFiles();
   impl.taken.assign(impl.places.count, 0);
   const uint64_t tableBytes = uint64_t{shape.experts} * impl.blocks.size() * sizeof(uint32_t);
@@ -1429,19 +1681,23 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   streamed.scalarGate = weights.sharedScalarGate;
   streamed.selectionBias = weights.selectionBias;
   const Impl::Size &size = impl.sizes[streamed.size];
-  // Format and size only; the planes are the chunks'.
-  weights.gate.routed = size.routed[0];
-  weights.up.routed = size.routed[1];
-  weights.down.routed = size.routed[2];
-  weights.chunks = size.chunks;
+  const Impl::View &view = impl.viewOf(block);
+  // Format and size only; the planes are the chunks', as the block's layout reaches them.
+  weights.gate.routed = view.routed[0];
+  weights.up.routed = view.routed[1];
+  weights.down.routed = view.routed[2];
+  weights.chunks = view.chunks;
   weights.slotTable = impl.backend.view(impl.tables, uint64_t{block} * impl.shape.experts * sizeof(uint32_t),
                                         uint64_t{impl.shape.experts} * sizeof(uint32_t));
+  streamed.table = weights.slotTable;
   weights.loadSlotTable = impl.backend.view(impl.loadTables,
                                             uint64_t{block} * impl.shape.experts * sizeof(uint32_t),
                                             uint64_t{impl.shape.experts} * sizeof(uint32_t));
   weights.slots = size.slots;
+  // The experts of a size of one block stay in their slots: nothing loads them, and no prior favours them.
   weights.stream = impl.streams(block) ? this : nullptr;
   weights.streamBlock = block;
+  weights.routePrior = weights.stream ? impl.routePrior : ops::MoeRoutePrior{};
 }
 
 void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
@@ -1469,8 +1725,8 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const Impl::Block &next = impl.blocks[block + 1];
     ops::MoE::addRoutes(graph, step.routerInput ? step.routerInput : step.input, next.router, next.scalarGate,
                         next.selectionBias, impl.predictionScores, impl.predictionRoutes, impl.predictionWeights, rows,
-                        shape,
-                        parts.front().plan->configuration().router);
+                        shape, parts.front().plan->configuration().router,
+                        step.lanes ? impl.routePrior : ops::MoeRoutePrior{}, next.table);
   }
   // An idle GPU takes about as long to come back to full speed as a cycle's load lasts.
   const metal::HostStepGpu gpu = Impl::cycleLoad(rows) ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;
@@ -1495,7 +1751,8 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
         },
         timed, gpu, startAhead, own.empty() ? std::function<void()>{} : addOwn,
         {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
-    ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
+    ops::MoE::addExpertLoad(graph, impl.staging, impl.viewOf(block).chunks, impl.jobs, impl.sources,
+                            impl.viewOf(block).load,
                             static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
                             metal::IndirectGrid{impl.grid, 0});
   }
@@ -1566,7 +1823,7 @@ void ExpertStore::release() {
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), impl.tables.sizeBytes() / sizeof(uint32_t),
               MOE_SLOT_ABSENT);
   for (Impl::Size &size : impl.sizes) {
-    for (uint32_t chunk = 0; chunk < size.chunks.liveChunks(); ++chunk) impl.backend.releaseMemory(size.buffers[chunk]);
+    for (uint32_t chunk = 0; chunk < size.liveChunks(); ++chunk) impl.backend.releaseMemory(size.buffers[chunk]);
     std::ranges::fill(size.ownerBlock, kNoSlot);
     std::ranges::fill(size.ownerExpert, kNoSlot);
     size.recycling.reset();
@@ -1592,7 +1849,7 @@ bool ExpertStore::restore(const metal::AllocationAdmission &admit) {
   impl.backend.restoreMemory(floor, admit, "the expert chunks");
   // growTowardCap() takes the elastic chunks back.
   for (Impl::Size &size : impl.sizes) {
-    size.chunks.keep(size.chunkLayout.floorChunks);
+    size.keep(size.chunkLayout.floorChunks);
     size.recycling.resize(size.chunkLayout.first(size.chunkLayout.floorChunks));
     size.recycling.reset();
   }
@@ -1608,7 +1865,7 @@ uint64_t ExpertStore::releaseAboveFloor() {
   Impl &impl = *impl_;
   if (!impl.mayShrink()) return 0;
   const uint32_t index = impl.shrinkingSize();
-  return index == kNoSlot ? 0 : impl.shrink(index, impl.sizes[index].chunks.liveChunks() - 1);
+  return index == kNoSlot ? 0 : impl.shrink(index, impl.sizes[index].liveChunks() - 1);
 }
 
 bool ExpertStore::returnLoan(const metal::AllocationAdmission &admit) {
@@ -1626,7 +1883,7 @@ bool ExpertStore::returnLoan(const metal::AllocationAdmission &admit) {
   for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
     Impl::Size &size = impl.sizes[index];
     size.chunkLayout = size.chunkLayout.withoutLoan();
-    live.push_back(size.chunks.liveChunks());
+    live.push_back(size.liveChunks());
     while (live[index] > size.chunkLayout.chunks) giveBack(index);
   }
   while (kept) {
@@ -1636,7 +1893,7 @@ bool ExpertStore::returnLoan(const metal::AllocationAdmission &admit) {
   }
   impl.countBounds();
   for (uint32_t index = 0; index < impl.sizes.size(); ++index)
-    if (live[index] < impl.sizes[index].chunks.liveChunks())
+    if (live[index] < impl.sizes[index].liveChunks())
       static_cast<void>(impl.shrink(index, live[index], "on loan"));
   impl.publish();
   return true;
@@ -1653,22 +1910,22 @@ metal::AllocationResult ExpertStore::growTowardCap(const metal::AllocationAdmiss
   impl.countLive();
   impl.publish();
   const Impl::Size &size = impl.sizes[index];
-  logLine("Expert store took back a chunk of ", size.buffers[size.chunks.liveChunks() - 1].sizeBytes() >> 20,
+  logLine("Expert store took back a chunk of ", size.buffers[size.liveChunks() - 1].sizeBytes() >> 20,
           " MiB, its slots empty; ", impl.counters.chunks, " of ", impl.counters.capChunks, " chunks hold ",
           impl.counters.slots, " slots.");
   return {};
 }
 
 uint64_t ExpertStore::fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape) {
-  return fixedBytesOf(geometryOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape);
+  return fixedBytesOf(layoutsOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape);
 }
 
-uint64_t ExpertStore::minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape) {
-  return storeBytesOf(geometryOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape, false);
+uint64_t ExpertStore::minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape, uint32_t slotSizes) {
+  return storeBytesOf(geometryOf(blocks, shape, slotSizes, 0), static_cast<uint32_t>(blocks.blocks.size()), shape, false);
 }
 
 uint64_t ExpertStore::wholeBytes(const StreamedBlocks &blocks, ops::MoeShape shape) {
-  return storeBytesOf(geometryOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape, true);
+  return storeBytesOf(layoutsOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape, true);
 }
 
 metal::MetalBuffer residentExpertSlots(metal::MetalBackend &backend, uint32_t experts) {

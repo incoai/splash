@@ -883,6 +883,31 @@ read, and cuts a decode row's sum into the same parts whatever the step holds. A
 slot, page and values are loads that wait for one another, so the products of a step
 share the values' addresses.
 
+## Latent attention
+
+DeepSeek-V4.1-Flash's layers attend latents (`model/DeepSeek41Target.hpp`,
+`ops::LatentAttention`): a row's query heads share its keys, the latents of the last
+128 positions of its layer and up to 512 compressed groups of its KV source, which an
+indexer selects. A sequence's pages hold the groups, and its state each layer's ring
+of latents. Its Engram rows stream as PLE rows do.
+
+## DeepSeek-V4.1 decode steps
+
+What this section describes runs on a GPU with the matrix tile (M5 and M6), the kind it was measured on. Every other GPU
+runs a decode step by the plain passes, as one command.
+
+A decode step of one lane is short, so what waits between its parts counts. Its command opens before the host's work
+ends: the step's rows, their embeddings and the layers before the first Engram layer run while the host reads the
+Engram rows, which the second part gathers (`Command::ready`). Attention scores and values of a step of few rows run
+on kernels of their own, and so does the routing of its experts. A layer's sublayers end in one pass the next
+hyper-connection mix and its input where nothing changes the streams between, in a second set of streams, so that no
+dispatch stands between them. Matrices whose sizes the model fixes have them in their code.
+
+A cycle of one row without a draft also foresees the next one (`StepAhead`): its tail runs the next step's opening
+layers on the token it selects, and the backend keeps the rest of that command, encoded and not committed. The next
+cycle submits it where the host planned that very step, and drops it otherwise. What runs ahead writes the step's
+scratch alone, so dropping it leaves no state behind.
+
 ## Delta product
 
 `ops::DeltaProduct` (Mistral 5) is a linear attention whose state S, 64 x 128 a head,

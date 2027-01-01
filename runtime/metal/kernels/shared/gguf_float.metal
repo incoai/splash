@@ -2,6 +2,7 @@
 // Operands are exact, bf16 and quantized ones widened to fp32, so only the accumulation rounds.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/GgufInputs.h"
 #include "metal/kernels/common/gguf_embedding_formats.h"
 #include "metal/kernels/common/matmul_lanes.h"
 #include "metal/kernels/common/sgmatrix.h"
@@ -165,6 +166,23 @@ GGUF_FLOAT_KERNEL(gguf_float_f32_bf16, float, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_f32_f32, float, float)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_bf16, bfloat, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_f32, bfloat, float)
+// Two projections of an input each in one dispatch (ops::addGgufFloatPair), neither reading what the other writes: a
+// threadgroup is the one it would be in its projection's own dispatch. Grid (the projections' output_size / 8 summed,
+// ceil(rows / 32)), GGUF_FLOAT_THREADS threads. Bindings: each projection's input, weights and output; then
+// GgufFloatPairParams.
+kernel void gguf_float_pair_bf16_f32(
+    device const bfloat *input0 [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],
+    device float *output0 [[buffer(2)]], device const bfloat *input1 [[buffer(3)]],
+    device const uchar *weights1 [[buffer(4)]], device float *output1 [[buffer(5)]],
+    constant GgufFloatPairParams &p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float2 parts[GGUF_FLOAT_SPLITS * gguf_float::kFragments * 32];
+  const uint tiles0 = p.each[0].output_size[0] / 8, s = tg.x < tiles0 ? 0 : 1;
+  constant GgufFloatParams &one = p.each[s];
+  const FloatProjection<float> projection{s ? weights1 : weights0, s ? output1 : output0, one.output_size[0],
+                                          one.out_stride[0],       one.out_offset[0],     tg.x - (s ? tiles0 : 0)};
+  gguf_float::project<bfloat, float>(s ? input1 : input0, projection, one, tg.y, sg, lane, parts);
+}
 // A decode step's few rows (ops/Lora.hpp): one 8-row fragment a threadgroup, one K part a simdgroup.
 #define GGUF_FLOAT_FEW_KERNEL(Name, W, T)                                                                      \
   [[max_total_threads_per_threadgroup(32 * GGUF_FLOAT_FEW_SPLITS)]] kernel void Name(                          \

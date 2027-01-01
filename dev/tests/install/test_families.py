@@ -17,6 +17,8 @@ UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
         "--expert-file-cache",
+        "--route-prior",
+        "--route-protect",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
@@ -55,6 +57,16 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    "DeepSeek-V4.1-Flash": {
+        "--language-only",
+        "--state-format",
+        "--cached-states",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--max-image-pixels",
+        "--loop-adapter",
+    },
     # The template tells the model its effort, but the model opens its reasoning itself.
     "Inkling-2-Mini": {
         "--state-format",
@@ -79,6 +91,8 @@ UNUSABLE = {
     "Muse-Glimmer-1.5-30B": {
         "--expert-memory",
         "--expert-file-cache",
+        "--route-prior",
+        "--route-protect",
         "--state-format",
         "--cached-states",
         "--ple-memory",
@@ -90,6 +104,7 @@ UNUSABLE = {
 }
 # The native window, and the most past it, with YaRN or as validated.
 CONTEXT = {
+    "DeepSeek-V4.1-Flash": (1048576, 1048576),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),

@@ -465,6 +465,12 @@ formats](models.md#chat-formats). Besides:
 and content they read as, `dev/tests/server/test_chat_formats.py` Flint's,
 Inkling 2's and Muse Glimmer's, and `dev/tests/server/test_nemochonk.py` Mistral 5's.
 
+DeepSeek-V4.1's DSML blocks are read the same way: the tags around a block of calls
+are no content, and a value marked `string="false"` reads as the JSON it spells
+where its schema gives no type. Its tool names hold neither `｜DSML｜`, a quote nor
+`::` twice (400). It writes no generation prompt after a call, so counting the
+tokens of a conversation that ends with one returns 400.
+
 ## Structured output
 
 | API | JSON object | JSON schema |

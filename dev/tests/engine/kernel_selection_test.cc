@@ -738,9 +738,10 @@ void chainedMoeSteps() {
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill})
           for (uint32_t rows = 1; rows <= 2 * most; ++rows) {
             const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
+            // Nor where the down pass's column tiles pass the chained kernel's marks, as DeepSeek-V4.1-Flash's 80 do.
             const bool chains =
-                shape.gated() && rows <= most && (family >= 10 || (step == StepKind::Decode &&
-                                                  (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
+                shape.gated() && rows <= most && shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS &&
+                (family >= 10 || (step == StepKind::Decode && (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
             test::require(c.partedDown == (!shape.gated() && family >= 10 && rows >= moe.partedDownFromRows &&
                                            rows <= MOE_PARTED_DOWN_ROWS),
                           name + ": a down pass of " + std::to_string(rows) + " rows is " +

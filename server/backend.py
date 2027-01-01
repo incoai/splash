@@ -241,6 +241,7 @@ class CallbackStreamer:
         tags=(),
         header_tag=None,
         in_header=False,
+        inner_tags=(),
     ):
         self.tokenizer = tokenizer
         self.callback = callback
@@ -258,7 +259,9 @@ class CallbackStreamer:
         for tag in tags:
             if (token_id := self.backend.token_to_id(tag)) is not None:
                 self.visible[token_id] = tag
-        self.marker = TagMarker(tag for tag in tags if tag in self.visible.values())
+        self.marker = TagMarker(
+            (tag for tag in tags if tag in self.visible.values()), inner_tags
+        )
         # Lists, as += on a string attribute copies it each time.
         self.run = []
         self.run_text = []
@@ -1117,6 +1120,7 @@ class NativeBackend:
             () if chat_format is None else chat_format.tags,
             None if chat_format is None else chat_format.header_tag,
             job.in_header,
+            () if chat_format is None else chat_format.inner_tags,
         )
         state = _JobState(job, streamer)
         request = self._generation_request(job)

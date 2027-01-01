@@ -56,7 +56,7 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
                                    gguf::Float16Weights weights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
                    [planned] { planned->source.checkUnchanged(); }, plan.layerImages, std::move(table),
-                   experts, weights),
+                   experts, weights, plan.directory),
       planned_(std::move(planned)) {
   const gguf::PlanOptions options = readingValues(planOptions());
   planned_->images = plan.images(planned_->source.file(), options);

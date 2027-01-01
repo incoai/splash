@@ -548,6 +548,33 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
   }
 }
 
+// DeepSeek-V4.1 computes each lane's whole verify block on buffers of its own (model::deepSeek41StepRows), which hold
+// what its projections store at every lane count: three lanes' 48 rows take Apple10's prefill tile, which stores 64.
+void checkDeepSeekStepRows() {
+  const model::DeepSeek41Layout layout;
+  const model::DeepSeek41Dimensions &d = layout.deepseek;
+  const std::pair<uint32_t, uint32_t> matrices[] = {{d.queryRank, layout.hiddenSize},
+                                                    {layout.attentionWidth, d.queryRank},
+                                                    {layout.attentionHeadDimension, layout.hiddenSize},
+                                                    {layout.hiddenSize, d.outputGroups * d.outputRank}};
+  for (const auto [family, cores] : kDevices) {
+    const ops::ExecutionPlans plans = plansOf(family, cores);
+    for (uint32_t lanes = 1; lanes <= layout.maximumLanes; ++lanes) {
+      const uint32_t rows = lanes * model::ExecutionLimits::targetVerifyRows, held = model::deepSeek41StepRows(lanes);
+      require(rows <= held && held <= model::ExecutionLimits::maximumStepRows,
+              "a DeepSeek-V4.1 step of " + std::to_string(lanes) + " lanes does not fit a decode step's rows");
+      for (const auto &[n, k] : matrices)
+        for (const uint32_t format : {GGUF_FMT_Q80, GGUF_FMT_IQ2XXS}) {
+          const ops::Projection matrix(n, k,
+                                       ops::BlockWeights{{ops::QuantizedSegment::planes(format, n, k, {}, {}, {})}});
+          require(plans.linear().storageRows(rows, matrix.shape()) <= held,
+                  "a DeepSeek-V4.1 step of " + std::to_string(lanes) + " lanes holds fewer rows than its projection " +
+                      std::to_string(n) + "x" + std::to_string(k) + " stores on Apple" + std::to_string(family));
+        }
+    }
+  }
+}
+
 // A stream of experts whose loads add nothing.
 struct NoLoads final : ops::MoeExpertStream {
   void addLoad(metal::CommandGraph &, std::span<const ops::MoeLoadPart>, uint32_t,
@@ -1236,6 +1263,7 @@ int main() {
     checkDecodeStepRows(loadedModel<model::Qwen3_8Weights>());
     checkDecodeStepRows(loadedModel<model::Qwen3_6MoeWeights>());
     checkDecodeStepRows(loadedModel<model::MuseGlimmerWeights>());
+    checkDeepSeekStepRows();
     checkDecodeStepMoe(loadedModel<model::Qwen3_6MoeWeights>());
     checkMoeInt8Passes(loadedModel<model::Qwen3_6MoeWeights>());
     checkDecodeStepMoe(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));

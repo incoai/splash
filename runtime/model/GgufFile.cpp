@@ -82,6 +82,10 @@ uint64_t scalarBytes(uint32_t type) {
 
 // Enough for the vision metadata, which has an entry per block or channel; tokenizer arrays are far longer.
 constexpr uint64_t kMaximumKeptArray = 1024;
+// DeepSeek-V4.1's Engram token map (deepseek41.engram.token_map), kept up to its own bound: a compressed id for each
+// token of the vocabulary.
+constexpr std::string_view kTokenMapSuffix = ".engram.token_map";
+constexpr uint64_t kMaximumTokenMap = uint64_t{1} << 20;
 // Rotation arrays are kept whole: a tensor name per rotated tensor and a sign per input of each width.
 constexpr std::string_view kRotationPrefix = "prism.hadamard.";
 constexpr uint64_t kMaximumRotationArray = uint64_t{1} << 20;
@@ -214,7 +218,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
     case kFloat32: metadata_.floats[key] = reader.scalar<float>(); break;
     case kFloat64: metadata_.floats[key] = reader.scalar<double>(); break;
     case kArray: {
-      // Strings and long arrays (vocabularies, merges) are skipped, except the rotation's.
+      // Strings and long arrays (vocabularies, merges) are skipped, except the rotation's and the Engram token map.
       const uint32_t element = reader.scalar<uint32_t>();
       const uint64_t count = reader.scalar<uint64_t>();
       if (key.starts_with(kRotationPrefix)) {
@@ -230,7 +234,8 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
         }
         break;
       }
-      if (count > kMaximumKeptArray || element == kString || element == kArray) {
+      const uint64_t kept = key.ends_with(kTokenMapSuffix) ? kMaximumTokenMap : kMaximumKeptArray;
+      if (count > kept || element == kString || element == kArray) {
         skipArray(reader, element, count, 0);
         break;
       }

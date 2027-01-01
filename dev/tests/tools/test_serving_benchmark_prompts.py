@@ -157,6 +157,10 @@ class PromptTokenTests(TestCase):
             # The families whose generation prompt opens the reasoning.
             if not family.chat_format.prompt_switches_reasoning:
                 continue
+            # DeepSeek's template also writes a think block's tags around no reasoning,
+            # so its opening is counted otherwise.
+            if family.chat_format.refused_placeholder is not None:
+                continue
             encode = functools.partial(
                 family.tokenizer.encode, add_special_tokens=False
             )

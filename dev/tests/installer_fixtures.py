@@ -27,6 +27,7 @@ MOE = families.named("Qwen3.6-35B-A3B")
 FLASH_NEXT = families.named("Qwen3.8-Flash-Next")
 QWEN4 = families.named("Qwen4-35B-A3B")
 FLINT = families.named("Flint")
+DEEPSEEK = families.named("DeepSeek-V4.1-Flash")
 INKLING = families.named("Inkling-2-Mini")
 MUSE_GLIMMER = families.named("Muse-Glimmer-1.5-30B")
 NEMOCHONK = families.named("NemoChonk-Nano-95B-A7B")
@@ -35,7 +36,11 @@ NEMOCHONK = families.named("NemoChonk-Nano-95B-A7B")
 # config.json (Muse Glimmer's), or else their config.json, that config or the
 # release's where it holds the keys of that one (Inkling 2's); an MLX
 # config.json of one is mlx-config.json.
-GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING, MUSE_GLIMMER, NEMOCHONK)
+GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING, MUSE_GLIMMER, NEMOCHONK, DEEPSEEK)
+# The families without a released DFlash2 draft, for which the engine refuses one.
+DRAFTLESS = (DEEPSEEK,)
+# The families the engine loads from a GGUF alone, which have no MLX checkpoint.
+GGUF_ONLY = (DEEPSEEK,)
 MODEL = "mlx-community/Qwen3.8-27B-4bit"
 # An MLX config.json (of a GGUF_CONFIGS family, the one the installer derives
 # from its GGUF, beside its MLX mlx-config.json, or the release's, beside the
@@ -323,17 +328,26 @@ def fixture(*, native=False, family=MOE, metadata="gguf-metadata.json"):
         padding = 248320 - len(tokens)
         tokens += [f"[unused{i}]" for i in range(padding)]
         types += [UNUSED] * padding
-    return family_config(family, metadata) | {
-        "tokenizer.ggml.model": "gpt2",
-        "tokenizer.ggml.pre": "qwen35",
-        "tokenizer.ggml.tokens": tokens,
-        "tokenizer.ggml.token_type": types,
-        "tokenizer.ggml.merges": ["a b"],
-        "tokenizer.ggml.eos_token_id": 258,
-        "tokenizer.ggml.bos_token_id": 257,
-        "tokenizer.ggml.padding_token_id": 257,
-        "tokenizer.chat_template": "{% for message in messages %}{{ message.content }}<|im_end|>{% endfor %}",
-    }
+    token_map = (
+        {"deepseek41.engram.token_map": [token % 99092 for token in range(129280)]}
+        if family is DEEPSEEK
+        else {}
+    )
+    return (
+        family_config(family, metadata)
+        | token_map
+        | {
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.pre": "qwen35",
+            "tokenizer.ggml.tokens": tokens,
+            "tokenizer.ggml.token_type": types,
+            "tokenizer.ggml.merges": ["a b"],
+            "tokenizer.ggml.eos_token_id": 258,
+            "tokenizer.ggml.bos_token_id": 257,
+            "tokenizer.ggml.padding_token_id": 257,
+            "tokenizer.chat_template": "{% for message in messages %}{{ message.content }}<|im_end|>{% endfor %}",
+        }
+    )
 
 
 def vision_fixture():
@@ -559,7 +573,10 @@ def fake_hub(test, cache, *, target=DENSE, commit="a" * 40):
     fake = FakeHub(test, cache)
     fake.publish(MODEL, commit, lambda p: mlx_target(p, target))
     for family in families.FAMILIES:
-        fake.publish(family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family))
+        if family.draft_repo:
+            fake.publish(
+                family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family)
+            )
     return fake
 
 

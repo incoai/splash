@@ -313,6 +313,13 @@ private:
 [[nodiscard]] std::vector<Image> planImages(const GgufFile &file, std::string_view architecture,
                                             const QwenTargetDimensions &geometry, PlanOptions options = {});
 
+// The images of a DSpark draft's GGUF (architecture dflash, model/DSpark.hpp): its layers' (DeepSeek-V4.1's of window
+// attention alone, `layers` their geometry, deepSeek41Layer), then its head's, then its Markov head's embedding
+// rows (markov_w1) in the embedding's place. `mainLayers` target layers feed fc, and `markovRank` is the Markov head's.
+// Throws GgufError naming every metadata mismatch.
+[[nodiscard]] std::vector<Image> planDSparkImages(const GgufFile &file, const QwenTargetDimensions &layers,
+                                                  uint32_t mainLayers, uint32_t markovRank);
+
 // Collects every mismatch of a GGUF's metadata, which finish() throws; another architecture throws at once.
 class MetadataCheck final {
 public:

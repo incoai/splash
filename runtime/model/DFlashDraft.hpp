@@ -34,7 +34,9 @@ class StateAllocation final {
 public:
   StateAllocation(metal::MetalBackend &backend, std::shared_ptr<StateAllocationTracker> tracker, uint64_t bytes,
                   std::string_view label)
-      : tracker_(std::move(tracker)), buffer_(backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label)) {
+      : tracker_(std::move(tracker)) {
+    // Metal allocates no buffer of no bytes, and a model without a draft has rings and a window of none.
+    if (bytes) buffer_ = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
     tracker_->bytes.fetch_add(buffer_.allocatedBytes(), std::memory_order_relaxed);
   }
   ~StateAllocation() { tracker_->bytes.fetch_sub(buffer_.allocatedBytes(), std::memory_order_relaxed); }
@@ -63,8 +65,15 @@ private:
   std::vector<DFlashDraftRingLayer> layers_;
 };
 
-// The dimensions of a DFlash2 draft, from its checkpoint's config.json.
+// The drafts a model decodes with: DFlash2 drafts, and DeepSeek-V4.1-Flash's own block drafter DSpark
+// (model/DSpark.hpp).
+enum class DraftKind : uint8_t { DFlash2, DSpark };
+
+// The dimensions of a DFlash2 draft, from its checkpoint's config.json. A DSpark's (dsparkDraftLayout) states what the
+// runtime sizes it by alone: its layers, the target's widths and vocabulary, its latent as its one KV head, the target
+// layers it reads, its rotary base and its block; its DFlash2 sizes are zero.
 struct DFlashDraftLayout final {
+  DraftKind kind = DraftKind::DFlash2;
   uint32_t layers = 0;
   uint32_t hiddenSize = 0;
   uint32_t vocabularySize = 0;
@@ -86,6 +95,11 @@ struct DFlashDraftLayout final {
   uint32_t targetLayerCount = 0;
   uint32_t longestBlock = SPLASH_DRAFT_QUERY_ROWS;
 
+  // Whether the model has a draft. One installed without (--draft-model none)
+  // has no layers and every size zero, and decodes one token a cycle.
+  [[nodiscard]] constexpr bool present() const noexcept { return layers != 0; }
+  [[nodiscard]] constexpr bool dflash() const noexcept { return present() && kind == DraftKind::DFlash2; }
+  [[nodiscard]] constexpr bool dspark() const noexcept { return present() && kind == DraftKind::DSpark; }
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};
   }

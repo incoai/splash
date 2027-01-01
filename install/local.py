@@ -43,7 +43,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "install"
 
-from . import assembly, families, hub, models, paths, upstream
+from . import assembly, families, gguf, hub, models, paths, upstream
 from .models import ModelError
 
 __all__ = ["ModelError", "prepare_local_model"]
@@ -67,11 +67,12 @@ def prepare_local_model(
     one name, the name's whole file before its split parts, beside any
     vision projector named mmproj.
     draft: the directory of a DFlash2 draft (config.json and safetensors
-    weights) trained for the target's family. Without one, the draft
-    released for the family is taken from the Hugging Face cache
-    (HF_HUB_CACHE), at the commit last recorded there for its default
-    branch, as `hf download REPO` and `splash serve` record it; where the
-    cache lacks it, a draft the family named before that the cache holds
+    weights) trained for the target's family, or "none" (models.NO_DRAFT)
+    to decode without one, as a family no draft is released for does.
+    Without one, the draft released for the family is taken from the Hugging
+    Face cache (HF_HUB_CACHE), at the commit last recorded there for its
+    default branch, as `hf download REPO` and `splash serve` record it; where
+    the cache lacks it, a draft the family named before that the cache holds
     (Qwen4-35B-A3B's RadixArk/Qwen4-35B-A3B-Dflash2), which a printed line
     names.
     mmproj: a GGUF target's vision projector, a GGUF file, with which it
@@ -118,7 +119,8 @@ def prepare_local_model(
 def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
     """prepare_local_model of an absolute target, whose ModelError gives the
     reason alone."""
-    draft = None if draft is None else _path(draft)
+    if draft is not None and draft != models.NO_DRAFT:
+        draft = _path(draft)
     mmproj = None if mmproj is None else _path(mmproj)
     lora = None if lora is None else _path(lora)
     models_root = Path(models_dir).expanduser().resolve()
@@ -127,7 +129,7 @@ def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
             f"{mmproj} is a vision projector, which a model that serves text "
             "only (language_only) does not load"
         )
-    if draft and not draft.is_dir():
+    if draft and draft != models.NO_DRAFT and not draft.is_dir():
         raise ModelError(
             f"draft {draft} is not a directory: a DFlash2 draft is the "
             "directory of its config.json and safetensors weights"
@@ -149,7 +151,8 @@ def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
         repo = _draft(inspected.family, draft)
-        files |= upstream.draft_files(repo, inspected)
+        if repo is not upstream.NO_DRAFT:
+            files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     files |= adapter
     record = upstream.assembly_record(
@@ -223,7 +226,7 @@ def _from_installation(args):
     if args.lora:
         files.update(_lora_files(_path(args.lora)))
     if args.draft_model:
-        draft = hub.Repository.local_directory(args.draft_model)
+        draft = hub.Repository.local_draft(args.draft_model)
         family = families.named(record["family"])
         if family is None:
             raise ModelError(f"unknown installed family {record['family']}")
@@ -287,16 +290,31 @@ def _inspect(target, mmproj, language_only, scratch):
                     f"{target} serves text only: {inspected.vision_note}.", flush=True
                 )
             return repo, inspected
-        directory, names = target, _gguf_in(repo.files)
+        directory = target
     elif target.is_file():
         if not target.name.endswith(".gguf"):
             raise ModelError(
                 "it is not a GGUF file; a target is a GGUF file or a model directory"
             )
-        directory, names = target.parent, _split_parts(target)
+        directory = target.parent
     else:
         raise ModelError("it does not exist")
-    files = {name: directory / name for name in names}
+    # The last part a split GGUF's variants share under a name of its own, as
+    # DeepSeek-V4.1's Engram tables, is no target; where one lies at the
+    # root, the split GGUF beside it may lack its last part, which
+    # upstream.gguf_target finds by its header among them.
+    shared = {
+        path.name: path
+        for path in sorted(directory.iterdir())
+        if _shared_part(directory, path.name)
+    }
+    if target.is_dir():
+        names = _gguf_in(
+            {n for n in repo.files if n not in shared}, shared_last=bool(shared)
+        )
+    else:
+        names = _split_parts(target, shared_last=bool(shared))
+    files = {name: directory / name for name in names} | shared
     projector = None
     if mmproj:
         if mmproj.name in files:
@@ -316,9 +334,29 @@ def _inspect(target, mmproj, language_only, scratch):
     return repo, inspected
 
 
-def _gguf_in(files):
+def _shared_part(directory, name):
+    """Whether the file name of directory is a GGUF at its root, not named as
+    a split GGUF's part, whose header makes it a later part of one: the last
+    part the variants of a split GGUF share under a name of its own
+    (gguf.last_part), as DeepSeek-V4.1's Engram tables."""
+    path = directory / name
+    if (
+        "/" in name
+        or not name.endswith(".gguf")
+        or upstream.SPLIT_NAME.search(name)
+        or not path.is_file()
+    ):
+        return False
+    try:
+        part = gguf.Metadata(path).values.get("split.no")
+    except (ModelError, OSError):
+        return False
+    return type(part) is int and part > 0
+
+
+def _gguf_in(files, *, shared_last=False):
     """The files of the one GGUF target at the root of a directory of files, in split
-    order."""
+    order; with shared_last, a split GGUF's but its last (upstream.split_order)."""
     targets = upstream.root_targets(files)
     if not targets:
         raise ModelError(
@@ -331,18 +369,21 @@ def _gguf_in(files):
         raise ModelError(
             f"it holds several GGUF targets ({listed}); pass the target's file"
         )
-    return upstream.target_files(target)
+    return upstream.target_files(target, shared_last=shared_last)
 
 
-def _split_parts(target):
+def _split_parts(target, *, shared_last=False):
     """The files of the GGUF target in split order; a whole file beside split parts,
-    such as their merge, is a target of its own."""
+    such as their merge, is a target of its own. With shared_last, every part but the
+    last."""
     beside = [path.name for path in target.parent.iterdir() if path.is_file()]
     entry = _entry(target, beside)
     for found in upstream.root_targets(beside):
         if found.split and entry in found.files:
             return upstream.split_order(
-                found.files, f"the split GGUF {found.name} in {target.parent}"
+                found.files,
+                f"the split GGUF {found.name} in {target.parent}",
+                shared_last=shared_last,
             )
     return [target.name]
 
@@ -394,9 +435,14 @@ def _release(release):
 
 def _draft(family, draft):
     """The files of the directory draft, or without one of family's draft in the Hub
-    cache (upstream.family_draft)."""
+    cache (upstream.family_draft). "none", and a family without a released draft
+    where none is given, install none (upstream.NO_DRAFT)."""
+    if draft == models.NO_DRAFT:
+        families.require_draftless(family)
+    if draft == models.NO_DRAFT or (not draft and family.draft_repo is None):
+        return upstream.NO_DRAFT
     if draft:
-        return hub.Repository.local_directory(draft)
+        return hub.Repository.local_draft(draft)
     # Splash ships no hf command: Hugging Face's own package installs it.
     download = (
         f"run 'hf download {family.draft_repo}' "

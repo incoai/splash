@@ -16,3 +16,11 @@ template <uint GateCap, uint UpCap> struct SoftcappedSwiglu {
            (up_cap * precise::tanh(up / up_cap));
   }
 };
+
+// DeepSeek-V4.1's: up clamped to [-Limit, Limit] and the gate to at most Limit, then up * silu(gate) in fp32.
+template <uint Limit> struct ClampedSwiglu {
+  static float value(float up, float gate) {
+    const float limit = float(Limit);
+    return clamp(up, -limit, limit) * splash_silu(min(gate, limit));
+  }
+};

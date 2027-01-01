@@ -53,6 +53,7 @@ namespace {
 using namespace splash;
 using namespace splash::engine;
 
+using splash::test::deepSeekConfig;
 using splash::test::flashNextConfig;
 using splash::test::kMoeExperts;
 using splash::test::kMoeLayers;
@@ -1406,6 +1407,141 @@ void testAReplyCaptureAfterTheWarmupsCreatesNothing(const char *metallibPath) {
   require(captured, "the reply's cycle captured no state at its page: " + log);
   require(backend.pipelinesCreatedWhileServing() == 0,
           "a cycle that captured a reply's state after the start's warmups created pipelines: " + log);
+}
+
+// DeepSeek-V4.1 installed without a draft (--draft-model none) starts, warms up and decodes, its cycles verifying each
+// lane's anchor and the chain its prompt proposes: a prompt that repeats a run of tokens proposes the run's
+// continuation. Greedy and sampled lanes decode together. No start measures step costs, since a cycle without a draft
+// verifies its chains whole.
+void testADraftlessModelDecodes(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-draftless");
+  const RuntimeResourcesConfig config = deepSeekConfig(metallibPath, root.path());
+  require(!config.model.draft.present(), "the draftless model has a draft");
+  std::unique_ptr<RuntimeResources> resources;
+  const std::string started = test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); });
+  require(started.find("Decode cycles verify every row of the host chains.") != std::string::npos,
+          "the draftless start did not say how its cycles verify: " + started);
+  const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
+  std::unique_ptr<model::RuntimeModel> runtime;
+  require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+              budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+              [&] { runtime = model::createRuntime(resources->modelContext()); })),
+          "the draftless runtime's arenas were refused");
+  const KvPool::RunwayHold runway(resources->kvPool());
+  std::string log = test::capturedStderr([&] {
+    static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
+    for (const uint32_t rows : runtime->prefillRowClasses())
+      static_cast<void>(runtime->warmupPrefill(rows));
+    for (uint32_t width = 1; width <= 2; ++width) static_cast<void>(runtime->warmupDecodeBatch(width));
+  });
+  require(log.find("Decode step costs") == std::string::npos, "a draftless start measured step costs: " + log);
+  metal::MetalBackend &backend = resources->backend();
+  backend.beginServing();
+  // Two lanes on the runway's pages, each prompt a run of tokens twice.
+  std::vector<uint32_t> prompt;
+  for (uint32_t repeat = 0; repeat < 2; ++repeat)
+    for (uint32_t token = 0; token < kv::kPageTokens / 2 - 4; ++token) prompt.push_back(100 + token);
+  const auto tokens = static_cast<uint32_t>(prompt.size());
+  auto &executor = dynamic_cast<model::Runtime &>(*runtime);
+  const std::array<uint64_t, 2> ids{741, 742};
+  // Each lane's pages hold its prompt, its 32 tokens and a verify block past
+  // them.
+  const uint32_t lanePages = (tokens + 32 + 2 * model::ExecutionLimits::targetVerifyRows + kv::kPageTokens - 1) /
+                             kv::kPageTokens;
+  std::array<std::vector<uint32_t>, 2> pages;
+  for (uint32_t lane = 0; lane < 2; ++lane)
+    for (uint32_t page = 0; page < lanePages; ++page) pages[lane].push_back(lane * lanePages + page);
+  uint32_t cycles = 0, outputs = 0;
+  log = test::capturedStderr([&] {
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      ModelRequest request{.id = ids[lane], .prompt = prompt, .maxNewTokens = 64};
+      if (lane) request.sampling.temperature = 1.0F;
+      executor.beginColdRequest(request, lane);
+      ModelBatchItem chunk{.requestId = ids[lane], .tokenCount = tokens, .pageTable = pages[lane],
+                           .pageTableRevision = 1};
+      chunk.inputTokens = prompt;
+      const auto prefilled = executor.prefill({.kind = WorkKind::Prefill, .items = {{ids[lane], tokens}}},
+                                              std::span<const ModelBatchItem>(&chunk, 1));
+      require(prefilled.size() == 1 && prefilled[0].failure.empty() && prefilled[0].outputTokens.empty(),
+              "a draftless prompt failed or ended it");
+    }
+    std::array<uint64_t, 2> positions{tokens, tokens};
+    while (positions[0] < tokens + 32) {
+      std::array<ModelBatchItem, 2> items;
+      for (uint32_t lane = 0; lane < 2; ++lane)
+        items[lane] = {.requestId = ids[lane], .logicalPosition = positions[lane], .pageTable = pages[lane],
+                       .pageTableRevision = 1};
+      auto decoded = executor.decode({.kind = WorkKind::Decode, .items = {{ids[0], 0}, {ids[1], 0}}}, items);
+      require(decoded.size() == 2, "a draftless cycle lost a lane");
+      for (uint32_t lane = 0; lane < 2; ++lane) {
+        require(decoded[lane].failure.empty() && !decoded[lane].outputTokens.empty(),
+                "a draftless cycle failed or decoded nothing: " + decoded[lane].failure);
+        positions[lane] += decoded[lane].outputTokens.size() - decoded[lane].outputTokensWithoutKv;
+        outputs += static_cast<uint32_t>(decoded[lane].outputTokens.size());
+      }
+      ++cycles;
+    }
+    for (const uint64_t id : ids) executor.end(id);
+  });
+  require(cycles > 0 && outputs >= 2 * cycles, "the draftless lanes decoded no token a cycle: " + log);
+  require(backend.pipelinesCreatedWhileServing() == 0,
+          "a draftless cycle after the start's warmups created pipelines: " + log);
+}
+
+// An idle engine gives its memory back and takes it again before its next request (engine::ReleasableMemory), which
+// loses the contents. A draftless engine's one lane then replies as before: the kernels of a step's lone row read
+// numbers in the step scratch that no step writes.
+void testADraftlessReplyOutlivesARelease(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-draftless-release");
+  RuntimeResourcesConfig config = deepSeekConfig(metallibPath, root.path(), test::SyntheticFill::Hashed);
+  config.lanes = 1;
+  std::unique_ptr<RuntimeResources> resources;
+  static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+  const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
+  const KvPool::RunwayHold runway(resources->kvPool());
+  // Past the attention's window, so that the reply reads compressed groups too; no run of tokens comes twice, so that
+  // no cycle has a chain to verify.
+  std::vector<uint32_t> prompt(300);
+  for (uint32_t index = 0; index < prompt.size(); ++index) prompt[index] = (index * index + 7 * index / 3) % 251;
+  const auto tokens = static_cast<uint32_t>(prompt.size());
+  constexpr uint32_t kReplyTokens = 32;
+  std::vector<uint32_t> pages(kv::pagesOf(tokens + kReplyTokens + 2 * model::ExecutionLimits::targetVerifyRows));
+  std::iota(pages.begin(), pages.end(), 0U);
+  const auto reply = [&](uint64_t id) {
+    ModelRequest request{.id = id, .prompt = prompt, .maxNewTokens = 2 * kReplyTokens,
+                         .flags = RequestIgnoreEndOfSequence};
+    request.sampling = {.temperature = 1.0F, .seed = 29};
+    runtime->beginColdRequest(request, 0);
+    ModelBatchItem chunk{.requestId = id, .tokenCount = tokens, .pageTable = pages, .pageTableRevision = 1};
+    chunk.inputTokens = prompt;
+    const auto prefilled = runtime->prefill({.kind = WorkKind::Prefill, .items = {{id, tokens}}},
+                                            std::span<const ModelBatchItem>(&chunk, 1));
+    require(prefilled.size() == 1 && prefilled[0].failure.empty(), "the prompt of a reply around a release failed");
+    std::vector<uint32_t> result;
+    for (uint64_t position = tokens; result.size() < kReplyTokens;) {
+      const ModelBatchItem item{.requestId = id, .logicalPosition = position, .pageTable = pages,
+                                .pageTableRevision = 1};
+      const auto decoded = runtime->decode({.kind = WorkKind::Decode, .items = {{id, 0}}},
+                                           std::span<const ModelBatchItem>(&item, 1));
+      require(decoded.size() == 1 && decoded[0].failure.empty() && !decoded[0].outputTokens.empty(),
+              "a cycle of a reply around a release failed or decoded nothing");
+      position += decoded[0].outputTokens.size() - decoded[0].outputTokensWithoutKv;
+      result.insert(result.end(), decoded[0].outputTokens.begin(), decoded[0].outputTokens.end());
+    }
+    runtime->end(id);
+    return result;
+  };
+  const std::vector<uint32_t> before = reply(745);
+  require(std::set<uint32_t>(before.begin(), before.end()).size() > kReplyTokens / 4,
+          "the reply before a release repeats a few tokens, as one of lost contents would");
+  require(reply(746) == before, "one prompt and one seed gave two replies");
+  ReleasableMemory &memory = resources->releasableMemory();
+  memory.addStepScratch(runtime->stepScratch());
+  memory.release();
+  require(memory.released(), "the idle engine's memory was not given back");
+  while (!memory.restore(metal::admittedWithin))
+    while (memory.writing()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  require(!memory.released() && reply(747) == before, "the reply after the memory went and came back is another");
 }
 
 // The page may lie further ahead than the cycle's rows; a later cycle whose retained rows reach it seals the state.
@@ -2871,6 +3007,8 @@ int main(int argc, char **argv) {
         testALongRequestAfterTheWarmupsCreatesNothing(argv[1], which);
       testAReplyCaptureAfterTheWarmupsCreatesNothing(argv[1]);
       testADecodeCapturePastItsCycleWaits(argv[1]);
+      testADraftlessModelDecodes(argv[1]);
+      testADraftlessReplyOutlivesARelease(argv[1]);
       testASuspendedRequestKeepsItsPenalties(argv[1]);
       testABorrowedReplyRestoresLikeAnOrdinaryCapture(argv[1]);
       testWriteBudgetOnlyWhenSet(argv[1]);

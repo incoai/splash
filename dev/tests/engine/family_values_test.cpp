@@ -32,7 +32,8 @@ namespace {
 using splash::test::require;
 
 // The draft each family's values are taken with: the one
-// dev/tests/fixtures/model-configs describes for it (TestDrafts.hpp).
+// dev/tests/fixtures/model-configs describes for it (TestDrafts.hpp), none for
+// a family that decodes without one.
 model::DFlashDraftLayout draftOf(std::string_view family) {
   if (family == model::Qwen3_8Layout{}.family)
     return test::qwen3_8Draft();
@@ -46,6 +47,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::qwen4_35bDraft();
   if (family == model::FlintLayout{}.family)
     return test::flintDraft();
+  if (family == model::DeepSeek41Layout{}.family)
+    return {};
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
   if (family == model::MuseGlimmerLayout{}.family)
@@ -72,7 +75,7 @@ std::string familyValues() {
     if (target.draftChoosesMaskToken()) target.maskToken = target.firstDraftMaskToken;
     const model::ModelDescriptor model =
         model::makeModelDescriptor(std::string(family.family), target, draft,
-                                   ops::visionLayout(family.visionTower, draft.hiddenSize), model::TargetSource::Gguf,
+                                   ops::visionLayout(family.visionTower, family.hiddenSize), model::TargetSource::Gguf,
                                    model::VisionSource::None);
     require(model.valid(), std::string(family.family) + "'s descriptor is not valid");
     const kv::Layout &kv = model.targetKvLayout;
@@ -87,9 +90,10 @@ std::string familyValues() {
     if (kv.windowedLayers)
       out << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
     out << '\n';
-    // Each KV format the family takes (FamilyFacts::kvFormats); a start of
-    // any other stops before anything is planned of it, naming the family
-    // trained with it (model::kvFormatRefusal).
+    // Each KV format the family takes (FamilyFacts::kvFormats), as the
+    // runtime stores its pages: a family that fixes its format holds its own
+    // in each; a start of any other stops before anything is planned of it,
+    // naming the family trained with it (model::kvFormatRefusal).
     std::vector<kv::Format> formats;
     for (const kv::FormatFacts &facts : kv::kFormatFacts) {
       const std::optional<std::string> refusal = model::kvFormatRefusal(model, facts.format);
@@ -103,9 +107,15 @@ std::string familyValues() {
                              " was trained with; " + std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
               std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));
     }
+    // A start with more requests at once than the family runs stops there too, and names how many it runs.
+    const uint32_t lanes = family.deepseek.present() ? 32 : 64;
+    require(!model::lanesRefusal(model, lanes) &&
+                model::lanesRefusal(model, lanes + 1) ==
+                    "--max-concurrent-requests " + std::to_string(lanes + 1) + ": " + std::string(family.family) +
+                        " runs at most " + std::to_string(lanes) + " requests at once",
+            std::string(family.family) + " does not run " + std::to_string(lanes) + " requests at once, or runs more");
     for (const kv::Format format : formats) {
-      kv::Layout layout = kv;
-      layout.format = format;
+      const kv::Layout layout = model.kvLayout(format);
       require(layout.valid(), std::string(family.family) + " takes a KV format its layout cannot hold");
       out << "kv " << kv::formatName(format) << " page " << layout.bytesPerModelPage(kv::PageForm::Full)
           << " index-page " << layout.bytesPerModelPage(kv::PageForm::Index)
@@ -123,8 +133,7 @@ std::string familyValues() {
           << states.target.cellBytes() << " lane " << states.laneBytes() << " cached " << states.cachedBytes()
           << '\n';
       for (const kv::Format kvFormat : formats) {
-        kv::Layout layout = kv;
-        layout.format = kvFormat;
+        const kv::Layout layout = model.kvLayout(kvFormat);
         const engine::RuntimeCacheIdentity identity = engine::makeRuntimeCacheIdentity(
             std::string(64, 'a'), std::string(64, 'b'), "build", layout, model.ropeScaling);
         out << "namespace " << kv::formatName(kvFormat) << ' '

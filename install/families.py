@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
@@ -16,6 +16,7 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import (
+    DEEPSEEK,
     FLINT,
     INKLING2,
     MUSE_GLIMMER,
@@ -55,6 +56,8 @@ QWEN3_5_122B_SAMPLING = SamplingDefaults(temperature=0.6, top_p=0.95, top_k=20)
 # What Flint's GGUF release states (general.sampling.temp, top_p, top_k),
 # which are Qwen's numbers.
 FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
+# What DeepSeek publishes with its models: temperature 1.0, top_p 1.0, and no top_k.
+DEEPSEEK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
@@ -112,8 +115,10 @@ QWEN4_TOKENIZER = TokenizerRelease(
 class ModelFamily:
     # As the engine names it.
     name: str
-    # Installations follow its default branch, as they follow the target's.
-    draft_repo: str
+    # Installations follow its default branch, as they follow the target's. None where
+    # no draft is released for the family: it decodes without one unless --draft-model
+    # names one.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -140,6 +145,12 @@ class ModelFamily:
     # The release whose tokenizer serves an MLX target with only a tiktoken one; None
     # where a target must hold a tokenizer.json.
     tokenizer_release: TokenizerRelease | None = None
+    # Whether its drafts are DSpark GGUFs, the one dspark*.gguf file of a repository or
+    # a local file, rather than DFlash2 checkpoints.
+    dspark: bool = False
+    # (marker, repository) of drafts that fit only their own release: a target whose
+    # repository's name holds the marker, case ignored, takes that one (release_draft).
+    release_drafts: tuple[tuple[str, str], ...] = ()
 
 
 # One more with each release whose loaders read a new kind of tower of a family with
@@ -179,6 +190,20 @@ FAMILIES = (
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
+    # DeepSeek-V4.1-Flash serves text. A target of its 1214 or 1017 release drafts with
+    # that release's DSpark drafter (8 GB beside the target's weights).
+    ModelFamily(
+        "DeepSeek-V4.1-Flash",
+        None,
+        DEEPSEEK,
+        DEEPSEEK_SAMPLING,
+        vision=False,
+        dspark=True,
+        release_drafts=(
+            ("Flash-1214", "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"),
+            ("Flash-1017", "unsloth/DeepSeek-V4.1-Flash-1017-GGUF"),
+        ),
+    ),
     ModelFamily(
         "Inkling-2-Mini",
         "incoai/Inkling-2-Mini-DFlash2",
@@ -215,6 +240,22 @@ FAMILIES = (
 def named(name):
     """The family called name, or None."""
     return next((family for family in FAMILIES if family.name == name), None)
+
+
+def require_draftless(family):
+    """Refuse --draft-model none for a family the engine does not run without a draft:
+    every one with a released draft but those of DSpark drafts."""
+    if family.draft_repo is not None and not family.dspark:
+        raise models.ModelError(f"{family.name} does not decode without a draft")
+
+
+def release_draft(family, target):
+    """family, with the draft of the release of target, a repository's name, where
+    family.release_drafts names one for it."""
+    for marker, repo in family.release_drafts:
+        if marker.lower() in target.lower():
+            return replace(family, draft_repo=repo)
+    return family
 
 
 # As ServeOption.needs, for the launcher's own options.

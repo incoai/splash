@@ -31,6 +31,14 @@ public:
     bool operator==(const Acceptance &) const = default;
   };
   static constexpr Acceptance kPrior{0.7F, {0.0F, -0.35F, -0.8F, -0.75F, -0.75F, -0.85F, -0.45F}};
+  // DeepSeek-V4.1-Flash's DSpark, whose confidence is the sigmoid of its
+  // confidence head's score: the fit of 1371 labels of its cycles on a 48 GB
+  // M4 Pro (prose, chat and arithmetic), its five proposals' positions;
+  // the two past its block keep kPrior's, which no label reaches.
+  static constexpr Acceptance kDSparkPrior{0.82F, {0.0F, 0.29F, 0.4F, 0.2F, -0.16F, -0.85F, -0.45F}};
+
+  // Cycles whose acceptance model starts from `prior`, and is held to it.
+  explicit VerifyBudget(const Acceptance &prior = kPrior) : prior_(prior), acceptance_{prior, prior} {}
 
   // A draft row whose parent the lane's walk accepted: `position` is its depth less one, at most the last, `feature`
   // the logit of its draft probability, and `cap` the bound on its chance.
@@ -59,14 +67,16 @@ public:
 
   // Oldest first.
   [[nodiscard]] std::vector<Label> labels(bool samples) const;
-  // The maximum a posteriori model of `labels` under the prior, by damped Newton steps from `start`.
-  [[nodiscard]] static Acceptance fit(std::span<const Label> labels, const Acceptance &start);
+  // The maximum a posteriori model of `labels` under `prior`, by damped Newton steps from `start`.
+  [[nodiscard]] static Acceptance fit(std::span<const Label> labels, const Acceptance &start,
+                                      const Acceptance &prior = kPrior);
   // The chances of the rows past a lane's anchor, best first, at most `depth`: its latest `tree`'s merged with this
   // cycle's host `chain`'s.
   [[nodiscard]] static std::vector<float> laneChances(std::span<const float> tree, std::span<const float> chain,
                                                       uint32_t depth);
 
 private:
+  Acceptance prior_ = kPrior;
   // The greedy lanes', then the sampled ones'.
   std::array<Acceptance, 2> acceptance_{kPrior, kPrior};
   std::array<std::vector<Label>, 2> labels_;

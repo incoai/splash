@@ -124,7 +124,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     shape.trellisExperts = moeTrellisExperts;
     return shape;
   }
-  // Ascending target layer ids.
+  // Ascending target layer ids; of DeepSeek-V4.1, those at whose input DSpark reads the mean of the streams.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> captureLayerValues{};
   uint32_t captureLayerCount = 0;
   kv::Layout kvLayout{};
@@ -134,6 +134,9 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> prefillProjections;
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
+  // The scratch of a draft that keeps its own, DSpark's (DSparkDraft::scratchBytes), of 1 lane, 2 and so on, where
+  // its files planned it before it loads (targetGeometry); empty otherwise.
+  std::vector<uint64_t> draftScratchBytes;
 
   void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
@@ -166,6 +169,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   }
   // The mixers of a target of several streams write to a branch in its own scratch instead.
   [[nodiscard]] constexpr bool mixersAddToHidden() const noexcept { return !hyperConnections && !residualStreams; }
+  // DeepSeek-V4.1's latent attention runs on its target's own scratch: the arenas hold no attention tensors for it.
+  [[nodiscard]] constexpr bool pagedAttention() const noexcept { return !deepseek.present(); }
   [[nodiscard]] constexpr ops::GdnShape gdnShape() const noexcept {
     return {gdnKeyHeads, gdnValueHeads, gdnHeadDimension,
             convolutionDimension, packedGdnWidth, gdnSigmoidGate};
@@ -176,7 +181,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     return ops::GDN::workspace(gdnShape(), rows);
   }
   // Assumes a layout that was checked when the target loaded. A target without recurrent layers has no shape of one; a
-  // MoE target with leading dense layers needs gate and up projections too.
+  // MoE target with leading dense layers needs gate and up projections too. A model without a draft captures nothing.
   [[nodiscard]] bool valid() const noexcept {
     const auto sized = [](const std::vector<ops::ProjectionShape> &shapes) {
       return !shapes.empty() && std::all_of(shapes.begin(), shapes.end(), [](const auto &shape) {
@@ -184,12 +189,17 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       });
     };
     const auto captured = [&] {
-      if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
+      if (!captureLayerCount) return deepseek.present();
+      if (captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
              ids.back() < draftReadableLayers() && (draftReads != DraftReads::NextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
+    if (deepseek.present())
+      return captured() && !stateLayout.layers && kvLayout.attentionLayers == deepseekKvSources() &&
+             kvLayout.kvHeads == 1 && kvLayout.headDimension == attentionHeadDimension && sized(prefillProjections) &&
+             sized(decodeProjections) && moeBlockShape().valid();
     return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
            (!stateLayout.layers || (deltaProduct.heads ? deltaProduct.valid() : gdnShape().valid())) &&
            kvLayout.kvHeads == attentionKvHeads &&
@@ -339,6 +349,10 @@ struct QwenTargetCommitBuffers final {
   uint32_t indexLayerBytes = 0;
   // Each lane's before the step.
   std::vector<uint32_t> positions;
+  // How many rows each lane's last step retained, where that step was a decode step: auxiliaryOut then still holds the
+  // state before it, which lacks those rows alone of auxiliaryIn. 0 after a prefill or a restore: auxiliaryOut may hold
+  // anything.
+  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> behindRows{};
 };
 
 // Folds the first rows of a lane's accepted path into a cached cell. `state` is the cell the verify wrote, which
@@ -444,6 +458,24 @@ public:
                                  std::span<const uint32_t> path);
   // Call once the draft went to the GPU: waking the readers earlier on the engine thread delays the draft.
   virtual void startVerifyReads();
+  // The layers, from the first on, that the first part of a decode cycle's command
+  // (MetalBackend::submitCommandPartsAsync) may run after its draft: the GPU then has their work while the host reads
+  // what the layers after them read (startVerifyReads, finishVerifyReads) and builds those. 0 where a step's forward is
+  // the second part's alone, as every family's but DeepSeek-V4.1's is. A cycle asks once, after its prepareVerifyLane
+  // calls and before it adds any of its forward, and where it opens it adds the target's own inputs (addVerifyInput)
+  // and those layers (addPrefill) to the first part, and no input of the runtime's own: the target reads none.
+  [[nodiscard]] virtual uint32_t openVerify(const ops::StepRows &step);
+  // Whether a step of one row runs kernels that no other step runs, which a start then prepares it for.
+  [[nodiscard]] virtual bool hasOneRowKernels() const noexcept { return false; }
+  // The same layers of the cycle after the one just built, of `step` with its one lane's first row at `position`,
+  // before the host knows its tokens (Runtime::Impl::encodeOpeningAhead): the GPU may run them behind this cycle, and
+  // what the host makes of that cycle's tokens only the layers after them read. 0 where the target's cycles start with
+  // the host's work. Where it opens, the forward added next is that cycle's: its inputs, its opening layers, then the
+  // others and its commit. Its own prepareVerifyLane and openVerify still come, once its tokens are known.
+  [[nodiscard]] virtual uint32_t openVerifyAhead(const ops::StepRows &step, uint64_t position);
+  // Ends the reads of a cycle that openVerify opened: all that the layers after its opening ones read of the host is
+  // written once this returns, which it must before their commands are committed. Throws where a read failed.
+  virtual void finishVerifyReads();
   [[nodiscard]] virtual PromptReads *promptReads() noexcept { return nullptr; }
   // For the first tokens after prompts; a decode step's forward ends in a head of its own. Reads the hidden rows as
   // they are: a family whose layers do not end in the final norm norms them into finalHidden first.

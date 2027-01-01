@@ -1,4 +1,5 @@
 #include "ModelFactory.hpp"
+#include "model/DSparkDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -45,6 +47,26 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, con
   return loadTargetWeights(backend, layout, files, openLoop);
 }
 
+// DSpark, every expert loading with its layer, its images the model's draft/ components.
+void loadDSpark(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
+                LoadedModel &result) {
+  const auto *target = std::get_if<DeepSeek41Layout>(&result.descriptor.target);
+  const std::optional<std::filesystem::path> path = findDSparkGguf(root / "draft");
+  if (!target || !path) throw std::invalid_argument("a DSpark draft serves DeepSeek-V4.1 from its GGUF in draft/");
+  DSparkLayout layout;
+  {
+    const OpenGguf file(std::vector<std::filesystem::path>{*path});
+    layout = readDSparkLayout(file.file(), *target);
+  }
+  if (dsparkDraftLayout(layout) != result.descriptor.draft)
+    throw std::invalid_argument("the DSpark GGUF in draft/ is not the draft the model was described with");
+  const uint64_t before = backend.memoryStats().allocatedBytes;
+  result.dspark.emplace(loadDSparkWeights(backend, images, *path, layout));
+  result.draft.layout = result.descriptor.draft;
+  result.draft.files = result.dspark->files;
+  result.draft.actualAllocatedBytes = metal::allocationDelta(before, backend.memoryStats().allocatedBytes);
+}
+
 } // namespace
 
 StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept {
@@ -61,13 +83,17 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                              .floorShare = options.expertFloorShare,
                              .readers = options.readers,
                              .loanBytes = loanBytes,
-                             .fileCache = options.expertFileCache};
+                             .fileCache = options.expertFileCache,
+                             .slotSizes = options.expertSlotSizes,
+                             .routePrior = options.expertRoutePrior};
   // Lent memory comes and goes in eighths: a claim takes little more than it needs.
   if (experts.lentBytes)
     experts.elasticChunkBytes = std::min(kExpertElasticChunkBytes, experts.lentBytes / 8);
   // Two row groups take longer from split planes. A step of many lanes holds about four rows of each, or its block.
   const uint32_t laneRows = options.verifyRows == VerifyRows::All ? ExecutionLimits::draftQueryRows : 4;
-  const bool splitHead = options.lanes * laneRows <= ops::kMatrixGroupRows;
+  // DeepSeek-V4.1's steps rank no logits, so they read their head whole.
+  const bool splitHead = options.lanes * laneRows <= ops::kMatrixGroupRows &&
+                         !std::holds_alternative<DeepSeek41Layout>(descriptor.target);
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
@@ -109,13 +135,19 @@ LoadedModel plannedTarget(metal::MetalBackend &backend, const std::filesystem::p
   result.images = std::make_shared<WeightImages>(backend, descriptor.sourceIdentity);
   result.images->release();
   result.target = loadTarget(backend, *result.images, root, descriptor, options);
+  if (descriptor.draft.dspark()) loadDSpark(backend, *result.images, root, result);
   return result;
 }
 
-QwenTargetGeometry targetGeometry(const LoadedModel &model) {
-  return std::visit(
+QwenTargetGeometry targetGeometry(const LoadedModel &model, const ops::ExecutionPlans *operators) {
+  QwenTargetGeometry geometry = std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, model.descriptor.draft.targetLayerIds()); },
       model.target);
+  if (operators && model.dspark)
+    for (uint32_t lanes = 1; lanes <= ExecutionLimits::maximumBatchWidth; ++lanes)
+      geometry.draftScratchBytes.push_back(DSparkDraft::scratchBytes(
+          *model.dspark, std::get<DeepSeek41Weights>(model.target).logitsProjection, *operators, lanes));
+  return geometry;
 }
 
 static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
@@ -131,13 +163,16 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   // Every source's metadata is checked before the first image is written: the target's by its loader, a LoRA
   // adapter's by the sizing before the load (streamableWeights).
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  std::optional<DraftCheckpointLoader> draft;
+  if (result.descriptor.draft.dflash())
+    draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   result.target =
       loadTarget(backend, images, root, result.descriptor, options, vision ? vision->imagePlan().bytes : 0);
   const ExpertStore *experts = result.expertStore();
   if (experts)
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (draft) result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
+  if (result.descriptor.draft.dspark()) loadDSpark(backend, images, root, result);
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

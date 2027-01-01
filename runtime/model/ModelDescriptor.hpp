@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlashDraft.hpp"
+#include "DeepSeek41.hpp"
 #include "Flint.hpp"
 #include "GgufImage.hpp"
 #include "Inkling2Loop.hpp"
@@ -28,12 +29,12 @@
 namespace splash::model {
 
 using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout,
-                                  MuseGlimmerLayout, NemoChonkLayout>;
+                                  MuseGlimmerLayout, NemoChonkLayout, DeepSeek41Layout>;
 
 // In the order refusals name them.
 inline constexpr std::tuple kFamilies{Qwen3_8Layout{},  Qwen3_6MoeLayout{}, kQwen3_5_122BLayout,  Qwen4ExpLayout{},
                                       kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}, MuseGlimmerLayout{},
-                                      NemoChonkLayout{}};
+                                      NemoChonkLayout{}, DeepSeek41Layout{}};
 static_assert(std::apply([](const auto &...family) { return ((family.attentionNormMean > 0.0F) && ...); },
                          kFamilies),
               "every family states its attentionNormMean, by which its safetensors checkpoints' norm storage is told");
@@ -87,6 +88,12 @@ struct ModelDescriptor final {
   [[nodiscard]] std::string_view family() const noexcept {
     return std::visit([](const auto &layout) { return layout.family; }, target);
   }
+  // The target's KV layout with keys and values in `format`, or in its own where the family fixes it.
+  [[nodiscard]] kv::Layout kvLayout(kv::Format format) const noexcept {
+    kv::Layout layout = targetKvLayout;
+    if (!std::visit([](const auto &layout) { return layout.fixedKvFormat(); }, target)) layout.format = format;
+    return layout;
+  }
   // Of --activations as `given`, or of the family's default.
   [[nodiscard]] ops::Int8Activations activations(std::optional<ops::Int8Activations> given = {}) const noexcept {
     return std::visit([&](const auto &layout) {
@@ -102,6 +109,9 @@ struct ModelDescriptor final {
 
 // Why `model` does not take `format`, naming the families that do; none where it does.
 [[nodiscard]] std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format);
+
+// Why `model` does not run `lanes` requests at once; none where it does.
+[[nodiscard]] std::optional<std::string> lanesRefusal(const ModelDescriptor &model, uint32_t lanes);
 
 [[nodiscard]] ModelDescriptor makeModelDescriptor(std::string name,
                                                   TargetLayout target,

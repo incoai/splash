@@ -17,6 +17,7 @@
 #include "TestDrafts.hpp"
 #include "TestFiles.hpp"
 #include "TestModel.hpp"
+#include "model/DSpark.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/RopeScaling.hpp"
@@ -1785,6 +1786,30 @@ void testFlint(const std::filesystem::path &fixtures) {
           "a Flint config under text_config was accepted");
 }
 
+// DeepSeek-V4.1-Flash's DSpark as the runtime sizes it (dsparkDraftLayout):
+// its own layers, its target's widths and vocabulary, its latent as
+// one KV head and the target layers it reads, none of a DFlash2 draft's
+// sizes.
+void testDSpark() {
+  model::DSparkLayout dspark;
+  dspark.layers.layers = 3;
+  dspark.blockSize = 5;
+  dspark.noiseToken = 128799;
+  dspark.markovRank = 256;
+  dspark.targetLayerValues = {37, 38, 39};
+  dspark.targetLayerCount = 3;
+  const model::DFlashDraftLayout layout = model::dsparkDraftLayout(dspark);
+  require(layout.dspark() && !layout.dflash() && layout.present() && layout.layers == 3 &&
+              layout.hiddenSize == 5120 && layout.vocabularySize == 129280 && layout.kvHeads == 1 &&
+              layout.attentionHeadDimension == 512 && layout.longestBlock == SPLASH_DRAFT_QUERY_ROWS &&
+              std::ranges::equal(layout.targetLayerIds(), dspark.targetLayers()) &&
+              layout.targetHiddenSize() == 3 * 5120 && !layout.qkvSize && !layout.intermediateSize &&
+              !layout.selectorRank,
+          "DSpark's runtime layout was not its target's widths and the shared longest block");
+  require(layout.stateLayout() == model::DraftStateLayout{3, 1, 512, 5120} && layout.stateLayout().valid(),
+          "DSpark's lane state was not three rings of one latent head and its context window");
+}
+
 // Inkling-2-Mini's config, nested in text_config: its release's config.json
 // and the one the installer derives from its GGUF (the release's keys the
 // header holds, and max_position_embeddings, num_experts and eos_token_id in
@@ -2516,6 +2541,7 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
+    testDSpark();
     testFamilies(argv[1]);
     testOqhConfig(argv[1]);
     testLoraAdapter(argv[1]);
@@ -2535,9 +2561,9 @@ int main(int argc, char **argv) {
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
-    std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
-                 "pruned experts, the installer's check, YaRN, every family's RoPE frequencies and angles to 1M, Flint, "
-                 "Inkling-2-Mini, Muse Glimmer and its INT4 GGUF's blocks, Mistral 5 Nano's four forms, the next "
+    std::cout << "model configuration: DSpark, every family, LoRA adapters, sources, one rule per value, quantization, "
+                 "vision, pruned experts, the installer's check, YaRN, every family's RoPE frequencies and angles to 1M, "
+                 "Flint, Inkling-2-Mini, Muse Glimmer and its INT4 GGUF's blocks, Mistral 5 Nano's four forms, the next "
                  "layer's mix, loop adapters, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

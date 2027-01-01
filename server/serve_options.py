@@ -311,6 +311,28 @@ def parse_decode_gap(value):
     return _whole(value, 1, MAX_DECODE_GAP_MS, wanted)
 
 
+def parse_route_prior(value):
+    try:
+        prior = float(value)
+    except ValueError:
+        prior = math.nan
+    if not 0 <= prior < 1:
+        raise argparse.ArgumentTypeError(
+            "must be a number from 0 to below 1 such as 0.1"
+        )
+    return prior
+
+
+def parse_route_protect(value):
+    try:
+        ranks = int(value)
+    except ValueError:
+        ranks = -1
+    if ranks < 0:
+        raise argparse.ArgumentTypeError("must be a whole number of ranks such as 2")
+    return ranks
+
+
 def parse_gpu_share(value):
     wanted = f"must be a whole percent from {LEAST_GPU_SHARE_PERCENT} to 100"
     return _whole(value, LEAST_GPU_SHARE_PERCENT, 100, wanted)
@@ -632,6 +654,37 @@ SERVE_OPTIONS = (
             "no page can take longer; see streamed experts",
         ),
         engine=EngineArgument("--expert-file-cache"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--route-prior",
+        "memory",
+        dict(
+            type=parse_route_prior,
+            default=0.0,
+            metavar="PRIOR",
+            help="where routed experts stream, what each generated token's "
+            "routing adds to the score of every expert the expert store holds, "
+            "from 0 to below 1, so that a close choice takes an expert in "
+            "memory instead of reading one from the SSD; the experts' weights "
+            "stay their own, and a prompt routes exactly; a biased router's "
+            "alone (DeepSeek-V4.1) (default: 0, exact routing; see streamed "
+            "experts)",
+        ),
+        engine=EngineArgument("--route-prior"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--route-protect",
+        "memory",
+        dict(
+            type=parse_route_protect,
+            default=0,
+            metavar="RANKS",
+            help="the highest-scoring experts of each token, this many, that "
+            "--route-prior leaves as the exact routing picks them (default: 0)",
+        ),
+        engine=EngineArgument("--route-protect"),
         needs="experts",
     ),
     ServeOption(

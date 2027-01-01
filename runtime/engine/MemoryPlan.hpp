@@ -66,11 +66,13 @@ struct StreamedSetting final {
 };
 
 // allBytes: loaded whole. minimumBytes: the smallest store that streams it. storeBytes: one that holds all of it.
+// A part that only streams (DeepSeek-V4.1's Engram tables) is never off.
 struct StreamedPart final {
   uint64_t allBytes = 0;
   uint64_t minimumBytes = 0;
   StreamedSetting setting;
   uint64_t storeBytes = allBytes;
+  bool streamsOnly = false;
 };
 
 // What a model takes, as its files give it before it loads or as it loaded.

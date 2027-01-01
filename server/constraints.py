@@ -137,15 +137,22 @@ def _require_single_tokens(tokenizer, kind, texts):
 
 def validate_tokenizer(tokenizer, chat_format):
     """Refuse, before the engine starts, a tokenizer that does not encode chat_format's
-    tags and stop texts as that format has them."""
+    tags and stop texts as that format has them, or does not add the image placeholder
+    its template refuses in a message's text (ChatFormat.refused_placeholder): only an
+    added token is kept out of that text."""
     try:
-        added_tokens(tokenizer)
+        added = added_tokens(tokenizer)
     except ValueError as error:
         raise TokenizerContractError(str(error)) from None
+    placeholder = chat_format.refused_placeholder
+    if placeholder is not None and placeholder not in added:
+        raise TokenizerContractError(
+            f"tokenizer must add the image placeholder {placeholder!r} as a token"
+        )
     vocabulary = tokenizer.get_vocab()
     expected = {
         chat_format.think_close: (chat_format.think_end_id,),
-        chat_format.call_syntax.call_tag: (chat_format.call_open_id,),
+        chat_format.call_syntax.call_marker: (chat_format.call_open_id,),
     }
     if (name_close_id := chat_format.call_syntax.name_close_id) is not None:
         expected[chat_format.call_syntax.name_close] = (name_close_id,)

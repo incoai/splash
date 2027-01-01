@@ -152,7 +152,7 @@ Completion suggests commands, installed and suggested models
 | `--mmproj` | None | A local GGUF's vision projector; needs `--model-dir`. |
 | `--lora` | None | A folder with a PEFT LoRA adapter to apply to the model. See [LoRA adapters](models.md#lora-adapters). |
 | `--revision` | Default branch | The model's branch, tag or commit; a full commit stays fixed. See [revisions](#revisions). |
-| `--draft-model` | The family's own DFlash2 draft | Another draft, a repository or a local folder. See [drafts](models.md#drafts). |
+| `--draft-model` | The family's own draft | Another draft, a repository or a local folder. DeepSeek-V4.1-Flash alone also takes a DSpark GGUF, or `none` for no draft. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft's default branch | The draft's branch, tag or commit; a full commit stays fixed. |
 | `--language-only` | Off | Serve text only, without loading the vision tower; images and PDFs are refused. Leaves more memory for context. |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does. In a source checkout the build then uses only installed packages and the wheel folders in `PIP_FIND_LINKS`, and ignores other pip settings. |
@@ -172,6 +172,8 @@ Completion suggests commands, installed and suggested models
 | `--ple-file-cache` | `auto` | Whether macOS keeps the PLE rows read from the SSD in its file cache, outside `--max-memory`: `on`, `off`, or `auto`, only for an MLX checkpoint on a Mac of 48 GB or more. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE models: memory for the experts, e.g. `16G`; the others are read from the SSD when a token needs them. `off` loads them all; auto loads them all where they fit. See [streamed experts](#streamed-experts). |
 | `--expert-file-cache` | `off` | `on` lets macOS keep streamed experts it read in its file cache, outside `--max-memory`. Try it where the experts in use are many more than `--expert-memory` holds. See [streamed experts](#streamed-experts). |
+| `--route-prior` | `0` | DeepSeek-V4.1-Flash: what a generated token's routing adds to the score of every expert in memory, below 1, so that a close choice reads nothing from the SSD. Greedy answers then depend on what is in memory. |
+| `--route-protect` | `0` | The highest-scoring experts of each token, this many, that `--route-prior` leaves as they are. |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for KV read back from the SSD, e.g. `1200M`. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before Splash frees the model's memory; the next request loads it again. `off` keeps it. Chats are written to the SSD cache first, the oldest first. A cache too small for all of them keeps the newest; once `--max-cache-disk-writes` is spent, those not yet written are lost. 80,000 tokens take about 0.9 GiB with Qwen4-35B-A3B ([size](#ssd-cache)). |
 | `--max-cache-disk` | `auto` | Size of the SSD cache: `auto` takes a quarter of the free space, at most 32 GiB; a size such as `16G`; `0` turns it off. See [SSD cache](#ssd-cache). |
@@ -193,7 +195,7 @@ Completion suggests commands, installed and suggested models
 | `--request-timeout` | None | The most time a request may take from its arrival; a request's own `timeout` can only shorten it. |
 | `--shutdown-timeout` | `5` | Seconds running requests get to finish when the server stops, at most 15; `0` or `off` ends them at once. |
 | `--queue-size` | `auto` | Requests accepted at once, running or waiting, at most 3,000; more get 503. `auto` is twice `--max-concurrent-requests`, at least 32; a smaller size than `--max-concurrent-requests` is raised to it. |
-| `--max-concurrent-requests` | `4` | Requests that run at once, 1 to 64. More answer more clients together, each more slowly, and take memory. See [many requests at once](#many-requests-at-once). |
+| `--max-concurrent-requests` | `4` | Requests that run at once, 1 to 64, for DeepSeek-V4.1-Flash 1 to 32. More answer more clients together, each more slowly, and take memory. See [many requests at once](#many-requests-at-once). |
 | `--decode-share` | `0.5` | GPU time for running answers beside long prompts, per unit of the prompts' time: higher keeps the answers faster and slows the prompts, `0` alternates one command each. |
 | `--decode-gap` | `500` | The longest a prompt may hold up running answers, in milliseconds, 1 to 30,000. Lower is smoother for them and slower for the prompt. See [prompts beside running requests](#prompts-beside-running-requests). |
 | `--gpu-share` | `100` | The percentage of time the GPU works, 50 to 100. Less cools and quiets the Mac at about that much speed: 75 writes at 70 to 75%, 50 at 44 to 50%. `POST /v1/gpu-share` changes it while the server runs. |

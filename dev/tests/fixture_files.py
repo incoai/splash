@@ -14,6 +14,7 @@ GGUF_TYPE_FLOAT32 = 6
 GGUF_TYPE_BOOL = 7
 GGUF_TYPE_STRING = 8
 GGUF_TYPE_ARRAY = 9
+GGUF_TYPE_UINT64 = 10
 
 
 def weight_file(magic, layer, kind, sections):
@@ -91,22 +92,25 @@ def _gguf_strings(texts):
     return b"".join(map(_gguf_string, texts))
 
 
-def _gguf_value(value):
+def _gguf_value(value, wide=False):
     """The GGUF type and encoding of a string, bool, uint32, float32 or list of one."""
     if isinstance(value, str):
         return GGUF_TYPE_STRING, _gguf_string(value)
     if isinstance(value, bool):
         return GGUF_TYPE_BOOL, struct.pack("<?", value)
     if isinstance(value, int):
+        if wide or value > 0xFFFFFFFF:
+            return GGUF_TYPE_UINT64, struct.pack("<Q", value)
         return GGUF_TYPE_UINT32, struct.pack("<I", value)
     if isinstance(value, float):
         return GGUF_TYPE_FLOAT32, struct.pack("<f", value)
     if isinstance(value, list):
-        kind = _gguf_value(value[0])[0] if value else GGUF_TYPE_UINT32
+        wide = any(type(x) is int and x > 0xFFFFFFFF for x in value)
+        kind = _gguf_value(value[0], wide)[0] if value else GGUF_TYPE_UINT32
         head = struct.pack("<IQ", kind, len(value))
         if kind == GGUF_TYPE_STRING:
             return GGUF_TYPE_ARRAY, head + _gguf_strings(tuple(value))
-        return GGUF_TYPE_ARRAY, head + b"".join(_gguf_value(x)[1] for x in value)
+        return GGUF_TYPE_ARRAY, head + b"".join(_gguf_value(x, wide)[1] for x in value)
     raise AssertionError(value)
 
 

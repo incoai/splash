@@ -66,13 +66,18 @@ class TagMarker:
     """Marks each tag that the model spelled with other tokens than the tag's own, as text
     arrives in pieces. An end that may begin a tag is held until more text decides it."""
 
-    def __init__(self, tags):
+    def __init__(self, tags, inner_tags=()):
         self.tags = tuple(tags)
+        # The tags the format writes inside longer tags (ChatFormat.inner_tags): the end
+        # held before one's token stays unmarked, as that token continues it.
+        self.inner_tags = frozenset(inner_tags)
         self.held = ""
 
     def put(self, text, tag=False):
         """What the next piece lets out, marked. `tag`: `text` is that of a tag's own token."""
         held, self.held = self.held, ""
+        if tag and text in self.inner_tags:
+            return held + text
         if tag or not self.tags:
             return (held and _marked(held)) + text
         text, self.held = hold_partial(
@@ -152,6 +157,9 @@ def _prefix_function(text):
 
 
 _NOT_JSON = object()
+# The types a value its template marks as JSON (DSML's string="false") reads by where
+# its schema gives it none: the JSON it spells, whatever its kind.
+_MARKED_JSON = frozenset(JSON_TYPES.values()) - {"string"}
 # Templates that write values through Jinja's string filter spell these as Python does.
 _PYTHON_LITERALS = {"True": True, "False": False, "None": None}
 
@@ -260,7 +268,8 @@ class OutputReader:
         self.reasoning_tags = close + (
             call_open if chat_format.calls_in_reasoning else ()
         )
-        self.answer_tags = close + call_open
+        # The tags around a block of calls (DSML's) are dropped from the text.
+        self.answer_tags = close + call_open + (syntax.block_tags if offers else ())
         self.message_tags = ()
         if chat_format.text_frames:
             self.message_tags = (
@@ -463,13 +472,15 @@ class OutputReader:
         self.parameter_count += 1
         return f"{separator}{json_codec.dumps(name)}:"
 
-    def _begin_parameter(self, name, events):
+    def _begin_parameter(self, name, events, marked_json=False):
         name = self.syntax.read_name(name.strip(NAME_SPACE))
         # A repeated parameter keeps its first value; one without a name keeps none.
         kept = name and name not in self.parameter_names
         self.parameter_names.add(name)
         self.parameter_name = name if kept else None
         self.value_types = self.parameter_types.get(name, self.other_types)
+        if marked_json and not self.value_types:
+            self.value_types = _MARKED_JSON
         # An untyped value or a string streams as its text; any other converts at its end.
         self.value_streams = not self.value_types or self.value_types == {"string"}
         self.value_started = False
@@ -632,6 +643,11 @@ class OutputReader:
             return self._read_message_tag(tag)
         if tag == self.syntax.call_open:
             self._open_call()
+            return True
+        if tag in self.syntax.block_tags:
+            # The whitespace after a block's tag frames the calls, as after a call.
+            self.text_visible = False
+            self.pending = rest[len(tag) :]
             return True
         # The reasoning's close, or a stray one, which is dropped.
         if self.reasoning:
@@ -844,18 +860,19 @@ class OutputReader:
         # A name that meets another tag of the call before its close is dropped.
         syntax = self.syntax
         end, tag = self._next_tag(
-            syntax.key_close, syntax.value_close.strip(), *syntax.argument_tags
+            *syntax.key_closes, syntax.value_close.strip(), *syntax.argument_tags
         )
         if tag is None:
             # The end of a name too long is enough to drop it.
-            self.pending = self.pending[-MAX_NAME_LENGTH - len(syntax.key_close) :]
+            longest = max(map(len, syntax.key_closes))
+            self.pending = self.pending[-MAX_NAME_LENGTH - longest :]
             return False
-        if tag != syntax.key_close:
+        if tag not in syntax.key_closes:
             self.state = "arguments"
             return True
         name = self.pending[:end] if end <= MAX_NAME_LENGTH else ""
         self.pending = self.pending[end + len(tag) :]
-        self._begin_parameter(name, events)
+        self._begin_parameter(name, events, tag == syntax.json_key_close)
         return True
 
     def _read_value(self, events):
@@ -881,6 +898,10 @@ class OutputReader:
         # The close of the arguments' block, if any, and the call's own close may follow.
         rest = self.pending.lstrip(NAME_SPACE)
         block, close = self.syntax.block_close, self.syntax.call_close
+        if not close:
+            # A call without a close of its own (DSML's) ended at its arguments'.
+            self._leave_call(events)
+            return True
         if block and rest.startswith(block):
             self.pending = rest[len(block) :]
             return True
@@ -939,6 +960,7 @@ class OutputReader:
                 self.pending = ""
         elif (
             cut
+            and self.syntax.call_tag
             and self.state == "text"
             and not (self.reasoning or self.message_tags)
             and self.pending.startswith(self.syntax.call_tag)

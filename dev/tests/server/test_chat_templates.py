@@ -1307,13 +1307,13 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         self.assertEqual(needs, ["muse_glimmer"])
 
     def test_only_a_template_that_reads_a_response_format_is_given_one(self):
-        # Of the shipped templates Muse Glimmer's alone reads response_format.
+        # Of the fixture templates DeepSeek's and Muse Glimmer's read response_format.
         reads = [
             path.name
             for path in sorted(FIXTURES.glob("*.jinja"))
             if chat_templates._template_reads(path.read_text(), "response_format")
         ]
-        self.assertEqual(reads, ["muse_glimmer.jinja"])
+        self.assertEqual(reads, ["deepseek41.jinja", "muse_glimmer.jinja"])
         schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
         formats = (
             {"type": "json_schema", "json_schema": {"name": "a", "schema": schema}},

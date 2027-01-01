@@ -40,6 +40,16 @@ struct ExpertStoreOptions final {
   uint64_t loanBytes = 0;
   // Keep demand reads of small decode steps as reclaimable system file pages, outside memoryBytes.
   bool fileCache = false;
+  // The sizes the streamed GGUF layouts share instead of a size each: zero for a size each, otherwise at most that
+  // many, each of uniform slots as large as the largest of its experts. The memory plan takes them where the smallest
+  // store of a size each would not fit: one shared size holds one block's experts instead of one of each layout
+  // (minimumBytes), at the cost of the bytes the smaller experts leave of their slots, which more sizes save where
+  // memoryBytes holds each its share (ExpertStore.cpp's geometryOf).
+  uint32_t slotSizes = 0;
+  // The prior a decode step's selection gives the experts a streamed block holds (--route-prior, --route-protect), and
+  // its prediction of the next block's routes too: none by default, which keeps every selection exact. Only a biased
+  // selection takes one.
+  ops::MoeRoutePrior routePrior;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
@@ -80,7 +90,8 @@ public:
   // The bytes a store of these blocks allocates besides its chunks.
   [[nodiscard]] static uint64_t fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
   // The least memoryBytes the constructor accepts, and those that hold every expert.
-  [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
+  [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape,
+                                             uint32_t slotSizes = 0);
   [[nodiscard]] static uint64_t wholeBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
 
 private:

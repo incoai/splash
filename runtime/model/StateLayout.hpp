@@ -93,15 +93,19 @@ struct GdnStateLayout final {
 };
 
 // Per draft layer and KV head a ring of keys and one of values, SPLASH_DRAFT_SLIDING_WINDOW slots each, and the window
-// of context rows they are computed from, in 4-bit codes (metal/abi/DraftAttention.h).
+// of context rows they are computed from, in 4-bit codes (metal/abi/DraftAttention.h). A model without a draft has
+// every size zero, and no bytes.
 struct DraftStateLayout final {
   uint32_t layers = 0;
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   uint32_t contextWidth = 0;
 
+  [[nodiscard]] constexpr bool present() const noexcept { return layers != 0; }
   [[nodiscard]] constexpr bool valid() const noexcept {
-    return layers && kvHeads && headDimension && contextWidth &&
+    if (!present())
+      return !kvHeads && !headDimension && !contextWidth;
+    return kvHeads && headDimension && contextWidth &&
            contextWidth % SPLASH_DRAFT_CONTEXT_GROUP == 0;
   }
   [[nodiscard]] constexpr uint64_t tensorBytes() const noexcept {

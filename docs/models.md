@@ -16,6 +16,7 @@ the formats below:
 | [Mistral 5 Nano](#mistral-5-nano) (NemoChonk-Nano-95B-A7B) | 1,048,576 tokens | Text, images |
 | Inkling 2 | 1,010,000 tokens | Text, images |
 | Flint | 256K | Text |
+| [DeepSeek-V4.1-Flash](#deepseek-v41-flash) | 1,048,576 tokens | Text |
 
 | Format | Section |
 | --- | --- |
@@ -124,6 +125,18 @@ precision](server.md#activation-precision)) where Mistral serves 8-bit inputs to
 attention, the FFNs and the experts, of these in the IQ1 formats, IQ2_XXS, IQ3_XXS and
 IQ3_S. The delta products and the projections around the experts stay in BF16, as
 Mistral's.
+
+### DeepSeek-V4.1-Flash
+
+DeepSeek-V4.1-Flash loads from GGUFs in llama.cpp's layout (b11870 and newer), the
+1214 and 1017 releases. Its routed experts and its Engram tables, 110.6 GB,
+[stream from the SSD](server.md#streamed-experts). It takes text.
+
+It drafts with its own block drafter, DSpark: that of the release its repository's
+name holds, `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` or
+`unsloth/DeepSeek-V4.1-Flash-1017-GGUF`, 8 GB beside the model. `--draft-model`
+names another or a local `dspark*.gguf`, and `none` decodes without one, as a model
+whose name holds neither release does.
 
 ### Starts and installations
 
@@ -313,6 +326,9 @@ reads the 16-bit values.
   UD-Q8_K_XL. The files in its `Mainline_Support/`, named `.gguf_file`, load only
   from a local copy renamed to `.gguf` ([local model files](#local-model-files)).
 - Mistral 5: a file that also holds the MTP layer loads without it.
+- DeepSeek-V4.1-Flash: the variants of a repository may share the Engram tables as
+  the last part of their split GGUF, one file of its own name, which Splash finds by
+  its header. The layout ISTA-DASLab published until October 27, 2026 is refused.
 - Flint: files as llama.cpp writes them from release b11803. RecursiveSI's int4
   GGUF is refused, as its token table is F32.
 - Rotated GGUFs load in [PQ2_0](#pq2_0) only.
@@ -367,7 +383,8 @@ precision](server.md#activation-precision)).
 
 ## Drafts
 
-Every model writes with a DFlash2 draft: a small model that proposes the next
+Every model but [DeepSeek-V4.1-Flash](#deepseek-v41-flash) writes with a DFlash2
+draft: a small model that proposes the next
 tokens, which the main model checks several at a time. It changes the speed, not
 the probabilities of the text. Splash downloads the draft trained for the model's
 family and follows its updates ([revisions](server.md#revisions)).
@@ -531,7 +548,8 @@ names the `hf download` that fetches them. Any other checkpoint without a
 templates](#custom-chat-templates).
 
 GGUFs must state one of these tokenizers: `gpt2/qwen35`, `gpt2/qwen4`,
-`gpt2/flint`, `gpt2/tekken-num3` (Mistral 5's), `gpt2/inkling2` or `gpt2/llama4`. Muse
+`gpt2/flint`, `gpt2/tekken-num3` (Mistral 5's), `gpt2/inkling2`, `gpt2/llama4` or
+`gpt2/joyai-llm` (DeepSeek-V4.1's). Muse
 Glimmer's GGUFs state either of the last two; its
 vocabulary holds no piece whole that its merges do not make, so the two
 encode its texts alike. Unknown profiles, malformed metadata
@@ -611,13 +629,20 @@ Splash reads reasoning and tool calls in the format of the model's family:
 - Mistral 5: the model opens its reasoning itself, `[THINK]` to `[/THINK]`; after the
   text come the calls, `[TOOL_CALLS]NAME[ARGS]{...}`, which nothing closes. A call may
   end the reasoning it opens in. `</s>` stops.
+- DeepSeek-V4.1: the prompt opens `<think>` or closes it; a turn's calls stand in
+  one block after its text, `<｜DSML｜ calls>`, with an `<｜DSML｜ invoke name="NAME">`
+  for each and a `<｜DSML｜ parameter name="KEY" string="true|false">` for each
+  argument, `string` saying whether the value is text or JSON.
+  `<｜end▁of▁sentence｜>` stops. Its template refuses a message whose text holds
+  `<｜deepseek_image｜>`, so Splash keeps that text the client's own characters.
 
 A reply's reasoning after text stays in its place in Messages and Responses, and
 joins the rest in Chat's `reasoning_content`.
 
 A format also states the
 special token after which prompt tokenization reuses a cached prompt's tokens,
-`<|im_end|>`, `<|assistant|>`, `<|end_message|>`, `<|eot|>` or `</s>`. Startup checks
+`<|im_end|>`, `<|assistant|>`, `<|end_message|>`, `<|eot|>`, `</s>` or
+`<｜Assistant｜>`. Startup checks
 that the tokenizer encodes each as the format has it, and that it can keep its
 added tokens out of a request's text.
 

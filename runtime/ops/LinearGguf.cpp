@@ -2,9 +2,11 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/GgufQueryTurned.h"
 #include "metal/abi/Trellis.h"
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/FixedShapes.hpp"
 #include "ops/KernelSelection.hpp"
 
 #include <algorithm>
@@ -824,6 +826,234 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
   specializeFormats(graph, codes);
 }
 
+// Keep output A in the attention layout. Each group owns one independent projection and writes directly into its slice
+// of the joined result.
+bool Linear::addGroupedOutput(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                              std::span<const Projection> groups, const metal::MetalBuffer &output,
+                              uint32_t rows, const LinearScratch &scratch, uint32_t planRows) const {
+  const uint32_t width = planRows ? planRows : rows;
+  if (groups.size() != 8 || !rows || rows > width || width != 8)
+    return false;
+  constexpr uint32_t kInputs = 4096, kRank = 1024, kJoined = 8 * kRank;
+  if (input.sizeBytes() < 16 * 8 * kInputs * 2 || output.sizeBytes() < 16 * kJoined * 2) return false;
+  uint32_t splits = 0;
+  const QuantizedSegment *first = nullptr;
+  metal::BufferList bindings{input, output, output, output};
+  for (const auto &projection : groups) {
+    if (projection.lora || projection.rotation || projection.inputSize != kInputs || projection.outputSize != kRank ||
+        projection.planeInputs() || projection.destination != FloatOutput::BFloat16 ||
+        projection.blocks().segments.size() != 1) return false;
+    const auto &segment = projection.blocks().segments.front();
+    if (segment.layout != QuantizedSegment::Layout::Planes || segment.outputSize != kRank || segment.columnOffset)
+      return false;
+    const auto selected = plan(projection, rows, LinearEpilogue::None, nullptr, width);
+    if (selected.configuration().tile != LinearTile::GgufMatrix || selected.storageRows() != 16) return false;
+    if (first && (splits != selected.configuration().splits || first->formatId != segment.formatId)) return false;
+    requireSegmentPlanes(segment, "grouped output A");
+    first = &segment;
+    splits = selected.configuration().splits;
+    bindings.insert(bindings.end(), {segment.plane0, segment.plane1Slot(), segment.meta});
+  }
+  if (splits > 1) {
+    if (scratch.partials.sizeBytes() < uint64_t{rows} * kJoined * splits * 4 ||
+        scratch.counters.sizeBytes() < kJoined / GGUF_COLUMN_COLUMNS * 4) return false;
+    bindings[2] = scratch.partials;
+    bindings[3] = scratch.counters;
+  }
+  graph.add("gguf_matrix_output8_m16", std::move(bindings),
+            GgufColumnParams{rows, kInputs, kJoined, 0, first->formatId, splits},
+            {kRank / GGUF_COLUMN_COLUMNS, splits, 8}, {GGUF_COLUMN_THREADS, 1, 1});
+  specializeFormats(graph, std::array{first});
+  return true;
+}
+
+// Each projection's plan is the one its own dispatch would take, K partitions included, so its threadgroups sum the
+// same chains in the same order (gguf_matrix::project, gguf_matrix::project_whole). A threadgroup of a K partition
+// walks the longer the fewer its projection has: that projection's come first, so that they do not form the tail.
+bool Linear::addInputs(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                       std::array<const Projection *, GGUF_INPUTS> projections,
+                       const std::array<metal::MetalBuffer, GGUF_INPUTS> &outputs, uint32_t rows,
+                       uint32_t planRows) const {
+  if (!rows || rows > GGUF_INPUTS_ROWS) return false;
+  const uint32_t k = projections.front()->inputSize;
+  if (input.sizeBytes() < uint64_t{GGUF_FRAGMENT_ROWS} * k * 2) return false;
+  std::array<uint32_t, GGUF_INPUTS> splits{}, order{};
+  for (uint32_t i = 0; i < GGUF_INPUTS; ++i) {
+    const Projection &p = *projections[i];
+    if (p.lora || p.rotation || p.planeInputs() || p.inputSize != k || p.destination != FloatOutput::BFloat16 ||
+        p.blocks().segments.size() != 1)
+      return false;
+    const QuantizedSegment &segment = p.blocks().segments.front();
+    if (segment.layout != QuantizedSegment::Layout::Planes || segment.outputSize != p.outputSize ||
+        segment.columnOffset || p.outputSize % GGUF_COLUMN_COLUMNS)
+      return false;
+    const LinearPlan selected = plan(p, rows, LinearEpilogue::None, nullptr, planRows);
+    if (selected.configuration().tile != LinearTile::GgufMatrix || selected.storageRows() != GGUF_FRAGMENT_ROWS ||
+        outputs[i].sizeBytes() < uint64_t{rows} * p.outputSize * 2)
+      return false;
+    requireSegmentPlanes(segment, "projection of shared inputs");
+    splits[i] = selected.configuration().splits;
+    if (!splits[i] || splits[i] > GGUF_COLUMN_SPLITS) return false;
+    order[i] = i;
+  }
+  std::ranges::stable_sort(order, {}, [&](uint32_t i) { return splits[i]; });
+  GgufInputsParams params{.rows = rows, .input_size = k, .cols = {}, .fmt = {}, .splits = {}};
+  std::array<const QuantizedSegment *, GGUF_INPUTS> segments{};
+  metal::BufferList bindings{input};
+  uint32_t threadgroups = 0;
+  for (uint32_t at = 0; at < GGUF_INPUTS; ++at) {
+    const uint32_t i = order[at], tiles = projections[i]->outputSize / GGUF_COLUMN_COLUMNS;
+    const QuantizedSegment &segment = projections[i]->blocks().segments.front();
+    segments[at] = &segment;
+    params.cols[at] = projections[i]->outputSize;
+    params.fmt[at] = segment.formatId;
+    params.splits[at] = splits[i];
+    threadgroups += tiles;
+    bindings.insert(bindings.end(), {segment.plane0, segment.plane1Slot(), segment.meta, outputs[i]});
+  }
+  graph.add("gguf_matrix_inputs_whole_m16", std::move(bindings), params, {threadgroups, 1, 1},
+            {GGUF_INPUTS_THREADS, 1, 1});
+  specializeFormats(graph, segments);
+  return true;
+}
+
+// The checks are addInputs', of one projection and one K partition.
+std::optional<Linear::MatrixTile> Linear::matrixTile(const Projection &p, const metal::MetalBuffer &input,
+                                                     const metal::MetalBuffer &output, uint32_t rows,
+                                                     uint32_t planRows) const {
+  if (!rows || rows > GGUF_FRAGMENT_ROWS || p.lora || p.rotation ||
+      p.planeInputs() || p.destination != FloatOutput::BFloat16 || p.blocks().segments.size() != 1)
+    return std::nullopt;
+  const QuantizedSegment &segment = p.blocks().segments.front();
+  if (segment.layout != QuantizedSegment::Layout::Planes || segment.outputSize != p.outputSize ||
+      segment.columnOffset || p.outputSize % GGUF_COLUMN_COLUMNS)
+    return std::nullopt;
+  const LinearPlan selected = plan(p, rows, LinearEpilogue::None, nullptr, planRows);
+  if (selected.configuration().tile != LinearTile::GgufMatrix || selected.storageRows() != GGUF_FRAGMENT_ROWS ||
+      selected.configuration().splits != 1)
+    return std::nullopt;
+  requireSegmentPlanes(segment, "matrix beside other work");
+  requireBytes(input, uint64_t{GGUF_FRAGMENT_ROWS} * p.inputSize * sizeof(uint16_t), "matrix input");
+  requireBytes(output, uint64_t{rows} * p.outputSize * sizeof(uint16_t), "matrix output");
+  return MatrixTile{segment.plane0, segment.plane1Slot(), segment.meta,
+                    {rows, p.inputSize, p.outputSize, 0, segment.formatId, 1}};
+}
+
+void Linear::specializeMatrix(metal::CommandGraph &graph, const GgufColumnParams &params) {
+  specializeFormats(graph, std::array{params.format});
+}
+
+bool Linear::addProjectionFixed(metal::CommandGraph &graph, const metal::MetalBuffer &input, const Projection &p,
+                                const metal::MetalBuffer &output, uint32_t rows, uint32_t planRows) const {
+  const char *kernel = p.inputSize == 8192 && p.outputSize == 5120    ? "gguf_matrix_a_fixed_8192_5120"
+                       : p.inputSize == 6144 && p.outputSize == 25600 ? "gguf_matrix_a_fixed_6144_25600"
+                                                                      : nullptr;
+  if (rows != 1 || !kernel) return false;
+  const std::optional<MatrixTile> tile = matrixTile(p, input, output, rows, planRows);
+  if (!tile) return false;
+  graph.add(kernel, {input, tile->plane0, tile->plane1, tile->meta, output},
+            {p.outputSize / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+  specializeMatrix(graph, tile->params);
+  return true;
+}
+
+// The checks are addGroupedOutput's, and the kernels' own: their format, their K partitions, and rows that one
+// threadgroup's simdgroups fold.
+bool Linear::addGroupedOutputFold(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                                  std::span<const Projection> groups, const metal::MetalBuffer &output, uint32_t rows,
+                                  const LinearScratch &scratch, uint32_t planRows, bool fixed) const {
+  const uint32_t width = planRows ? planRows : rows;
+  if (groups.size() != 8 || !rows || rows > width || width != 8)
+    return false;
+  constexpr uint32_t kInputs = 4096, kRank = 1024, kJoined = 8 * kRank, kPartitions = 4,
+                     kTiles = kJoined / GGUF_COLUMN_COLUMNS;
+  if (input.sizeBytes() < 16 * 8 * kInputs * 2 || output.sizeBytes() < 16 * kJoined * 2 ||
+      scratch.partials.sizeBytes() < uint64_t{rows} * kJoined * kPartitions * 4 ||
+      scratch.counters.sizeBytes() < kTiles * 4)
+    return false;
+  metal::BufferList bindings{input, output};
+  for (const Projection &projection : groups) {
+    if (projection.lora || projection.rotation || projection.inputSize != kInputs || projection.outputSize != kRank ||
+        projection.planeInputs() || projection.destination != FloatOutput::BFloat16 ||
+        projection.blocks().segments.size() != 1)
+      return false;
+    const QuantizedSegment &segment = projection.blocks().segments.front();
+    if (segment.layout != QuantizedSegment::Layout::Planes || segment.formatId != GGUF_FMT_Q5K ||
+        segment.outputSize != kRank || segment.columnOffset)
+      return false;
+    const LinearPlan selected = plan(projection, rows, LinearEpilogue::None, nullptr, width);
+    if (selected.configuration().tile != LinearTile::GgufMatrix || selected.storageRows() != 16 ||
+        selected.configuration().splits != kPartitions)
+      return false;
+    requireSegmentPlanes(segment, "grouped output A");
+    bindings.insert(bindings.end(), {segment.plane0, segment.plane1Slot(), segment.meta});
+  }
+  bindings.insert(bindings.end(), {scratch.partials, scratch.counters});
+  // As many whole tiles as every core gets the same number of; the others are split, a threadgroup a K partition.
+  const uint32_t cores = calibration_.cores, whole = cores ? kTiles / cores * cores : 0;
+  const metal::DispatchSize grid{whole + kPartitions * (kTiles - whole), 1, 1};
+  if (fixed && rows == 1) {
+    // The kernel of a step of other rows comes with the graphs of such steps.
+    graph.add("gguf_matrix_output8_fold_fixed", std::move(bindings), grid, {GGUF_COLUMN_THREADS, 1, 1});
+    graph.specialize({{0, uint32_t(grid.x)}});
+    return true;
+  }
+  graph.add("gguf_matrix_output8_fold_many", std::move(bindings),
+            GgufColumnParams{rows, kInputs, kJoined, 0, GGUF_FMT_Q5K, kPartitions}, grid, {GGUF_COLUMN_THREADS, 1, 1});
+  return true;
+}
+
+// The plan is addProjection's, K partitions included, so a threadgroup sums the same chains in the same order and
+// rounds the same sums.
+bool Linear::addProjectionTurned(metal::CommandGraph &graph, const metal::MetalBuffer &input, const Projection &p,
+                                 const metal::MetalBuffer &output, const QueryTurn &turn, uint32_t rows,
+                                 const LinearScratch &scratch, uint32_t planRows, FixedShapes *fixed) const {
+  const uint32_t planned = planRows ? planRows : rows, turned = 2 * turn.pairs;
+  if (!rows || rows > planned || planned > GGUF_FRAGMENT_ROWS) return false;
+  if (p.lora || p.rotation || p.planeInputs() || p.destination != FloatOutput::BFloat16 ||
+      p.blocks().segments.size() != 1)
+    return false;
+  if (!turn.width || turn.width % GGUF_COLUMN_COLUMNS || p.outputSize % turn.width || !turned || turned > turn.width ||
+      turned % GGUF_COLUMN_COLUMNS)
+    return false;
+  const QuantizedSegment &segment = p.blocks().segments.front();
+  if (segment.layout != QuantizedSegment::Layout::Planes || segment.outputSize != p.outputSize || segment.columnOffset)
+    return false;
+  const LinearPlan selected = plan(p, rows, LinearEpilogue::None, nullptr, planRows);
+  if (selected.configuration().tile != LinearTile::GgufMatrix || selected.storageRows() != GGUF_FRAGMENT_ROWS)
+    return false;
+  const uint32_t splits = selected.configuration().splits, tiles = p.outputSize / GGUF_COLUMN_COLUMNS;
+  if (input.sizeBytes() < uint64_t{GGUF_FRAGMENT_ROWS} * p.inputSize * 2 ||
+      output.sizeBytes() < uint64_t{rows} * p.outputSize * 2 ||
+      turn.positions.sizeBytes() < uint64_t{rows} * sizeof(uint32_t) ||
+      turn.frequencies.sizeBytes() < uint64_t{turn.pairs} * sizeof(float))
+    return false;
+  const bool split = splits > 1;
+  if (split && (scratch.partials.sizeBytes() < uint64_t{splits} * rows * p.outputSize * sizeof(float) ||
+                scratch.counters.sizeBytes() < uint64_t{tiles} * sizeof(uint32_t)))
+    return false;
+  requireSegmentPlanes(segment, "turned query projection");
+  // The sizes of gguf_matrix_query_turned_fixed, which takes its zero from a record of nothing else.
+  const bool sized = rows == 1 && !split && p.inputSize == 1280 && p.outputSize == 64 * 512 && turn.width == 512 &&
+                     turn.pairs == 32;
+  if (const metal::MetalBuffer *zeros = fixed && sized ? fixed->find({}) : nullptr) {
+    graph.add("gguf_matrix_query_turned_fixed",
+              {input, segment.plane0, segment.plane1Slot(), segment.meta, output, turn.positions, turn.frequencies,
+               *zeros},
+              {tiles, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+    specializeFormats(graph, std::array{&segment});
+    return true;
+  }
+  graph.add("gguf_matrix_query_turned_m16",
+            {input, segment.plane0, segment.plane1Slot(), segment.meta, output, split ? scratch.partials : output,
+             split ? scratch.counters : output, turn.positions, turn.frequencies},
+            GgufQueryTurnedParams{
+                {rows, p.inputSize, p.outputSize, 0, segment.formatId, splits}, turn.width, turn.pairs, 0},
+            {tiles, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+  specializeFormats(graph, std::array{&segment});
+  return true;
+}
+
 void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                            const LinearPlan &plan, const Projection *gate) const {
   requireQuadLanes(calibration_);
@@ -978,6 +1208,31 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
                   FloatOutput type, FloatPlan plan) {
   const FloatProjection projection{&weights, std::move(output), outStride, outOffset, plan};
   addGgufFloat(graph, std::move(input), {&projection, 1}, rows, type);
+}
+
+bool addGgufFloatPair(metal::CommandGraph &graph, const std::array<metal::MetalBuffer, GGUF_INPUTS> &inputs,
+                      const std::array<FloatProjection, GGUF_INPUTS> &projections, uint32_t rows) {
+  GgufFloatPairParams params{};
+  metal::BufferList bindings;
+  uint32_t tiles = 0;
+  for (uint32_t i = 0; i < GGUF_INPUTS; ++i) {
+    const FloatProjection &p = projections[i];
+    const QuantizedSegment &w = *p.weights;
+    const uint32_t k = w.inputSize, n = w.outputSize;
+    if (!w.isFloat() || w.formatId != GGUF_FMT_BF16 || p.plan.tile == FloatTile::NeuralAccelerator) return false;
+    if (!rows || !k || k % 8 || !n || n % 8 || p.outOffset + uint64_t{n} > p.outStride)
+      throw std::invalid_argument("invalid float projection");
+    requireBytes(w.plane0, uint64_t{n} * QuantizedSegment::rowBytes(w.formatId, k), "float projection weight");
+    requireBytes(p.output, rowBytes(rows, p.outStride, uint64_t{p.outOffset} + n, sizeof(float)),
+                 "float projection output");
+    requireBytes(inputs[i], uint64_t{rows} * k * 2, "float projection input");
+    params.each[i] = {rows, k, {n, 0}, {p.outStride, p.outStride}, {p.outOffset, p.outOffset}, 0};
+    bindings.insert(bindings.end(), {inputs[i], w.plane0, p.output});
+    tiles += n / 8;
+  }
+  graph.add("gguf_float_pair_bf16_f32", std::move(bindings), params, {tiles, (rows + 31) / 32, 1},
+            {GGUF_FLOAT_THREADS, 1, 1});
+  return true;
 }
 
 // Slots past a dispatch's last projection take no columns and bind its buffers again.

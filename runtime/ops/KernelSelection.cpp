@@ -476,8 +476,10 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   if (calibration.matmulLanes == MatmulLanes::Quads && !shape.trellisExperts) {
     config.expertTile = MoeExpertTile::M32;
     config.matrixTile = true;
-    config.int8Passes = shape.int8Routes && int8PrefillPaths(calibration, int8Activations, step) &&
-                        rows > kMaximumDecodeTileRows && routes >= uint64_t{shape.int8Routes} * shape.experts &&
+    // No int8 gate/up kernel clamps (MoeShape::swigluLimit).
+    config.int8Passes = shape.int8Routes && !shape.swigluLimit &&
+                        int8PrefillPaths(calibration, int8Activations, step) && rows > kMaximumDecodeTileRows &&
+                        routes >= uint64_t{shape.int8Routes} * shape.experts &&
                         (shape.gated() || shape.wholeInt8Blocks());
     config.partedDown = !shape.gated() && rows >= calibration.moe.partedDownFromRows && rows <= MOE_PARTED_DOWN_ROWS &&
                         shape.expertIntermediateSize % (MOE_DOWN_PARTS * 256) == 0;

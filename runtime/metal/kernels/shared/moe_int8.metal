@@ -119,9 +119,10 @@ kernel void moe_expert_int8_down(device const char *codes [[buffer(0)]],
   const uint t = moe_first_tile(tile_count, p.down.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.down.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
-  const MoeGgufSegment s = moe_gguf_segment<Shared>(
-      tile.expert, p.down.experts, p.down.input_size, p.down.output_size, p.down.routed_format, p.down.shared_format,
-      slots, chunks, p.down.floor_slots, p.down.chunk_slots, 2, sw0, sw1, smeta);
+  const MoeGgufSegment s = moe_gguf_segment<Shared>(tile.expert, p.down.experts, p.down.input_size, p.down.output_size,
+                                                    p.down.routed_format, p.down.shared_format,
+                                                    p.down.routed_slot_bytes, slots, chunks, p.down.floor_slots,
+                                                    p.down.chunk_slots, 2, sw0, sw1, smeta);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.down.experts, 2);
   const MoeInt8Rows x =
       moe_int8_rows<false>(codes, reinterpret_cast<device const float2 *>(codes + ulong(p.routes) * p.down.input_size),
@@ -211,7 +212,8 @@ kernel void moe_expert_int8_up(device const char *codes [[buffer(0)]], device co
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s =
       moe_gguf_segment<0>(tile.expert, up.experts, up.input_size, up.output_size, up.routed_format, up.shared_format,
-                          slots, chunks, up.floor_slots, up.chunk_slots, 1, nullptr, nullptr, nullptr);
+                          up.routed_slot_bytes, slots, chunks, up.floor_slots, up.chunk_slots, 1, nullptr, nullptr,
+                          nullptr);
   const float scale = moe_expert_scale(expert_scales, tile.expert, up.experts, 1);
   const uint column0 = group.x * MOE_INT8_BLOCK + simd_group * kMoeBlockColumns;
   const ushort2 coord = MatmulLaneQuads::at(lane);
@@ -263,8 +265,9 @@ kernel void moe_expert_int8_block_down(device const char *codes [[buffer(0)]],
   if (t >= moe_end_tile(tile_count, down.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s = moe_gguf_segment<0>(tile.expert, down.experts, down.input_size, down.output_size,
-                                               down.routed_format, down.shared_format, slots, chunks, down.floor_slots,
-                                               down.chunk_slots, 2, nullptr, nullptr, nullptr);
+                                               down.routed_format, down.shared_format, down.routed_slot_bytes, slots,
+                                               chunks, down.floor_slots, down.chunk_slots, 2, nullptr, nullptr,
+                                               nullptr);
   const float scale = moe_expert_scale(expert_scales, tile.expert, down.experts, 2);
   const uint column0 = group.x * GGUF_TILE_COLUMNS + simd_group * kMoeBlockColumns;
   const ushort2 coord = MatmulLaneQuads::at(lane);

@@ -3,7 +3,8 @@
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
 //                  [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory auto|off|SIZE] [--ple-memory auto|off|SIZE]
-//                  [--captures yes] [--draft yes] [--captured-rows FILE]
+//                  [--route-prior PRIOR] [--route-protect RANKS] [--captures yes] [--draft yes]
+//                  [--captured-rows FILE]
 //
 // TOKENS holds little-endian uint32 ids, read as they are. Each window prefills ids [0, END - ROWS) and decodes ROWS
 // positions through the verify, which a thinking budget of no tokens forces to the true ids.
@@ -11,6 +12,7 @@
 // --captures yes, OUTPUT-END.captures.f32: of a prefill of one chunk, the fp32 rows of each layer the draft reads.
 // --draft yes, OUTPUT-END.draft.json: the first decode cycle's lattice (RuntimeInstrumentation::lastDraftLattice).
 // --captured-rows FILE: the draft reads FILE's rows, as --captures yes writes them, in place of its target's.
+// --route-prior and --route-protect give the decode steps' selections serve's routing prior (tools::takeLoadOption).
 
 #include "Bfloat16.hpp"
 #include "Sweep.hpp"
@@ -235,7 +237,7 @@ int main(int argc, char **argv) {
         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
                      "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] "
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
-                     "[--ple-memory auto|off|SIZE] "
+                     "[--ple-memory auto|off|SIZE] [--route-prior PRIOR] [--route-protect RANKS] "
                      "[--captures yes] "
                      "[--draft yes] [--captured-rows FILE]\n";
         return 2;

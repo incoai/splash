@@ -181,8 +181,11 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
   }
 }
 
-void reportVerifyRows(model::VerifyRows rows, bool streamed) {
-  if (rows == model::VerifyRows::All)
+// Without a draft a lane's rows are its anchor and its host chain, whole where no cost line prices them.
+void reportVerifyRows(model::VerifyRows rows, bool streamed, bool drafts) {
+  if (!drafts && !streamed)
+    logLine("Decode cycles verify every row of the host chains.");
+  else if (rows == model::VerifyRows::All)
     logLine("Decode cycles verify up to eight rows a request (--verify-rows all).");
   else
     logLine("Decode cycles verify the rows ",
@@ -340,7 +343,7 @@ std::string startMemoryRefusal(std::string_view why) {
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
-      !loaded.draft.actualAllocatedBytes ||
+      (loaded.descriptor.draft.present() && !loaded.draft.actualAllocatedBytes) ||
       (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
@@ -555,13 +558,15 @@ void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeMo
 }
 
 ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesConfig &config,
-                          const std::shared_ptr<model::SsdReaders> &readers) {
+                          const ops::ExecutionPlans &operators, const std::shared_ptr<model::SsdReaders> &readers) {
   ModelFiles files;
   // A table set off is among the images that load, so its streaming is never planned.
   files.weights = model::streamableWeights(config.modelRoot, config.model,
                                            {.streamExperts = true,
                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
                                             .weights = config.weights});
+  if (files.weights.tableStreamsOnly && config.pleMemory.mode == StreamedSetting::Mode::Off)
+    throw RuntimeResourcesError(RuntimeResourceStage::Configuration, "--ple-memory off: the table only streams");
   // A table that may stream goes through its smallest row cache here.
   files.target = model::plannedTarget(
       backend, config.modelRoot, config.model,
@@ -570,7 +575,7 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
        .weights = config.weights,
        .verifyRows = config.verifyRows,
        .lanes = config.lanes});
-  files.geometry = model::targetGeometry(files.target);
+  files.geometry = model::targetGeometry(files.target, &operators);
   files.weights.loadedBytes += files.geometry.headNormBytes;
   return files;
 }
@@ -580,8 +585,7 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
                                           uint32_t requestedContextTokens, uint32_t lanes) {
   const model::StreamableWeights &weights = files.weights;
   const model::ModelCapabilities &capabilities = config.model.capabilities;
-  kv::Layout kvLayout = config.model.targetKvLayout;
-  kvLayout.format = config.kvFormat;
+  const kv::Layout kvLayout = config.model.kvLayout(config.kvFormat);
   model::CompositeStateLayout states = config.model.stateLayout;
   states.target.format = config.stateFormat;
   states.target.cachedCodes = !config.exactCachedStates;
@@ -595,7 +599,8 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
       .requestedContextTokens = requestedContextTokens,
       .relaunchContextTokens = config.relaunchContext,
       .experts = {weights.expertBytes, weights.expertMinimumBytes, config.expertMemory, weights.expertWholeStoreBytes},
-      .table = {weights.tableBytes, weights.tableMinimumBytes, config.pleMemory},
+      .table = {weights.tableBytes, weights.tableMinimumBytes, config.pleMemory, weights.tableBytes,
+                weights.tableStreamsOnly},
       .tableLoads = weights.tableLoads,
       .tableShareBytes = weights.tableShareBytes,
       .hotCacheBytes = config.sparseKvMemory,
@@ -638,6 +643,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         "patch limit no larger than the protocol's are required");
   }
   if (const std::optional<std::string> refusal = model::kvFormatRefusal(config.model, config.kvFormat))
+    throw RuntimeResourcesError(RuntimeResourceStage::Configuration, *refusal);
+  if (const std::optional<std::string> refusal = model::lanesRefusal(config.model, config.lanes))
     throw RuntimeResourcesError(RuntimeResourceStage::Configuration, *refusal);
   std::unique_ptr<metal::MetalBackend> backend;
   try {
@@ -689,8 +696,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // Declared before the model and the tier, which read on it, so that it is destroyed after them.
   auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
 
-  kv::Layout kvLayout = config.model.targetKvLayout;
-  kvLayout.format = config.kvFormat;
+  const kv::Layout kvLayout = config.model.kvLayout(config.kvFormat);
   const bool kvMaySpill = config.model.capabilities.sparseKv && kvLayout.spillable();
   // Once the files open the room can only be lower, so the floors the stores were sized beside only shrink.
   uint64_t activeLimitBytes = kvMaySpill ? activeRoomBytes(config, cacheDiskBytes) : cacheDiskBytes;
@@ -759,9 +765,21 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
     return EngineMemoryPlanResult{std::nullopt, std::move(status)};
   };
+  // The slot sizes the routed experts' layouts share, 0 for a size each.
+  uint32_t expertSlotSizes = 0;
   // The stores beside `stagingBytes`. A setting that no budget holds is refused at once.
   const auto planStores = [&](uint64_t stagingBytes) {
     StreamedMemoryResult planned = streamedPlan(inputs, stagingBytes, 0);
+    // Shared slot sizes (model::ExpertStoreOptions::slotSizes) where a size per layout does not fit and they do.
+    if (!planned.plan && files.weights.expertSharedMinimumBytes < inputs.experts.minimumBytes) {
+      StreamedMemoryInputs shared = inputs;
+      shared.experts.minimumBytes = files.weights.expertSharedMinimumBytes;
+      if (StreamedMemoryResult result = streamedPlan(shared, stagingBytes, 0); result.plan) {
+        inputs = shared;
+        expertSlotSizes = model::kExpertSharedSlotSizes;
+        planned = std::move(result);
+      }
+    }
     if (!planned.plan && !planned.requiredBytes)
       throw RuntimeResourcesError(RuntimeResourceStage::Configuration, planned.error);
     return planned;
@@ -793,7 +811,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       throw contextRefusal(requestedContextTokens, plan);
   };
   try {
-    files = readModelFiles(*backend, config, readers);
+    files = readModelFiles(*backend, config, operators, readers);
     if (!files.weights.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -879,6 +897,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .expertLentBytes = stores.expertLentBytes,
                                .expertFloorShare = stores.expertFloorShare,
                                .expertFileCache = config.expertFileCache,
+                               .expertSlotSizes = expertSlotSizes,
+                               .expertRoutePrior = config.routePrior,
                                .readers = readers,
                                .weights = config.weights,
                                .verifyRows = config.verifyRows,
@@ -912,7 +932,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   }
   const AneFfnModel splitModel =
       aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
-  reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
+  reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr, loaded.descriptor.draft.present());
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;
