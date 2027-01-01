@@ -151,8 +151,35 @@ def admission(status):
         "waiting_concurrency",
         "restoring",
         "suspended",
+        "held_behind_refusal",
         "oldest_wait_ms",
-    )
+    ) | {"draining": object_at(status, "admission").get("draining") is True}
+
+
+def governor(status):
+    """The room the engine's memory governor gives, against its own budget and against
+    what macOS can spare: the two rules that refuse a reservation."""
+    source = object_at(status, "memory_governor")
+    return {
+        **numbers_or_zero(
+            source,
+            "denied_reservations",
+            "limit_bytes",
+            "charged_bytes",
+            "headroom_bytes",
+            "host_spare_bytes",
+            "host_spare_reserve_bytes",
+            "host_headroom_bytes",
+        ),
+        "host_measured": source.get("host_measurement_valid") is True,
+        "system_pressure": source.get("system_pressure"),
+        **numbers_or_zero(
+            object_at(source, "claims"),
+            claims_waiting="waiting",
+            claims_bytes="bytes",
+            claims_oldest_ms="oldest_ms",
+        ),
+    }
 
 
 def reuse_ends(status):

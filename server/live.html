@@ -28,7 +28,7 @@ h1{font-size:26px;line-height:1.05;margin:0;font-weight:700;letter-spacing:-.02e
 @media(prefers-reduced-motion:reduce){.live::before{animation:none}}
 .meta{margin-top:6px;display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;color:#b9cbd6;font-size:13px}
 .pill{font-size:12px;padding:2px 9px;border-radius:99px;border:1px solid rgb(255 255 255/.18);color:#d3e2ea;white-space:nowrap;background:rgb(255 255 255/.04)}
-.pill.ok{border-color:rgb(88 230 224/.5);color:#58E6E0}.pill.bad{border-color:#ff8a80;color:#ff8a80}
+.pill.ok{border-color:rgb(88 230 224/.5);color:#58E6E0}.pill.bad{border-color:#ff8a80;color:#ff8a80}.pill.why{cursor:help;text-decoration:underline dotted rgb(255 255 255/.35);text-underline-offset:3px}
 .ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 button,input{font:inherit;font-size:14px;min-height:38px;padding:0 16px;border-radius:10px;border:1px solid rgb(255 255 255/.22);background:rgb(255 255 255/.07);color:#fff}
 button{cursor:pointer;font-weight:500}button:hover{background:rgb(255 255 255/.14)}input::placeholder{color:#b9cbd6}
@@ -58,6 +58,7 @@ h4{font-size:13px;margin:0 0 8px;font-weight:600;color:var(--mut)}
 .mut{color:var(--mut)}small{font-size:13px}
 .big{font-variant-numeric:tabular-nums;font-size:34px;font-weight:650;letter-spacing:-.03em;line-height:1.05}.big small{font-size:14px;font-weight:500;letter-spacing:0;color:var(--mut);margin-left:2px}
 .sub2{font-size:13px;color:var(--mut);margin-top:4px}
+.note{margin:12px 0 0;font-size:12.5px;line-height:1.45;color:var(--mut);background:var(--side);border-radius:10px;padding:10px 12px}.note b{color:var(--ink);font-weight:600}
 .state{font-size:11px;font-weight:600;padding:2px 8px;border-radius:99px;background:var(--side);color:var(--mut);cursor:default}.state.on{background:color-mix(in srgb,var(--aqua) 14%,transparent);color:var(--aqua)}
 .est{font-size:11px;font-weight:600;color:var(--mut);background:var(--side);border-radius:99px;padding:2px 8px;cursor:help}
 /* Request pipeline */
@@ -226,7 +227,7 @@ header .segs{display:flex;gap:4px;margin-top:12px}header .segs i{flex:1;height:8
 {
 // Splash's aqua and navy first, then hues of the same weight.
 const REQUEST_COLOURS=['#0E9A96','#2F6FA3','#D9774B','#7A62B8','#C9A227','#3E8E5A','#C2557F','#4A90B8','#8A6E4B','#5C6BC0'];
-const PHASE_COLUMNS=[['queued','Queued','Waiting for a lane'],['waiting_resources','Waiting for memory','Its pages are not free yet'],['waiting_prefix','Waiting for its prefix','Read from SSD or computed by another request'],['prefill','Prefill','Prompt in chunks'],['decode','Decode','Generating until its end token or its limit. Each cycle the draft model guesses ahead and the main model checks the guesses in one pass.'],['done','Finished','Seen leaving the engine']];
+const PHASE_COLUMNS=[['queued','Queued','Not started yet. Hover a request for why it waits'],['waiting_resources','Waiting for memory','Its pages are not free yet'],['waiting_prefix','Waiting for its prefix','Read from SSD or computed by another request'],['prefill','Prefill','Prompt in chunks'],['decode','Decode','Generating until its end token or its limit. Each cycle the draft model guesses ahead and the main model checks the guesses in one pass.'],['done','Finished','Seen leaving the engine']];
 const SSD_EVENTS=[['kv_copies','prefix blocks copied to SSD'],['kv_demotions','prefix blocks moved out of memory to SSD'],['kv_restores','prefixes read back from SSD'],['spilled_pages','pages of running requests spilled to SSD'],['resource_suspensions','requests suspended for memory'],['resource_resumptions','suspended requests resumed']];
 const $=id=>document.getElementById(id);
 const esc=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -260,7 +261,7 @@ function banner(message){const box=$('banner');box.textContent=message;box.style
 
 function show(snapshot){
   if(previous)logSsdMoves(previous.ssd,snapshot.ssd);
-  previous=snapshot;latest=snapshot;render();
+  noteDenials(snapshot);previous=snapshot;latest=snapshot;render();
 }
 function logSsdMoves(before,after){
   const time=new Date().toLocaleTimeString();
@@ -277,6 +278,33 @@ function sparkline(points,field){
   const path=points.map((point,index)=>`${index?'L':'M'}${xAt(point.end).toFixed(2)},${yAt(point[field]).toFixed(2)}`).join('');
   return `<svg viewBox="0 0 100 30" preserveAspectRatio="none"><defs><linearGradient id="g${field}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#58E6E0" stop-opacity=".35"/><stop offset="1" stop-color="#58E6E0" stop-opacity="0"/></linearGradient></defs><path d="${path}L${xAt(points[points.length-1].end)},30L${xAt(points[0].end)},30Z" fill="url(#g${field})"/><path d="${path}" fill="none" stroke="#58E6E0" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
 }
+// Refusals the page saw rise, for how many came in the last minute and when the last one was.
+let denials=[];
+function noteDenials(snapshot){
+  const count=(snapshot.governor||{}).denied_reservations??(snapshot.health||{}).denied_reservations??0,last=denials.at(-1);
+  if(last&&count<last.count)denials=[];
+  if(!last||count!==last.count||snapshot.now-last.now>=1)denials.push({now:snapshot.now,count});
+  denials=denials.filter(entry=>snapshot.now-entry.now<=600);
+}
+function deniedPill(snapshot){
+  const health=snapshot.health||{},governor=snapshot.governor||{},total=health.denied_reservations;
+  const minuteAgo=denials.find(entry=>snapshot.now-entry.now<=60),recent=minuteAgo?total-minuteAgo.count:0;
+  let lastRise=null;for(let index=denials.length-1;index>0;index--)if(denials[index].count>denials[index-1].count){lastRise=denials[index].now;break}
+  const memoryFailures=(health.capacity_failures||0);
+  const budgetTight=governor.limit_bytes&&governor.headroom_bytes<governor.limit_bytes*.1;
+  const hostTight=governor.host_measured&&(governor.host_headroom_bytes<=0||(governor.system_pressure&&governor.system_pressure!=='normal'));
+  const now=budgetTight&&hostTight?'Both are tight right now.':budgetTight?'Right now Splash’s own budget is nearly full, so new refusals come from that rule.':hostTight?'Right now macOS has little memory to spare, so new refusals come from that rule.':'Neither is tight right now: the refusals came at busier moments, such as a long prompt or several requests starting together.';
+  const tip=[`<b>${fmt(total)} times the engine asked for memory and was told “not yet”</b>, since it started${recent?` · <b>${fmt(recent)}</b> in the last minute`:' · none in the last minute'}${lastRise!=null?` · the last one ${durationText(snapshot.now-lastRise)} ago`:''}.`,
+    'Before it takes memory (KV pages for a request, a state buffer, a pool that grows) the engine asks its memory governor. The governor refuses when:',
+    `• <b>Splash’s own budget</b> would be exceeded. Now: ${byteSize(governor.charged_bytes||0)} of ${byteSize(governor.limit_bytes||0)} in use, ${byteSize(governor.headroom_bytes||0)} free.`,
+    `• <b>macOS has too little to spare</b> for other apps. Now: ${governor.host_measured?`${byteSize(governor.host_spare_bytes||0)} spare against a reserve of ${byteSize(governor.host_spare_reserve_bytes||0)}, ${byteSize(Math.max(0,governor.host_headroom_bytes||0))} left for Splash`:'not measured'}; memory pressure ${esc(governor.system_pressure||snapshot.memory_pressure||'unknown')}.`,
+    now,
+    'A refused request is not lost: it waits, the engine frees prefix cache or moves pages to the SSD, and it asks again. It fails only if it waits past its time limit.',
+    `So far: <b>${fmt(memoryFailures)}</b> out of memory · <b>${fmt(health.timed_out||0)}</b> timed out · <b>${fmt(snapshot.ssd?.resource_suspensions||0)}</b> suspended for memory · <b>${fmt(health.completed||0)}</b> completed.`,
+    governor.claims_waiting?`<b>${fmt(governor.claims_waiting)}</b> asking now for ${byteSize(governor.claims_bytes)}, the oldest for ${msText(governor.claims_oldest_ms)}.`:'',
+    '<span class="mut">The engine counts refusals but does not say which rule refused each one; “right now” is read from its current figures.</span>'].filter(Boolean).join('<br>');
+  return [`${fmt(total)} memory requests refused${recent?` · ${fmt(recent)} in the last minute`:''}`,memoryFailures>0,tip];
+}
 function render(){
   const snapshot=latest;if(!snapshot)return;
   $('model').textContent=snapshot.model||'Unknown model';
@@ -290,10 +318,10 @@ function render(){
   if(health.metal_healthy===false||health.metal_failures)pills.push([`GPU error${health.metal_failure?': '+health.metal_failure:''}`,true]);
   if(health.capacity_failures)pills.push([`${fmt(health.capacity_failures)} out of memory`,true]);
   if(health.gpu_share_percent!=null&&health.gpu_share_percent<100)pills.push([`GPU capped at ${fmt(health.gpu_share_percent)}%`,false]);
-  if(health.denied_reservations)pills.push([`${fmt(health.denied_reservations)} memory requests denied`,true]);
+  if(health.denied_reservations)pills.push(deniedPill(snapshot));
   if(health.ssd_writes_gated&&health.ssd_writes_gated!=='no')pills.push([`SSD writes paused (${String(health.ssd_writes_gated).replace(/_/g,' ')})`,false]);
   if(health.weights_restore_failures)pills.push([`${fmt(health.weights_restore_failures)} weight restores failed`,true]);
-  markup($('pills')).html=pills.map(([text,bad],index)=>`<span class="pill${bad?' bad':index===0?' ok':''}">${esc(text)}</span>`).join(' ');
+  markup($('pills')).html=pills.map(([text,bad,tip],index)=>`<span class="pill${bad?' bad':index===0?' ok':''}${tip?' why':''}"${tip?` data-tip="${esc(tip)}"`:''}>${esc(text)}</span>`).join(' ');
   const scheduler=snapshot.scheduler,metrics=snapshot.metrics,kv=snapshot.kv,busyLanes=scheduler.prefilling+scheduler.decoding,points=(snapshot.rates&&snapshot.rates.series)||[];
   const laneDots=`<div class="segs">${Array.from({length:snapshot.lanes},(_,lane)=>`<i class="${lane<busyLanes?'on':''}"></i>`).join('')}</div>`;
   const kpis=[['Generating',fmt(metrics.decode_tokens_per_second),'tok/s',sparkline(points,'generated')+(metrics.itl_p50_ms?`<div class="kfoot">a token every ${msText(metrics.itl_p50_ms)} · 1 in 20 over ${msText(metrics.itl_p95_ms)}</div>`:'')],
@@ -316,11 +344,12 @@ function phaseColumns(snapshot){
   PHASE_COLUMNS.forEach(([phase],index)=>{
     const column=flow.children[index],count=column.querySelector('h3 .mut'),note=column.querySelector('p');
     const shown=phase==='done'?snapshot.finished:snapshot.requests.filter(request=>phase==='decode'?request.decoding:request.phase===phase);
-    const card=request=>phase==='done'?finishedCard(request):phase==='waiting_resources'?waitingCard(request,pagesAvailable):activeCard(request);
+    const card=request=>phase==='done'?finishedCard(request):phase==='waiting_resources'?waitingCard(request,pagesAvailable,snapshot):phase==='queued'?queuedCard(request,snapshot):activeCard(request);
     count.textContent=fmt(phase==='done'?Math.max(finishedTotal,shown.length):shown.length);
     if(phase==='done')count.dataset.tip=`${fmt(Math.max(finishedTotal,shown.length))} since the engine started; the last ${shown.length} are listed`;
-    note.hidden=!(phase==='waiting_resources'&&shown.length);
-    note.textContent=`Pool can give ~${fmt(pagesAvailable)} pages`;
+    note.hidden=!((phase==='waiting_resources'||phase==='queued')&&shown.length);
+    if(phase==='waiting_resources')note.textContent=`Pool can give ~${fmt(pagesAvailable)} pages · ${memoryWait(snapshot).short}`;
+    if(phase==='queued'&&shown.length){const reasons=[...new Set(shown.map(request=>queueReasons(request,snapshot)[0].short))];note.textContent='Why: '+reasons.join(', ');note.dataset.tip=esc('Worked out from the engine’s totals: it does not report each request’s reason. Hover a request for more.')}
     markup(column.querySelector('.list')).html=shown.map(card).join('');
   });
 }
@@ -342,9 +371,38 @@ function activeCard(request){
   const promptTokens=request.prompt_tokens||1;
   return requestLine(request,'',`${Math.round(Math.min(1,request.prompt_processed/promptTokens)*100)}%`,[`${fmt(request.prompt_processed)} of ${fmt(request.prompt_tokens)} prompt tokens`,where],request.prompt_processed/promptTokens);
 }
-function waitingCard(request,pagesAvailable){
+const PRIORITY_RANK={foreground:0,normal:1,background:2};
+// Why a request is still queued, from what the engine reports (runtime/engine/Engine.cpp admitQueued):
+// it reports each request's phase and priority, and only totals for the rest. Most likely first.
+function queueReasons(request,snapshot){
+  const reasons=[],admission=snapshot.admission||{},health=snapshot.health||{},scheduler=snapshot.scheduler||{};
+  const busyLanes=(scheduler.prefilling||0)+(scheduler.decoding||0),rank=PRIORITY_RANK[request.priority]??1;
+  const ahead=snapshot.requests.filter(other=>other.id!==request.id&&other.role!=='awaiting'&&(PRIORITY_RANK[other.priority]??1)<rank);
+  if(health.weights_restoring||snapshot.memory?.weights_released)reasons.push({short:'weights loading',long:'The model’s weights are being loaded back into memory after the server sat idle; every request waits for them.'});
+  if(admission.draining)reasons.push({short:'engine recovering',long:'The engine is recovering from a problem and starts no new work until running requests finish.'});
+  if(ahead.length)reasons.push({short:`behind ${ahead[0].priority} work`,long:`A request of higher priority runs (${ahead.slice(0,3).map(other=>'#'+esc(other.id)+' '+esc(other.priority)).join(', ')}); ${esc(request.priority||'normal')} requests start after it.`});
+  if(admission.held_behind_refusal)reasons.push({short:'held for memory',long:`Held back so that the memory freed next goes to an earlier request that was refused memory (${fmt(admission.held_behind_refusal)} held this way), and not to a newer one.`});
+  if(busyLanes>=snapshot.lanes)reasons.push({short:'all lanes busy',long:`All ${fmt(snapshot.lanes)} lanes are busy; it starts when a running request finishes.`});
+  if(!reasons.length)reasons.push({short:'next pass',long:'Lanes are free and nothing holds it back: the scheduler groups prompts that start together and takes it in one of its next passes, usually within moments. If it stays here, an image another request is encoding, or memory being freed, may be ahead of it.'});
+  return reasons;
+}
+function queuedCard(request,snapshot){
+  const reasons=queueReasons(request,snapshot),where=[ageText(request),`${fmt(request.prompt_tokens)} prompt tokens`].join(' · ');
+  return requestLine(request,'',esc(reasons[0].short),['<b>Why it waits</b>',...reasons.map(reason=>'• '+reason.long),where,'<span class="mut">Worked out from the engine’s totals.</span>'],null);
+}
+// The engine counts why requests wait for resources, but not for each request.
+function memoryWait(snapshot){
+  const admission=snapshot.admission||{},governor=snapshot.governor||{};
+  const lanes=admission.waiting_concurrency||0,memory=admission.waiting_memory||0;
+  const tight=governor.limit_bytes&&governor.headroom_bytes<governor.limit_bytes*.1?'Splash’s memory budget is nearly full':governor.host_measured&&governor.host_headroom_bytes<=0?'macOS has no memory to spare':'memory was refused at its last try';
+  if(lanes&&!memory)return{short:'no free lane',long:'It needs a lane and none is free; it starts when one is.'};
+  if(memory&&!lanes)return{short:'memory refused',long:`Its memory was refused: ${tight}. It tries again as the engine frees prefix cache or moves pages to the SSD.`};
+  if(memory&&lanes)return{short:`${fmt(memory)} for memory, ${fmt(lanes)} for a lane`,long:`${fmt(memory)} wait for memory (${tight}) and ${fmt(lanes)} for a free lane.`};
+  return{short:'waiting',long:'It waits for memory or a lane.'};
+}
+function waitingCard(request,pagesAvailable,snapshot){
   const needed=Math.max(request.pages_needed_estimate,request.pages_estimate),held=request.pages_estimate,missing=Math.max(0,needed-held-pagesAvailable);
-  return requestLine(request,' wait',missing?`short ${fmt(missing)}`:ageText(request),[`Needs ~${fmt(needed)} pages (${byteSize(needed*latest.kv.page_bytes)})`,`Holds ~${fmt(held)} · short by ~${fmt(missing)}`,'Estimated from its tokens',ageText(request)],held/(needed||1));
+  return requestLine(request,' wait',missing?`short ${fmt(missing)}`:ageText(request),['<b>Why it waits</b>','• '+memoryWait(snapshot).long+(request.priority&&request.priority!=='normal'?` It is a ${esc(request.priority)} request.`:''),`Needs ~${fmt(needed)} pages (${byteSize(needed*latest.kv.page_bytes)})`,`Holds ~${fmt(held)} · short by ~${fmt(missing)}`,'Estimated from its tokens',ageText(request)],held/(needed||1));
 }
 function finishedCard(request){
   const hitLimit=request.max_new_tokens&&request.generated_tokens>=request.max_new_tokens;
@@ -459,14 +517,32 @@ function reuseEnds(counts){
   return `<div class="fig ends" data-tip="Where each request stopped reusing the cache, since the engine started: at the end of the part that was cached; where cached KV had no saved state to resume from; with nothing matching; or where reading it from the SSD failed.">Reuse stopped at: ${sorted.map(([name,count])=>`<b>${fmt(count)}</b> ${REUSE_ENDS[name]||readable(name)}`).join(' · ')}</div>`;
 }
 const ANE_STATES={split:'Splitting',off:'Off',stopped:'Stopped'};
+// The engine's reason for a stopped split (runtime/ops/AneFfn.cpp), told plainly.
+function aneWhy(ane){
+  const reason=String(ane.reason||'');
+  if(ane.state==='split'||!ANE_STATES[ane.state])return'';
+  const restart='It stays off until the model is restarted from the Splash app.';
+  let what;
+  const losing=reason.match(/([\d.]+) ms on the Neural Engine per (\d+)-row layer against ([\d.]+) ms on the GPU alone/);
+  if(ane.state==='off')what=/lora/i.test(reason)?'The split was never turned on: a LoRA adapter changes the FFN the Neural Engine would run.':reason?`The split was never turned on: ${esc(reason)}.`:'The split was never turned on for this model.';
+  else if(losing){
+    const [,ane_ms,rows,gpu_ms]=losing,slower=Math.round((ane_ms/gpu_ms-1)*100);
+    what=`<b>The engine stopped it by itself</b>: sharing the work with the Neural Engine was slower than the GPU alone (${esc(ane_ms)} ms against ${esc(gpu_ms)} ms per ${esc(rows)}-row layer, ${slower}% slower). The first time this happens the engine pauses the split for a few minutes and then tries again; when the retry is still slower, it stops. Another app using the GPU at the same time is the usual cause: the server log then shows “the GPU was busy with another process’s work”.`;
+  }
+  else if(/not finite/.test(reason))what='<b>The engine stopped it by itself</b>: the Neural Engine returned numbers that were not valid, so its results could not be trusted.';
+  else if(/did not finish|not submitted/.test(reason))what=`<b>The engine stopped it by itself</b>: a GPU command that the split was part of failed (${esc(reason)}).`;
+  else if(/unload|load again/.test(reason))what=`<b>The engine stopped it by itself</b>: its Neural Engine program could not be unloaded or loaded back after the server was idle (${esc(reason)}).`;
+  else what=`<b>The engine stopped it by itself</b>${reason?`: ${esc(reason)}`:''}.`;
+  return `<p class="note">${what}${ane.state==='stopped'?` The GPU now runs the whole prompt step alone. ${restart}`:''}</p>`;
+}
 function chips(snapshot){
   const ane=snapshot.ane||{},rates=snapshot.rates||{series:[],totals:{}},totals=rates.totals,seconds=totals.seconds||0;
   const stateTag=$('anestate');
   stateTag.textContent=ANE_STATES[ane.state]||'';stateTag.style.display=ANE_STATES[ane.state]?'':'none';stateTag.className='state'+(ane.state==='split'?' on':'');stateTag.dataset.tip=esc(ane.reason||'');stateTag.style.cursor=ane.reason?'help':'default';
   const aneOff=ane.state==='off'||ane.state==='stopped',busyShare=ms=>seconds?Math.min(1,ms/1000/seconds):0,percent=share=>Math.round(share*100)+'%';
   const series=[['GPU',point=>point.gpu_prefill+point.gpu_decode,'var(--wt)']];if(!aneOff)series.push(['Neural Engine',point=>point.ane,'var(--aqua)']);
-  markup($('busy')).html=rates.series.length<2?'<p class="empty">Collecting a few seconds…</p>'
-    :`<div class="big">${percent(busyShare((totals.gpu_prefill||0)+(totals.gpu_decode||0)))} <small>GPU</small>${aneOff?` <small>· Neural Engine ${ANE_STATES[ane.state].toLowerCase()}</small>`:` · ${percent(busyShare(totals.ane||0))} <small>Neural Engine</small>`}</div>`+busyChart(snapshot,series);
+  markup($('busy')).html=(rates.series.length<2?'<p class="empty">Collecting a few seconds…</p>'
+    :`<div class="big">${percent(busyShare((totals.gpu_prefill||0)+(totals.gpu_decode||0)))} <small>GPU</small>${aneOff?` <small>· Neural Engine ${ANE_STATES[ane.state].toLowerCase()}</small>`:` · ${percent(busyShare(totals.ane||0))} <small>Neural Engine</small>`}</div>`+busyChart(snapshot,series))+aneWhy(ane);
   const promptTokens=(totals.reused||0)+(totals.computed||0);
   markup($('reuse')).html=promptTokens?`<div class="big">${percent(totals.reused/promptTokens)} <small>came from the cache</small></div><div class="meter"><i style="width:${totals.reused/promptTokens*100}%;background:var(--aqua)" data-tip="Reused from the cache"></i><i style="flex:1;background:var(--wt)" data-tip="Computed"></i></div><div class="fig"><b>${fmt(totals.reused)}</b> reused · <b>${fmt(totals.computed)}</b> computed</div>${reuseEnds(snapshot.reuse_ends)}`
     :'<p class="empty">No prompts in the last minute.</p>';
@@ -540,8 +616,14 @@ function ssd(snapshot){
   $('ssdsum').textContent=`${byteSize(disk.used_bytes)} of ${byteSize(disk.limit_bytes)}${disk.persistent?' · kept across restarts':''}`;
   const other=Math.max(0,disk.used_bytes-disk.kv_bytes-disk.spilled_bytes);
   markup($('disk')).html=[['Prefix KV',disk.kv_bytes,'var(--aqua)'],['Spilled history',disk.spilled_bytes,'var(--wt)'],['States and other',other,'var(--st)']].map(([label,bytes,colour])=>`<div style="width:${bytes/disk.limit_bytes*100}%;background:${colour}" data-tip="${label} · ${byteSize(bytes)}"></div>`).join('');
-  const figures=[[fmt(disk.kv_blocks),'Prefix blocks on SSD'],[fmt(disk.kv_copies),'Copied to SSD'],[fmt(disk.kv_demotions),'Moved out of memory'],[fmt(disk.kv_restores),'Read back'],[disk.token_hit_rate?Math.round(disk.token_hit_rate*100)+'%':'–','Prompt tokens from cache'],[fmt(disk.resource_suspensions),'Suspended for memory']];
-  markup($('moves')).html=figures.map(([value,label])=>`<div><b>${esc(value)}</b><span>${label}</span></div>`).join('');
+  const figures=[
+    [fmt(disk.kv_blocks),'Prefix pages stored now','Pages of prompt KV on the SSD right now, including those kept from earlier runs'],
+    [fmt(disk.kv_copies),'Backed up, still in RAM','Since start: pages written to the SSD while they also stay in memory'],
+    [fmt(disk.kv_demotions),'Moved to SSD to free RAM','Since start: pages written to the SSD and then dropped from memory'],
+    [fmt(disk.kv_restores),'Read back into RAM','Since start: pages loaded from the SSD into memory for a request'],
+    [disk.token_hit_rate?Math.round(disk.token_hit_rate*100)+'%':'–','Prompt tokens from cache','Share of prompt tokens served from the cache instead of computed'],
+    [fmt(disk.resource_suspensions),'Suspended for memory','Since start: times a request was paused until memory was free']];
+  markup($('moves')).html=figures.map(([value,label,tip])=>`<div data-tip="${esc(tip)}"><b>${esc(value)}</b><span>${label}</span></div>`).join('');
   if(ssdLog.length){$('logbox').style.display='';markup($('log')).html=ssdLog.map(entry=>`<li>${esc(entry)}</li>`).join('')}
 }
 const KV_CELL_TEXT={request:id=>`#${esc(id)} (estimated)`,other:()=>'Other pages in use',cache:()=>'Prefix cache',free:()=>'Free'};

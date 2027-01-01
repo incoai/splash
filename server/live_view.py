@@ -102,6 +102,7 @@ class LiveView:
             "ssd": live_status.ssd(status),
             "reuse_ends": live_status.reuse_ends(status),
             "health": live_status.health(status),
+            "governor": live_status.governor(status),
         }
 
     def _describe(self, request, block_tokens, now):

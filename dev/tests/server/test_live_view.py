@@ -406,6 +406,18 @@ class LiveViewTests(unittest.TestCase):
         self.assertEqual(payload["ane"]["share"], golden["ane_ffn"]["share"])
         self.assertEqual(payload["ane"]["ane_ms"], golden["ane_ffn"]["ane_ms"])
 
+    def test_the_golden_status_gives_the_governors_room_and_why_requests_wait(self):
+        golden = json.loads(GOLDEN.read_text())
+        payload = self.view(golden).snapshot()
+        governor, source = payload["governor"], golden["memory_governor"]
+        for field in ("denied_reservations", "limit_bytes", "headroom_bytes", "host_headroom_bytes"):
+            self.assertEqual(governor[field], source[field])
+        self.assertEqual(governor["host_measured"], source["host_measurement_valid"])
+        self.assertEqual(governor["claims_waiting"], source["claims"]["waiting"])
+        admission = golden["admission"]
+        self.assertEqual(payload["admission"]["held_behind_refusal"], admission["held_behind_refusal"])
+        self.assertEqual(payload["admission"]["draining"], admission["draining"])
+
     def test_an_adapter_stays_in_the_targets_weights_as_the_plan_counts_it(self):
         golden = json.loads(GOLDEN.read_text())
         target = golden["memory_plan"]["budget"]["target_weights_bytes"]
