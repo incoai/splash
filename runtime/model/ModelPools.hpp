@@ -6,9 +6,13 @@
 #include "model/ExpertStore.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/QwenState.hpp"
+#include "ops/AneSplit.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <utility>
 
 namespace splash::model {
 
@@ -90,6 +94,34 @@ public:
 
 private:
   QwenStateStorage &states_;
+};
+
+// The Neural Engine split's memory as an elastic pool of one unit. A request may take it from step 6 of the ledger's
+// order on, as the GPU then runs the split's work alone until the unit grows back. A split that stopped gives it back.
+class AneSplitPool final : public ElasticPool {
+public:
+  // `split` is empty until the start set it up; `idle` tells whether the weights are released for idleness, when nothing
+  // is loaded on the Neural Engine.
+  AneSplitPool(const std::unique_ptr<ops::AneSplit> &split, std::function<bool()> idle)
+      : split_(split), idle_(std::move(idle)) {}
+
+  [[nodiscard]] PoolState state() const override {
+    const uint64_t bytes = split_ ? split_->elasticBytes() : 0;
+    const bool gone = !split_ || split_->gaveBack(), stopped = split_ && split_->retired();
+    return {.name = "neural_engine",
+            .currentBytes = gone ? 0 : bytes,
+            .capBytes = stopped ? 0 : bytes,
+            .releaseUnitBytes = !gone && split_->canGiveBack() ? bytes : 0,
+            .growUnitBytes = gone && !stopped && !idle_() ? bytes : 0};
+  }
+  uint64_t release(uint64_t bytes) override { return bytes && split_ ? split_->giveBack() : 0; }
+  metal::AllocationResult grow(const metal::AllocationAdmission &admit) override {
+    return split_ ? split_->takeBack(admit) : metal::AllocationResult{};
+  }
+
+private:
+  const std::unique_ptr<ops::AneSplit> &split_;
+  std::function<bool()> idle_;
 };
 
 } // namespace splash::model

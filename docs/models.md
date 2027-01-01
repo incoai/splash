@@ -762,7 +762,7 @@ What it costs:
 
 - The draft stays the original model's, so an adapter that changes the text a lot
   makes writing slower.
-- An adapter on a dense FFN keeps prompts off the Neural Engine, and one on a
+- An adapter on a dense FFN or a MoE model's mixers keeps that work off the Neural Engine, and one on a
   shared expert can make each token slower.
 - Beside an adapter on Muse Glimmer's attention, pass [`--activations
   bf16`](server.md#activation-precision).

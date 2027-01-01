@@ -61,12 +61,12 @@ struct RuntimeGeometry final {
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
                                             bool shardedSelection = true,
                                             ops::FloatOutput streamElement = ops::FloatOutput::Float32,
-                                            bool joinsExperts = false) {
+                                            bool joinsExperts = false, bool overlapsChunks = false) {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
                 std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
                            model.target),
-                kvFormat, stateFormat, parts, lanes, shardedSelection, streamElement, joinsExperts);
+                kvFormat, stateFormat, parts, lanes, shardedSelection, streamElement, joinsExperts, overlapsChunks);
   }
   // The same, with the cached states in the form `states` holds them.
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
@@ -74,9 +74,9 @@ struct RuntimeGeometry final {
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
                                             bool shardedSelection = true,
                                             ops::FloatOutput streamElement = ops::FloatOutput::Float32,
-                                            bool joinsExperts = false) {
+                                            bool joinsExperts = false, bool overlapsChunks = false) {
     RuntimeGeometry result =
-        from(model, kvFormat, states.format, parts, lanes, shardedSelection, streamElement, joinsExperts);
+        from(model, kvFormat, states.format, parts, lanes, shardedSelection, streamElement, joinsExperts, overlapsChunks);
     result.target.stateLayout.cachedCodes = states.cachedCodes;
     return result;
   }
@@ -87,7 +87,7 @@ struct RuntimeGeometry final {
                                             uint32_t lanes = ExecutionLimits::defaultLanes,
                                             bool shardedSelection = true,
                                             ops::FloatOutput streamElement = ops::FloatOutput::Float32,
-                                            bool joinsExperts = false) {
+                                            bool joinsExperts = false, bool overlapsChunks = false) {
     if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
       throw std::invalid_argument("invalid model runtime lanes");
     if (const std::optional<std::string> refusal = kvFormatRefusal(descriptor, kvFormat))
@@ -105,12 +105,16 @@ struct RuntimeGeometry final {
     result.streamedExperts = parts.experts;
     result.streamedTable = parts.tableRowBytes != 0;
     const bool mixture = result.target.ffnKind == QwenFfnKind::SparseMoe;
+    result.target.overlapsChunks = overlapsChunks;
     if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
       result.target.commandRows = kPrefillGroupChunks * kPrefillRows;
       if (mixture && joinsExperts) result.target.expertRows = SPLASH_PREFILL_EXPERT_ROWS;
     } else if (!mixture) {
       result.prefillChunks = 2;
+    } else if (overlapsChunks) {
+      result.prefillChunks = ops::AneMixers::kChunks;
+      result.target.commandRows = ops::AneMixers::kMaximumRows;
     }
     if (!result.target.valid() || !result.draft.stateLayout().valid() ||
         (parts.kv && !result.target.kvLayout.spillable()) ||
@@ -137,15 +141,18 @@ struct RuntimeGeometry final {
   }
 };
 
-// What one prefill command may hold; the Neural Engine split takes commands from `aneFfnRows` rows, 0 without it.
-[[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t aneFfnRows) noexcept {
+// What one prefill command may hold; the Neural Engine split takes commands from `splitRows` rows, 0 without it, and
+// overlaps the chunks of up to `overlapRows`.
+[[nodiscard]] inline CommandLimits commandLimits(const RuntimeGeometry &geometry, uint32_t splitRows,
+                                                 uint32_t overlapRows = kPrefillRows) noexcept {
   return {.commandRows = geometry.target.commandRows,
           .layers = geometry.target.layers,
           // The chunks of streamed experts' commands lead only over scratch of their own.
           .tableLayer = geometry.streamedTable && (geometry.target.joinsExperts() || !geometry.streamedExperts)
                             ? geometry.target.pleLayer
                             : 0,
-          .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
+          .minimumUnitRows = splitRows ? splitRows : 1u,
+          .overlapRows = overlapRows,
           .lanes = geometry.target.lanes,
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
           .streamsWeights = geometry.streamedExperts,
@@ -490,8 +497,13 @@ public:
         base_(backend.allocateBuffer(layout_.bytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, geometry.target, prefillTargetRows(geometry, operators)),
         tensors_(backend, base_, layout_, geometry.prefillChunks, prefillGroupTensor) {
-    if (geometry.prefillChunks > 1)
-      groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
+    // Empty for a target whose lanes pass no such states on.
+    const uint64_t bytes = geometry.target.stateLayout.groupCellBytes();
+    for (uint32_t boundary = 0; boundary + 1 < geometry.prefillChunks; ++boundary)
+      groupCells_.push_back(groupCellBuffers(
+          backend,
+          bytes ? backend.view(get(PrefillTensor::GroupCell), boundary * alignUp(bytes), bytes) : metal::MetalBuffer{},
+          geometry.target.stateLayout));
     writeConstants(geometry);
   }
 
@@ -527,9 +539,10 @@ public:
       return {};
     return backend.view(base_, target.carriedBytes + slot * bytes, bytes);
   }
-  // Null without groups. It has no recurrent states: those lie in the lane's next cell.
-  [[nodiscard]] const GdnParityBuffers *groupCell() const noexcept {
-    return groupCell_ ? &*groupCell_ : nullptr;
+  // For the states a lane passes on from chunk `chunk` to the next; null without groups. It has no recurrent states:
+  // those lie in the lane's next cell.
+  [[nodiscard]] const GdnParityBuffers *groupCell(uint32_t chunk) const noexcept {
+    return chunk < groupCells_.size() ? &groupCells_[chunk] : nullptr;
   }
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
   [[nodiscard]] uint64_t bytes() const noexcept { return layout_.bytes; }
@@ -539,7 +552,7 @@ private:
   metal::MetalBuffer base_;
   TargetArena target_;
   ArenaTensors<PrefillTensor> tensors_;
-  std::optional<GdnParityBuffers> groupCell_;
+  std::vector<GdnParityBuffers> groupCells_;
 };
 
 // A decode step's own tensors, beside the target step tensors: per row of the step (decodeRowTensor) or per lane.

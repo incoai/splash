@@ -105,6 +105,29 @@ bool Projection::takesPlaneViews() const noexcept {
   return !planeInputs_ && segments.size() == 1 && segments.front().layout == QuantizedSegment::Layout::Planes && !rotation;
 }
 
+Projection Projection::columnsFrom(const metal::MetalBackend &backend, uint32_t first) const {
+  if (planeInputs_ || isTrellis())
+    throw std::invalid_argument("a view of the last columns takes a projection of plane or plain segments, not a view");
+  Projection result = *this;
+  result.lora = {};
+  result.weights_.segments.clear();
+  for (const QuantizedSegment &segment : weights_.segments) {
+    if (segment.columnOffset + segment.outputSize <= first) continue;
+    QuantizedSegment rest = segment;
+    if (segment.columnOffset < first) {
+      const uint32_t before = first - segment.columnOffset;
+      rest.columnOffset = 0;
+      rest = Projection(segment.outputSize, inputSize, {{rest}})
+                 .rows(backend, {{before, segment.outputSize - before}})
+                 .weights_.segments.front();
+      rest.columnOffset = first;
+    }
+    result.weights_.segments.push_back(std::move(rest));
+  }
+  if (result.weights_.segments.empty()) throw std::invalid_argument("a view of the last columns holds no segment's");
+  return result;
+}
+
 // Every plane holds its rows in tiles of QUANT_TILE_ROWS in order, so the rows of whole tiles are one range of each.
 Projection Projection::rows(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const {
   if (weights_.segments.size() != 1 || planeInputs_)
@@ -120,9 +143,10 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   ProjectionLora update = lora;
   update.segments.clear();
   uint32_t columns = 0;
+  // Plain rows lie one by one, but the kernels take a tile of them.
+  const uint32_t tile = tensor.isFloat() ? GGUF_FLOAT_COLUMNS : QUANT_TILE_ROWS;
   for (const RowRange range : ranges) {
-    if (range.first % QUANT_TILE_ROWS || range.count % QUANT_TILE_ROWS ||
-        uint64_t{range.first} + range.count > tensor.outputSize)
+    if (range.first % tile || range.count % tile || uint64_t{range.first} + range.count > tensor.outputSize)
       throw std::invalid_argument("a view of rows takes whole QUANT_TILE_ROWS tiles of the tensor's rows");
     if (!range.count) continue;
     QuantizedSegment segment;

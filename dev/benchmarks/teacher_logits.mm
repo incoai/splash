@@ -3,7 +3,7 @@
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
 //                  [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--activations auto|bf16]
 //                  [--weights original|auto] [--expert-memory auto|off|SIZE] [--ple-memory auto|off|SIZE]
-//                  [--captures yes] [--draft yes] [--captured-rows FILE]
+//                  [--captures yes] [--draft yes] [--captured-rows FILE] [--ane on] [--command-rows N]
 //
 // TOKENS holds little-endian uint32 ids, read as they are. Each window prefills ids [0, END - ROWS) and decodes ROWS
 // positions through the verify, which a thinking budget of no tokens forces to the true ids.
@@ -11,6 +11,8 @@
 // --captures yes, OUTPUT-END.captures.f32: of a prefill of one chunk, the fp32 rows of each layer the draft reads.
 // --draft yes, OUTPUT-END.draft.json: the first decode cycle's lattice (RuntimeInstrumentation::lastDraftLattice).
 // --captured-rows FILE: the draft reads FILE's rows, as --captures yes writes them, in place of its target's.
+// --ane on: the mixers' Neural Engine split takes part in the prefill, from its least rows.
+// --command-rows N: a prefill command holds at most N rows, as beside decoding lanes, which rounds in other ways.
 
 #include "Bfloat16.hpp"
 #include "Sweep.hpp"
@@ -22,6 +24,7 @@
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
 #include "model/SsdReaders.hpp"
+#include "ops/AneMixers.hpp"
 #include "ops/PageStorage.hpp"
 #include "tools/LoadOptions.hpp"
 
@@ -35,9 +38,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -145,7 +151,7 @@ void writeDraftLattice(const model::Runtime &executor, const std::string &path, 
 // One window on state lane 0, which the request leaves free.
 void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Window window, uint64_t id,
                std::span<const uint32_t> pages, std::span<const std::vector<uint32_t>> windowTables,
-               uint32_t vocabulary, const std::string &output, uint32_t captureWidth, bool draft) {
+               uint32_t vocabulary, const std::string &output, uint32_t captureWidth, bool draft, uint32_t commandRows) {
   const uint32_t start = window.end - window.rows;
   const std::span<const uint32_t> prompt = tokens.first(start);
   const std::span<const uint32_t> forced = tokens.subspan(start, window.rows + 1);
@@ -163,7 +169,7 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
 
   WindowLogits logits(window.rows + 1, vocabulary);
   const auto started = std::chrono::steady_clock::now();
-  const uint32_t chunk = executor.commandLimits().commandRows;
+  const uint32_t chunk = std::min(executor.commandLimits().commandRows, commandRows);
   for (uint32_t offset = 0; offset < start;) {
     const uint32_t count = std::min(chunk, start - offset);
     BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, count, offset}}, .decodeStage = DecodeStage::Regular};
@@ -237,11 +243,12 @@ int main(int argc, char **argv) {
                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
                      "[--ple-memory auto|off|SIZE] "
                      "[--captures yes] "
-                     "[--draft yes] [--captured-rows FILE]\n";
+                     "[--draft yes] [--captured-rows FILE] [--ane on] [--command-rows N]\n";
         return 2;
       }
       std::vector<Window> windows;
-      bool captures = false, draft = false;
+      bool captures = false, draft = false, ane = false;
+      uint32_t commandRows = std::numeric_limits<uint32_t>::max();
       std::optional<std::string> capturedRows;
       std::optional<ops::Int8Activations> int8Activations;
       kv::Format format = kv::Format::Int8;
@@ -257,6 +264,11 @@ int main(int argc, char **argv) {
           windows.push_back(parseWindow(value));
         else if (option == "--captured-rows")
           capturedRows = value;
+        else if (option == "--ane") {
+          if (value != "on") throw std::invalid_argument("--ane takes on");
+          ane = true;
+        } else if (option == "--command-rows")
+          commandRows = benchmark::parseCount(value, 1, UINT32_MAX, option);
         else if (option == "--captures" || option == "--draft") {
           if (value != "yes")
             throw std::invalid_argument(std::string(option) + " takes yes");
@@ -332,6 +344,13 @@ int main(int argc, char **argv) {
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = model::VerifyRows::All;
       context.joinsExperts = tools::servedJoinsExperts(operators);
+      std::unique_ptr<ops::AneMixers> split;
+      if (ane) {
+        split = std::make_unique<ops::AneMixers>(backend, model::aneMixerInputs(model), ops::AneMixers::kMinimumRows,
+                                                 std::function<bool()>{}, model::aneMixerOutputs(model));
+        context.aneSplit = split.get();
+        context.overlapsChunks = true;
+      }
       model::Runtime executor(context);
       model::RuntimeInstrumentation::captureTargetLogits(executor, true);
 
@@ -368,7 +387,7 @@ int main(int argc, char **argv) {
       model::RuntimeInstrumentation::replaceCapturedRows(executor, replacedRows);
       for (size_t index = 0; index < windows.size(); ++index)
         runWindow(executor, tokens, windows[index], index + 1, pageTable, windowTables, vocabulary, argv[4],
-                  captures ? rowWidth : 0, draft);
+                  captures ? rowWidth : 0, draft, commandRows);
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "teacher-logits: " << error.what() << '\n';

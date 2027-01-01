@@ -75,7 +75,9 @@ uint64_t keyFixedBytes(const QwenTargetGeometry &g, bool decode) {
 
 // `pleRowBytes` is zero for a table in memory. A looped layout's tensors come last, so that the others do not move.
 std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, bool decode, bool looped) {
-  const bool own = !decode && g.joinsExperts();
+  // Chunks that overlap end their turns with nothing pending but the weights of the mixer that comes next, and the
+  // columns of a mixer's output that the GPU computed beside the Neural Engine.
+  const bool own = !decode && g.joinsExperts(), ownsRows = own || (!decode && g.overlapsChunks);
   const bool transient = !decode;
   const uint64_t stream = bytesFor<uint16_t>(g.streamWidth());
   const uint64_t scores = decode ? bytesFor<float>(uint64_t{g.stepRows()} * scoreStride(g)) : prefillScoreBytes(g);
@@ -83,11 +85,11 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
   std::vector<Tensor> result{
       {&Qwen4Scratch::streams, g.streamRowBytes(), 0, true},
       {&Qwen4Scratch::low, bytesFor<uint16_t>(g.hyperRank), 0, false},
-      {&Qwen4Scratch::weights, bytesFor<float>(g.hyperConnections), 0, own},
+      {&Qwen4Scratch::weights, bytesFor<float>(g.hyperConnections), 0, ownsRows},
       {&Qwen4Scratch::ffnWeights, bytesFor<float>(g.hyperConnections), 0, true},
       {&Qwen4Scratch::normPartials, 0, ops::HyperNormScratch::kPartialsBytes, false},
       {&Qwen4Scratch::normCounters, 0, ops::HyperNormScratch::kCountersBytes, false},
-      {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, own},
+      {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, ownsRows},
       {&Qwen4Scratch::ffnBranch, bytesFor<uint16_t>(g.hiddenSize), 0, own},
       {&Qwen4Scratch::pleIndices, bytesFor<uint32_t>(g.pleHeads()), 0, true},
       {&Qwen4Scratch::indexerQuery, bytesFor<float>(kIndexWidth), 0, false, transient},
@@ -117,8 +119,8 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       result.push_back({&Qwen4Scratch::qsaSelectScratch, ops::BlockIndexer::selectScratchRowBytes(), 0, false});
   }
   if (pleRowBytes) {
-    result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, own});
-    result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, own});
+    result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, ownsRows});
+    result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, ownsRows});
     if (!decode) {
       result.push_back({&Qwen4Scratch::leadRows, 0, bytesFor<SplashLaneRows>(2), false});
       result.push_back({&Qwen4Scratch::leadState, 0, g.stateLayout.groupCellBytes(), false});

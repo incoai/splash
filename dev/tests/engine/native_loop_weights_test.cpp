@@ -565,6 +565,28 @@ TEST(EachReleaseLogsOnce) {
           "a release request did not log itself once");
 }
 
+// The loop runs the config's work before a wait and wakes for whichever is due first, its own or that work's.
+TEST(PrepareWaitTakesTheEarlierWakeUp) {
+  std::optional<double> due;
+  uint32_t ran = 0;
+  engine::NativeLoopConfig config;
+  config.engine.maxContext = 1024;
+  config.beforeWait = [&] { return ++ran, due; };
+  LoopFixture fixture(config);
+  engine::NativeRuntime &loop = fixture.loop;
+  loop.announceReady(protocol::peer::kTestReady);
+  require(!loop.prepareWait() && ran == 1, "a loop with nothing due wakes up");
+  due = 700.0;
+  require(loop.prepareWait() == 700.0, "the config's work wakes no idle loop");
+  require(loop.receive(protocol::peer::serialize(request(1, 64))), "the request failed");
+  const std::optional<double> own = loop.millisecondsUntilNextWakeup();
+  require(own.has_value(), "a request with a deadline wakes no loop");
+  due = *own + 1.0;
+  require(loop.prepareWait() == own, "the loop sleeps past its own wake-up");
+  due = *own - 1.0;
+  require(loop.prepareWait() == due, "the loop sleeps past the config's work");
+}
+
 // The loop reports that it holds requests from the first it takes to the end
 // of its last, the span the process keeps the Mac from idle sleep for.
 TEST(HoldingRequestsSpansFirstToLastRequest) {

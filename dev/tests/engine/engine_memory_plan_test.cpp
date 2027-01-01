@@ -363,6 +363,23 @@ TEST(NeuralEngineSplitIsBudgeted) {
           "the split is missing from the memory plan status");
 }
 
+// The prefill scratch of two chunks that take turns, planned once however often the plan is made.
+TEST(OverlappedChunksAreBudgeted) {
+  const EngineMemoryPlan without = test::requireMemoryPlan(device(), model());
+  ModelMemoryProfile overlapped = model();
+  const uint64_t scratch = 96 * kMiB;
+  overlapped.footprint.runtime.overlapBytes = scratch;
+  require(test::requireMemoryPlan(device(), overlapped).breakdown().fixedRuntimeBytes ==
+              without.breakdown().fixedRuntimeBytes,
+          "chunks that take no turns were given scratch");
+  overlapped.footprint.runtime.overlapChunks();
+  overlapped.footprint.runtime.overlapChunks();
+  const EngineMemoryPlan with = test::requireMemoryPlan(device(), overlapped);
+  require(with.breakdown().fixedRuntimeBytes == without.breakdown().fixedRuntimeBytes + scratch &&
+              with.maximumContextTokens() <= without.maximumContextTokens(),
+          "the overlapped chunks' scratch was not planned once as fixed runtime memory");
+}
+
 // Host memory, which the KV cache gives up.
 TEST(StreamedTableIsBudgeted) {
   const EngineMemoryPlan without = test::requireMemoryPlan(device(), model());

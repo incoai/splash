@@ -86,6 +86,11 @@ public:
     dispatch.addresses = {nextIndex(dispatch), std::move(buffers), writes};
   }
 
+  // Puts the last dispatch into an encoder apart from the others', shared with those set apart right before it. An
+  // encoder runs its dispatches one after another, but two that share no buffer may overlap, so work that depends on
+  // nothing earlier runs beside it.
+  void apart() { last().apart = true; }
+
   // Specializes the last dispatch's pipeline, further at each call; indices below the highest that are not named are 0.
   struct FunctionConstant {
     uint32_t index;

@@ -161,7 +161,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
 std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometry &geometry,
                                                             const ops::ExecutionPlans &operators) {
   std::array<uint64_t, prefillTensorCount> result = prefillTensorBytes(geometry, operators, kPrefillRows);
-  // A prefill group's tensors hold every chunk's rows, each chunk aligned, and its chain has a scratch cell.
+  // A prefill group's tensors hold every chunk's rows, each chunk aligned, and a scratch cell between each two.
   if (geometry.prefillChunks > 1) {
     const std::array<uint64_t, prefillTensorCount> each =
         prefillTensorBytes(geometry, operators, geometry.target.commandRows / geometry.prefillChunks);
@@ -169,7 +169,7 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
       if (result[index] && prefillGroupTensor(static_cast<PrefillTensor>(index)))
         result[index] = alignUp(each[index]) * geometry.prefillChunks;
     result[static_cast<uint32_t>(PrefillTensor::GroupCell)] =
-        geometry.target.stateLayout.groupCellBytes();
+        (geometry.prefillChunks - 1) * alignUp(geometry.target.stateLayout.groupCellBytes());
   }
   return result;
 }

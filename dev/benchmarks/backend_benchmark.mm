@@ -820,12 +820,12 @@ double parseShortIdle(std::string_view value) {
   return seconds;
 }
 
-// --ane-ffn-share: the prefill FFN's Neural Engine share, in [0, 1).
+// --ane-ffn-share: the Neural Engine's share of the prefill's FFNs, below 1, or of a MoE target's mixers, 1.
 double parseAneFfnShare(std::string_view value) {
   double share = 0.0;
   const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), share);
-  if (error != std::errc{} || end != value.data() + value.size() || !(share >= 0.0 && share < 1.0))
-    throw std::invalid_argument("--ane-ffn-share takes a share in [0, 1)");
+  if (error != std::errc{} || end != value.data() + value.size() || !(share >= 0.0 && share <= 1.0))
+    throw std::invalid_argument("--ane-ffn-share takes a share from 0 to 1");
   return share;
 }
 
@@ -1090,7 +1090,7 @@ int main(int argc, char **argv) {
     config.modelRoot = std::filesystem::path(argv[2]);
     config.model = model::servedFor(model::inspectModelRoot(config.modelRoot), maxContext);
     config.buildId = SPLASH_BUILD_ID;
-    config.aneFfn = engine::AneFfnSetting::fromGiven(aneFfnShare, aneFfnMinimumRows);
+    config.aneFfn = engine::AneSplitSetting::fromGiven(aneFfnShare, aneFfnMinimumRows);
     config.aneFfn.recalibrate = recalibrateAne;
     config.int8Activations = int8Activations;
     config.weights = weights;
@@ -1144,8 +1144,8 @@ int main(int argc, char **argv) {
     // driver and is destroyed before the bootstrap owner/model/shared cache.
     auto *resources = &bootstrap->resources();
     // The Neural Engine split startup calibrated, or the one given.
-    const double ranAneFfnShare = resources->aneFfnShare();
-    const uint32_t ranAneFfnMinimumRows = resources->aneFfnMinimumRows();
+    const double ranAneFfnShare = resources->aneSplitShare();
+    const uint32_t ranAneFfnMinimumRows = resources->aneSplitMinimumRows();
     auto *executor = &bootstrap->modelRuntime();
     const auto &cacheIdentity = resources->cacheIdentity();
     json::Writer writer;
@@ -1695,12 +1695,12 @@ int main(int argc, char **argv) {
                 << value.aggregateGpuTokensPerSecond << '}';
     }
     // The context the engine served, the automatic one whatever split the
-    // round ran (engine::AneFfnOutcome::context) unless --max-context gave
+    // round ran (engine::AneSplitOutcome::context) unless --max-context gave
     // it, and the one its memory plan holds without the Neural Engine split,
     // and its elastic state/KV budget and the split's.
     const engine::EngineMemoryBreakdown &plan = resources->memoryPlan().breakdown();
     std::cout << "]},\"max_context_tokens\":" << engineConfig.maxContext
-              << ",\"no_ane_context_tokens\":" << resources->aneFfnOutcome().contextWithout
+              << ",\"no_ane_context_tokens\":" << resources->aneSplitOutcome().contextWithout
               << ",\"dynamic_budget_bytes\":" << plan.dynamicBudgetBytes
               << ",\"ane_ffn_bytes\":" << plan.aneFfnBytes
               << ",\"skipped_context_lengths\":[";

@@ -373,13 +373,14 @@ StatusInputs representativeStatus() {
   executorTelemetry.verifyBudget = true;
   executorTelemetry.stepResidualMilliseconds[0] = 0.75;
   executorTelemetry.stepResidualMilliseconds[3] = -1.25;
-  const AneFfnSnapshot aneFfn{AneFfnSnapshot::State::Stopped,
+  const AneSplitSnapshot aneFfn{AneSplitSnapshot::State::Stopped,
                               "an evaluation did not complete within 2 s",
                               0.235,
                               1037,
                               12,
                               768,
-                              10752.5};
+                              10752.5,
+                              "ffn"};
   const ResourceWaitSnapshot wait{.memory = 2, .concurrency = 1, .heldBehindRefusal = 4,
                                   .restoring = 1, .suspended = 1,
                                   .oldestWaitMilliseconds = 1250.0, .draining = true};
@@ -511,8 +512,8 @@ std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   spilling.sample.kvSpill->blockCache.reset();
   spilling.sample.kvSpill->historyStream.reset();
   spilling.sample.engine.activeRequests[1].kvMode = engine::KvMode::Spill;
-  spilling.sample.aneFfn = {AneFfnSnapshot::State::Split, "at share 0.41 for chunks of 640 rows or more", 0.41, 640, 3,
-                     192, 1234.5};
+  spilling.sample.aneFfn = {AneSplitSnapshot::State::Split, "at share 0.41 for chunks of 640 rows or more", 0.41, 640, 3,
+                     192, 1234.5, "ffn"};
   spilling.sample.engine.resources.kvTier.writesGated = engine::DiskWritesGate::Closed;
   spilling.warmup.decodeBatches[2] = WarmupStepStatus::MemoryLimited;
   spilling.warmup.decodeBatches[3] = WarmupStepStatus::MemoryLimited;
@@ -1020,34 +1021,34 @@ void testStreamedTableStatus() {
 // the chunks the GPU ran again.
 void testAneFfnStatus() {
   const auto memoryPlan = plan();
-  const auto status = [&](const AneFfnSnapshot &split, uint64_t reruns) {
+  const auto status = [&](const AneSplitSnapshot &split, uint64_t reruns) {
     model::ModelTelemetry telemetry;
     telemetry.aneFfnReruns = reruns;
     return statusOf(memoryPlan, {.telemetry = telemetry, .aneFfn = split});
   };
   require(status({.reason = "as given"}, 0)
-                  .find("\"ane_ffn\":{\"state\":\"off\",\"share\":0,\"minimum_rows\":0,"
+                  .find("\"ane_ffn\":{\"state\":\"off\",\"work\":\"\",\"share\":0,\"minimum_rows\":0,"
                         "\"reason\":\"as given\",\"split_commands\":0,\"reruns\":0,\"ane_ms\":0,"
                         "\"evaluations\":0},\"kv\":") != std::string::npos,
           "a split the start left off is missing or inaccurate");
-  require(status({AneFfnSnapshot::State::Split, "at share 0.41 for chunks of 640 rows or more", 0.41, 640, 3,
-                  192, 1234.5},
+  require(status({AneSplitSnapshot::State::Split, "at share 0.41 for chunks of 640 rows or more", 0.41, 640, 3,
+                  192, 1234.5, "mixers"},
                  0)
-                  .find("\"ane_ffn\":{\"state\":\"split\",\"share\":0.41,\"minimum_rows\":640,"
+                  .find("\"ane_ffn\":{\"state\":\"split\",\"work\":\"mixers\",\"share\":0.41,\"minimum_rows\":640,"
                         "\"reason\":\"at share 0.41 for chunks of 640 rows or more\",\"split_commands\":3,"
                         "\"reruns\":0,\"ane_ms\":1234.5,\"evaluations\":192}") != std::string::npos,
           "a split that serves is missing or inaccurate");
-  require(status({AneFfnSnapshot::State::Stopped,
+  require(status({AneSplitSnapshot::State::Stopped,
                   "losing to the GPU alone (19.4 ms on the Neural Engine per 2048-row layer against 19.0 ms "
                   "on the GPU alone)",
-                  0.26, 1037, 8, 512, 9932.8},
+                  0.26, 1037, 8, 512, 9932.8, "ffn"},
                  0)
-                  .find("\"state\":\"stopped\",\"share\":0.26,\"minimum_rows\":1037,\"reason\":\"losing "
+                  .find("\"state\":\"stopped\",\"work\":\"ffn\",\"share\":0.26,\"minimum_rows\":1037,\"reason\":\"losing "
                         "to the GPU alone (19.4 ms on the Neural Engine per 2048-row layer against 19.0 ms on the "
                         "GPU alone)\",\"split_commands\":8,\"reruns\":0,\"ane_ms\":9932.8,"
                         "\"evaluations\":512}") != std::string::npos,
           "a split the breaker stopped is missing or inaccurate");
-  require(status({AneFfnSnapshot::State::Stopped, "an evaluation failed", 0.26, 1037, 2, 128, 100.0}, 1)
+  require(status({AneSplitSnapshot::State::Stopped, "an evaluation failed", 0.26, 1037, 2, 128, 100.0}, 1)
                   .find("\"reason\":\"an evaluation failed\",\"split_commands\":2,\"reruns\":1,") !=
               std::string::npos,
           "a split that failed lost its rerun");

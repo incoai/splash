@@ -250,8 +250,9 @@ public:
     uint32_t first = 0;
     uint32_t count = 0;
   };
-  // Views of a projection of one tensor: whole QUANT_TILE_ROWS tiles of its rows, which become its output columns,
-  // or the leading inputs of every row, without LoRA: the caller must add that update over all inputs.
+  // Views of a projection of one tensor: whole tiles of its rows, QUANT_TILE_ROWS of planes or GGUF_FLOAT_COLUMNS of
+  // plain rows, which become its output columns, or the leading inputs of every row, without LoRA: the caller must add
+  // that update over all inputs.
   [[nodiscard]] Projection rows(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const;
   [[nodiscard]] Projection leadingInputs(uint32_t inputs) const;
   // Reads split planes by their leading bits alone.
@@ -268,6 +269,9 @@ public:
     result.lora = {};
     return result;
   }
+  // The columns from `first` on, at their own places in rows of the whole width, without the LoRA update. `first` may
+  // cut a segment, at a tile of its rows.
+  [[nodiscard]] Projection columnsFrom(const metal::MetalBackend &backend, uint32_t first) const;
   // Whether leadingInputs() takes it: one unrotated quantized tensor, not itself a view.
   [[nodiscard]] bool takesPlaneViews() const noexcept;
   // The inputs a row of the planes holds if the projection reads only the first of them, else 0.

@@ -18,7 +18,7 @@ constexpr double kMinimumGain = 0.05;
 // How much longer than the GPU's alone a chunk's split layer may take: about the spread of its timings.
 constexpr double kChunkNoise = 0.02;
 // Renumbered when a Calibration's fields change.
-constexpr std::string_view kCalibrationTag = "ane-ffn-calibration-5";
+constexpr std::string_view kCalibrationTag = "ane-ffn-calibration-6";
 
 // Infinite where no function holds `rows` rows.
 double functionLayer(const ChunkTimings &timings, uint32_t rows) {
@@ -171,7 +171,8 @@ std::string Calibration::text() const {
   std::ostringstream text;
   text << std::setprecision(9) << kCalibrationTag << ' ' << aneUnits << ' ' << minimumRows;
   for (const ChunkTimings::Gpu &point : gpu) text << ' ' << point.rows << ' ' << point.milliseconds;
-  text << ' ' << refusals << ' ' << twoStepUnits << ' ' << mixer << ' ' << alone << ' ' << verified;
+  text << ' ' << refusals << ' ' << twoStepUnits << ' ' << mixer << ' ' << alone << ' ' << verified << ' '
+       << outputRows << ' ' << share;
   return text.str();
 }
 
@@ -184,16 +185,16 @@ std::optional<Calibration> Calibration::parse(std::string_view text) {
   in >> tag >> calibration.aneUnits >> calibration.minimumRows;
   for (ChunkTimings::Gpu &point : calibration.gpu) in >> point.rows >> point.milliseconds;
   in >> calibration.refusals >> calibration.twoStepUnits >> calibration.mixer >> calibration.alone >>
-      calibration.verified;
+      calibration.verified >> calibration.outputRows >> calibration.share;
   std::string rest;
   if (!in || tag != kCalibrationTag || (in >> rest) || calibration.refusals > kRefusals) return std::nullopt;
   const auto &[low, high] = calibration.gpu;
   const auto usableMilliseconds = [](double value) { return value > 0.0 && std::isfinite(value); };
   if (!calibration.aneUnits)
-    return calibration.minimumRows || calibration.twoStepUnits || !calibration.refusals
+    return calibration.minimumRows || calibration.twoStepUnits || calibration.outputRows || !calibration.refusals
                ? std::nullopt
                : std::optional(Calibration{.refusals = calibration.refusals});
-  if (calibration.refusals == kRefusals) return std::nullopt;
+  if (calibration.refusals == kRefusals || !(calibration.share > 0.0 && calibration.share <= 1.0)) return std::nullopt;
   if ((!calibration.minimumRows && !calibration.twoStepUnits) || !(low.rows < high.rows) ||
       !usableMilliseconds(low.milliseconds) || !usableMilliseconds(high.milliseconds) ||
       !usableMilliseconds(calibration.alone) || !usableMilliseconds(calibration.verified) ||

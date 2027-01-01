@@ -31,7 +31,7 @@ namespace metal {
 class MetalBuffer;
 } // namespace metal
 namespace ops {
-class AneFfn;
+class AneSplit;
 struct PrefillFfnBuffers;
 } // namespace ops
 
@@ -633,7 +633,6 @@ static_assert(ExecutionLimits::maximumStepRows >= ExecutionLimits::maximumBatchW
 // How a prefill command's lanes fill its chunks one after another; `rows` includes those a chunk leaves empty.
 struct ChunkFill final {
   uint64_t rows = 0;
-  uint32_t lanesPastChunk = 0;  // one at most: a group has one scratch cell for the state between a lane's parts
   void add(uint32_t laneRows) noexcept {
     constexpr uint64_t chunk = ExecutionLimits::prefillTokenBudget;
     if (!laneRows)
@@ -641,7 +640,6 @@ struct ChunkFill final {
     const auto room = static_cast<uint32_t>(chunk - rows % chunk);
     if (laneRows > room)
       rows += room - chunkPartRows(room, laneRows);
-    lanesPastChunk += rows / chunk != (rows + laneRows - 1) / chunk;
     rows += laneRows;
   }
 };
@@ -671,8 +669,6 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   }
   if (fill.rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
-  if (fill.lanesPastChunk > 1)
-    return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)
     return "a prefill command streams the history of more lanes than the runtime reads";
   return std::nullopt;
@@ -700,12 +696,18 @@ struct ModelMemoryPlan final {
   uint64_t joinedExpertBytes = 0;
   // The part of the plan's bytes for states and K/V that the scratch may take: one in this many.
   uint32_t joinedPart = 32;
+  // Whether a command's chunks may take turns beside the Neural Engine, and the prefill scratch for it.
+  bool overlapsChunks = false;
+  uint64_t overlapBytes = 0;
 
   // Takes or gives back the scratch to fit the context a plan holds; true means that the plan must be made again.
   // `askedTokens` is zero for the automatic context.
   bool holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens);
   // Of `kvBytes`, the plan's for states and K/V. True means that the plan must be made again.
   bool joinExperts(uint64_t kvBytes);
+  void overlapChunks() noexcept {
+    if (!std::exchange(overlapsChunks, true)) sharedPrefillPlannedAllocatedBytes += overlapBytes;
+  }
   // `requestedTokens` is zero for the automatic context.
   [[nodiscard]] static bool plannedWithShardedSelection(uint32_t requestedTokens);
 };
@@ -930,13 +932,27 @@ public:
   [[nodiscard]] virtual ModelMemoryActual actualRuntimeMemory() const = 0;
   [[nodiscard]] virtual ModelTelemetry telemetry() const noexcept = 0;
   // Set between commands only; it changes commandLimits(). Null for the GPU alone.
-  virtual void setAneFfn(ops::AneFfn *split) { static_cast<void>(split); }
+  virtual void setAneSplit(ops::AneSplit *split) { static_cast<void>(split); }
   // Runs `use` between commands on prefill buffers it may overwrite. Throws if the runtime has none.
   using PrefillFfnUse =
       std::function<void(const ops::PrefillFfnBuffers &, const std::array<metal::MetalBuffer, 2> &)>;
   virtual void withPrefillFfn(const PrefillFfnUse &use) {
     static_cast<void>(use);
     throw std::logic_error("the runtime has no prefill buffers of a dense FFN");
+  }
+  // Lends a full chunk's normalized rows and the widest of its mixers' projections, with their scratch.
+  using PrefillMixerUse =
+      std::function<void(const metal::MetalBuffer &normalized, const metal::MetalBuffer &projected,
+                         const ops::LinearScratch &scratch)>;
+  virtual void withPrefillMixer(const PrefillMixerUse &use) {
+    static_cast<void>(use);
+    throw std::logic_error("the runtime has no prefill buffers of a mixer");
+  }
+  // The GPU's milliseconds over a command of `rows` rows in the first `layers` layers, with `split` or, for null, alone.
+  // Between commands; it keeps nothing. Throws if the split's work fails.
+  [[nodiscard]] virtual double timePrefill(uint32_t rows, uint32_t layers, ops::AneSplit *split) {
+    static_cast<void>(rows), static_cast<void>(layers), static_cast<void>(split);
+    throw std::logic_error("the runtime times no prefill");
   }
 };
 

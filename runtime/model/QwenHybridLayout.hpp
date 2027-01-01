@@ -103,6 +103,9 @@ struct QwenTargetDimensions {
   QwenFfnKind ffnKind = QwenFfnKind::Dense;
   // Without a post norm. False holds the residual stream in fp32 (residualElement).
   bool ffnEndsOnResidual = true;
+  // Whether chunks take turns at the layers of a MoE target while the Neural Engine projects their mixers' rows; a
+  // family says so once the overlap test ran its target. A dense target's Neural Engine takes a part of its FFN instead.
+  bool overlapsMixers = false;
   uint32_t intermediateSize = 0;
   // The shared expert is sharedExpertSlices routed experts wide, zero for none. expertSelectionBias
   // ranks by score plus bias. Softcaps are c tanh(x / c), zero for none.
