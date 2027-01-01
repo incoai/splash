@@ -751,6 +751,11 @@ multi-token prediction heads. The whole adapter is refused for
   original model first. `gaussian`, `eva`, `orthogonal`, `mica` and `nora` load,
   and so does an adapter of selected layers (`layers_to_transform`).
 
+A nonempty `target_parameters` list in `adapter_config.json` also rules out the
+whole adapter. For example, an adapter that targets the routed experts'
+`mlp.experts.down_proj` weights cannot load even if its `target_modules` include
+`lm_head`.
+
 `rank_pattern` and `alpha_pattern` override `r` and `lora_alpha` for the modules
 whose name ends in the key, such as `linear_attn.out_proj`; two keys that disagree
 on a module are refused. A module is named `layers.N.`, `model.layers.N.` or
