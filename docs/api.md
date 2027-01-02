@@ -427,9 +427,10 @@ Which calls are returned, in every dialect:
   that your client can say so and the model go on;
 - streaming, a call streams as the model writes it, once its arguments begin;
   where the model writes them as
-  JSON (Inkling) at their first non-space character, `{`: arguments that begin
-  otherwise make the call its text; Mistral 5's, which nothing closes, comes whole once
-  the next one opens or the output ends, and what follows its JSON object is text;
+  JSON (Inkling, Mistral 5) at their first non-space character, `{`: arguments
+  that begin otherwise make the call its text; Mistral 5's, which nothing closes,
+  ends at its object's closing `}`, the next call or the output's end, and what
+  follows is text;
 - not streaming, a call is returned once it closes, if its arguments read as a
   JSON object; otherwise it is the text the model wrote;
 - text after a call stays content, and a parameter written twice keeps its first
@@ -444,8 +445,8 @@ When a call does not end as a call:
 | cut by a stop sequence | as above; `stop` | call left out; `stop` | as above; `stop_sequence` | block left out; `stop_sequence` | `function_call` item `incomplete`; response `completed` | item left out; `completed` |
 | arguments not JSON at the close (model-written JSON) | call as sent; `tool_calls` | text; `stop` | `tool_use` as sent; `tool_use` | text block; `end_turn` | item as sent; `completed` | message item; `completed` |
 
-A call cut before its arguments begin is left out of a stream too, as is one of
-Mistral 5's cut anywhere. Text and calls before it stay. `/status` counts these calls
+A call cut before its arguments begin is left out of a stream too. Text and calls
+before it stay. `/status` counts these calls
 in `tool_calls.rejected` (`invalid_arguments`, `cut`), and the log has a line for each
 request. No model output answers with a 500.
 

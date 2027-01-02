@@ -213,6 +213,31 @@ def _call_name(value):
     return name if is_tag_name(name) else None
 
 
+@dataclass(slots=True)
+class _ObjectBoundary:
+    """Find the root closing brace across pieces. _finish_call checks the JSON."""
+
+    depth: int = 0
+    in_string: bool = False
+    escaped: bool = False
+
+    def end(self, text: str) -> int | None:
+        for end, character in enumerate(text, 1):
+            if self.escaped:
+                self.escaped = False
+            elif character == '"':
+                self.in_string = not self.in_string
+            elif self.in_string:
+                self.escaped = character == "\\"
+            elif character == "{":
+                self.depth += 1
+            elif character == "}":
+                self.depth -= 1
+                if self.depth == 0:
+                    return end
+        return None
+
+
 class OutputReader:
     """Reads the model's output, which arrives in pieces, into its reasoning, its text and its
     calls, those as OpenAI argument deltas, and drops the tags that frame them. Reasoning ends
@@ -296,6 +321,7 @@ class OutputReader:
         self.function_name = None
         self.written_name = None
         self.arguments_read = False
+        self.object_boundary = None
         # The types of its declared parameters, and those of any other.
         self.parameter_types = {}
         self.other_types = None
@@ -537,19 +563,15 @@ class OutputReader:
         self._finish_call(events)
 
     def _end_object(self, events):
-        """End a call of the "object" kind, which nothing closes: what follows its object is
-        text. A stream gives arguments that begin as an object but are none as written, for
-        the client to refuse, as "json" ones."""
-        text = "".join(self.argument_fragments).lstrip()
-        try:
-            _, end = json.JSONDecoder().raw_decode(text)
-        except (ValueError, RecursionError):
-            end = len(text)
-        arguments = text[:end].rstrip() or "{}"
-        self.pending = text[end:] + self.pending
-        self.argument_fragments = [arguments]
-        if self.streaming and arguments.startswith("{"):
-            self._start_call(events)
+        """A held call ends at its first JSON value. A stream has already sent its arguments."""
+        if not self.call_streams:
+            text = "".join(self.argument_fragments)
+            try:
+                _, end = json.JSONDecoder().raw_decode(text)
+            except (ValueError, RecursionError):
+                end = len(text)
+            self.argument_fragments = [text[:end].rstrip() or "{}"]
+            self.pending = text[end:] + self.pending
         self._finish_call(events)
         self._leave_call(events)
 
@@ -812,15 +834,29 @@ class OutputReader:
         return True
 
     def _read_object(self, events):
-        # It is read once the next call opens or the output ends.
+        if not self.arguments_read:
+            self.pending = self.pending.lstrip()
+            if not self.pending:
+                return False
+            self.arguments_read = True
+            if self.streaming and self.function_name and self.pending.startswith("{"):
+                self.object_boundary = _ObjectBoundary()
+                self._start_call(events)
+        # A new call ends even an unfinished string in the previous one.
         opening = self.syntax.call_open
-        end = self.pending.find(opening)
-        if end < 0:
-            ready, self.pending = hold_partial(self.pending, opening)
-            self.argument_fragments.append(ready)
+        next_call = self.pending.find(opening)
+        if next_call < 0:
+            ready, _ = hold_partial(self.pending, opening)
+        else:
+            ready = self.pending[:next_call]
+        end = self.object_boundary.end(ready) if self.call_streams else None
+        if end is not None:
+            ready = ready[:end]
+        self.pending = self.pending[len(ready) :]
+        if ready:
+            self._emit_argument(ready, events)
+        if end is None and next_call < 0:
             return False
-        self.argument_fragments.append(self.pending[:end])
-        self.pending = self.pending[end:]
         self._end_object(events)
         return True
 
@@ -915,7 +951,7 @@ class OutputReader:
             self.pending = ""
             self._finish_call(events)
         elif self.state == "object":
-            self.argument_fragments.append(self.pending)
+            self._emit_argument(self.pending, events)
             self.pending = ""
             self._end_object(events)
         else:
