@@ -48,6 +48,10 @@ environment and prepares the model and its draft without starting the server.
 make install MODEL=mlx-community/Qwen3.8-27B-4bit
 ```
 
+If the download stops, run the same command again. Splash reuses completed
+files in the Hub cache. Each unfinished file starts over, so progress can
+return to 0% if no file finished.
+
 Later, use the same model ID with `--offline` to start without contacting
 the Hub. If you set `REVISION`, `DRAFT_MODEL`, `DRAFT_REVISION` or
 `LANGUAGE_ONLY=1` at install time, pass the corresponding `--revision`,
