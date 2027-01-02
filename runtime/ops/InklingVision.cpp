@@ -98,7 +98,7 @@ InklingVision::InklingVision(metal::MetalBackend &backend, const VisionWeights &
 }
 
 void InklingVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pixels,
-                           const MetalBuffer &embeddings) const {
+                           const MetalBuffer &embeddings, EncoderBlocks blocks) const {
   const VisionLayout &layout = model_.layout;
   if (!grid.valid() || grid.patches() > maximumPatches_)
     throw std::invalid_argument("image grid exceeds the vision encoder");
@@ -128,22 +128,25 @@ void InklingVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffe
   const MetalBuffer &qkv = scratch(Scratch::Qkv);
   const MetalBuffer &context = scratch(Scratch::Context);
 
-  // A grid without a content size is all content.
-  const uint32_t patch = layout.patchSize;
-  const InklingPatchifyParams patchify{grid.width,
-                                       grid.contentHeight ? grid.contentHeight : grid.height * patch,
-                                       grid.contentWidth ? grid.contentWidth : grid.width * patch};
-  graph.add("inkling_vision_patchify", {pixels, scratch(Scratch::Patches)}, patchify, {patches, 1, 1});
-  // The patch embedding adds to rows that already hold the positions and the class token.
-  graph.add("inkling_vision_prepare_positions",
-            {model_.positionTable, model_.classToken, hidden, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)},
-            gridParams, {tokens, 1, 1});
-  dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.paddedPatchDimension, scratch(Scratch::Patches), hidden,
-             patches, DenseEpilogue::Residual);
-  Normalization::addLayer(graph, hidden, model_.inputNorm, hidden, hiddenSize, tokens, epsilon,
-                          FloatOutput::Float32);
+  if (!blocks.first) {
+    // A grid without a content size is all content.
+    const uint32_t patch = layout.patchSize;
+    const InklingPatchifyParams patchify{grid.width,
+                                         grid.contentHeight ? grid.contentHeight : grid.height * patch,
+                                         grid.contentWidth ? grid.contentWidth : grid.width * patch};
+    graph.add("inkling_vision_patchify", {pixels, scratch(Scratch::Patches)}, patchify, {patches, 1, 1});
+    // The patch embedding adds to rows that already hold the positions and the class token.
+    graph.add("inkling_vision_prepare_positions",
+              {model_.positionTable, model_.classToken, hidden, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)},
+              gridParams, {tokens, 1, 1});
+    dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.paddedPatchDimension, scratch(Scratch::Patches),
+               hidden, patches, DenseEpilogue::Residual);
+    Normalization::addLayer(graph, hidden, model_.inputNorm, hidden, hiddenSize, tokens, epsilon,
+                            FloatOutput::Float32);
+  }
 
-  for (const VisionBlock &block : model_.blocks) {
+  for (uint32_t index = blocks.first; index < blocks.end; ++index) {
+    const VisionBlock &block = model_.blocks[index];
     Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
     dense_.add(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens);
     // Zeroes the padded key tokens too, so that every key tile is finite under the softmax mask.
@@ -161,6 +164,8 @@ void InklingVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffe
                tokens, DenseEpilogue::ScaledResidual);
   }
 
+  if (blocks.end < layout.depth)
+    return;
   // Four consecutive block-major patches form one merged token.
   graph.add("inkling_vision_patch_rows", {hidden, normalized}, {patches, 1, 1});
   dense_.add(graph, model_.mergerUpProjection, layout.mergedHiddenSize, layout.mergedHiddenSize, normalized, qkv,

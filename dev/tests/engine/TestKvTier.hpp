@@ -80,6 +80,10 @@ public:
 
   TestKvTier() = default;
   explicit TestKvTier(bool persistent, uint64_t window = 0) : persistentTier(persistent), windowBytes(window) {}
+  void hold(uint32_t slots, uint32_t transfers) {
+    capacity = slots;
+    transferLimit = transfers;
+  }
 
   kv::Components components() const noexcept override {
     return kv::componentBit(kv::Component::Base) | (windowBytes ? kv::componentBit(kv::Component::Window) : 0);

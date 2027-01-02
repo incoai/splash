@@ -96,6 +96,8 @@ final class Server {
     private(set) var context: Int?
     /// Why the SSD cache asked for is off, in the engine's words; nil while it is on or set Off.
     private(set) var cacheOff: String?
+    /// The bytes a start deleted of SSD caches that earlier versions kept unencrypted, told of once: 0 once dismissed.
+    private(set) var plainCacheDeleted: Int64?
     private(set) var lanesCost: LanesCost?
     private(set) var concurrency: Concurrency?
     private(set) var acceptsImages = false
@@ -206,6 +208,8 @@ final class Server {
         phase = .stopped
     }
 
+    func dismissPlainCacheDeleted() { plainCacheDeleted = 0 }
+
     /// Stops a server that outlived the app that started it; apps before 1.6 recorded only its ID and port.
     func stopLeftover(stopping: () -> Void = {}) async {
         let port = record.defaults.integer(forKey: Preference.olderServerPort)
@@ -231,7 +235,7 @@ final class Server {
         remedy = nil
         let start = beginLog(log, heading: "── Starting \(model), \(Date.now.formatted(date: .abbreviated, time: .standard))")
         if portInUse(settings.port) {
-            return refuse(Self.portTaken(settings.port))
+            return refuse(Self.portTaken(settings.port, bySplash: runtime.serveLockHolder(port: settings.port) != nil))
         }
         since = .now
         step = .starting
@@ -413,9 +417,7 @@ final class Server {
         if let record, record.pid == pid, let failure = record.failure {
             return problem(failure, port: port, autoWeights: autoWeights)
         }
-        if let holder, holder != pid {
-            return "Another Splash server is using port \(port). Stop it, or choose another port in Launch Options › Advanced › Network and Access."
-        }
+        if let holder, holder != pid { return portTaken(port, bySplash: true) }
         return "It stopped unexpectedly. The log has the details."
     }
 
@@ -439,8 +441,9 @@ final class Server {
         }
     }
 
-    nonisolated static func portTaken(_ port: Int) -> String {
-        "Port \(port) is in use by another app. Quit that app, or choose another port in Launch Options › Advanced › Network and Access."
+    nonisolated static func portTaken(_ port: Int, bySplash: Bool = false) -> String {
+        (bySplash ? "Another Splash server is using port \(port). Stop it" : "Port \(port) is in use by another app. Quit that app")
+            + ", or choose another port in Launch Options › Advanced › Network and Access."
     }
 
     /// The failure in the words of the launch options; `autoWeights` where Weights: Auto is still an option.
@@ -494,6 +497,7 @@ final class Server {
     }
 
     private func follow(_ pid: pid_t) async {
+        var told = false
         while !Task.isCancelled, phase == .starting {
             if let record = runtime.serveRecord(port: settings.port), record.pid == pid {
                 // The ready record has none, so the last one stays.
@@ -502,12 +506,8 @@ final class Server {
                     step = next
                     stepSince = .now
                 } else if record.phase.started {
-                    let served = await servedModel()
+                    told = await askModel()
                     guard !Task.isCancelled, phase == .starting else { break }
-                    acceptsImages = served?.input_modalities?.contains("image") ?? false
-                    limits = served?.limits
-                    reasoning = served?.reasoning
-                    context = served?.context_length
                     // The engine may have failed as the start ended, which the record says before the first status.
                     recovering = record.phase == .recovering
                     phase = .ready
@@ -520,6 +520,7 @@ final class Server {
         while !Task.isCancelled, phase == .ready {
             if !unwatched || ContinuousClock.now - asked >= .seconds(10) {
                 asked = .now
+                if !told { told = await askModel() }
                 await askStatus()
             }
             try? await Task.sleep(for: .seconds(2))
@@ -556,6 +557,7 @@ final class Server {
         // A relaunched engine may serve less context than the first did.
         if let served = report.context { context = served }
         cacheOff = report.cacheOff
+        plainCacheDeleted = plainCacheDeleted ?? report.plainCacheDeleted
         lanesCost = report.lanesCost
         concurrency = report.concurrency
         sendShare()
@@ -585,6 +587,7 @@ final class Server {
         var recovering = false
         var context: Int?
         var cacheOff: String?
+        var plainCacheDeleted: Int64?
         var lanesCost: LanesCost?
         var concurrency: Concurrency?
         var live: [LiveRequest] = []
@@ -612,6 +615,7 @@ final class Server {
             recovering: status.transport?.recovering ?? false,
             context: status.capabilities?.max_context_tokens,
             cacheOff: status.disk?.off_reason,
+            plainCacheDeleted: status.disk?.plain_deleted_bytes,
             lanesCost: status.memory_plan?.budget.flatMap { budget in
                 guard let lanes = budget.maximum_batch_width, let more = budget.default_lanes_context_tokens,
                       more > 0, let context = status.capabilities?.max_context_tokens else { return nil }
@@ -663,7 +667,10 @@ final class Server {
         }
         struct Cache: Decodable { let reused_tokens: Int? }
         struct Memory: Decodable { let current_bytes: Int64? }
-        struct Disk: Decodable { let off_reason: String? }
+        struct Disk: Decodable {
+            let off_reason: String?
+            let plain_deleted_bytes: Int64?
+        }
         struct MemoryPlan: Decodable {
             struct Budget: Decodable {
                 struct Typical: Decodable {
@@ -696,12 +703,17 @@ final class Server {
         let context_length: Int?
     }
 
-    private func servedModel() async -> ServedModel? {
+    /// Whether the server said what its model can do; one whose connections are all in use refuses.
+    private func askModel() async -> Bool {
         struct Models: Decodable { let data: [ServedModel] }
-        guard let (data, _) = try? await URLSession.shared.data(for: settings.request("v1/models")),
-              let models = try? JSONDecoder().decode(Models.self, from: data)
-        else { return nil }
-        return models.data.first
+        guard let (data, _) = try? await URLSession.shared.data(for: settings.request("v1/models")), !Task.isCancelled,
+              let served = (try? JSONDecoder().decode(Models.self, from: data))?.data.first
+        else { return false }
+        acceptsImages = served.input_modalities?.contains("image") ?? false
+        limits = served.limits
+        reasoning = served.reasoning
+        context = served.context_length
+        return true
     }
 
     private func status() async -> Report? {
@@ -845,7 +857,7 @@ struct RequestEntry: Equatable {
     var message: String?
 
     init?(_ line: String) {
-        guard let match = line.wholeMatch(of: /(\d\d:\d\d:\d\d) (Started|Done|Cancelled|Error|Retry) · (.*)/) else { return nil }
+        guard let match = line.wholeMatch(of: /\d{4}-\d\d-\d\d (\d\d:\d\d:\d\d) (Started|Done|Cancelled|Error|Retry) · (.*)/) else { return nil }
         time = String(match.1)
         outcome = switch match.2 {
         case "Started": .started

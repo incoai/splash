@@ -29,11 +29,12 @@ code? Start with [the tour](docs/tour.md).
   installer and the app) reaches the engine through the wire protocol alone.
   The engine (`runtime/engine/`: requests, scheduling, memory, cache) uses the
   model through its interface headers alone, except engine assembly
-  (`Bootstrap`, `NativeArguments`, `RuntimeResources`, `StreamedMemoryPlan`),
-  the one part that builds the concrete model. The model (`runtime/model/`:
-  architectures, formats, weights and the runtime that encodes commands), ops
-  (`runtime/ops/`: operators and their kernel selection), and kernels
-  (`runtime/metal/`, `*.metal`: Metal shaders and their ABI) follow.
+  (`AneFfnModel`, `Bootstrap`, `DiskTier`, `NativeArguments`,
+  `RuntimeResources`, `StreamedMemoryPlan`), the one part that builds the
+  concrete model. The model (`runtime/model/`: architectures, formats, weights
+  and the runtime that encodes commands), ops (`runtime/ops/`: operators and
+  their kernel selection), and kernels (`runtime/metal/`, `*.metal`: Metal
+  shaders and their ABI) follow.
 - `make architecture-check` enforces these; its exception lists only shrink.
 - What one threadgroup of a dispatch hands to another goes through
   `coherent(device)` pointers on both sides, between the fences of

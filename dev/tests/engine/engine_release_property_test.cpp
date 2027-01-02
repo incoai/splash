@@ -27,13 +27,11 @@
 
 using namespace splash;
 using namespace splash::engine;
-using splash::test::Executor;
-using splash::test::idle;
-using splash::test::Spilling;
+using namespace splash::test;
 
 namespace {
 
-using splash::test::require;
+constexpr std::string_view testArea = "releases";
 
 constexpr uint64_t kFullPageBytes = 423'936, kIndexPageBytes = 24'576;
 
@@ -41,18 +39,25 @@ constexpr uint64_t kFullPageBytes = 423'936, kIndexPageBytes = 24'576;
 // `extentPages` pages, with `pageIds` page ids.
 struct Wall final {
   explicit Wall(uint32_t extentPages, uint32_t pageIds, const std::function<void(Executor &)> &shape = {})
-      : spill{65'536, false, 0, 200'000, Spilling::Extent{extentPages}, shape, {}, true,
+      : spill{65'536,
+              false,
+              0,
+              200'000,
+              Spilling::Extent{extentPages},
+              shape,
+              {},
+              true,
               Spilling::Pages{.count = pageIds, .fullBytes = kFullPageBytes, .indexBytes = kIndexPageBytes}} {
     spill.model.spilledReadFloorBytes = (390ULL << 20) / 256 * extentPages;
     spill.model.stagingPageBytes = 36'864;
   }
-  // Starts `request` where the room it finds holds its first command's extents and state, not its Resident KV,
-  // beside what the lanes' releases give it: Spill, but where those hold its Resident KV.
+  // Starts `request` where the room it finds holds its first command's extents and state, not its Resident KV, beside
+  // what the lanes' releases give it: Spill, but where those hold its Resident KV.
   void start(EngineRequest request) {
     const uint64_t id = request.id;
     spill.host.leaveRoom(startRoomBytes());
     spill.engine.submit(std::move(request));
-    spill.runUntil([&] { return std::ranges::count(spill.events.startIds, id) != 0; }, "the start did not start");
+    spill.runUntil("the start did not start", [&] { return std::ranges::count(spill.events.startIds, id) != 0; });
     spill.host.leaveRoom(std::nullopt);
   }
   void startSpill(EngineRequest request) {
@@ -64,8 +69,8 @@ struct Wall final {
     const uint64_t command = spill.model.groupRows / KvCache::pageTokens;
     return (command + spill.pool.extentPages()) * kFullPageBytes + (20ULL << 20);
   }
-  // The first reads the lanes holding Index pages lack (Engine::readsShortfall): a decoding lane's hot block floor,
-  // a prefilling lane's history staging through its next command.
+  // The first reads the lanes holding Index pages lack (Engine::readsShortfall): a decoding lane's hot block floor, a
+  // prefilling lane's history staging through its next command.
   [[nodiscard]] uint64_t owedReads() const {
     uint64_t bytes = 0;
     std::vector<uint64_t> decoding;
@@ -117,8 +122,8 @@ struct Wall final {
   // Between commands with no transfer in flight: the lanes' writes paused until those in flight land.
   void quiet() {
     spill.allowSpillWrites(false);
-    spill.runUntil([&] { return spill.tier.inFlight() == 0 && !spill.engine.commandInFlight(); },
-                   "the transfers in flight did not land");
+    spill.runUntil("the transfers in flight did not land",
+                   [&] { return spill.tier.inFlight() == 0 && !spill.engine.commandInFlight(); });
   }
   [[nodiscard]] KvMode kvMode(uint64_t id) const {
     for (const ActiveRequestSnapshot &active : spill.engine.snapshot().activeRequests)
@@ -155,8 +160,8 @@ constexpr uint32_t kPageIds = 65'536;
 
 const ClaimSpec kNormalStart{.cls = ClaimClass::Start, .requestId = 99, .priority = RequestPriority::Normal};
 
-// Two Normal Spill lanes decode at the memory wall: lane 1 a 3,000-page prompt, lane 2 lane 1's prompt and 1,000
-// pages more (`shared`), or 4,000 pages of its own. Neither holds Index pages.
+// Two Normal Spill lanes decode at the memory wall: lane 1 a 3,000-page prompt, lane 2 lane 1's prompt and 1,000 pages
+// more (`shared`), or 4,000 pages of its own. Neither holds Index pages.
 void twoLanes(Wall &lanes, bool shared) {
   lanes.startSpill(Spilling::prompt(1, 1, 3'000, 400));
   lanes.decode(1, 4);
@@ -192,12 +197,12 @@ void claimTwoLanesCount(bool shared) {
   spill.host.leaveRoom(std::nullopt);
   spill.runUntilIdle();
 }
-void testAClaimOfTwoLanesReleasesKeepsWhatItCounted() { claimTwoLanesCount(false); }
-void testAClaimOfTwoLanesOnOneConversationKeepsWhatItCounted() { claimTwoLanesCount(true); }
+TEST(AClaimOfTwoLanesReleasesKeepsWhatItCounted) { claimTwoLanesCount(false); }
+TEST(AClaimOfTwoLanesOnOneConversationKeepsWhatItCounted) { claimTwoLanesCount(true); }
 
 // A claim needs three Full pages beside two free Index extents. Lane 2 ranks first, but its bytes fall short and use up
 // those Index pages, so lane 1, which can move three pages in place, goes before it.
-void testAReleaseInPlaceComesBeforeBytesThatFallShort() {
+TEST(AReleaseInPlaceComesBeforeBytesThatFallShort) {
   constexpr uint32_t extent = 16;
   Wall lanes(extent, kPageIds, [](Executor &executor) { executor.groupRows = 512; });
   Spilling &spill = lanes.spill;
@@ -226,8 +231,8 @@ void testAReleaseInPlaceComesBeforeBytesThatFallShort() {
   require(full.granted() && spill.pool.freePageCount(kv::PageForm::Index) == 2 * extent,
           "the lanes did not reach the wall with two free Index extents");
   lanes.wall();
-  const ClaimId claim = governor.ledger().open(
-      {.cls = ClaimClass::InService, .requestId = 2, .priority = RequestPriority::Normal});
+  const ClaimId claim =
+      governor.ledger().open({.cls = ClaimClass::InService, .requestId = 2, .priority = RequestPriority::Normal});
   const FreeResult freed =
       governor.free(claim, {.bytes = extent * kFullPageBytes, .pages = 3, .form = kv::PageForm::Full, .kv = true});
   governor.ledger().close(claim);
@@ -237,7 +242,7 @@ void testAReleaseInPlaceComesBeforeBytesThatFallShort() {
 
 // Invariants 3 and 4: a start that cannot spill beside two decoding Spill lanes at the wall is placed Resident on their
 // releases, prefills with no lane yielding, and between commands the Index runway holds an extent.
-void testAStartPlacedResidentBesideTwoLanesKeepsTheRunway() {
+TEST(AStartPlacedResidentBesideTwoLanesKeepsTheRunway) {
   Wall lanes(256, kPageIds);
   Spilling &spill = lanes.spill;
   twoLanes(lanes, false);
@@ -246,21 +251,19 @@ void testAStartPlacedResidentBesideTwoLanesKeepsTheRunway() {
   spill.engine.submit(Spilling::prompt(3, 3, 1'500, 8));
   std::optional<KvMode> placed;
   std::string runway;
-  spill.runUntil(
-      [&] {
-        if (!placed && std::ranges::count(spill.events.startIds, 3) != 0)
-          placed = lanes.kvMode(3);
-        const bool clean = std::ranges::any_of(std::array<uint64_t, 2>{1, 2}, [&](uint64_t id) {
-          return spill.model.requests.contains(id) && spill.model.requests.at(id).resident &&
-                 spill.cache.releasablePages(id, {}).clean != 0;
-        });
-        if (runway.empty() && !spill.engine.commandInFlight() && clean &&
-            spill.host.governor.snapshot().headroomBytes >= spill.pool.extentPages() * kIndexPageBytes &&
-            spill.pool.freePageCount(kv::PageForm::Index) < spill.pool.extentPages())
-          runway = lanes.pool();
-        return idle(spill.engine);
-      },
-      "the requests did not end");
+  spill.runUntil("the requests did not end", [&] {
+    if (!placed && std::ranges::count(spill.events.startIds, 3) != 0)
+      placed = lanes.kvMode(3);
+    const bool clean = std::ranges::any_of(std::array<uint64_t, 2>{1, 2}, [&](uint64_t id) {
+      return spill.model.requests.contains(id) && spill.model.requests.at(id).resident &&
+             spill.cache.releasablePages(id, {}).clean != 0;
+    });
+    if (runway.empty() && !spill.engine.commandInFlight() && clean &&
+        spill.host.governor.snapshot().headroomBytes >= spill.pool.extentPages() * kIndexPageBytes &&
+        spill.pool.freePageCount(kv::PageForm::Index) < spill.pool.extentPages())
+      runway = lanes.pool();
+    return idle(spill.engine);
+  });
   const uint64_t yields = spill.engine.snapshot().resourceSuspensions;
   require(placed == KvMode::Resident && yields == 0 && runway.empty() && spill.events.failures.empty(),
           std::string("the start was placed ") + (placed == KvMode::Resident ? "Resident" : "Spill or not at all") +
@@ -284,13 +287,11 @@ void placeBesideTwoLanes(bool shared, uint32_t pages) {
     shortClaim = shortClaim || (line.find("in-service claim of request 3 ") != std::string_view::npos &&
                                 line.find(": short") != std::string_view::npos);
   });
-  spill.runUntil(
-      [&] {
-        if (!placed && std::ranges::count(spill.events.startIds, 3) != 0)
-          placed = lanes.kvMode(3);
-        return idle(spill.engine);
-      },
-      "the requests did not end");
+  spill.runUntil("the requests did not end", [&] {
+    if (!placed && std::ranges::count(spill.events.startIds, 3) != 0)
+      placed = lanes.kvMode(3);
+    return idle(spill.engine);
+  });
   const uint64_t yields = spill.engine.snapshot().resourceSuspensions;
   require(placed != KvMode::Resident || (yields == 0 && !shortClaim && spill.events.failures.empty()),
           std::string(shared ? "two lanes on one conversation" : "two lanes") + ": a start of " +
@@ -298,12 +299,12 @@ void placeBesideTwoLanes(bool shared, uint32_t pages) {
               " B of their releases, was placed Resident, and then " + std::to_string(yields) +
               " lanes yielded and its claims " + (shortClaim ? "went short" : "were met"));
 }
-void testAStartPlacedResidentOnTwoLanesReleasesPrefillsWithoutAYield() { placeBesideTwoLanes(false, 4'100); }
-void testAStartPlacedResidentOnALanesConversationPrefillsWithoutAYield() { placeBesideTwoLanes(true, 2'300); }
+TEST(AStartPlacedResidentOnTwoLanesReleasesPrefillsWithoutAYield) { placeBesideTwoLanes(false, 4'100); }
+TEST(AStartPlacedResidentOnALanesConversationPrefillsWithoutAYield) { placeBesideTwoLanes(true, 2'300); }
 
 // Invariant 3 at a start: a start backs off, placed Resident while the room holds its KV, and the room falls. Placed
 // anew in the memory its next attempt finds, it starts Spill, and no lane converts or yields in its prefill.
-void testAStartIsPlacedInTheMemoryItStartsIn() {
+TEST(AStartIsPlacedInTheMemoryItStartsIn) {
   Wall lanes(16, kPageIds);
   Spilling &spill = lanes.spill;
   spill.engine.submit(Spilling::prompt(1, 1, 8, 400));
@@ -311,16 +312,16 @@ void testAStartIsPlacedInTheMemoryItStartsIn() {
   require(lanes.kvMode(1) == KvMode::Resident, "the lane did not start Resident");
   spill.model.deniedBegins = 1;
   spill.engine.submit(Spilling::prompt(2, 2, 600, 8));
-  spill.runUntil([&] { return spill.model.deniedBegins == 0; }, "the start's state was not refused");
+  spill.runUntil("the start's state was not refused", [&] { return spill.model.deniedBegins == 0; });
   // A tick of its backoff places it in the memory its refusal left.
   static_cast<void>(spill.engine.tick(spill.now++));
   spill.tier.complete();
   require(lanes.phase(2) == Phase::WaitingResources, "the start did not back off");
   spill.host.leaveRoom(600 * kFullPageBytes / 2);
-  spill.runUntil([&] { return std::ranges::count(spill.events.startIds, 2) != 0; }, "the start did not start");
+  spill.runUntil("the start did not start", [&] { return std::ranges::count(spill.events.startIds, 2) != 0; });
   const KvMode placed = lanes.kvMode(2);
-  spill.runUntil([&] { return lanes.phase(2) != Phase::Prefill && !spill.engine.commandInFlight(); },
-                 "the start did not leave its prefill");
+  spill.runUntil("the start did not leave its prefill",
+                 [&] { return lanes.phase(2) != Phase::Prefill && !spill.engine.commandInFlight(); });
   const EngineSnapshot prefilled = spill.engine.snapshot();
   spill.host.leaveRoom(std::nullopt);
   spill.runUntilIdle();
@@ -334,7 +335,7 @@ void testAStartIsPlacedInTheMemoryItStartsIn() {
 
 // Invariant 2 for a page in place: a lone Spill lane at the wall moves its oldest landed page into the free Index pages
 // beside the runway, which the claim's reclaims keep (EngineVictims::movesInto).
-void testAReleaseInPlaceAfterAReclaimOfItsIndexPagesFreesWhatItCounted() {
+TEST(AReleaseInPlaceAfterAReclaimOfItsIndexPagesFreesWhatItCounted) {
   constexpr uint32_t kExtentPages = 16;
   Wall lanes(kExtentPages, kPageIds);
   Spilling &spill = lanes.spill;
@@ -370,26 +371,25 @@ void testAReleaseInPlaceAfterAReclaimOfItsIndexPagesFreesWhatItCounted() {
   spill.allowSpillWrites(true);
   const MemoryLedger::CountChecks before = spill.host.governor.snapshot().countChecks;
   const uint32_t indexPages = spill.cache.indexPages(1);
-  spill.runUntil(
-      [&] {
-        return spill.events.usage.contains(1) || spill.engine.snapshot().resourceSuspensions != 0 ||
-               spill.cache.indexPages(1) > indexPages;
-      },
-      "the lane neither moved a page in place nor ended");
+  spill.runUntil("the lane neither moved a page in place nor ended", [&] {
+    return spill.events.usage.contains(1) || spill.engine.snapshot().resourceSuspensions != 0 ||
+           spill.cache.indexPages(1) > indexPages;
+  });
   const MemoryLedger::CountChecks after = spill.host.governor.snapshot().countChecks;
   const bool ended = spill.events.usage.contains(1);
   require(after.coveredRuns != before.coveredRuns && after.overcountedRuns == before.overcountedRuns && !ended &&
               spill.engine.snapshot().resourceSuspensions == 0,
-          "at the wall " + std::to_string(after.coveredRuns - before.coveredRuns) + " counts covered the lane's page, " +
-              std::to_string(after.overcountedRuns - before.overcountedRuns) + " of them freed less, and the lane " +
+          "at the wall " + std::to_string(after.coveredRuns - before.coveredRuns) +
+              " counts covered the lane's page, " + std::to_string(after.overcountedRuns - before.overcountedRuns) +
+              " of them freed less, and the lane " +
               (ended ? "ended after " + std::to_string(spill.events.outputs[1].size()) + " tokens"
-                     : spill.engine.snapshot().resourceSuspensions ? std::string("yielded")
-                                                                   : std::string("moved its page in place")));
+               : spill.engine.snapshot().resourceSuspensions ? std::string("yielded")
+                                                             : std::string("moved its page in place")));
   for (const uint32_t page : held.pages)
     spill.pool.releasePage(page, false);
   spill.host.leaveRoom(std::nullopt);
   spill.runUntilIdle();
-  require(spill.events.failures.empty() && spill.events.usage.at(1).second == 400, "the lane did not complete");
+  require(spill.decoded(1, 400), "the lane did not complete");
 }
 
 // A conversation's prompt: `pages` whole pages of tokens from `first` on, and a token more.
@@ -401,7 +401,7 @@ std::vector<uint32_t> conversation(uint32_t first, uint32_t pages) {
 
 // Invariants 2 and 5 beside transfers in flight: a page in transfer pins its extent, so the release moves nothing while
 // the second request's copies are written, and frees what its count gives once they land.
-void testAReleaseBesideWritesInFlightFreesWhatItCounts() {
+TEST(AReleaseBesideWritesInFlightFreesWhatItCounts) {
   test::TestKvStorage storage{1024, 100, 4, 10};
   KvPool pool{storage, 4};
   test::TestKvTier tier;
@@ -545,8 +545,8 @@ public:
   }
 
 private:
-  // Flash-Next's extents scaled to 16 pages: a lane of a few hundred pages crosses as many extents as a Flash-Next
-  // lane of a few thousand, so a seed is cheap.
+  // Flash-Next's extents scaled to 16 pages: a lane of a few hundred pages crosses as many extents as a Flash-Next lane
+  // of a few thousand, so a seed is cheap.
   struct Lanes final {
     static constexpr uint32_t kExtentPages = 16, kPageIds = 32'768;
   };
@@ -569,11 +569,10 @@ private:
   void draw() {
     const uint32_t count = pick(2, 5);
     for (uint32_t index = 0; index < count; ++index) {
-      Planned planned{.id = index + 1u,
-                      .output = 8 * pick(16, 64),
-                      .priority = static_cast<RequestPriority>(pick(0, 2))};
-      // A fork carries on its parent's conversation; in a third of them a short turn, which a start may place
-      // Resident on the parent's pages in memory.
+      Planned planned{
+          .id = index + 1u, .output = 8 * pick(16, 64), .priority = static_cast<RequestPriority>(pick(0, 2))};
+      // A fork carries on its parent's conversation; in a third of them a short turn, which a start may place Resident
+      // on the parent's pages in memory.
       bool turn = false;
       if (index && chance(60)) {
         const Planned &parent = requests_[pick(0, index - 1)];
@@ -589,15 +588,13 @@ private:
     }
   }
   [[nodiscard]] static EngineRequest engineRequest(const Planned &planned) {
-    EngineRequest result = test::request(planned.id, planned.tokens);
-    result.maxNewTokens = planned.output;
-    result.priority = planned.priority;
-    result.deadlineMilliseconds = 1e9;
+    EngineRequest result = test::request(planned.id, planned.tokens,
+                                         {.output = planned.output, .deadline = 1e9, .priority = planned.priority});
     return result;
   }
 
-  // A later request: on a lane's prefix, where placement decides; or, in a third of them, while the SSD cache takes
-  // no writes, until it starts, so that it starts Resident only where memory holds it.
+  // A later request: on a lane's prefix, where placement decides; or, in a third of them, while the SSD cache takes no
+  // writes, until it starts, so that it starts Resident only where memory holds it.
   void submit(const Planned &planned) {
     Spilling &spill = lanes_.spill;
     if (chance(33)) {
@@ -667,9 +664,8 @@ private:
       if (!admitted_.insert(id).second)
         continue;
       placed_.erase(id);
-      const bool beside = std::ranges::any_of(spill.model.requests, [&](const auto &entry) {
-        return entry.first != id && entry.second.resident;
-      });
+      const bool beside = std::ranges::any_of(
+          spill.model.requests, [&](const auto &entry) { return entry.first != id && entry.second.resident; });
       const uint64_t tokens = planned.tokens.size() + std::min<uint64_t>(planned.output, kProjectedOutputTokens);
       // A start of a higher priority than the starts placed Resident before it takes memory before theirs, which their
       // counts did not hold.
@@ -690,8 +686,10 @@ private:
       const bool refused = suspended || converted || shortClaims_.contains(id);
       if (refused)
         totals_.placement.add(where() + ": request " + std::to_string(id) + " placed Resident " +
-                              (suspended ? "yielded" : converted ? "converted" : "went short") + " in its prefill; " +
-                              lanes_.pool() + "; " + lastLog());
+                              (suspended   ? "yielded"
+                               : converted ? "converted"
+                                           : "went short") +
+                              " in its prefill; " + lanes_.pool() + "; " + lastLog());
       // Judged through its restore (queued until it lands) and its prefill, while it holds its lane.
       if (refused || !spill.model.requests.contains(id) || !phase ||
           (*phase != Phase::Queued && *phase != Phase::Prefill))
@@ -751,7 +749,10 @@ private:
     memoryMoved();
     if (verbose_)
       std::cout << where() << ": the host is "
-                << (host_ == Host::Normal ? "normal" : host_ == Host::Critical ? "critical" : "refusing") << "\n";
+                << (host_ == Host::Normal     ? "normal"
+                    : host_ == Host::Critical ? "critical"
+                                              : "refusing")
+                << "\n";
   }
   void settleHost() {
     Spilling &spill = lanes_.spill;
@@ -782,8 +783,8 @@ private:
       return ClaimRank{.priority = static_cast<uint8_t>(2 - static_cast<uint8_t>(priority))};
     };
     const RequestPriority priority = lane ? lane->priority : static_cast<RequestPriority>(pick(0, 2));
-    ClaimSpec spec{.cls = ClaimClass::InService, .requestId = lane ? lane->id : 0, .rank = rank(priority),
-                   .priority = priority};
+    ClaimSpec spec{
+        .cls = ClaimClass::InService, .requestId = lane ? lane->id : 0, .rank = rank(priority), .priority = priority};
     Need need;
     const char *what = "";
     switch (kind) {
@@ -904,9 +905,10 @@ void report(std::string_view name, const Violations &violations, std::string &fa
     failures += "\n    " + first;
 }
 
-// Trees where a lane more yielded: at a page need that came back after a spill had moved pages, and where a prefill took
-// the history of a command it superseded. In the second the wall leaves a suspended lane too little room to resume.
-void testPinnedConversationTreesYieldNoFurtherLane() {
+// Trees where a lane more yielded: at a page need that came back after a spill had moved pages, and where a prefill
+// took the history of a command it superseded. In the second the wall leaves a suspended lane too little room to
+// resume.
+TEST(PinnedConversationTreesYieldNoFurtherLane) {
   struct Tree final {
     uint32_t seed;
     uint64_t yields, failed;
@@ -922,22 +924,20 @@ void testPinnedConversationTreesYieldNoFurtherLane() {
 }
 
 // A cached conversation leaves an extent partly free: a lone start uses its free pages and the rest as it goes.
-void testALoneStartUsesTheWholeLastExtent() {
+TEST(ALoneStartUsesTheWholeLastExtent) {
   Wall wall(16, 4096);
   Spilling &spill = wall.spill;
   spill.tier.writableFile = false;
-  spill.engine.submit(Spilling::prompt(1, 1, 4, 1));
-  spill.runUntilIdle();
+  spill.serve(Spilling::prompt(1, 1, 4, 1));
   wall.wall(9 * 16 * kFullPageBytes + spill.model.startStateBytes());
-  spill.engine.submit(Spilling::prompt(2, 2, 159, 300));
-  spill.runUntilIdle();
+  spill.serve(Spilling::prompt(2, 2, 159, 300));
   require(spill.events.completedCount == 2 && spill.events.usage.at(2).second == 16,
           "a lone start lost the free pages of the extent it could reclaim");
 }
 
 // A lone Spill prompt that memory holds completes, in shorter commands where a whole one does not fit beside its
 // history's staging, or before its images give their memory back.
-void testALoneSpillPromptCompletesWhereMemoryHoldsIt() {
+TEST(ALoneSpillPromptCompletesWhereMemoryHoldsIt) {
   struct Case final {
     uint32_t extentPages, group, pages, room, images;
   };
@@ -949,17 +949,18 @@ void testALoneSpillPromptCompletesWhereMemoryHoldsIt() {
     wall.wall(uint64_t{at.room} << 20);
     spill.host.memory.hold("images", uint64_t{at.images} << 20);
     spill.engine.submit(Spilling::prompt(1, 1, at.pages, 32));
-    spill.runUntil([&] { return spill.model.prefillRows || spill.events.failedCount; }, "no command ran");
+    spill.runUntil("no command ran", [&] { return spill.model.prefillRows || spill.events.failedCount; });
     spill.host.memory.release("images", uint64_t{at.images} << 20);
     spill.runUntilIdle();
     require(spill.events.completedCount == 1 && spill.events.usage.at(1).second == 32,
-            "a prompt of " + std::to_string(at.pages) + " pages did not complete at " + std::to_string(at.room) + " MiB");
+            "a prompt of " + std::to_string(at.pages) + " pages did not complete at " + std::to_string(at.room) +
+                " MiB");
   }
 }
 
 // Invariants 2 to 5 over SPLASH_RELEASE_SEEDS seeds (20 by default; SPLASH_RELEASE_SEED runs one, printing its
 // decisions). With transfers in flight they are counted apart.
-void testRandomConversationTreesKeepTheReleaseCounts() {
+TEST(RandomConversationTreesKeepTheReleaseCounts) {
   const char *seeds = std::getenv("SPLASH_RELEASE_SEEDS");
   const char *one = std::getenv("SPLASH_RELEASE_SEED");
   const uint32_t first = one ? static_cast<uint32_t>(std::stoul(one)) : 1;
@@ -978,8 +979,8 @@ void testRandomConversationTreesKeepTheReleaseCounts() {
   std::string failures;
   report("invariant 2, a count that covered its need, takes that did not (no transfer in flight)", totals.overcounted,
          failures);
-  report("invariant 2, a count that covered its need, less kept beside the reads its releases created (no transfer "
-         "in flight)",
+  report("invariant 2, a count that covered its need, less kept beside the reads its releases created (no transfer in "
+         "flight)",
          totals.notKept, failures);
   report("invariant 2, the engine's own runs in ticks with no transfer", totals.engineOvercounted, failures);
   report("invariant 5, a release taken first freed less than it counted", totals.shortUnits, failures);
@@ -997,26 +998,3 @@ void testRandomConversationTreesKeepTheReleaseCounts() {
 }
 
 } // namespace
-
-std::span<const test::TestCase> releaseTests() {
-  static constexpr test::TestCase kTests[] = {
-      {"testAClaimOfTwoLanesReleasesKeepsWhatItCounted", testAClaimOfTwoLanesReleasesKeepsWhatItCounted},
-      {"testAClaimOfTwoLanesOnOneConversationKeepsWhatItCounted",
-       testAClaimOfTwoLanesOnOneConversationKeepsWhatItCounted},
-      {"testAStartPlacedResidentBesideTwoLanesKeepsTheRunway", testAStartPlacedResidentBesideTwoLanesKeepsTheRunway},
-      {"testAStartPlacedResidentOnTwoLanesReleasesPrefillsWithoutAYield",
-       testAStartPlacedResidentOnTwoLanesReleasesPrefillsWithoutAYield},
-      {"testAStartPlacedResidentOnALanesConversationPrefillsWithoutAYield",
-       testAStartPlacedResidentOnALanesConversationPrefillsWithoutAYield},
-      {"testAStartIsPlacedInTheMemoryItStartsIn", testAStartIsPlacedInTheMemoryItStartsIn},
-      {"testAReleaseInPlaceAfterAReclaimOfItsIndexPagesFreesWhatItCounted",
-       testAReleaseInPlaceAfterAReclaimOfItsIndexPagesFreesWhatItCounted},
-      {"testAReleaseBesideWritesInFlightFreesWhatItCounts", testAReleaseBesideWritesInFlightFreesWhatItCounts},
-      {"testAReleaseInPlaceComesBeforeBytesThatFallShort", testAReleaseInPlaceComesBeforeBytesThatFallShort},
-      {"testPinnedConversationTreesYieldNoFurtherLane", testPinnedConversationTreesYieldNoFurtherLane},
-      {"testALoneStartUsesTheWholeLastExtent", testALoneStartUsesTheWholeLastExtent},
-      {"testALoneSpillPromptCompletesWhereMemoryHoldsIt", testALoneSpillPromptCompletesWhereMemoryHoldsIt},
-      {"testRandomConversationTreesKeepTheReleaseCounts", testRandomConversationTreesKeepTheReleaseCounts},
-  };
-  return kTests;
-}

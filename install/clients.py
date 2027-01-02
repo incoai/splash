@@ -54,7 +54,8 @@ class _Server:
     # first in place, as /status chat_template.later_system reports it.
     later_system: bool = False
     # The server's reasoning metadata as /v1/models reports it: {"thinks": bool,
-    # "efforts": [str], "default": str | None}; None where the server reports none.
+    # "efforts": [str], "default": str | None, "off": bool | None}, `off` False where
+    # thinking cannot be turned off; None where the server reports none.
     reasoning: dict | None = None
 
     @property
@@ -451,9 +452,10 @@ def _pi_models_path(environment):
 
 def _pi_thinking_level_map(reasoning):
     """The thinkingLevelMap of a server's reasoning metadata: Pi offers xhigh and max
-    only where they are mapped."""
-    efforts = reasoning.get("efforts", []) if reasoning else []
-    return {"off": "none", **{effort: effort for effort in efforts}}
+    only where they are mapped, and leaves out a level mapped to null."""
+    reasoning = reasoning or {}
+    off = None if reasoning.get("off") is False else "none"
+    return {"off": off, **{effort: effort for effort in reasoning.get("efforts", [])}}
 
 
 def _write_pi_provider(path, provider, server, environment):
@@ -486,7 +488,7 @@ def _write_pi_provider(path, provider, server, environment):
             "id": server.model,
             "reasoning": True,
             # Pi sends no effort when thinking is off, which leaves the
-            # template's default; "none" turns thinking off.
+            # template's default; "none" turns thinking off where the model can.
             "thinkingLevelMap": _pi_thinking_level_map(server.reasoning),
             "input": ["text", "image"] if vision else ["text"],
             "contextWindow": server.context,
