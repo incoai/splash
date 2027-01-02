@@ -39,6 +39,28 @@ comes over Xet only.
 Ctrl+C stops serving, and a second Ctrl+C stops the engine at once. Stop Splash
 before you upgrade it.
 
+### Download before serving
+
+From a source checkout, `make install` builds Splash, sets up its Python
+environment and prepares the model and its draft without starting the server.
+
+```sh
+make install MODEL=mlx-community/Qwen3.8-27B-4bit
+```
+
+If the download stops, run the same command again. Splash reuses completed
+files in the Hub cache. Each unfinished file starts over, so progress can
+return to 0% if no file finished.
+
+Later, use the same model ID with `--offline` to start without contacting
+the Hub. If you set `REVISION`, `DRAFT_MODEL`, `DRAFT_REVISION` or
+`LANGUAGE_ONLY=1` at install time, pass the corresponding `--revision`,
+`--draft-model`, `--draft-revision` or `--language-only` flag when serving.
+
+```sh
+./splash serve --model mlx-community/Qwen3.8-27B-4bit --offline
+```
+
 ### Engine restarts and sleep
 
 Splash restarts an engine at once when it fails, or answers nothing for 30
