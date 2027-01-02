@@ -63,6 +63,71 @@ These targets use an installation in this checkout's `install/models`: run
 | `verify-models` | The installer's restarts without the Hub, `verify --full`, and the digests of the weight images (`WEIGHT_DIGESTS_ARGS`, [release check](#release-check)) |
 | `release-check` | One model on this Mac ([release check](#release-check)) |
 
+The CPU lookup test covers the history window ramp, block boundaries,
+cooldown and interruptions. In a served test compare the same complete edit
+and a fresh request with the switch off and on. Check `model_timing.burst`
+before and after each. A large planned window alone does not show how many
+proposals matched.
+
+For lookup-only verification on a prepared target with its draft, run
+`build/engine-tests/model-runtime-oracle build/splash.metallib MODEL_ROOT --burst-only`.
+It compares accepted and rejected blocks with a control that runs the draft
+and verifies the same 16 rows. It checks subsequent drafting, rejection
+backoff and sampled target draws. Differences across verification shapes
+are diagnostic. Add `--burst-cross-schedule-bit-equality` to also require
+the same output tokens across schedules.
+
+On a 24 GB Mac, `test-agent-real` stops a client's workflow at macOS's warning
+memory pressure, which the smaller GGUF variants such a Mac uses can reach under
+an agent's load; `SPLASH_TEST_PRESSURE_STOP=4` stops only at critical pressure,
+to observe how the engine sheds its cache. The runtime oracle in `test-real` has
+no production memory guard: the weights must fit in what macOS has available
+above its reserve. When they do not, it measures again every second for up to 30
+s before it stops, as a start waits for memory macOS refuses it: macOS can
+return the memory of a process that has just exited a moment later (on a 36 GB
+M5 Max, a server engine's memory came back within a second of its exit).
+`decode-profile`, `teacher-logits` and `weight-digests` keep a start's guard for
+their whole run (`tools::loadModel`): they stop where macOS is short of memory.
+Once it has loaded, its checks can neither wait for memory nor yield it, so the
+governor a start builds admits all the runtime then allocates, its arenas and
+the lanes, KV and cached states of the requests the oracle runs together, as
+memory a request in service needs: only the memory plan's budget and macOS's
+critical pressure refuse it, and the run stops at critical pressure, naming what
+it asked for. Production grants that only to its start, a request it serves
+alone and the KV of the requests it serves; a start beside a resident request,
+and the cache, are held to the spare reserve, the 1 GiB margin above it and
+macOS's warning. A Neural Engine split leaves the plan room for what the checks
+hold at once (every lane's state, six cached states and the oracle's KV pages),
+as a start's split leaves `--max-context`, so the oracle's split may take fewer
+of the Neural Engine's units than a server's does. With only desktop
+applications open, a 24 GB Mac runs it for those variants. A refusal of the
+budget fails its check with its cause, the bytes asked for and the governor's
+limit and charge. A block-sparse target's spill check counts what it allocates
+at most before its first prompt, and where the budget leaves less room, stops
+there, naming both, an `--expert-memory` that fits where that store still loads,
+and a `--spill-tokens` that fits for the oracle's command run by hand:
+`ORACLE_ARGS` reaches every run of `test-real`, and a `--spill-tokens` there
+replaces the first, second and fourth runs' default prompts and the third's 32K.
+Beside the weights, Qwen3.8-Flash-Next's default checks hold up to 4.3 GB and
+its 32K check about 5.9 GB. On the 24 GB M6 a check's need as the oracle names
+it (up to 1866 MiB by default, 3382 MiB at 32K) and the expert store together
+fit in about 10440 MiB on a text installation and 9580 MiB on one that serves
+vision, so every run takes `ORACLE_ARGS="--expert-memory 6656M --ple-memory
+237M"`, or `"--expert-memory 5632M --ple-memory 237M"` where the installation
+serves vision, whose default checks alone fit only up to about `7700M` of
+experts. Unlike `splash serve`, which streams the PLE table unless `--ple-memory
+off`, the oracle loads it whole unless `--ple-memory` streams it, and its
+weights then need 37555 MiB, which it refuses at once on the M6; `237M`, with
+which the 32K check passed, is a little more than the 227 MiB that `splash
+serve` gives the table's row cache there.
+Qwen4-35B-A3B's UD-Q4_K_M target is 33555 MiB of GGUF, of which its PLE table is
+10986 MiB and its routed experts 19233 MiB. `splash serve` leaves the table on
+the SSD behind a row cache of 2097152 rows in about 191 MiB (`--ple-memory`
+auto), but the oracle would load it whole, so every run takes
+`ORACLE_ARGS="--ple-memory 198M"`, and, on a Mac whose memory does not hold the
+experts beside the other 3336 MiB of weights and a check's need (any 24 GB Mac),
+the `--expert-memory` that the spill check names as well.
+
 `benchmark-backend` and `benchmark-decode-profile` take `MODEL` the same way. The
 models we run them with, one per format: `mlx-community/Qwen3.8-27B-4bit`,
 `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`, `mlx-community/Qwen3.6-35B-A3B-4bit` and

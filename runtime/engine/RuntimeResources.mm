@@ -476,7 +476,8 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
                                                   if (aneFfn_) aneFfn_->restore();
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(config.kvFormat), buildId_(config.buildId),
-      cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows) {
+      cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows),
+      burstEdit_(config.burstEdit) {
   const EngineMemoryBreakdown &budget = memoryPlan_.breakdown();
   const KvSpillPlan &spill = budget.kvSpill;
   const kv::Layout &kvLayout = cacheIdentity_.kvLayout;
@@ -1118,7 +1119,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
           memoryPlan_.model().footprint.runtime.joinsExperts,
-          memoryGovernor_->unheldAdmission()};
+          memoryGovernor_->unheldAdmission(), burstEdit_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

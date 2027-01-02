@@ -130,6 +130,7 @@ struct RuntimeResourcesConfig {
   bool kvSpillAlways = false;
   // Benchmarks verify all rows, so that rounds repeat one another.
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
+  bool burstEdit = false;
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
   // Fixed for the engine's life; none takes the model's own setting.
   std::optional<ops::Int8Activations> int8Activations;
@@ -294,6 +295,7 @@ private:
   std::function<bool()> cancelled_;
   bool spillAlways_ = false;
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  bool burstEdit_ = false;
   // Ends the persistent tier's probation after its time, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;
