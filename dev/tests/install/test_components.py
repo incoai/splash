@@ -515,8 +515,7 @@ class ComponentTest(unittest.TestCase):
         self.assertEqual(pin.read_text(), COMMIT)
         self.assertEqual(models.selection_links(self.models), [])
 
-        # Another app selection has fetched a newer default branch. Its
-        # component must not retire the pin for the first one's exact path.
+        # Its component must not retire the pin for the first one's exact path.
         newer = "c" * 40
         self.hub.publish(REPO, newer, lambda p: adapter(p / "de/peft"))
         (hub.folder(REPO) / "refs/main").write_text(newer)
@@ -539,8 +538,7 @@ class ComponentTest(unittest.TestCase):
         pin = hub.pinned(self.snapshot, folder)
         manifest = components._manifest(self.snapshot, "lora", "de/")
         owner = hub.PIN_OWNERS / pin.parent.name
-        # Both entries name the same blob. Releasing the base link must leave
-        # the adapter's link and the shared bytes intact.
+        # Both entries name the same blob: the adapter's link and the bytes stay.
         name = "adapter_config.json"
         (self.repo / "config.json").write_bytes((folder / name).read_bytes())
         base = self.hub.fetch(REPO, "config.json", COMMIT)

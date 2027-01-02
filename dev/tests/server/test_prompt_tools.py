@@ -8,7 +8,13 @@ from unittest import mock
 from tokenizers import Tokenizer, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
-from dev.tests.server_fixtures import FOREVER, FakeRuntime, Harness, serve_context
+from dev.tests.server_fixtures import (
+    FOREVER,
+    FakeRuntime,
+    Harness,
+    function_tool,
+    serve_context,
+)
 from server.errors import APIError
 
 
@@ -73,8 +79,7 @@ class PromptToolsTests(unittest.TestCase):
         self.post("/apply-template", body)
 
     def setUp(self):
-        # Byte-level BPE, as the served families' tokenizers are, with a BOS
-        # the tokenizer adds itself.
+        # Byte-level BPE, with a BOS the tokenizer adds itself.
         tokenizer = Tokenizer(models.BPE())
         tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
         tokenizer.train_from_iterator(
@@ -164,8 +169,8 @@ class PromptToolsTests(unittest.TestCase):
     def test_message_tools_join_the_top_level_tools_where_none_render_in_place(self):
         # The template declares tools after the conversation.
         ask = {"role": "user", "content": "hello"}
-        weather = {"type": "function", "function": {"name": "weather"}}
-        time = {"type": "function", "function": {"name": "time"}}
+        weather = function_tool("weather")
+        time = function_tool("time")
         late = {
             "messages": [ask, {"role": "system", "tools": [weather]}, ask],
             "tools": [time],
@@ -180,16 +185,13 @@ class PromptToolsTests(unittest.TestCase):
         body = {
             "messages": [{"role": "user", "content": "hello"}],
             "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "weather",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"city": {"type": "string"}},
-                        },
+                function_tool(
+                    "weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
                     },
-                }
+                )
             ],
             "reasoning_effort": "high",
             "add_generation_prompt": False,
@@ -205,7 +207,7 @@ class PromptToolsTests(unittest.TestCase):
         app.constraint_factory.create.return_value = None
         body = {
             "messages": [{"role": "user", "content": "hello"}],
-            "tools": [{"type": "function", "function": {"name": "note"}}],
+            "tools": [function_tool("note")],
             "tool_choice": "required",
         }
         for _ in range(2):

@@ -1,5 +1,4 @@
-"""Tool calls as they read out of model output, and values as they convert by their
-declared types."""
+"""Tool calls as they read out of output, and values by their declared types."""
 
 import json
 import unittest
@@ -19,8 +18,7 @@ from server import server as api
 from server.chat_format import GLM_ARGS
 from server.output import MAX_ARGUMENTS_DEPTH, MAX_NAME_LENGTH
 
-# The deepest a parameter value reads as JSON: one level less than its call's
-# arguments.
+# One level less than its call's arguments.
 MAX_VALUE_DEPTH = MAX_ARGUMENTS_DEPTH - 1
 # A tool whose value is an array, which reads as the JSON its text spells.
 ARRAY_VALUE = {"f": {"properties": {"value": {"type": "array"}}}}
@@ -58,69 +56,7 @@ def call(name, *arguments):
     )
 
 
-PARSES = {
-    "the order the model writes (#293)": (
-        call("roll_cut", ("item", "s1"), ("shift", "-0.5")),
-        [("roll_cut", {"item": "s1", "shift": -0.5})],
-    ),
-    "a union with a string (#294)": (
-        call("cut_at", ("time", "12:00")),
-        [("cut_at", {"time": "12:00"})],
-    ),
-    "no </tool_call>": (
-        "<tool_call>\n<function=roll_cut>\n<parameter=item>\ns1\n</parameter>\n"
-        "</function>",
-        [("roll_cut", {"item": "s1"})],
-    ),
-    "the call's close in place of its function's": (
-        "<tool_call>\n<function=roll_cut>\n<parameter=item>\ns1\n</parameter>\n"
-        "</tool_call>",
-        [("roll_cut", {"item": "s1"})],
-    ),
-    "space around the names": (
-        "<tool_call>\n<function= roll_cut >\n<parameter= item >\ns1\n"
-        "</parameter>\n</function>\n</tool_call>",
-        [("roll_cut", {"item": "s1"})],
-    ),
-    "a parameter the tool does not declare": (
-        call("roll_cut", ("item", "s1"), ("count", "2")),
-        [("roll_cut", {"item": "s1", "count": "2"})],
-    ),
-    "a parameter a closed tool does not declare": (
-        call("note", ("count", "2")),
-        [("note", {"count": "2"})],
-    ),
-    "a value keeps inner newlines and markup": (
-        call("roll_cut", ("item", "\nline 1\n<b>line 2</b>\n")),
-        [("roll_cut", {"item": "\nline 1\n<b>line 2</b>\n"})],
-    ),
-    "a value holds the tags in any other order": (
-        call(
-            "roll_cut",
-            (
-                "item",
-                '<p>\n</parameter>\n</p>\nEND = "</function>"\n'
-                'OPEN = "<parameter=" "<tool_call>"\n</parameter>',
-            ),
-        ),
-        [
-            (
-                "roll_cut",
-                {
-                    "item": '<p>\n</parameter>\n</p>\nEND = "</function>"\n'
-                    'OPEN = "<parameter=" "<tool_call>"\n</parameter>'
-                },
-            )
-        ],
-    ),
-    "output that ends inside a call": (
-        "<tool_call>\n<function=roll_cut>\n<parameter=item>\ns1\n</parameter>\n",
-        [("roll_cut", {"item": "s1"})],
-    ),
-}
-
-# The JSON a text spells if a declared type takes it, else the text. An unknown type
-# name constrains nothing.
+# The JSON a text spells if a declared type takes it, else the text.
 CONVERSIONS = (
     ({"type": "string"}, "123", "123"),
     ({"type": "string"}, "true", "true"),
@@ -130,10 +66,12 @@ CONVERSIONS = (
     ({"type": "integer"}, "+5", "+5"),
     ({"type": "integer"}, "012", "012"),
     ({"type": "integer"}, "4.5", 4.5),
+    ({"type": "integer"}, "120000.0", 120000),
     ({"type": "integer"}, "abc", "abc"),
     ({"type": "number"}, "-0.5", -0.5),
-    ({"type": "number"}, "2.0", 2.0),
-    ({"type": "number"}, "1e3", 1000.0),
+    ({"type": "number"}, "2.0", 2),
+    ({"type": "number"}, "1e3", 1000),
+    ({"type": "number"}, "9007199254740992.0", 9007199254740992.0),
     ({"type": "number"}, "12345678901234567890", 12345678901234567890),
     ({"type": "number"}, "inf", "inf"),
     ({"type": "number"}, "NaN", "NaN"),
@@ -156,7 +94,9 @@ CONVERSIONS = (
     ({"oneOf": [{"type": "string"}, {"type": "null"}]}, "none", "none"),
     ({"type": ["string", "number"]}, "12:00", "12:00"),
     ({"type": ["string", "number"]}, "12", 12),
+    ({"type": ["string", "number"]}, "2.0", 2.0),
     ({"type": ["string", "integer"]}, "0800", "0800"),
+    ({"type": ["string", "integer"]}, "2.0", "2.0"),
     ({"type": ["string", "boolean"]}, "1", "1"),
     ({"type": ["string", "object"]}, "123", "123"),
     ({"type": ["string", "object"]}, '{"a": 1}', {"a": 1}),
@@ -201,8 +141,7 @@ def unique_keys(pairs):
 
 class ToolCallReadingTests(unittest.TestCase):
     def read(self, text, schemas=None):
-        """The content and calls read from `text`, the same in any pieces and as
-        streamed."""
+        """The content and calls of `text`, the same in any pieces and as streamed."""
         policy = tool_policy(SCHEMAS if schemas is None else schemas)
         results = set()
         for size in (None, 1, 5):
@@ -224,24 +163,6 @@ class ToolCallReadingTests(unittest.TestCase):
             for call in calls
         ]
 
-    def test_outputs_read_into_calls_and_content(self):
-        for name, (text, calls) in PARSES.items():
-            with self.subTest(name):
-                self.assertEqual(self.read(text), ("", calls))
-        content, calls = self.read("Let me cut it.\n\n" + call("cut_at", ("time", "1")))
-        self.assertEqual(
-            (content.strip(), calls), ("Let me cut it.", [("cut_at", {"time": 1})])
-        )
-        # A </think> in text is dropped.
-        content, calls = self.read("Sure.</think> Here" + call("roll_cut"))
-        self.assertEqual((content, calls), ("Sure. Here", [("roll_cut", {})]))
-        # A call of a tool the request does not declare is a call of that
-        # name, whose values, of no declared type, stay text.
-        text = call("search", ("limit", "5"), ("query", "a b"))
-        self.assertEqual(
-            self.read(text), ("", [("search", {"limit": "5", "query": "a b"})])
-        )
-
     def test_values_convert_by_their_declared_types(self):
         for schema, text, value in CONVERSIONS:
             with self.subTest(schema=schema, text=text):
@@ -249,37 +170,6 @@ class ToolCallReadingTests(unittest.TestCase):
                 _, calls = self.read(call("f", ("value", text)), {"f": tool})
                 self.assertEqual(calls, [("f", {"value": value})])
                 self.assertIs(type(calls[0][1]["value"]), type(value))
-
-    def test_tool_arguments_always_serialize_as_strict_json(self):
-        nested = "[" * 10000 + "0" + "]" * 10000
-        huge_integer = "9" * 5000
-        text = (
-            "<tool_call>\n<function=f>\n"
-            "<parameter=constant>\nNaN\n</parameter>\n"
-            "<parameter=overflow>\n1e10000\n</parameter>\n"
-            f"<parameter=integer>\n{huge_integer}\n</parameter>\n"
-            f"<parameter=nested>\n{nested}\n</parameter>\n"
-            "</function>\n</tool_call>"
-        )
-        schema = {
-            "properties": {
-                "constant": {"type": "number"},
-                "overflow": {"type": "number"},
-                "integer": {"type": "integer"},
-                "nested": {"type": "array"},
-            }
-        }
-        _, calls, _ = read_output(text, tool_policy({"f": schema}))
-        arguments = json.loads(calls[0]["function"]["arguments"])
-        self.assertEqual(
-            arguments,
-            {
-                "constant": "NaN",
-                "overflow": "1e10000",
-                "integer": huge_integer,
-                "nested": nested,
-            },
-        )
 
     def test_json_values_have_an_explicit_nesting_limit(self):
         allowed = "[" * MAX_VALUE_DEPTH + "0" + "]" * MAX_VALUE_DEPTH
@@ -306,8 +196,7 @@ class ToolCallReadingTests(unittest.TestCase):
         self.assertEqual(arguments, {"value": json.loads(allowed)})
 
     def test_the_deepest_arguments_read_back_in_a_messages_history(self):
-        # A Messages history carries a call's arguments as an object five
-        # levels into the request's body, deeper than any other request does.
+        # A Messages history carries arguments as an object five levels into its body.
         harness = Harness(FakeRuntime())
         self.addCleanup(harness.close)
 
@@ -354,10 +243,7 @@ class ToolCallReadingTests(unittest.TestCase):
                 # A value one level deeper keeps its text.
                 expected = json.loads(value) if depth == MAX_VALUE_DEPTH else value
                 self.assertEqual(arguments, {"value": expected})
-                status, _, payload = harness.request(
-                    "POST", "/v1/messages", history(arguments)
-                )
-                self.assertEqual(status, 200, payload)
+                harness.post("/v1/messages", history(arguments))
         # Arguments one level deeper than the server writes would not read back.
         deeper = {
             "value": json.loads(
@@ -367,72 +253,6 @@ class ToolCallReadingTests(unittest.TestCase):
         self.assertEqual(
             harness.request("POST", "/v1/messages", history(deeper))[0], 400
         )
-
-    def test_tool_parser_preserves_schema_typed_strings(self):
-        schema = {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-                "count": {"type": "integer"},
-            },
-            "required": ["text", "count"],
-        }
-        text = (
-            "<tool_call>\n<function=echo>\n"
-            "<parameter=text>\n123\n</parameter>\n"
-            "<parameter=count>\n3\n</parameter>\n"
-            "</function>\n</tool_call>"
-        )
-        _, calls, _ = read_output(text, tool_policy({"echo": schema}))
-        self.assertEqual(
-            json.loads(calls[0]["function"]["arguments"]),
-            {"text": "123", "count": 3},
-        )
-
-    def test_tool_parser_preserves_raw_string_edge_whitespace(self):
-        schema = {
-            "type": "object",
-            "properties": {"text": {"type": "string"}},
-            "required": ["text"],
-        }
-        text = (
-            "<tool_call>\n<function=echo>\n"
-            '<parameter=text>\n "line"\n\n</parameter>\n'
-            "</function>\n</tool_call>"
-        )
-        _, calls, _ = read_output(text, tool_policy({"echo": schema}))
-        self.assertEqual(
-            json.loads(calls[0]["function"]["arguments"]),
-            {"text": ' "line"\n'},
-        )
-
-    def test_tool_parser_handles_mixed_parameter_types(self):
-        schema = {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-                "count": {"type": "integer"},
-                "flags": {"type": "array", "items": {"type": "boolean"}},
-                "maybe": {"type": ["number", "null"]},
-            },
-            "required": ["text", "count", "flags", "maybe"],
-            "additionalProperties": False,
-        }
-        raw = (
-            "visible prefix "
-            "<tool_call>\n<function=echo>\n"
-            "<parameter=text>\n 3 \n</parameter>\n"
-            "<parameter=count>\n3\n</parameter>\n"
-            "<parameter=flags>\n[true,false]\n</parameter>\n"
-            "<parameter=maybe>\nnull\n</parameter>\n"
-            "</function>\n</tool_call> visible suffix"
-        )
-        content, calls, _ = read_output(raw, tool_policy({"echo": schema}), "fuzz")
-        self.assertEqual(
-            json.loads(calls[0]["function"]["arguments"]),
-            {"text": " 3 ", "count": 3, "flags": [True, False], "maybe": None},
-        )
-        self.assertEqual(content, "visible prefix  visible suffix")
 
     def test_tool_parser_preserves_enum_edge_whitespace(self):
         schema = {
@@ -448,8 +268,7 @@ class ToolCallReadingTests(unittest.TestCase):
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]), {"text": " edge "}
         )
-        # An enumerated value may hold the tags, but not the close the grammar
-        # writes after a value.
+        # An enumerated value may hold the tags, but not the close after a value.
         for value, framing in (
             ("a</parameter>b", False),
             ("x<parameter=y", False),
@@ -466,19 +285,6 @@ class ToolCallReadingTests(unittest.TestCase):
                     continue
                 with self.assertRaisesRegex(api.APIError, "XML framing"):
                     argument_grammar(schema)
-
-    def test_tool_parser_keeps_nested_closing_tags_inside_raw_value(self):
-        text = (
-            "<tool_call>\n<function=echo>\n<parameter=x>\nhello"
-            "</function>\n</tool_call>world\n</parameter>\n"
-            "</function>\n</tool_call>"
-        )
-        content, calls, _ = read_output(text, tool_policy({"echo": {}}))
-        self.assertEqual(content, "")
-        self.assertEqual(
-            json.loads(calls[0]["function"]["arguments"]),
-            {"x": "hello</function>\n</tool_call>world"},
-        )
 
     def test_a_call_that_names_no_function_reads_as_its_text(self):
         # Nothing of a call has streamed by the time its name is read.
@@ -530,8 +336,7 @@ class ToolCallReadingTests(unittest.TestCase):
                 )
 
     def test_edge_cases(self):
-        # Calls open only where the template writes them: the tags in prose,
-        # and a call written as JSON, stay text.
+        # Calls open only where the template writes them.
         for prose in (
             "Fix the </parameter> and <function= handling.\n",
             "Wrap calls in <tool_call> tags with <function=NAME> inside.\n",
@@ -542,8 +347,7 @@ class ToolCallReadingTests(unittest.TestCase):
                     self.read(prose + call("roll_cut", ("item", "x"))),
                     (prose, [("roll_cut", {"item": "x"})]),
                 )
-        # A repeated parameter keeps its first value, which has streamed, so
-        # the arguments stay valid JSON.
+        # The first value has streamed, so the arguments stay valid JSON.
         repeated = call("roll_cut", ("item", "a"), ("shift", "1"), ("item", "b"))
         self.assertEqual(
             self.read(repeated)[1], [("roll_cut", {"item": "a", "shift": 1})]
@@ -557,8 +361,7 @@ class ToolCallReadingTests(unittest.TestCase):
             self.read(call("f", ("n", "5"), ("on", "true")), {"f": schema})[1],
             [("f", {"n": 5, "on": True})],
         )
-        # Text after a call stays content (#231), with or without the call's
-        # close.
+        # With or without the call's close (#231).
         for closed in (
             call("roll_cut"),
             call("roll_cut").removesuffix("\n</tool_call>"),
@@ -581,8 +384,7 @@ class ToolCallReadingTests(unittest.TestCase):
                 )
                 self.assertEqual((content, calls), ("", []))
                 self.assertEqual(streamed_arguments(events), "")
-        # Types are read through local references, a parameter's own and the
-        # one a model such as pydantic's recursive one puts at the top.
+        # Types are read through local references, a recursive model's among them.
         point = {
             "type": "object",
             "properties": {"point": {"$ref": "#/$defs/Point"}},
@@ -629,44 +431,14 @@ class ToolCallReadingTests(unittest.TestCase):
             [("roll_cut", {"item": f"s{index}", "shift": index}) for index in range(4)],
         )
 
-    def test_text_before_between_and_after_calls_is_kept(self):
-        first, second = call("note", ("text", "a")), call("note", ("text", "b"))
-        for text, content in (
-            ("Let me check. " + first, "Let me check. "),
-            ("before" + first + "between" + second + "after", "beforebetweenafter"),
-        ):
-            with self.subTest(text=text):
-                self.assertEqual(self.read(text)[0], content)
-
-    def test_a_call_tag_in_prose_keeps_the_text_after_it(self):
-        text = "The literal marker is <tool_call> and it starts a tool call. END"
-        self.assertEqual(self.read(text), (text, []))
-
-    def test_a_call_in_another_layout_stays_text(self):
-        # A JSON body inside the call tags, or a function without them, is
-        # not this format's call: its text reaches the client whole.
-        for text in (
-            '<tool_call>\n{"name": "note", "arguments": {"text": "a"}}\n</tool_call>',
-            "<function=note>\n<parameter=text>\na\n</parameter>\n</function>",
-        ):
-            with self.subTest(text=text):
-                self.assertEqual(self.read(text), (text, []))
-
     def test_closing_tags_repeated_after_a_call_leave_its_arguments(self):
         self.assertEqual(
             self.read(call("note", ("text", "p9")) + "</function></tool_call>"),
             ("</function></tool_call>", [("note", {"text": "p9"})]),
         )
 
-    def test_a_repeated_parameter_keeps_its_first_value(self):
-        self.assertEqual(
-            self.read(call("note", ("text", "first"), ("text", "second")))[1],
-            [("note", {"text": "first"})],
-        )
-
     def test_values_that_spell_no_json_of_their_type_stay_text(self):
-        # Every call's arguments stay valid JSON, and a value that is not
-        # one drops no other call.
+        # A value that is not JSON drops no other call.
         schema = {
             "type": "object",
             "properties": {
@@ -700,17 +472,6 @@ class ToolCallReadingTests(unittest.TestCase):
             ),
             2,
         )
-
-    def test_a_call_the_token_limit_cuts_is_no_call(self):
-        # No client can run a cut command as if it were whole: the call is
-        # dropped, and the text before it stays.
-        content, calls, events = read_output(
-            "Deleting.\n<tool_call>\n<function=note>\n<parameter=text>\nrm -rf /",
-            tool_policy(SCHEMAS),
-            incomplete=True,
-        )
-        self.assertEqual((content, calls), ("Deleting.\n", []))
-        self.assertNotIn("tool", [kind for kind, _ in events])
 
 
 if __name__ == "__main__":

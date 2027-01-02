@@ -97,39 +97,22 @@ class DeferredMetalTicket final : public ModelBatchTicket {
 public:
   // Runs once the command has completed, and may add work of its own to the timing.
   using Completion = std::function<std::vector<ModelStepResult>(CommandTiming &)>;
-  // Submits the command once the image encodes ahead of it completed.
-  using Submission = std::function<CommandTicket()>;
 
   // `count` must be made before the submission.
   DeferredMetalTicket(CommandTicket ticket, Completion completion, WorkCount count)
       : count_(std::move(count)), completion_(std::move(completion)), ticket_(std::move(ticket)) {}
 
-  // A command submitted once `encodes`, the image encodes ahead of it, has completed.
-  DeferredMetalTicket(CommandTicket encodes, Submission submit, Completion completion, WorkCount count)
-      : count_(std::move(count)), completion_(std::move(completion)), submit_(std::move(submit)),
-        ticket_(std::move(encodes)) {}
-
-  void advance() override {
-    if (submit_ && ticket_.ready())
-      submitAfterEncodes();
-  }
-
   // Lets the work behind the command's Hold go.
   void proceed() noexcept { ticket_.proceed(); }
 
-  bool ready() const noexcept override { return !submit_ && ticket_.ready(); }
+  bool ready() const noexcept override { return ticket_.ready(); }
 
   // Lets go of the command's page sources before the engine applies the results, which may give up their tier copies.
   std::vector<ModelStepResult> wait() override {
     if (!completion_) {
       throw std::logic_error("Metal ticket was already consumed");
     }
-    if (submit_)
-      submitAfterEncodes();
     CommandTiming timing = ticket_.wait();
-    timing.gpuSeconds += encodes_.gpuSeconds;
-    timing.wallSeconds += encodes_.wallSeconds;
-    imageEncodeMilliseconds_ = encodes_.wallSeconds * 1000.0;
     const double commandSeconds = timing.wallSeconds;
     Completion completion = std::move(completion_);
     std::vector<ModelStepResult> results = completion(timing);
@@ -144,28 +127,16 @@ public:
   CommandSample sample() const noexcept override {
     return {.work = work_,
             .wallMilliseconds = wallMilliseconds_,
-            .imageEncodeMilliseconds = imageEncodeMilliseconds_,
             .representative = representativePrefillTiming_};
   }
 
 private:
-  // The backend takes the next command only once the encodes were waited for.
-  void submitAfterEncodes() {
-    encodes_ = ticket_.wait();
-    ticket_ = submit_();
-    submit_ = {};
-  }
-
   WorkCount count_;
   CommandWork work_;
   // Declared before the ticket, so destroyed after it: the command may still write what the completion holds.
   Completion completion_;
-  // Set while the ticket is still the encodes'.
-  Submission submit_;
   CommandTicket ticket_;
-  CommandTiming encodes_;
   double wallMilliseconds_ = 0.0;
-  double imageEncodeMilliseconds_ = 0.0;
   bool representativePrefillTiming_ = true;
 };
 
@@ -230,62 +201,11 @@ ops::Projection withoutLora(const ops::Projection &head) {
   return result;
 }
 
-// Prefill plans read plain bf16 rows; the int8 prefill tile quantizes them into the table and sums.
-ops::LinearScratch prefillScratch(const PrefillArena &arena) {
-  return {.input = arena.get(PrefillTensor::LinearTable),
-          .sums = arena.get(PrefillTensor::LinearSums),
-          .partials = arena.get(PrefillTensor::LinearPartials),
-          .counters = arena.get(PrefillTensor::LinearCounters),
-          .rotated = arena.get(PrefillTensor::LinearRotated),
-          .loraDown = arena.get(PrefillTensor::LinearLoraDown),
-          .loraRows = arena.get(PrefillTensor::LinearLoraRows)};
-}
-
 DFlashPrefillBuffers draftPrefillBuffers(const PrefillArena &arena, uint32_t chunk) {
-  return {arena.get(PrefillTensor::Captured, chunk), prefillScratch(arena),
+  return {arena.get(PrefillTensor::Captured, chunk), prefillLinearScratch(arena),
           arena.get(PrefillTensor::ContextProjected), arena.get(PrefillTensor::ContextHidden),
           arena.get(PrefillTensor::ContextKv), arena.get(PrefillTensor::DraftRopeCos, chunk),
           arena.get(PrefillTensor::DraftRopeSin, chunk)};
-}
-
-QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk) {
-  QwenTargetPrefillBuffers buffers;
-  const auto t = [&](TargetTensor tensor) { return target.get(tensor, chunk); };
-  buffers.hidden = {t(TargetTensor::Hidden0), t(TargetTensor::Hidden1)};
-  buffers.normalized = t(TargetTensor::Normalized);
-  buffers.gdnPacked = t(TargetTensor::GdnPacked);
-  buffers.gdnKeyRows = t(TargetTensor::GdnKeyRows);
-  buffers.gdnValues = t(TargetTensor::GdnValues);
-  buffers.gdnDecay = t(TargetTensor::GdnDecay);
-  buffers.gdnBeta = t(TargetTensor::GdnBeta);
-  buffers.recurrent = t(TargetTensor::Recurrent);
-  buffers.gdnHidden = t(TargetTensor::GdnHidden);
-  buffers.gdnOutput = t(TargetTensor::GdnOutput);
-  buffers.denseIntermediate = t(TargetTensor::Intermediate);
-  buffers.fullPacked = t(TargetTensor::FullPacked);
-  buffers.fullQueries = t(TargetTensor::FullQueries);
-  buffers.attentionPartials = t(TargetTensor::AttentionPartials);
-  buffers.attentionStatistics = t(TargetTensor::AttentionStatistics);
-  buffers.attentionSplits = t(TargetTensor::AttentionSplits);
-  buffers.windowedAttentionSplits = t(TargetTensor::WindowedAttentionSplits);
-  buffers.attentionHidden = t(TargetTensor::AttentionHidden);
-  buffers.attentionOutput = t(TargetTensor::AttentionOutput);
-  buffers.ropeCos = t(TargetTensor::RopeCos);
-  buffers.ropeSin = t(TargetTensor::RopeSin);
-  buffers.moe = target.moeScratch(chunk);
-  buffers.transient = t(TargetTensor::Transient);
-  return buffers;
-}
-
-// Tensors asked for without `chunk` are shared by the group's chunks.
-QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chunk) {
-  QwenTargetPrefillBuffers buffers = targetBuffers(arena.target(), chunk);
-  buffers.linearScratch = prefillScratch(arena);
-  buffers.captured = arena.get(PrefillTensor::Captured, chunk);
-  buffers.denseGateScratch = arena.get(PrefillTensor::GateIntermediate);
-  buffers.ropeInverseFrequencies = arena.get(PrefillTensor::TargetInverseFrequencies);
-  buffers.laneRows = arena.get(PrefillTensor::LaneLayout, chunk);
-  return buffers;
 }
 
 } // namespace
@@ -313,12 +233,11 @@ struct Runtime::Impl {
   };
 
   // One image's encoded rows, shared by its placements and the embedding cache. The first placement reached
-  // encodes it; the pixels go once the encode has completed.
+  // encodes it; the pixels go once a prefill has read the rows.
   struct ImageRows final {
     ImageKey key;
     MetalBuffer pixels;
     MetalBuffer embeddings;
-    bool encoding = false;
     bool encoded = false;
     // Its entry in the embedding cache while the cache holds it.
     std::optional<std::list<std::shared_ptr<ImageRows>>::iterator> cached;
@@ -471,6 +390,19 @@ struct Runtime::Impl {
   std::unordered_map<uint64_t, Request> requests;
   // Sized for the largest image staged when it was built; reclaimable once no image waits and no start holds it.
   std::shared_ptr<ops::ImageEncoder> vision;
+  // The image whose first blocks an image unit ran, and the encoder whose arena holds its rows since.
+  struct PartEncoded final {
+    std::weak_ptr<ImageRows> rows;
+    std::weak_ptr<ops::ImageEncoder> encoder;
+    uint32_t blocks = 0;
+  };
+  PartEncoded partEncoded;
+  // Null where none is, or a larger encoder took its encoder's place.
+  std::shared_ptr<ImageRows> partEncodedRows() const {
+    return vision && partEncoded.encoder.lock() == vision ? partEncoded.rows.lock() : nullptr;
+  }
+  // The last image unit's GPU milliseconds a product (ops::blockProducts); 0 before the first.
+  double encodeRate = 0.0;
   // Rows that anything holds, so placements of one image share them. The next start with images drops dead entries.
   std::unordered_map<ImageKey, std::weak_ptr<ImageRows>, ImageKeyHash> imageRows;
   // Encoded rows kept for reuse, most recently used first. The byte limit covers the rows `stateHolds` keeps too.
@@ -1135,37 +1067,31 @@ struct Runtime::Impl {
     });
   }
 
-  // Encodes every image whose rows first appear in this chunk and writes the image rows over the chunk's
-  // placeholders. Returns those runs, which a target that norms its embedding rows must leave alone.
-  std::vector<QwenTargetImageRows> addImageRows(CommandGraph &graph, CommandGraph &encodes, Request &entry,
-                                                const ModelBatchItem &item, const MetalBuffer &hidden,
-                                                uint32_t rowBegin) {
-    std::vector<QwenTargetImageRows> runs;
+  // Whether the item's rows reach the image, which is not encoded.
+  static bool awaits(const BatchItem &item, const ImageState &image) noexcept {
+    return image.rows && !image.rows->encoded && image.span.offset < item.promptOffset + item.tokenCount &&
+           image.span.end() > item.promptOffset;
+  }
+
+  // Writes the encoded image rows over the chunk's placeholders. Returns those runs, which a target that norms its
+  // embedding rows must leave alone.
+  std::vector<QwenTargetImageRows> addImageRows(CommandGraph &graph, const Request &entry, const ModelBatchItem &item,
+                                                const MetalBuffer &hidden, uint32_t rowBegin) const {
+    std::vector<QwenTargetImageRows> written;
     const uint64_t chunkBegin = item.logicalPosition;
-    const uint64_t chunkEnd = chunkBegin + item.tokenCount;
-    for (ImageState &image : entry.images) {
-      const uint64_t begin = std::max<uint64_t>(chunkBegin, image.span.offset);
-      const uint64_t end = std::min<uint64_t>(chunkEnd, image.span.end());
-      if (begin >= end)
-        continue;
-      if (!image.rows)
-        throw std::logic_error("prefill reached an image its activation left out");
-      ImageRows &rows = *image.rows;
-      if (!rows.encoded && !rows.encoding) {
-        if (!vision)
-          throw std::logic_error("image request has no vision encoder");
-        vision->encode(encodes, image.span.grid(), rows.pixels, rows.embeddings);
-        rows.encoding = true;
-        ++counters.imageEncodes;
+    const ops::VisionLayout &layout = model.vision.tensors.layout;
+    const uint32_t width = layout.outputHiddenSize;
+    for (const ImageState &image : entry.images)
+      for (const ImageRun &run : imageRuns(image.span, layout.rowBreaks, chunkBegin, chunkBegin + item.tokenCount)) {
+        if (!image.rows)
+          throw std::logic_error("prefill reached an image its activation left out");
+        if (!image.rows->encoded)
+          throw std::logic_error("prefill reached an image that is not encoded");
+        written.push_back({rowBegin + static_cast<uint32_t>(run.token - chunkBegin), run.rows});
+        ops::RowCopy::add(graph, image.rows->embeddings, {run.row, width, 0}, hidden,
+                          {written.back().begin, width, 0, geometry.target.residualElement()}, run.rows, width);
       }
-      const uint32_t width = model.vision.tensors.layout.outputHiddenSize;
-      const QwenTargetImageRows run{rowBegin + static_cast<uint32_t>(begin - chunkBegin),
-                                    static_cast<uint32_t>(end - begin)};
-      ops::RowCopy::add(graph, rows.embeddings, {static_cast<uint32_t>(begin - image.span.offset), width, 0}, hidden,
-                        {run.begin, width, 0, geometry.target.residualElement()}, run.rows, width);
-      runs.push_back(run);
-    }
-    return runs;
+    return written;
   }
 
   [[nodiscard]] LaneTables laneTables(uint32_t stateLane) const {
@@ -1837,9 +1763,9 @@ struct Runtime::Impl {
   void prepareFirstPrefill(const ModelBatchItem &item) {
     ops::AneFfn *const split = std::exchange(aneFfn, nullptr);
     Request *entry = nullptr;
-    CommandGraph graph, encodes;
+    CommandGraph graph;
     SpilledKvReads reads;
-    static_cast<void>(encodePrefillGraph(graph, encodes, std::span(&item, 1), std::span(&entry, 1), reads,
+    static_cast<void>(encodePrefillGraph(graph, std::span(&item, 1), std::span(&entry, 1), reads,
                                          {0, geometry.target.layers}));
     aneFfn = split;
     backend.preparePipelines(graph.dispatches());
@@ -1927,7 +1853,7 @@ struct Runtime::Impl {
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
     }
-    {
+    if (!targetModel->stagesDraftTokens()) {
       CommandGraph tail;
       tail.prepareAlternates();
       encodeDraftAhead(tail, entries, std::span(positions).first(width));
@@ -2053,9 +1979,9 @@ struct Runtime::Impl {
 
   // Encodes a prefill command, or the pass of it that runs `layers`. No part writes the lane's current cell, or the
   // convolution or auxiliary state it reads; with one scratch cell, at most one lane's rows may run past a chunk.
-  std::vector<PrefillOutput> encodePrefillGraph(CommandGraph &graph, CommandGraph &encodes,
-                                                std::span<const ModelBatchItem> items, std::span<Request *> entries,
-                                                SpilledKvReads &reads, QwenPrefillLayers layers) {
+  std::vector<PrefillOutput> encodePrefillGraph(CommandGraph &graph, std::span<const ModelBatchItem> items,
+                                                std::span<Request *> entries, SpilledKvReads &reads,
+                                                QwenPrefillLayers layers) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
     const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
@@ -2110,14 +2036,15 @@ struct Runtime::Impl {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
                       chunk.capturedRows, model.buffers.ropeCos, model.buffers.ropeSin,
                       p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin));
-        targetModel->addEmbedding(graph, p(PrefillTensor::InputTokens), model.buffers.hidden[0], chunk.rows);
+        targetModel->addEmbedding(graph, p(PrefillTensor::InputTokens), model.buffers.hidden[0], chunk.rows,
+                                  ops::StepKind::Prefill);
       }
       for (uint32_t s = 0; s < chunk.sequences.size(); ++s) {
         const PrefillSequence &sequence = chunk.sequences[s];
         const ModelBatchItem &part = sequence.part;
         std::vector<QwenTargetImageRows> &imageRows = imageRuns.emplace_back();
         if (begins)
-          imageRows = addImageRows(graph, encodes, *sequence.entry, part, model.buffers.hidden[0], sequence.rowBegin);
+          imageRows = addImageRows(graph, *sequence.entry, part, model.buffers.hidden[0], sequence.rowBegin);
         const GdnParityBuffers &next = states.next(entries[sequence.lane]->stateLane), &out = *written[c][s];
         const GdnParityBuffers &in = *std::exchange(from[sequence.lane], &out);
         QwenTargetPrefillSequence &destination = sequences[c].emplace_back();
@@ -2834,7 +2761,8 @@ struct Runtime::Impl {
   }
 
   // Commits each lane's auxiliary state. The GDN state folds the retained rows in the lane's next step instead.
-  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes, const ops::StepRows &step) {
+  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes,
+                               std::span<const ModelBatchItem> items, const ops::StepRows &step) {
     if (lanes.empty() || lanes.size() > kLaneCount)
       throw std::invalid_argument("invalid target state commit batch");
     const uint32_t width = static_cast<uint32_t>(lanes.size());
@@ -2847,6 +2775,7 @@ struct Runtime::Impl {
       buffers.auxiliaryIn.push_back(states.current(entry.stateLane).auxiliary);
       buffers.auxiliaryOut.push_back(states.next(entry.stateLane).auxiliary);
       buffers.indexTables.push_back(laneTables(entry.stateLane).index);
+      buffers.positions.push_back(static_cast<uint32_t>(items[lane].logicalPosition));
     }
     targetModel->addStateCommit(graph, std::move(buffers), step);
   }
@@ -2897,7 +2826,7 @@ struct Runtime::Impl {
     encodeTargetVerifyBatchPolicy(graph, entries, step);
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
     encodeKvPathCommit(graph, entries, items, step);
-    encodeTargetStateCommit(graph, entries, step);
+    encodeTargetStateCommit(graph, entries, items, step);
     encodeDraftStateCommitBatch(graph, entries, items, step);
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
   }
@@ -2916,7 +2845,8 @@ struct Runtime::Impl {
                                decodeArena->lanesRows(TargetTensor::RopeCos, step.lanes),
                                decodeArena->lanesRows(TargetTensor::RopeSin, step.lanes), step,
                                geometry.target.ropeScaling.attentionFactor(), geometry.target.rotaryPairs);
-    targetModel->addEmbedding(graph, tokens, decodeArena->lanesRows(TargetTensor::Hidden0, step.lanes), step.rows);
+    targetModel->addEmbedding(graph, tokens, decodeArena->lanesRows(TargetTensor::Hidden0, step.lanes), step.rows,
+                              ops::StepKind::Decode);
   }
 
   // Emits a stop token or the last budgeted token at once, saving a cycle that would only echo it. The engine is
@@ -3424,6 +3354,74 @@ Runtime::prefill(const BatchPlan &plan, std::span<const ModelBatchItem> items) {
   return prefillAsync(plan, items, {})->wait();
 }
 
+bool Runtime::awaitsImages(const BatchItem &item) const {
+  return std::ranges::any_of(impl_->request(item.requestId).images,
+                             [&](const Impl::ImageState &image) { return Impl::awaits(item, image); });
+}
+
+bool Runtime::encodesImage(uint64_t requestId) const {
+  const std::shared_ptr<Impl::ImageRows> partly = impl_->partEncodedRows();
+  return partly && std::ranges::any_of(impl_->request(requestId).images,
+                                       [&](const Impl::ImageState &image) { return image.rows == partly; });
+}
+
+std::unique_ptr<ModelBatchTicket> Runtime::encodeImages(std::span<const BatchItem> items, double milliseconds,
+                                                        std::function<void()> completion) {
+  struct Image final {
+    std::shared_ptr<Impl::ImageRows> rows;
+    ops::ImageGrid grid;
+    uint32_t blocks = 0; // that ran
+  };
+  Impl *const impl = impl_.get();
+  const std::shared_ptr<Impl::ImageRows> partly = impl->partEncodedRows();
+  std::vector<Image> images;
+  for (const BatchItem &item : items)
+    for (const Impl::ImageState &image : impl->request(item.requestId).images)
+      if (Impl::awaits(item, image) && std::ranges::find(images, image.rows, &Image::rows) == images.end())
+        images.push_back({image.rows, image.span.grid(), image.rows == partly ? impl->partEncoded.blocks : 0});
+  if (images.empty())
+    return nullptr;
+  if (!impl->vision)
+    throw std::logic_error("image request has no vision encoder");
+  // An image in parts goes on first, as another one's rows would replace its own in the arena.
+  std::ranges::stable_partition(images, [&](const Image &image) { return image.rows == partly; });
+  const ops::VisionLayout &layout = impl->model.vision.tensors.layout;
+  CommandGraph graph;
+  double products = 0.0;
+  size_t count = 0;
+  for (bool whole = true; whole && count < images.size(); ++count) {
+    Image &image = images[count];
+    const double block = ops::blockProducts(layout, image.grid);
+    const double fits = impl->encodeRate > 0.0 ? (milliseconds / impl->encodeRate - products) / block : 0.0;
+    // One block at least, whatever its time.
+    const auto blocks = static_cast<uint32_t>(std::clamp(fits, count ? 0.0 : 1.0, double(layout.depth - image.blocks)));
+    if (!blocks)
+      break;
+    impl->counters.imageEncodes += !image.blocks;
+    impl->vision->encode(graph, image.grid, image.rows->pixels, image.rows->embeddings,
+                         {image.blocks, image.blocks + blocks});
+    image.blocks += blocks;
+    products += blocks * block;
+    whole = image.blocks == layout.depth;
+  }
+  images.resize(count);
+  auto finish = [impl, encoder = impl->vision, depth = layout.depth, products, images = std::move(images),
+                 items = std::vector(items.begin(), items.end())](CommandTiming &timing) {
+    for (const Image &image : images)
+      image.rows->encoded = image.blocks == depth;
+    const Image &last = images.back();
+    impl->partEncoded = last.rows->encoded ? Impl::PartEncoded{} : Impl::PartEncoded{last.rows, encoder, last.blocks};
+    impl->encodeRate = timing.gpuSeconds * 1e3 / products;
+    impl->counters.totalPrefillWallSeconds += timing.wallSeconds;
+    impl->counters.totalPrefillGpuSeconds += timing.gpuSeconds;
+    std::vector<ModelStepResult> results(items.size());
+    for (size_t index = 0; index < items.size(); ++index) results[index].requestId = items[index].requestId;
+    return results;
+  };
+  return std::make_unique<DeferredMetalTicket>(impl->backend.submitCommandAsync(graph.command(), std::move(completion)),
+                                               std::move(finish), WorkCount({}, nullptr));
+}
+
 std::unique_ptr<ModelBatchTicket>
 Runtime::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                 std::function<void()> completion) {
@@ -3462,8 +3460,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
-  CommandGraph encodes;
-  auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
+  auto outputs = impl_->encodePrefillGraph(graph, items, entries, *reads, layers);
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A captured state starts from the lane's window as it is now. Copy it before the first pass runs: the command
   // overwrites the window, and a rerun would find it overwritten.
@@ -3480,9 +3477,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // chunk is committed above: the rerun must find state, lengths and image rows as the first run did.
     if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
       reads->end();
-      CommandGraph again, encodes;
+      CommandGraph again;
       // The rerun may split the rows differently, so its row and capture spans replace the first run's.
-      outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
+      outputs = impl->encodePrefillGraph(again, items, entries, *reads, layers);
       const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
       timing.gpuSeconds += rerun.gpuSeconds;
       timing.wallSeconds += rerun.wallSeconds;
@@ -3608,12 +3605,8 @@ Runtime::prefillAsync(const BatchPlan &plan,
       for (Impl::ImageState &image : entries[lane]->images) {
         if (!image.rows)
           continue;
-        Impl::ImageRows &rows = *image.rows;
-        if (rows.encoding) {
-          rows.encoding = false;
-          rows.encoded = true;
-          rows.pixels = MetalBuffer{};
-        }
+        if (image.span.offset < chunkEnd)
+          image.rows->pixels = MetalBuffer{};
         // The cache owns the rows from here on, so a reclaim can free them while the request decodes.
         if (image.span.end() <= chunkEnd) {
           impl->retain(image.rows);
@@ -3621,13 +3614,13 @@ Runtime::prefillAsync(const BatchPlan &plan,
         }
       }
     }
-    // Images encoded only for lanes that failed are encoded again by their next use.
+    // Images read only by lanes that failed are encoded again by their next use.
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       if (finite[lane])
         continue;
       for (Impl::ImageState &image : entries[lane]->images)
-        if (image.rows && image.rows->encoding)
-          image.rows->encoding = false;
+        if (image.rows && image.rows->pixels)
+          image.rows->encoded = false;
     }
     impl->counters.lastPrefillWallSeconds = timing.wallSeconds;
     impl->counters.totalPrefillWallSeconds += timing.wallSeconds;
@@ -3635,25 +3628,16 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl->counters.totalPrefillGpuSeconds += timing.gpuSeconds;
     return results;
   };
-  const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)), completion] {
-    return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
-                        : impl->backend.submitCommandAsync(graph->command(), completion);
-  };
   std::array<PrefillLane, kLaneCount> lanes{};
   for (uint32_t lane = 0; lane < items.size(); ++lane)
     lanes[lane] = {static_cast<uint32_t>(items[lane].logicalPosition), items[lane].tokenCount};
   WorkCount count(prefillCommandWork(impl_->geometry.target, std::span(lanes).first(items.size()), plan.layer,
                                      plan.passes - plan.pass),
                   impl_->model.expertStore(), reads);
-  std::unique_ptr<ModelBatchTicket> ticket;
-  if (encodes.empty()) {
-    ticket = std::make_unique<DeferredMetalTicket>(submit(), std::move(finish), std::move(count));
-  } else {
-    // Image encodes run as a command of their own, submitted first: Metal fails an event wait not met within 5 s of
-    // its queue reaching it, and slow encodes would hold up the command's first Neural Engine wait.
-    ticket = std::make_unique<DeferredMetalTicket>(impl_->backend.submitCommandAsync(encodes.command(), completion),
-                                                   submit, std::move(finish), std::move(count));
-  }
+  auto ticket = std::make_unique<DeferredMetalTicket>(
+      impl->aneFfn ? impl->aneFfn->commit(graph, completion)
+                   : impl->backend.submitCommandAsync(graph.command(), completion),
+      std::move(finish), std::move(count));
   for (uint32_t lane = 0; lane < items.size(); ++lane)
     Impl::followPrompt(*entries[lane], items[lane].logicalPosition + items[lane].tokenCount);
   return ticket;
@@ -3813,6 +3797,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
   for (Impl::DecodeLaneResult &lane : lanes)
     lane.drafted = drafted;
+  // The GPU derives the next draft's tokens, and a streamed token table's rows wait for the host.
+  ahead = ahead && !impl_->targetModel->stagesDraftTokens();
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
@@ -4210,7 +4196,8 @@ void Runtime::beginWarmupLanes(ModelRequest request, std::span<const ModelBatchI
 
 std::vector<uint32_t> Runtime::prefillRowClasses() const { return impl_->prefillClasses; }
 std::string Runtime::activationsDescription(uint32_t contextTokens) const {
-  // Relative attention variants, or without any each attention layer's paged one.
+  // Relative attention variants, or without any each attention layer's paged one; attention over single tokens takes no
+  // INT8 queries.
   const std::vector<ops::RelativeAttentionVariant> relative = std::visit(
       [](const auto &layout) {
         const auto variants = layout.relativeAttention();
@@ -4219,7 +4206,8 @@ std::string Runtime::activationsDescription(uint32_t contextTokens) const {
       impl_->geometry.layout);
   std::vector<ops::AttentionVariant> paged;
   const QwenTargetGeometry &target = impl_->geometry.target;
-  for (uint32_t layer = 0; relative.empty() && layer < target.kvLayout.attentionLayers; ++layer)
+  const bool pages = relative.empty() && target.kvLayout.reads != kv::Reads::SelectedTokens;
+  for (uint32_t layer = 0; pages && layer < target.kvLayout.attentionLayers; ++layer)
     if (std::find(paged.begin(), paged.end(), target.attentionVariant(layer)) == paged.end())
       paged.push_back(target.attentionVariant(layer));
   const std::string description = impl_->operators.activationsDescription(
@@ -4257,7 +4245,9 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows, PrefillWarmup warmup) {
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{id, rows}},
                    .decodeStage = DecodeStage::Regular};
-    if (warmup == PrefillWarmup::RunFirstLayers)
+    // The Neural Engine needs all layers in one pass, even during warmup.
+    if (warmup == PrefillWarmup::RunFirstLayers &&
+        !(impl_->aneFfn && impl_->aneFfn->splits(rows)))
       plan.passes = std::min(impl_->limits.layers, impl_->geometry.target.kvLayout.attentionLayers);
     ModelBatchItem item = warmupItem(id, 0, rows, pages);
     item.inputTokens = request.prompt;

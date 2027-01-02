@@ -134,9 +134,9 @@ inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::
   Model m;
   m.shape = shape;
   m.formats = formats;
-  m.router = floating(backend, shape.experts, hidden, 0.05f, rng);
+  m.router = floating(backend, shape.experts, shape.routerInputs(), 0.05f, rng);
   if (shape.sharedGate) m.sharedGate = floating(backend, 1, hidden, 0.05f, rng);
-  for (int p = 0; p < 3; ++p) {
+  for (int p = shape.gated() ? 0 : 1; p < 3; ++p) {
     m.routed[p] = quantized(backend, m.formats[p], shape.experts * n[p], k[p], rng);
     // A block without a shared expert has no shared segments.
     if (shape.sharedSlices) m.shared[p] = quantized(backend, m.formats[3 + p], shape.sharedSlices * n[p], k[p], rng);
@@ -183,7 +183,7 @@ inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::
 
 // The matrix tile reads the grid lookup formats by entry, so that it sums a group's products in another order.
 inline bool readByEntry(const Model &m) {
-  return std::any_of(m.formats.begin(), m.formats.begin() + (m.shape.sharedSlices ? 6 : 3),
+  return std::any_of(m.formats.begin() + !m.shape.gated(), m.formats.begin() + (m.shape.sharedSlices ? 6 : 3),
                      [](gguf_reference::Fmt f) { return splash::ops::gridLookup(f); });
 }
 
@@ -198,6 +198,7 @@ inline splash::ops::BlockMoeWeights chunkedWeights(splash::metal::MetalBackend &
   std::array<uint64_t, MOE_EXPERT_CHUNK_ADDRESSES> slotBytes{};
   for (uint32_t z = 0; z < 3; ++z) {
     const splash::ops::QuantizedSegment &routed = m.routed[z].segment;
+    if (!routed.outputSize) continue;
     const QuantFormat &format = kQuantFormats[routed.formatId];
     const uint64_t groups = uint64_t{routed.outputSize / slots} * (routed.inputSize / 32);
     slotBytes[3 * z] = groups * format.plane0_bytes;
@@ -220,6 +221,10 @@ inline splash::ops::BlockMoeWeights chunkedWeights(splash::metal::MetalBackend &
                     static_cast<const uint8_t *>(resident[entry].contents()) + first * slotBytes[entry],
                     held * slotBytes[entry]);
     for (size_t z = 0; z < 3; ++z) {
+      if (!slotBytes[3 * z]) {
+        planes.insert(planes.end(), 3, chunk);
+        continue;
+      }
       const splash::metal::MetalBuffer meta = backend.view(chunk, at[3 * z + 2], held * slotBytes[3 * z + 2]);
       planes.push_back(backend.view(chunk, at[3 * z], held * slotBytes[3 * z]));
       planes.push_back(slotBytes[3 * z + 1] ? backend.view(chunk, at[3 * z + 1], held * slotBytes[3 * z + 1])
@@ -240,10 +245,10 @@ inline std::string formatNames(const Model &m) {
   return names;
 }
 
-// `input` and `residual`: their rows' fp32 values.
+// `input`, `residual` and, where it has rows of its own, `routerInput`: their rows' fp32 values.
 struct Buffers {
   splash::ops::MoeBuffers moe;
-  std::vector<float> input, residual;
+  std::vector<float> input, residual, routerInput;
 };
 
 inline void allocate(splash::metal::MetalBackend &backend, Buffers &b, const splash::ops::MoePlan &plan) {

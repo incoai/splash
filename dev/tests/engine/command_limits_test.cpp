@@ -1,5 +1,6 @@
 // What a prefill command may hold (model::commandLimits) and what a pass of it computes (prefillCommandWork).
 #include "TestChecks.hpp"
+#include "TestRegistry.hpp"
 #include "model/Flint.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
@@ -10,11 +11,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
-#include <iostream>
-#include <span>
 #include <string>
 
 namespace {
+
+constexpr std::string_view testArea = "command-limits";
 
 using namespace splash;
 using splash::test::require;
@@ -49,7 +50,7 @@ uint64_t layerPairs(const model::RuntimeGeometry &geometry, uint32_t position, u
   return model::prefillCommandWork(geometry.target, lane, first, passes).layerAttentionPairs;
 }
 
-void testPairCapIsTodaysPerLayerCap() {
+TEST(PairCapIsTodaysPerLayerCap) {
   // A row attends to the keys before the chunk and to the chunk's up to its own.
   require(uint64_t{kChunk} * (262'144 - kChunk) + uint64_t{kChunk} * (kChunk + 1) / 2 == kLayerPairs,
           "the per-layer bound is not a full chunk's at the end of the native window");
@@ -61,7 +62,7 @@ void testPairCapIsTodaysPerLayerCap() {
             "a family's bound of one attention layer's pairs is not today's per-layer bound");
 }
 
-void testALeadKeepsItsLoadsWithinTheQueue() {
+TEST(ALeadKeepsItsLoadsWithinTheQueue) {
   model::CommandLimits limits{.layers = 30};
   require(model::leadLayers(1, limits, 4 * kChunk) == 29 && model::leadLayers(3, limits, 4 * kChunk) == 10,
           "without loads a lead ends elsewhere than with its pass or before the last layer");
@@ -75,7 +76,7 @@ void testALeadKeepsItsLoadsWithinTheQueue() {
 }
 
 // A lead hides the reads of a streamed table's layer; where experts stream too, only joined chunks lead.
-void testOnlyAStreamedTableLetsAPromptLead() {
+TEST(OnlyAStreamedTableLetsAPromptLead) {
   model::RuntimeGeometry geometry = geometryOf<model::Qwen4ExpLayout>(true);
   const auto layer = [&] { return model::commandLimits(geometry, 0).tableLayer; };
   require(!layer(), "a prompt leads without a streamed table");
@@ -88,7 +89,7 @@ void testOnlyAStreamedTableLetsAPromptLead() {
   require(layer() == table, "a prompt does not lead over joined chunks of streamed experts");
 }
 
-void testStreamedGroupHalvesPast61K() {
+TEST(StreamedGroupHalvesPast61K) {
   const model::RuntimeGeometry geometry = geometryOf<model::Qwen3_6MoeLayout>(true);
   require(layerPairs(geometry, 61'183, 4 * kChunk) <= kLayerPairs &&
               layerPairs(geometry, 61'184, 4 * kChunk) > kLayerPairs,
@@ -99,7 +100,7 @@ void testStreamedGroupHalvesPast61K() {
 }
 
 // Every pass counts a layer's pairs, one that runs no attention layer too: passes do not split a layer.
-void testLayerPairsIgnorePasses() {
+TEST(LayerPairsIgnorePasses) {
   const model::RuntimeGeometry geometry =
       geometryOf(model::kQwen3_5_122BLayout, model::kQwen3_5_122BLayout.kvLayout(), true, false);
   const uint64_t whole = layerPairs(geometry, 70'000, 4 * kChunk);
@@ -112,7 +113,7 @@ void testLayerPairsIgnorePasses() {
   }
 }
 
-void testFlintHalvesPastNativeLikeDense() {
+TEST(FlintHalvesPastNativeLikeDense) {
   const model::RuntimeGeometry geometry = geometryOf<model::FlintLayout>(true);
   require(layerPairs(geometry, 260'096, kChunk) == kLayerPairs && layerPairs(geometry, 260'097, kChunk) > kLayerPairs,
           "a Flint chunk past its native window kept within the bound: its full-history layers did not count");
@@ -122,14 +123,14 @@ void testFlintHalvesPastNativeLikeDense() {
             "a Flint pass of one layer lowered the heaviest layer's pairs");
 }
 
-void testFlashNextKeepsItsGroupAtAnyDepth() {
+TEST(FlashNextKeepsItsGroupAtAnyDepth) {
   const model::RuntimeGeometry geometry = geometryOf<model::Qwen4ExpLayout>(true, true);
   for (const uint32_t position : {0u, 131'072u, 1'048'576u})
     require(layerPairs(geometry, position, 4 * kChunk) * 1000 <= kLayerPairs * 32,
             "a Flash-Next group at position " + std::to_string(position) + " took more than 3.2 % of the bound");
 }
 
-void testLimitsAreTheRuntimes() {
+TEST(LimitsAreTheRuntimes) {
   const struct {
     model::RuntimeGeometry geometry;
     uint32_t rows, streams;
@@ -157,7 +158,7 @@ void testLimitsAreTheRuntimes() {
   }
 }
 
-void testPassesCountTheirOwnLayers() {
+TEST(PassesCountTheirOwnLayers) {
   for (const model::RuntimeGeometry &geometry :
        {geometryOf<model::Qwen3_6MoeLayout>(true), geometryOf<model::FlintLayout>(true),
         geometryOf<model::Qwen4ExpLayout>(true, true)}) {
@@ -180,21 +181,4 @@ void testPassesCountTheirOwnLayers() {
 
 } // namespace
 
-int main() {
-  try {
-    testPairCapIsTodaysPerLayerCap();
-    testALeadKeepsItsLoadsWithinTheQueue();
-    testOnlyAStreamedTableLetsAPromptLead();
-    testStreamedGroupHalvesPast61K();
-    testLayerPairsIgnorePasses();
-    testFlintHalvesPastNativeLikeDense();
-    testFlashNextKeepsItsGroupAtAnyDepth();
-    testLimitsAreTheRuntimes();
-    testPassesCountTheirOwnLayers();
-    std::cout << "command limits tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "command limits tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("command-limits", argc, argv); }

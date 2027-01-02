@@ -70,7 +70,8 @@ enum class LinearEpilogue : uint8_t {
   GateUp,      // silu(gate) * up in one plan, of up to kMaximumDecodeTileRows rows but on the int8 prefill tile
   UpWithGate,  // the up plan of a pair in two plans, which applies silu(gate); not on the column tile
   HyperLow,    // silu(v / HYPER_CONNECTION_MAXIMUM_STREAMS)
-  HyperMix     // gates the residual streams by sigmoid(v) and writes their mean
+  HyperMix,    // gates the residual streams by sigmoid(v) and writes their mean
+  ClampedSquare  // relu(16 tanh(v / 16))^2
 };
 enum class LinearTile : uint8_t {
   GgufStaged,       // dequantizes the weights into threadgroup memory: Apple9's fragments, or int8 matmuls; optional K splits
@@ -242,6 +243,7 @@ struct LinearScratchSize final {
     loraRows = std::max(loraRows, other.loraRows);
     return *this;
   }
+  bool operator==(const LinearScratchSize &) const = default;
 };
 
 // The layout in which a plan reads its activations. A producer can emit a table beside its ordinary output.

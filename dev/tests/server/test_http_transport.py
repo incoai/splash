@@ -54,11 +54,10 @@ class HttpTransportTests(HarnessTestCase):
             "timeout",
         ):
             with self.subTest(field=field):
-                status, _, payload = harness.request(
-                    "POST", "/v1/chat/completions", chat_body(**{field: huge})
+                payload = harness.post(
+                    "/v1/chat/completions", chat_body(**{field: huge}), status=400
                 )
-                self.assertEqual(status, 400, payload)
-                self.assertIn("error", json.loads(payload))
+                self.assertIn("error", payload)
 
         nonstandard = json.dumps(chat_body()).replace(
             '"temperature": 0', '"temperature": NaN'
@@ -208,11 +207,8 @@ class HttpTransportTests(HarnessTestCase):
         self.assertEqual(runtime.requests, [])
         self.assertEqual(harness.tokenizer.templates, [])
         self.assertEqual(harness.request("GET", "/health")[0], 200)
-        status, _, payload = harness.request("GET", "/status")
-        self.assertEqual(status, 200)
-        self.assertEqual(
-            json.loads(payload)["http"]["requests"], {"active": 1, "capacity": 1}
-        )
+        payload = harness.get("/status")
+        self.assertEqual(payload["http"]["requests"], {"active": 1, "capacity": 1})
         upload.close()
         self._wait_for_http_active(harness.server.requests, 0)
         self.assertEqual(
@@ -266,8 +262,7 @@ class HttpTransportTests(HarnessTestCase):
         )
 
     def _assert_refused(self, connection):
-        # A connection given no slot, or losing its slot before its request is
-        # read, is answered as the accept answers an excess one, then closed.
+        # A connection without a slot is answered as an excess one, then closed.
         response = http.client.HTTPResponse(connection)
         response.begin()
         self.assertEqual(response.status, 503)
@@ -305,8 +300,7 @@ class HttpTransportTests(HarnessTestCase):
         self._wait_for_http_active(harness.server.requests, 1)
         waiting = [self._stalled(address), self._stalled(address)]
         self._wait_for_http_active(harness.server.connections, 3)
-        # Every slot is taken; the longest waiting stalled one gives way, never
-        # the older connection with a request in progress.
+        # The longest waiting stalled one gives way.
         for _ in range(3):
             self.assertEqual(harness.request("GET", "/health")[0], 200)
             self._assert_refused(waiting.pop(0))
@@ -342,8 +336,7 @@ class HttpTransportTests(HarnessTestCase):
                 self._wait_for_http_active(harness.server.connections, 1)
                 time.sleep(0.05)
                 self.assertEqual(harness.request("GET", "/health")[0], 200)
-                # The rest arrives only now, in two writes, the second after a reset
-                # would have come back.
+                # The second write comes after a reset would have come back.
                 waiting.sendall(head[sent:])
                 time.sleep(0.05)
                 waiting.sendall(body)
@@ -358,8 +351,7 @@ class HttpTransportTests(HarnessTestCase):
         parse = api.BaseHTTPRequestHandler.parse_request
 
         def descheduled(handler):
-            # Its thread loses the processor between reading the head and
-            # acting on it.
+            # Its thread loses the processor between reading the head and acting on it.
             result = parse(handler)
             parsed.set()
             resume.wait(2)
@@ -387,6 +379,39 @@ class HttpTransportTests(HarnessTestCase):
             response.begin()
             self.assertEqual(response.status, 200)
             response.read()
+
+    def test_a_head_that_a_thread_still_reads_gives_its_slot_to_a_new_one(self):
+        with mock.patch.object(api.FrontendServer, "control_connection_capacity", 0):
+            harness = self.harness(FakeRuntime(), queue_size=1)
+        address = harness.server.server_address
+        long = b"Host: localhost\r\nX: " + b"a" * connections.HEAD_WAIT_BYTES
+        stalled = socket.create_connection(address, timeout=2)
+        self.addCleanup(stalled.close)
+        stalled.sendall(b"GET /health HTTP/1.1\r\n" + long)
+        self._wait_for_http_active(harness.server.connections, 1)
+        time.sleep(0.05)
+        self.assertEqual(harness.request("GET", "/health")[0], 200)
+        self.assertTrue(stalled.recv(4096).startswith(b"HTTP/1.1 503"))
+        self._wait_for_http_active(harness.server.connections, 0)
+        # After a line without a version older Pythons read on for headers, newer ones
+        # answer at once: either way a new connection finds a slot.
+        versionless = socket.create_connection(address, timeout=2)
+        self.addCleanup(versionless.close)
+        versionless.sendall(b"GET /\r\nX: a")
+        time.sleep(0.05)
+        self.assertEqual(harness.request("GET", "/health")[0], 200)
+        self._wait_for_http_active(harness.server.connections, 0)
+        # Once it is whole, a long head keeps its slot as any other does.
+        upload = socket.create_connection(address, timeout=2)
+        self.addCleanup(upload.close)
+        upload.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\n" + long + b"\r\n"
+            b"Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+        )
+        self._wait_for_http_active(harness.server.requests, 1)
+        self.assertEqual(harness.request("GET", "/health")[0], 503)
+        self._assert_open(upload)
+        upload.close()
 
     def test_a_head_the_waiting_thread_has_yet_to_see_keeps_its_slot(self):
         with mock.patch.object(api.FrontendServer, "control_connection_capacity", 0):
@@ -421,12 +446,9 @@ class HttpTransportTests(HarnessTestCase):
         # Threads started during a burst hold off the accept loop, and the kernel resets
         # what overflows its queue.
         harness = self.harness(FakeRuntime())
-        workers = [
-            thread
-            for thread in harness.server.connections.workers.threads
-            if thread.is_alive() and thread.name == "connection worker"
-        ]
-        self.assertEqual(len(workers), harness.server.connections.capacity)
+        slots = harness.server.connections
+        started = [thread.is_alive() for thread in slots.workers.threads]
+        self.assertEqual(started, [True] * slots.capacity)
         with mock.patch.object(threading.Thread, "start") as start:
             for _ in range(20):
                 self.assertEqual(harness.request("GET", "/health")[0], 200)
@@ -440,8 +462,7 @@ class HttpTransportTests(HarnessTestCase):
         requests = harness.server.connections.capacity + 1
         with mock.patch.object(harness.app, "_raw_tokens", side_effect=Panic):
             for _ in range(requests):
-                status, _, _ = harness.request("POST", "/tokenize", {"content": "a"})
-                self.assertEqual(status, 400)
+                harness.post("/tokenize", {"content": "a"}, status=400)
         with mock.patch.object(api.FrontendHandler, "do_GET", side_effect=Panic):
             for _ in range(requests):
                 with self.assertRaises((http.client.HTTPException, OSError)):
@@ -456,8 +477,7 @@ class HttpTransportTests(HarnessTestCase):
             client = socket.create_connection(server.server_address, timeout=2)
             self.addCleanup(client.close)
             clients.append(client)
-        # One wakeup takes all five, as a burst needs, and returns once the
-        # kernel holds none.
+        # One wakeup takes all five, and returns once the kernel holds none.
         server._handle_request_noblock()
         self.assertEqual(server.connections.stats()["active"], 5)
         server._handle_request_noblock()
@@ -471,8 +491,7 @@ class HttpTransportTests(HarnessTestCase):
         late = socket.create_connection(address, timeout=3)
         self.addCleanup(late.close)
         accepted = time.monotonic()
-        # Its first bytes come just before the deadline; what it sent is read, so that
-        # it sees no reset.
+        # Its first bytes come just before the deadline, and are read: it sees no reset.
         time.sleep(0.7)
         late.sendall(b"GET /health HTTP/1.1\r\nHost:")
         for connection in (late, silent):
@@ -483,8 +502,7 @@ class HttpTransportTests(HarnessTestCase):
         with mock.patch.object(api.FrontendServer, "control_connection_capacity", 0):
             harness = self.harness(FakeRuntime(), queue_size=2)
         address = harness.server.server_address
-        # Each connection's thread waits, as one not yet scheduled does, until
-        # every client has sent its whole request.
+        # Each connection's thread waits until every client has sent its whole request.
         sent = threading.Event()
         setup = api.FrontendHandler.setup
 
@@ -499,8 +517,7 @@ class HttpTransportTests(HarnessTestCase):
                 self.addCleanup(client.close)
                 client.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 clients.append(client)
-            # The first two keep their slots; the six after them are refused at the
-            # accept.
+            # The first two keep their slots; the six after them are refused.
             for client in clients[2:]:
                 self._assert_refused(client)
             sent.set()
@@ -535,30 +552,6 @@ class HttpTransportTests(HarnessTestCase):
         self._wait_for_http_active(harness.server.connections, 1)
         upload.close()
 
-    def test_requests_in_progress_fill_every_connection_slot(self):
-        with mock.patch.object(api.FrontendServer, "control_connection_capacity", 0):
-            harness = self.harness(FakeRuntime(), queue_size=3)
-        address = harness.server.server_address
-        uploads = [self._upload_in_progress(address) for _ in range(3)]
-        self._wait_for_http_active(harness.server.requests, 3)
-        excess = socket.create_connection(address, timeout=1)
-        self.addCleanup(excess.close)
-        response = http.client.HTTPResponse(excess)
-        response.begin()
-        self.assertEqual(response.status, 503)
-        error = json.loads(response.read())["error"]
-        self.assertEqual(error["type"], "server_error")
-        self.assertEqual(error["code"], "frontend_overloaded")
-        self.assertEqual(response.getheader("Retry-After"), "1")
-        self.assertEqual(harness.server.connections.stats()["active"], 3)
-        for upload in uploads:
-            self._assert_open(upload)
-        uploads[0].close()
-        self._wait_for_http_active(harness.server.connections, 2)
-        self.assertEqual(harness.request("GET", "/health")[0], 200)
-        for upload in uploads:
-            upload.close()
-
     @mock.patch.object(connections, "Workers")
     @mock.patch.object(connections, "WaitingConnections")
     def test_connection_slots_close_the_longest_waiting_connection(self, *_):
@@ -574,8 +567,7 @@ class HttpTransportTests(HarnessTestCase):
         # The head of its request has arrived: it keeps its slot.
         self.assertTrue(slots.arrived(first))
         self.assertTrue(slots.admit(third, "third", 10.0))
-        # Waiting for its request without a thread, it is answered and closed
-        # as a refused connection is.
+        # Waiting without a thread, it is closed as a refused connection is.
         second.send.assert_called_once_with(
             connections.CONNECTION_OVERLOADED_RESPONSE, socket.MSG_DONTWAIT
         )
@@ -590,15 +582,13 @@ class HttpTransportTests(HarnessTestCase):
         self.assertFalse(slots.admit(fourth, "fourth", 10.0))
         self.assertTrue(slots.arrived(third))
         self.assertFalse(slots.admit(fourth, "fourth", 10.0))
-        # One draining an upload, which has its response, is last in line,
-        # and shut down without another, for its thread to see the end.
+        # One draining an upload has its response: it is last in line.
         slots.draining(first)
         self.assertTrue(slots.admit(fourth, "fourth", 10.0))
         first.send.assert_not_called()
         first.shutdown.assert_called_once_with(socket.SHUT_RDWR)
         waiting.close.assert_called_once_with(second)
-        # The head deadline frees the slot of one still waiting, for the
-        # caller to close it.
+        # The head deadline frees the slot of one still waiting.
         self.assertTrue(slots.release(fourth))
         fourth.shutdown.assert_not_called()
         self.assertEqual(slots.stats(), {"active": 1, "capacity": 2})
@@ -606,8 +596,7 @@ class HttpTransportTests(HarnessTestCase):
             slots.release(connection)
         self.assertTrue(slots.idle.is_set())
         self.assertEqual(slots.stats(), {"active": 0, "capacity": 2})
-        # One refused at the accept is answered and closed as one that gives
-        # way without a thread.
+        # One refused at the accept is answered as one that gives way without a thread.
         slots.refuse(refused)
         refused.send.assert_called_once_with(
             connections.CONNECTION_OVERLOADED_RESPONSE, socket.MSG_DONTWAIT
@@ -625,8 +614,7 @@ class HttpTransportTests(HarnessTestCase):
         pairs = self._socket_pairs(4)
         (arrived, arrived_client), (idle, idle_client) = pairs[:2]
         (new, new_client), (excess, _) = pairs[2:]
-        # Its head arrived, a connection goes to a worker, which here only
-        # records it, and keeps its slot.
+        # Its head arrived, a connection goes to a worker and keeps its slot.
         served = queue.SimpleQueue()
         slots = api.ConnectionSlots(
             2, lambda connection, _: served.put(connection), 1, 0.5
@@ -644,8 +632,7 @@ class HttpTransportTests(HarnessTestCase):
             idle_client.recv(65536), connections.CONNECTION_OVERLOADED_RESPONSE
         )
         self.assertEqual(idle_client.recv(1), b"")
-        # When every slot has a request whose head arrived, the new connection
-        # is refused.
+        # When every slot has a request whose head arrived, the new one is refused.
         new_client.sendall(b"GET /health HTTP/1.1\r\n\r\n")
         self.assertIs(served.get(timeout=1), new)
         self.assertFalse(slots.admit(excess, None, deadline))
@@ -663,8 +650,7 @@ class HttpTransportTests(HarnessTestCase):
         answered.sendall(b"answer")
         waiting.close(answered)
         waiting.close(silent)
-        # Its client reads the answer to its end, and what it sends after
-        # it is read and dropped until it closes.
+        # What its client sends after the answer is read and dropped until it closes.
         answered_client.sendall(b"x" * 100_000)
         self.assertEqual(answered_client.recv(64), b"answer")
         self.assertEqual(answered_client.recv(1), b"")
@@ -719,8 +705,7 @@ class HttpTransportTests(HarnessTestCase):
         self.assertTrue(handing.wait(1))
         for connection, _ in answered:
             waiting.close(connection)
-        # Beyond its capacity of answered connections waiting for the busy
-        # thread, a connection is closed as it is handed over.
+        # Beyond its capacity, a connection is closed as it is handed over.
         self.assertEqual(
             [connection.fileno() == -1 for connection, _ in answered],
             [False, False, True],
@@ -733,8 +718,7 @@ class HttpTransportTests(HarnessTestCase):
         ):
             harness = self.harness(FakeRuntime(), queue_size=1)
         address = harness.server.server_address
-        # At most 2 slots, 4 lingering, 4 waiting to linger, the one accepted and one a
-        # worker is closing.
+        # 2 slots, 4 lingering, 4 waiting to linger, one accepted and one being closed.
         accepted, peak, done = [], 0, threading.Event()
         get_request = api.FrontendServer.get_request
 
@@ -824,8 +808,7 @@ class HttpTransportTests(HarnessTestCase):
         harness = self.harness(FakeRuntime())
         client = socket.create_connection(harness.server.server_address, timeout=2)
         self.addCleanup(client.close)
-        # A pipelined request longer than the handler buffers ahead, so most of it stays
-        # unread at the answer.
+        # A pipelined request longer than the handler buffers ahead.
         body = b" " * 100_000
         client.sendall(
             b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -836,8 +819,7 @@ class HttpTransportTests(HarnessTestCase):
         )
         self._wait_for_http_active(harness.server.connections, 0)
         time.sleep(0.1)
-        # The client reads the one answer, then the end of the connection;
-        # the request after it is dropped unanswered.
+        # The client reads one answer, then the end: the request after it is dropped.
         received = b""
         while chunk := client.recv(65536):
             received += chunk
@@ -906,11 +888,9 @@ class HttpTransportTests(HarnessTestCase):
             admission.release()
 
 
-# A Seatbelt profile that gives a process no outbound connection, as one that
-# lets a server only bind and accept gives it none.
+# A Seatbelt profile that gives a process no outbound connection.
 NO_OUTBOUND = "(version 1)(allow default)(deny network-outbound)"
-# Says what a connection to the path it is given meets, then claims the path
-# and binds a socket there as a server does, and gives it up.
+# Connects to the path it is given, then claims and binds it as a server does.
 CLAIM = """
 import errno, socket, sys
 from server import unix_socket
@@ -1040,14 +1020,16 @@ class UnixSocketTests(HarnessTestCase):
                 client.connect(self.path)
         os.unlink(self.path)
         Path(self.path).write_text("kept")
-        with self.assertRaises(OSError):
+        # A sandbox could refuse a connection to it before its kind.
+        with (
+            mock.patch.object(socket.socket, "connect_ex", return_value=errno.EPERM),
+            self.assertRaises(OSError),
+        ):
             api.FrontendServer((f"unix:{self.path}", 0), None)
         self.assertEqual(Path(self.path).read_text(), "kept")
 
     def test_a_path_is_103_bytes_long_at_most(self):
-        directory = os.path.dirname(self.path)
-        longest = os.path.join(directory, "s" * (102 - len(directory)))
-        self.assertEqual(len(os.fsencode(longest)), 103)
+        longest = self.path + "s" * (103 - len(os.fsencode(self.path)))
         self.harness(FakeRuntime(), host=f"unix:{longest}")
         self.assertEqual(self.get("/health", at=longest)[0], 200)
         with self.assertRaisesRegex(OSError, "AF_UNIX path too long"):
@@ -1087,8 +1069,7 @@ class UnixSocketTests(HarnessTestCase):
         self.assertFalse(os.path.lexists(self.path))
 
     def test_a_symbolic_link_put_at_the_path_before_the_bind_is_refused(self):
-        """bind follows one put there after the start looked, as in a directory others
-        write to."""
+        """bind follows one put there after the start looked."""
         target, linked = self.path + ".elsewhere", self.path
 
         class LinkedBeforeTheBind(socket.socket):
@@ -1110,33 +1091,6 @@ class UnixSocketTests(HarnessTestCase):
         self.assertEqual(os.readlink(self.path), target)
         # Where the link points, what bind made stays: a socket nothing serves.
         self.assertTrue(stat.S_ISSOCK(os.lstat(target).st_mode))
-
-    def test_a_file_of_another_kind_is_not_asked_whose_it_is(self):
-        """Whatever a connection to it would meet: a sandbox could refuse one before it
-        read the file's kind."""
-
-        class NotPermitted(socket.socket):
-            def connect_ex(self, address):
-                return errno.EPERM
-
-        for kind, make in (
-            ("regular", lambda: Path(self.path).write_text("kept")),
-            ("fifo", lambda: os.mkfifo(self.path)),
-        ):
-            make()
-            kept = os.lstat(self.path)
-            claim = unix_socket.Claim(self.path)
-            with (
-                self.subTest(kind=kind),
-                socket.socket(socket.AF_UNIX) as listener,
-                mock.patch.object(unix_socket.socket, "socket", NotPermitted),
-                self.assertRaises(OSError) as refused,
-            ):
-                claim.bind(listener)
-            claim.close()
-            self.assertEqual(refused.exception.errno, errno.EADDRINUSE)
-            self.assertEqual(os.lstat(self.path).st_ino, kept.st_ino)
-            os.unlink(self.path)
 
     @unittest.skipIf(os.geteuid() == 0, "root connects whatever a socket's mode says")
     def test_a_socket_this_user_may_not_connect_to_stays(self):

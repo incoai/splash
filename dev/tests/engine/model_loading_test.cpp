@@ -475,7 +475,9 @@ void testRestoreWritesEachImageOnItsThread(MetalBackend &backend, const std::fil
     std::atomic<bool> writtenAfterEnd{false}, writtenOnItsThread{false}, writtenSeen{false};
     const std::thread::id caller = std::this_thread::get_id();
     images.setCompletionNotifier([&] {
-        writtenAfterEnd = !images.writing();
+        // Only a held writer ends after restore() has set what writing() reads.
+        if (hold)
+            writtenAfterEnd = !images.writing();
         writtenOnItsThread = std::this_thread::get_id() != caller;
         ++writtenCalls;
         writtenSeen = true;
