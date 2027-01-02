@@ -69,7 +69,8 @@ Besides the shared fields and [sampling](#sampling): `messages`, `tools`,
   effort](server.md#default-reasoning-effort));
 - `thinking_token_budget` ([thinking token budget](server.md#thinking-token-budget));
 - `preserve_thinking`: whether earlier turns keep their reasoning in the prompt.
-  Qwen3.6 keeps it only with `true`, Qwen3.8 and Qwen4 unless it is `false`.
+  Qwen3.6 keeps it only with `true`, Qwen3.8, Qwen4 and Mistral 5 unless it is
+  `false`.
 
 The reply's reasoning comes in `reasoning_content`, beside `content`. **Send it
 back with the assistant's message** (as `reasoning_content` or `reasoning`): over a
