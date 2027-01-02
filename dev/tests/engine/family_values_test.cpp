@@ -44,6 +44,9 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flashNextDraft();
   if (family == model::kQwen4_35BLayout.family)
     return test::qwen4_35bDraft();
+  // Agnes-3.1-Flash is served with Qwen4-35B-A3B's draft (its hidden size and vocabulary are the same).
+  if (family == model::kAgnes31FlashLayout.family)
+    return test::qwen4_35bDraft();
   if (family == model::FlintLayout{}.family)
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
@@ -75,6 +78,16 @@ std::string familyValues() {
                                    ops::visionLayout(family.visionTower, draft.hiddenSize), model::TargetSource::Gguf,
                                    model::VisionSource::None);
     require(model.valid(), std::string(family.family) + "'s descriptor is not valid");
+    // Layers a family sets for its draft to read are as many as the draft's rows take, ascending and readable.
+    if (family.draftReadCount) {
+      require(family.draftReadCount == draft.targetLayerIds().size(),
+              std::string(family.family) + " sets another count of draft layers than its draft reads");
+      for (uint32_t read = 0; read < family.draftReadCount; ++read) {
+        const std::optional<uint32_t> layer = family.draftLayer(family.draftReadIds[read]);
+        require(layer && *layer < family.draftReadableLayers() && (read == 0 || family.draftReadIds[read - 1] < family.draftReadIds[read]),
+                std::string(family.family) + " sets a draft layer that is not readable or not ascending");
+      }
+    }
     const kv::Layout &kv = model.targetKvLayout;
     const model::FamilyFacts &own = facts.at(index++);
     require(own.family == family.family, std::string(family.family) + "'s facts are another family's");
@@ -98,7 +111,7 @@ std::string familyValues() {
         formats.push_back(facts.format);
         continue;
       }
-      const std::string trained = facts.format == kv::Format::Q4 ? "Muse-Glimmer-1.5-30B" : "Qwen4-35B-A3B";
+      const std::string trained = facts.format == kv::Format::Q4 ? "Muse-Glimmer-1.5-30B" : "Qwen4-35B-A3B and Agnes-3.1-Flash";
       require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format " + trained +
                              " was trained with; " + std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
               std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));

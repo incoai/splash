@@ -179,6 +179,18 @@ inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
                       .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
                      "Qwen4-35B-A3B"}};
 
+// Agnes-3.1-Flash: Qwen4-35B-A3B's shape at 48 layers, as its GGUF header states.
+inline constexpr Qwen4ExpLayout kAgnes31FlashLayout = [] {
+  Qwen4ExpLayout layout = kQwen4_35BLayout;
+  layout.layers = 48;
+  layout.family = "Agnes-3.1-Flash";
+  // Qwen4-35B-A3B's draft reads layers 19, 23, 27, 31 and 35 of 40, which are 27, 31, 35, 39 and 43 of 48 counted
+  // from the end; those layers are the full-attention ones.
+  layout.draftReadIds = {27, 31, 35, 39, 43};
+  layout.draftReadCount = 5;
+  return layout;
+}();
+
 constexpr bool compiledForQwen4Kernels(const Qwen4ExpLayout &layout) {
   return layout.hyperConnections == HYPER_CONNECTION_MAXIMUM_STREAMS &&
          hyper_connection_norm_compiled(layout.hiddenSize) && layout.pleNgram <= NGRAM_EMBEDDING_MAXIMUM_NGRAM &&
