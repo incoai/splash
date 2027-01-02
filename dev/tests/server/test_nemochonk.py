@@ -227,6 +227,106 @@ class PromptTests(unittest.TestCase):
         with self.assertRaisesRegex(APIError, "image input is not supported"):
             self.prompt([user([part])])
 
+    def test_preserve_thinking_false_drops_only_earlier_turns_reasoning(self):
+        paris, now = ("a", "weather", '{"city": "Paris"}'), ("b", "time", "{}")
+        asked, more = "ask[/INST]", "[INST]more[/INST]"
+        said = {"role": "assistant", "content": "said"}
+        later = {"role": "system", "content": "now"}
+        head = f"<s>{SETTINGS % 'low'}[INST]"
+        cases = (
+            (
+                [user("ask"), said | {"reasoning_content": "why"}, user("more")],
+                f"{head}{asked}[THINK]why[/THINK]said</s>{more}",
+                f"{head}{asked}said</s>{more}",
+            ),
+            # Earlier turns drop reasoning while the active tool loop keeps it.
+            (
+                [
+                    user("ask"),
+                    called(paris, reasoning="first"),
+                    result("a", "sun"),
+                    said | {"reasoning_content": "done"},
+                    user("more"),
+                    called(now, reasoning="second"),
+                    result("b", "1"),
+                ],
+                f"{head}{asked}[THINK]first[/THINK][TOOL_CALLS]weather[ARGS]"
+                '{"city": "Paris"}</s>[TOOL_RESULTS]sun[/TOOL_RESULTS]'
+                f"[THINK]done[/THINK]said</s>{more}"
+                "[THINK]second[/THINK][TOOL_CALLS]time[ARGS]{}</s>"
+                "[TOOL_RESULTS]1[/TOOL_RESULTS]",
+                f"{head}{asked}[TOOL_CALLS]weather[ARGS]"
+                '{"city": "Paris"}</s>[TOOL_RESULTS]sun[/TOOL_RESULTS]'
+                f"said</s>{more}"
+                "[THINK]second[/THINK][TOOL_CALLS]time[ARGS]{}</s>"
+                "[TOOL_RESULTS]1[/TOOL_RESULTS]",
+            ),
+            # A later system message is told as the user's and starts a new turn.
+            (
+                [
+                    user("ask"),
+                    called(paris, reasoning="first"),
+                    result("a", "sun"),
+                    later,
+                    called(now, reasoning="second"),
+                    result("b", "1"),
+                ],
+                f"{head}{asked}[THINK]first[/THINK][TOOL_CALLS]weather[ARGS]"
+                '{"city": "Paris"}</s>[TOOL_RESULTS]sun[/TOOL_RESULTS]'
+                "[INST]now[/INST][THINK]second[/THINK][TOOL_CALLS]time[ARGS]{}</s>"
+                "[TOOL_RESULTS]1[/TOOL_RESULTS]",
+                f"{head}{asked}[TOOL_CALLS]weather[ARGS]"
+                '{"city": "Paris"}</s>[TOOL_RESULTS]sun[/TOOL_RESULTS]'
+                "[INST]now[/INST][THINK]second[/THINK][TOOL_CALLS]time[ARGS]{}</s>"
+                "[TOOL_RESULTS]1[/TOOL_RESULTS]",
+            ),
+            # Consecutive assistant messages before the last user drop reasoning and keep their gap.
+            (
+                [
+                    user("ask"),
+                    {"role": "assistant", "reasoning_content": "r1", "content": "a"},
+                    {"role": "assistant", "reasoning_content": "r2", "content": "b"},
+                    user("more"),
+                ],
+                f"{head}{asked}[THINK]r1[/THINK]a[THINK]r2[/THINK]b</s>{more}",
+                f"{head}{asked}a\n\nb</s>{more}",
+            ),
+            # A trailing later system message also drops earlier turns' reasoning.
+            (
+                [user("ask"), said | {"reasoning_content": "why"}, later],
+                f"{head}{asked}[THINK]why[/THINK]said</s>[INST]now[/INST]",
+                f"{head}{asked}said</s>[INST]now[/INST]",
+            ),
+        )
+        for messages, kept, dropped in cases:
+            for fields, expected in (
+                ({}, kept),
+                ({"preserve_thinking": None}, kept),
+                ({"preserve_thinking": True}, kept),
+                ({"chat_template_kwargs": {"preserve_thinking": None}}, kept),
+                ({"chat_template_kwargs": {"preserve_thinking": True}}, kept),
+                ({"preserve_thinking": False}, dropped),
+                ({"chat_template_kwargs": {"preserve_thinking": False}}, dropped),
+            ):
+                with self.subTest(fields=fields, expected=expected):
+                    self.assertEqual(self.prompt(messages, **fields), expected)
+        # Direct template rendering without a user message keeps reasoning.
+        no_user = family().tokenizer.apply_chat_template(
+            [later, said | {"reasoning_content": "why"}],
+            chat_template=family().chat_format.template,
+            tokenize=False,
+            preserve_thinking=False,
+        )
+        self.assertEqual(
+            no_user, "<s>[SYSTEM_PROMPT]now[/SYSTEM_PROMPT][THINK]why[/THINK]said</s>"
+        )
+        with self.assertRaisesRegex(
+            APIError, "preserve_thinking must be true or false"
+        ):
+            self.prompt(
+                [user("ask")], chat_template_kwargs={"preserve_thinking": "yes"}
+            )
+
 
 class ReadingTests(unittest.TestCase):
     def read(self, text, size=None, incomplete=False, streaming=False):

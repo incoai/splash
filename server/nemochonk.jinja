@@ -2,11 +2,11 @@
 
 {#- What messages of one role say: a blank line between the texts of two, an image as its token,
     and a turn's only image, if it comes last, before the text. -#}
-{%- macro said(messages) -%}
+{%- macro said(messages, keep_thinking=true) -%}
     {%- set ns = namespace(out='', gap='', text=false, images=0) -%}
     {%- for message in messages -%}
         {%- set ns.gap = '\n\n' -%}
-        {%- if message.reasoning_content -%}
+        {%- if keep_thinking and message.reasoning_content -%}
             {%- set ns.out = ns.out + '[THINK]' + message.reasoning_content + '[/THINK]' -%}
             {%- set ns.text = false -%}
         {%- endif -%}
@@ -27,7 +27,18 @@
 {%- endmacro -%}
 
 {{- bos_token -}}
-{%- set ns = namespace(asked=false, role=none, run=[]) -%}
+{%- set preserve_thinking = true if preserve_thinking is undefined or preserve_thinking is none else preserve_thinking -%}
+{%- if preserve_thinking is not boolean -%}
+    {{- raise_exception('preserve_thinking must be true or false') -}}
+{%- endif -%}
+{%- set ns = namespace(asked=false, role=none, run=[], last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.role in ['user', 'system'] -%}
+            {%- set ns.last_user = loop.index0 -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
 {%- for message in messages -%}
     {#- Past the head a system message is told as the user's: a turn that follows a system message
         often lacks its first token, the reasoning's or a call's opening. -#}
@@ -61,7 +72,7 @@
             {%- endif -%}
             {{- '[INST]' + said(ns.run) + '[/INST]' -}}
         {%- elif role == 'assistant' -%}
-            {{- said(ns.run) -}}
+            {{- said(ns.run, preserve_thinking or loop.index0 > ns.last_user) -}}
             {%- for turn in ns.run -%}
                 {%- for call in turn.tool_calls or [] -%}
                     {%- set arguments = call.function.arguments or {} -%}
