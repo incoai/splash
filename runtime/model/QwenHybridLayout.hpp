@@ -99,6 +99,10 @@ struct QwenTargetDimensions {
   uint32_t vocabularyTokens = 0;
   bool draftSoftcap = true;
   DraftReads draftReads = DraftReads::LayerOutputs;
+  // The layers a draft reads where its repository's config would name others: a family whose draft was
+  // trained on a shallower model reads the same offsets from the end. Empty to read the config's.
+  std::array<uint32_t, 8> draftReadIds{};
+  uint32_t draftReadCount = 0;
   bool draftEmbeddingNorm = false;
   QwenFfnKind ffnKind = QwenFfnKind::Dense;
   // Without a post norm. False holds the residual stream in fp32 (residualElement).

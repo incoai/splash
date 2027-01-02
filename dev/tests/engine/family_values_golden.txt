@@ -92,6 +92,23 @@ state bf16 cell 33095680 lane 106889216 cached 20709376
 namespace int8 bf16 5e118b68afc77cf432c000693d95e9c8
 namespace bf16 bf16 84c2b7d9a6e268338132a54839217ec9
 namespace nvfp4 bf16 05c16b05d5e5a83bc14523502719fb1c
+family Agnes-3.1-Flash
+facts experts 1 recurrent-state 1 streamed-table 1 sparse-kv 1 dense-ffn 0 context 1048576..1048576 activations auto
+kv layers 12 heads 2 dimension 256 index 128 values-token-major
+kv int8 page 423936 index-page 24576 alignment 256 extents 256..256
+kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:256 512:256 1000:256 4095:256 4096:256 10000:256 65535:256 65536:256 100000:256 262144:256 1000000:256
+kv bf16 page 811008 index-page 24576 alignment 32 extents 96..224
+kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:96 128:128 129:128 255:224 256:128 257:128 511:160 512:128 1000:160 4095:224 4096:128 10000:128 65535:96 65536:128 100000:160 262144:128 1000000:160
+kv nvfp4 page 245760 index-page 24576 alignment 64 extents 320..768
+kv nvfp4 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:0 257:0 511:448 512:512 1000:320 4095:576 4096:512 10000:384 65535:704 65536:512 100000:704 262144:512 1000000:320
+state fp32 cell 77430784 lane 201129984 cached 24346624
+namespace int8 fp32 1f83229380c6664044de17343ff4e990
+namespace bf16 fp32 f3ce4d9c853d46a539adb1c2677d20f8
+namespace nvfp4 fp32 04e0be5cf14ab089bad4360101a006a1
+state bf16 cell 39682048 lane 125632512 cached 24346624
+namespace int8 bf16 1f83229380c6664044de17343ff4e990
+namespace bf16 bf16 f3ce4d9c853d46a539adb1c2677d20f8
+namespace nvfp4 bf16 04e0be5cf14ab089bad4360101a006a1
 family Flint
 facts experts 1 recurrent-state 0 streamed-table 0 sparse-kv 0 dense-ffn 0 context 262144..262144 activations auto
 kv layers 49 heads 4 dimension 128 index 0 window 512 layers 0xdddddddddddc
@@ -148,3 +165,4 @@ namespace bf16 fp32 7c9c530009aa5cc71d1ee3d970d46781
 state bf16 cell 16252928 lane 109838336 cached 14024704
 namespace int8 bf16 4f60ab7ce47d132386092fbc88422b30
 namespace bf16 bf16 7c9c530009aa5cc71d1ee3d970d46781
+

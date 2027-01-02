@@ -1096,10 +1096,15 @@ template <class Layout> DFlashDraftLayout readDraftLayout(NSDictionary *draft, c
   if (stated(flash, @"valid_vocab_size"))
     requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"valid_vocab_size", target.tokens()}});
   // Where an id names the rows into a layer, the id past the last layer is the final norm's rows.
-  NSArray *ids = requireArray(flash, @"target_layer_ids", "draft config target_layer_ids");
+  // A family that sets the layers its draft reads does not take the config's.
+  NSArray *ids = target.draftReadCount ? nil : requireArray(flash, @"target_layer_ids", "draft config target_layer_ids");
+  std::vector<uint32_t> readIds;
+  if (target.draftReadCount) readIds.assign(target.draftReadIds.begin(), target.draftReadIds.begin() + target.draftReadCount);
+  else
+    for (id value : ids)
+      readIds.push_back(requireWhole(value, "draft config target_layer_ids " + std::to_string(readIds.size())));
   std::vector<uint32_t> targetLayers;
-  for (id value : ids) {
-    const uint32_t id = requireWhole(value, "draft config target_layer_ids " + std::to_string(targetLayers.size()));
+  for (const uint32_t id : readIds) {
     const std::optional<uint32_t> layer = target.draftLayer(id);
     if (!layer)
       throw std::invalid_argument("draft config target_layer_ids " + std::to_string(id) +

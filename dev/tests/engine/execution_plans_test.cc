@@ -594,7 +594,7 @@ void precisionLineNamesWhatThePlansSelect() {
         }
         require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),
                 where + "a plan scored INT8 queries where none may");
-        const bool pairs = family >= 10 && format == kv::Format::Int8 && where.starts_with("Qwen4-35B-A3B");
+        const bool pairs = family >= 10 && format == kv::Format::Int8 && (where.starts_with("Qwen4-35B-A3B") || where.starts_with("Agnes-3.1-Flash"));
         const std::string before = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
         require(!names(before, "prefill chunks") && !names(before, "PQ2_0") &&
                     names(before, "attention queries over long histories") == queries &&

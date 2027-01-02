@@ -40,6 +40,7 @@ UNUSABLE = {
     },
     "Qwen3.8-Flash-Next": {"--disable-ane", "--recalibrate-ane", "--loop-adapter"},
     "Qwen4-35B-A3B": {"--disable-ane", "--recalibrate-ane"},
+    "Agnes-3.1-Flash": {"--disable-ane", "--recalibrate-ane", "--loop-adapter"},
     "Flint": {
         "--language-only",
         "--state-format",
@@ -93,6 +94,7 @@ CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
+    "Agnes-3.1-Flash": (1048576, 1048576),
     "Muse-Glimmer-1.5-30B": (1048576, 1048576),
     "NemoChonk-Nano-95B-A7B": (1048576, 1048576),
 }
@@ -136,6 +138,7 @@ class OptionReportTests(unittest.TestCase):
         # The app offers each 4-bit KV format only to its own family.
         formats = {name: ["int8", "bf16"] for name in UNUSABLE}
         formats["Qwen4-35B-A3B"].append("nvfp4")
+        formats["Agnes-3.1-Flash"].append("nvfp4")
         formats["Muse-Glimmer-1.5-30B"].append("q4_gs32_zpf16")
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
