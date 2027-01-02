@@ -19,17 +19,21 @@ namespace {
 // SparseRowStore reads, through the file cache or not as TableFileCache asks.
 class TableReader final : public RowReader {
 public:
-  TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint,
-              TableFileCache fileCache)
-      : table_(std::move(table)), planned_(std::move(planned)), checkpoint_(checkpoint),
-        rowBytes_(quant_stored_row_bytes(table_.format, table_.columns)),
+  TableReader(gguf::Repack table, uint64_t rowBytes, std::shared_ptr<const void> planned,
+              const SafetensorsCheckpoint &checkpoint, TableFileCache fileCache)
+      : table_(std::move(table)), planned_(std::move(planned)), checkpoint_(checkpoint), rowBytes_(rowBytes),
         planes_(fileCache == TableFileCache::Off ? nullptr : std::make_unique<Planes>(table_, fileCache)) {}
   WeightReads read(uint64_t offset, std::span<uint8_t> bytes) override {
     if (offset % rowBytes_ || bytes.size() % rowBytes_)
       throw SparseRowError("a streamed table is read by whole rows");
     const bool cached = planes_ && planes_->cached();
-    readRepackRows(cached ? planes_->table : table_, offset / rowBytes_, bytes.size() / rowBytes_, bytes.data(),
-                   SourceRead::Blocks);
+    const gguf::Repack &active = cached ? planes_->table : table_;
+    if (active.format == GGUF_FMT_COUNT) {
+      const gguf::TensorRows &src = active.sources.front();
+      src.file->readData(src.offset + offset, bytes);
+    } else {
+      readRepackRows(active, offset / rowBytes_, bytes.size() / rowBytes_, bytes.data(), SourceRead::Blocks);
+    }
     return cached ? WeightReads::Cached : WeightReads::Uncached;
   }
   void checkUnchanged() override { checkpoint_.checkUnchanged(); }
@@ -132,17 +136,31 @@ std::optional<TargetImages::StreamedTable> SafetensorsTargetLoader::streamTable(
   table.format = rows.format;
   table.rows = rows.rows;
   table.columns = rows.columns;
-  for (const gguf::Copy &copy : plan->copies) table.sources.push_back(copy.source);
+  if (rows.exl3Embed) {
+    table.sources.push_back(plan->copies.front().source);
+  } else {
+    for (const gguf::Copy &copy : plan->copies) table.sources.push_back(copy.source);
+  }
   planned_->checkpoint.checkUnchanged();
   // Auto reads through the file cache only rows built from planes.
   const bool planes =
       std::ranges::all_of(table.sources, [](const gguf::TensorRows &rows) { return rows.safetensors.codes != nullptr; });
   const TableFileCache fileCache = tableFileCache(planes);
+  metal::MetalBuffer exl3Signs;
+  uint32_t exl3KBits = 0, exl3RowWords = 0;
+  if (rows.exl3Embed) {
+    const SourceTensor &signs = *rows.exl3Embed->signs;
+    exl3Signs = backend().allocateBuffer(signs.bytes, metal::BufferStorage::Shared, "embed/exl3-signs");
+    signs.read(0, {static_cast<uint8_t *>(exl3Signs.contents()), static_cast<size_t>(signs.bytes)});
+    exl3KBits = rows.exl3Embed->kBits;
+    exl3RowWords = rows.exl3Embed->rowWords;
+  }
   return StreamedTable{
       std::make_shared<SparseRowStore>(
           SparseRowTable{rows.tensor, rows.rows, rows.rowBytes, 0},
-          std::make_unique<TableReader>(std::move(table), planned_, planned_->checkpoint, fileCache), tableOptions()),
-      rows.format, tableRecord(*plan)};
+          std::make_unique<TableReader>(std::move(table), rows.rowBytes, planned_, planned_->checkpoint, fileCache),
+          tableOptions()),
+      rows.format, tableRecord(*plan), std::move(exl3Signs), exl3KBits, exl3RowWords};
 }
 
 } // namespace splash::model

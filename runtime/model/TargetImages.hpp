@@ -22,12 +22,15 @@ namespace splash::model {
 
 class TargetImages {
 public:
-  // format is GGUF_FMT_*; `record` is the image's, so the weights' fingerprint is the same as when
-  // the table loads.
+  // format is GGUF_FMT_* (or GGUF_FMT_COUNT for EXL3 ngram_codec); `record` is the image's, so the weights'
+  // fingerprint is the same as when the table loads.
   struct StreamedTable final {
     std::shared_ptr<SparseRowStore> store;
     uint32_t format = 0;
     WeightFileRecord record;
+    metal::MetalBuffer exl3Signs{};
+    uint32_t exl3KBits = 0;
+    uint32_t exl3RowWords = 0;
   };
 
   TargetImages(const TargetImages &) = delete;
@@ -81,6 +84,7 @@ protected:
   [[nodiscard]] WeightFileRecord tableRecord(const gguf::Image &plan) const {
     return imageRecord(weightImages_, "target/", plan);
   }
+  [[nodiscard]] metal::MetalBackend &backend() const noexcept { return backend_; }
 
 private:
   // Refused where the target has no such image or its rows stream.

@@ -112,6 +112,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Whether the experts decode by grid lookups.
   bool moeGridLookupExperts = false;
   bool moeTrellisExperts = false;
+  bool moeExl3Experts = false;
   // Whether a LoRA adapter updates the shared expert, which then runs as a dense FFN beside the MoE passes.
   bool sharedExpertLora = false;
   // What splitting the head's planes adds to its image, which the plan of the files does not count.
@@ -122,6 +123,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     shape.codedIntermediate = moeCodedIntermediate;
     shape.gridLookupExperts = moeGridLookupExperts;
     shape.trellisExperts = moeTrellisExperts;
+    shape.exl3Experts = moeExl3Experts;
     return shape;
   }
   // Ascending target layer ids.

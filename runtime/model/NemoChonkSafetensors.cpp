@@ -78,8 +78,59 @@ constexpr Alias kHeadAliases[] = {
     {"token_embd.weight", "embed_tokens"},
 };
 
+// Hugging Face Transformers / EXL3 naming (modeling_nemochonk.py): unfused mixer projections and per-expert ffn.experts.<e>.
+constexpr Alias kHfDeltaAliases[] = {
+    {"attn_q.weight", "mixer.q_proj"},
+    {"attn_k.weight", "mixer.k_proj"},
+    {"attn_v.weight", "mixer.v_proj"},
+    {"attn_gate.weight", "mixer.o_gate_proj"},
+    {"ssm_beta.weight", "mixer.beta_proj"},
+    {"ssm_alpha.weight", "mixer.decay_proj"},
+    {"ssm_conv1d.weight", "mixer.conv1d.weight"},
+    {"ssm_a.weight", "mixer.A_log"},
+    {"ssm_dt.bias", "mixer.dt_bias"},
+    {"ssm_norm.weight", "mixer.o_norm.weight"},
+    {"attn_output.weight", "mixer.o_proj"},
+};
+constexpr Alias kHfAttentionAliases[] = {
+    {"attn_q.weight", "mixer.q_proj"},
+    {"attn_k.weight", "mixer.k_proj"},
+    {"attn_v.weight", "mixer.v_proj"},
+    {"indexer.q_norm.weight", "mixer.indexer_q_input_norm.weight"},
+    {"indexer.q_norm.bias", "mixer.indexer_q_input_norm.bias"},
+    {"indexer.attn_q_b.weight", "mixer.indexer_wq_b"},
+    {"indexer.attn_k.weight", "mixer.indexer_wk"},
+    {"indexer.k_norm.weight", "mixer.indexer_k_norm.weight"},
+    {"indexer.k_norm.bias", "mixer.indexer_k_norm.bias"},
+    {"indexer.proj.weight", "mixer.indexer_weights_proj"},
+    {"attn_output.weight", "mixer.o_proj"},
+};
+constexpr Alias kHfBlockAliases[] = {
+    {"hc_attn_read.weight", "attention_connection.reader.read_logit", kRead},
+    {"attn_norm.weight", "attention_norm.weight"},
+    {"hc_attn_mix.weight", "attention_connection.writer.retention_logit", kKeep},
+    {"hc_attn_write.weight", "attention_connection.writer.write_logit", kGain},
+    {"hc_ffn_read.weight", "ffn_connection.reader.read_logit", kRead},
+    {"ffn_norm.weight", "ffn_norm.weight"},
+    {"hc_ffn_mix.weight", "ffn_connection.writer.retention_logit", kKeep},
+    {"hc_ffn_write.weight", "ffn_connection.writer.write_logit", kGain},
+    {"ffn_up.weight", "ffn.w1"},
+    {"ffn_down.weight", "ffn.w2"},
+    {"ffn_up_shexp.weight", "ffn.shared_w1"},
+    {"ffn_down_shexp.weight", "ffn.shared_w2"},
+    {"hc_moe_read.weight", "ffn.shortcut_moe_reader.read_logit", kRead},
+    {"ffn_pre_exp_norm.weight", "ffn.shortcut_moe_pre_norm.weight"},
+    {"ffn_latent_down.weight", "ffn.routed_expert_down_proj"},
+    {"ffn_latent_up.weight", "ffn.routed_expert_up_proj"},
+    {"ffn_routed_norm.weight", "ffn.routed_expert_norm.weight"},
+    {"ffn_gate_inp.weight", "ffn.gate"},
+    {"", "ffn.experts."},
+    {"exp_probs_b.bias", "ffn.router_biases"},
+};
+
 struct Names final {
   std::string model, head;
+  bool hfNaming = false;
 };
 
 SectionSource source(const Names &names, const NemoChonkLayout &layout, const std::string &tensor) {
@@ -90,8 +141,13 @@ SectionSource source(const Names &names, const NemoChonkLayout &layout, const st
     const uint32_t block = uint32_t(std::stoul(tensor.substr(4)));
     prefix += "layers." + std::to_string(block) + ".";
     name.remove_prefix(name.find('.', 4) + 1);
-    tables = {kBlockAliases, layout.isFullAttentionLayer(block) ? std::span<const Alias>(kAttentionAliases)
-                                                                : std::span<const Alias>(kDeltaAliases)};
+    if (names.hfNaming) {
+      tables = {kHfBlockAliases, layout.isFullAttentionLayer(block) ? std::span<const Alias>(kHfAttentionAliases)
+                                                                    : std::span<const Alias>(kHfDeltaAliases)};
+    } else {
+      tables = {kBlockAliases, layout.isFullAttentionLayer(block) ? std::span<const Alias>(kAttentionAliases)
+                                                                  : std::span<const Alias>(kDeltaAliases)};
+    }
   }
   for (const std::span<const Alias> aliases : tables)
     for (const Alias &alias : aliases)
@@ -112,11 +168,22 @@ std::vector<SectionSource> sources(const Names &names, const NemoChonkLayout &la
   if (parts.empty()) return {of(section.name)};
   // What a write keeps is a row here, not a diagonal.
   if (section.kind == Kind::Values) return {of(parts.front().tensor), of(parts.back().tensor)};
+  if (names.hfNaming && section.kind == Kind::Quantized) {
+    std::vector<SectionSource> result;
+    result.reserve(parts.size());
+    for (const gguf::Section::Rows &part : parts) {
+      SectionSource s = of(part.tensor);
+      s.rows = part.count;
+      result.push_back(std::move(s));
+    }
+    return result;
+  }
   if (section.kind != Kind::FloatTensor) return {of(parts.front().tensor)};
-  // Beta's rows, which it holds after alpha's.
+  // Beta's rows, which MLX holds after alpha's, whereas HF stores them as separate modules.
   SectionSource beta = of(parts.front().tensor), alpha = of(parts.back().tensor);
-  beta.first = alpha.rows = parts.back().count;
+  alpha.rows = parts.back().count;
   beta.rows = parts.front().count;
+  if (!names.hfNaming) beta.first = alpha.rows;
   return {beta, alpha};
 }
 
@@ -126,7 +193,9 @@ SafetensorsTargetPlan safetensorsTargetPlan(const NemoChonkLayout &layout) {
   return {.layerImages = layout.layers,
           .images = [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
             const safetensors::ModuleNames modules = safetensors::moduleNames(checkpoint);
-            const Names names{safetensors::modelPrefix(modules), safetensors::headName(modules)};
+            const std::string model = safetensors::modelPrefix(modules);
+            const bool hfNaming = checkpoint.find(model + "layers.0.attention_norm.weight") != nullptr;
+            const Names names{model, safetensors::headName(modules), hfNaming};
             return SafetensorsTargetPlan::Images{
                 safetensors::planTargetImages(
                     checkpoint, layout, layout.layers, options,

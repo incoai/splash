@@ -2,9 +2,11 @@
 
 #include "Checked.hpp"
 #include "metal/abi/Gguf.h"
+#include "model/Exl3Image.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImage.hpp"
 #include "model/GgufImageLayout.hpp"
+#include "ops/Trellis.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 
@@ -162,6 +164,21 @@ ops::QuantizedSegment readTrellis(WeightFile &file, const GgufTensorDescriptor &
                                           std::move(words), std::move(signs), std::move(scales));
 }
 
+ops::QuantizedSegment readExl3(WeightFile &file, const GgufTensorDescriptor &d, uint32_t experts,
+                               std::string_view label) {
+    const auto expected = exl3Descriptor(d.metaBytes, d.p0, d.outputSize, d.inputSize, experts);
+    if (!expected || expected->encode() != d.encode())
+        throw WeightStoreError("inconsistent EXL3 descriptor: " + std::string(label));
+    auto trellis = file.section(d.plane0Bytes, std::string(label) + "-trellis");
+    auto suh = file.section(d.plane1Bytes, std::string(label) + "-suh");
+    auto svh = file.section(d.metaTotalBytes, std::string(label) + "-svh");
+    ops::QuantizedSegment seg{std::move(trellis), std::move(suh), std::move(svh), d.outputSize, d.inputSize, 0,
+                              GGUF_FMT_COUNT, ops::QuantizedSegment::Layout::Exl3, d.p0, EXL3_HAD_DIM, EXL3_HAD_DIM,
+                              d.metaBytes};
+    ops::requireExl3(seg, experts, label);
+    return seg;
+}
+
 ops::Projection projectionOf(ops::QuantizedSegment segment, uint32_t outputSize, uint32_t inputSize,
                              std::string_view label) {
     if (segment.outputSize != outputSize || segment.inputSize != inputSize)
@@ -173,6 +190,7 @@ ops::Projection projectionOf(ops::QuantizedSegment segment, uint32_t outputSize,
 ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label, uint32_t experts) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
     if (d.type == kOqhImageType) return readTrellis(file, d, experts, label);
+    if (d.type == kExl3ImageType) return readExl3(file, d, experts, label);
     // BF16 values as stored have no meta units; a repacked BF16 tensor has planes.
     if (d.type == ggml::kF32 || (d.type == ggml::kBF16 && !d.metaGroups)) return readFloatRows(file, d, label);
     const uint32_t format = gguf_format_of(d.type);
@@ -200,6 +218,7 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
 ops::QuantizedSegment readFloatSegment(WeightFile &file, std::string_view label) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
     if (d.type == kOqhImageType) return readTrellis(file, d, 1, label);
+    if (d.type == kExl3ImageType) return readExl3(file, d, 1, label);
     return readFloatRows(file, d, label);
 }
 
@@ -238,6 +257,14 @@ ops::EmbeddingWeights readBlockEmbedding(WeightFile &file, uint32_t outputSize, 
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
     if (d.outputSize != outputSize || d.inputSize != inputSize)
         throw WeightStoreError("GGUF embedding does not match the layout: " + std::string(label));
+    if (d.type == kExl3EmbedImageType) {
+        const auto expected = exl3EmbedDescriptor(outputSize, inputSize, d.p0, d.p1);
+        if (!expected || expected->encode() != d.encode())
+            throw WeightStoreError("inconsistent EXL3 embedding descriptor: " + std::string(label));
+        auto rows = file.section(d.plane0Bytes, std::string(label) + "-trellis");
+        auto signs = file.section(d.metaTotalBytes, std::string(label) + "-signs");
+        return {outputSize, inputSize, ops::StoredRows::exl3(std::move(rows), std::move(signs), d.p0, d.p1)};
+    }
     const uint32_t format = gguf_format_of(d.type);
     const uint64_t rowBytes = quant_stored_row_bytes(format, d.inputSize);
     if (!rowBytes)

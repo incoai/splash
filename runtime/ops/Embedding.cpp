@@ -1,6 +1,7 @@
 #include "ops/Embedding.hpp"
 
 #include "metal/abi/Embedding.h"
+#include "metal/abi/Exl3.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "ops/BufferExtent.hpp"
@@ -15,6 +16,20 @@ namespace splash::ops {
 StoredRows::StoredRows(metal::MetalBuffer rows, uint32_t formatId) : rows(std::move(rows)), formatId(formatId) {
   if (formatId >= GGUF_FMT_COUNT) throw std::invalid_argument("unsupported embedding format");
 }
+StoredRows StoredRows::exl3(metal::MetalBuffer rows, metal::MetalBuffer signs, uint32_t kBits, uint32_t rowWords) {
+  if (!exl3_embed_group_halfwords(kBits) || !rowWords || rowWords % exl3_embed_group_halfwords(kBits))
+    throw std::invalid_argument("invalid EXL3 embedding parameters");
+  StoredRows result;
+  result.rows = std::move(rows);
+  result.formatId = GGUF_FMT_COUNT;
+  result.exl3Embed = {std::move(signs), kBits, rowWords};
+  return result;
+}
+StoredRows StoredRows::withRows(metal::MetalBuffer newRows) const {
+  StoredRows copy = *this;
+  copy.rows = std::move(newRows);
+  return copy;
+}
 const QuantFormat &StoredRows::format() const noexcept { return kQuantFormats[formatId]; }
 
 void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
@@ -26,6 +41,18 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
   requireBytes(output, uint64_t{rows} * table.inputSize * elementBytes(element), "embedding output");
   const std::string f32 = element == FloatOutput::Float32 ? "_f32" : "";
   const StoredRows &stored = table.rows();
+  if (stored.isExl3()) {
+    const StoredRows::Exl3Embed &e = stored.exl3Embed;
+    const uint32_t groups = (table.inputSize + EXL3_EMBED_GROUP - 1) / EXL3_EMBED_GROUP;
+    if (e.rowWords != groups * exl3_embed_group_halfwords(e.kBits))
+      throw std::invalid_argument("EXL3 token table row words do not match hidden size and bit width");
+    requireBytes(stored.rows, uint64_t{table.outputSize} * e.rowWords * sizeof(uint16_t), "EXL3 token table");
+    requireBytes(e.signs, uint64_t{groups} * EXL3_EMBED_GROUP * sizeof(uint16_t), "EXL3 embedding signs");
+    const Exl3EmbedParams params{rows, table.inputSize, groups, e.kBits, e.rowWords};
+    graph.add("exl3_embed" + f32, {std::move(tokens), stored.rows, e.signs, std::move(output)}, params,
+              {groups, rows, 1}, {EXL3_EMBED_GROUP, 1, 1});
+    return;
+  }
   const QuantFormat &format = stored.format();
   const uint64_t rowBytes = quant_stored_row_bytes(stored.formatId, table.inputSize);
   if (!rowBytes) throw std::invalid_argument("token rows take whole blocks of their format");

@@ -318,6 +318,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/SparseRowStore.cpp \
 	runtime/model/WeightImages.cpp \
 	runtime/model/GgufPreparation.cpp \
+	runtime/model/Exl3Image.cpp \
 	runtime/model/OqhImage.cpp \
 	runtime/model/SlotRecycler.cpp \
 	runtime/model/ExpertStore.cpp \

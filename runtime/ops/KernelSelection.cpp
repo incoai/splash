@@ -1,5 +1,6 @@
 #include "ops/KernelSelection.hpp"
 
+#include "metal/abi/Exl3.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -198,7 +199,7 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
     if (!p) continue;
     uint64_t weights = 0, bytes = 0;
     for (const QuantizedSegment &s : p->blocks().segments) {
-      if (s.isFloat()) continue;
+      if (s.isFloat() || s.isTrellis() || s.isExl3()) continue;
       const uint32_t format = s.formatId;
       formats.lightDecode &= lightDecode(format);
       formats.registerTakes &= quant_register_tensor(format, s.inputSize);
@@ -287,6 +288,21 @@ LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkl
           .splits = latencySplits(p.matrixSplits,
                                   n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)),
                                   k, calibration.memoryBytesPerSecond)};
+}
+
+uint32_t exl3Splits(const KernelCalibration &calibration, uint32_t n, uint32_t k) noexcept {
+  const uint32_t blocks = std::max(1u, n / EXL3_OUTPUT_BLOCK);
+  const uint32_t inTiles = k / EXL3_TILE;
+  uint32_t splits = 1;
+  while (splits < LinearConfig::kMaximumSplits && uint64_t{blocks} * splits < uint64_t{8} * calibration.cores &&
+         inTiles / (2 * splits) >= 16)
+    splits *= 2;
+  return splits;
+}
+
+LinearConfig exl3Projection(const KernelCalibration &calibration, LinearWorkload w) noexcept {
+  if (w.rows > 8) return {.tile = LinearTile::GgufPrefill, .splits = 1};
+  return {.tile = LinearTile::GgufColumn, .splits = exl3Splits(calibration, w.matrix.outputSize, w.matrix.inputSize)};
 }
 
 // For every format of the shape: the fewest bits a weight give the most splits.
@@ -473,7 +489,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.router = selectFloatPlan(calibration, rows, shape.experts, routerFormat, shape.routerInputs());
-  if (calibration.matmulLanes == MatmulLanes::Quads && !shape.trellisExperts) {
+  if (calibration.matmulLanes == MatmulLanes::Quads && !shape.trellisExperts && !shape.exl3Experts) {
     config.expertTile = MoeExpertTile::M32;
     config.matrixTile = true;
     config.int8Passes = shape.int8Routes && int8PrefillPaths(calibration, int8Activations, step) &&
@@ -507,6 +523,11 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.chainedPasses = false;
     if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
     config.trellisWide = config.expertTile == MoeExpertTile::M32 && rows >= calibration.moe.trellisWideRows;
+  }
+  if (shape.exl3Experts) {
+    config.chainedPasses = false;
+    config.int8Passes = false;
+    config.matrixTile = false;
   }
   return config;
 }

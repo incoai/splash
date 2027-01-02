@@ -60,8 +60,11 @@ struct ProjectionLayout final {
   std::array<uint64_t, 3> stored{}; // codes, scales, biases; none for native rows
   bool wholeSources = false;
   uint32_t trellisCode = 0, rotIn = 0;
+  bool exl3 = false;
+  uint32_t exl3Codebook = 0;
   // Native rows are staged plane 0.
   [[nodiscard]] uint64_t stagedBytes(size_t p) const noexcept {
+    if (exl3) return planes[p];
     return rows * (stored[0] ? stored[p] : p ? 0 : rowBytes);
   }
   // Each staged plane widened to whole pages plus one, so page-aligned reads of a run of
@@ -80,6 +83,24 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
   const uint64_t intermediate = shape.expertIntermediateSize, hidden = shape.hiddenSize;
   const std::array<uint64_t, 3> rows{intermediate, intermediate, hidden}, columns{hidden, hidden, intermediate};
   ExpertLayout layout;
+  const auto &exl3Parts = experts.exl3;
+  if (std::ranges::any_of(exl3Parts, [](const auto &p) { return p.source != nullptr; })) {
+    for (size_t z = shape.gated() ? 0 : 1; z < layout.size(); ++z) {
+      const auto &part = exl3Parts[z];
+      const Exl3Projection *s = part.source.get();
+      if (!s || s->experts != shape.experts || s->columns != columns[z] || s->rows != rows[z] ||
+          s->trellis.size() != shape.experts || s->suh.size() != shape.experts || s->svh.size() != shape.experts ||
+          uint64_t{s->experts} * s->rows > UINT32_MAX)
+        throw std::invalid_argument("streamed EXL3 experts do not match the MoE shape");
+      const auto d = exl3Descriptor(s->codebook, s->halfwords, s->rows * s->experts, s->columns, s->experts);
+      if (!d || d->encode() != part.descriptor.encode())
+        throw std::invalid_argument("streamed EXL3 experts have invalid planes");
+      layout[z] = {EXL3_MOE_LOAD_FORMAT, rows[z], columns[z], 0,
+                   {d->plane0Bytes / shape.experts, d->plane1Bytes / shape.experts, d->metaTotalBytes / shape.experts},
+                   {}, false, s->halfwords, EXL3_HAD_DIM, true, s->codebook};
+    }
+    return layout;
+  }
   const auto &parts = experts.trellis;
   if (std::ranges::any_of(parts, [](const auto &p) { return p.source; })) {
     // The two halves of gate_up share one read; the GPU unpacks their stripes separately.
@@ -195,6 +216,8 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
     if (layout.front().trellisCode) {
       g.sourcePlanes = 3;
       for (const auto &p : layout) g.metadataBytes += shape.experts * (p.planes[1] + p.planes[2]);
+    } else if (std::ranges::any_of(layout, [](const auto &p) { return p.exl3; })) {
+      g.sourcePlanes = 3;
     }
     const auto found = std::ranges::find(g.layouts, layout);
     const uint32_t index = static_cast<uint32_t>(found - g.layouts.begin());
@@ -571,7 +594,13 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
     const uint64_t first = uint64_t{expert} * projection.rows;
     // Where the file stores each staged plane; none where the rows are built.
     std::array<std::optional<FileRows>, 3> stored;
-    if (projection.trellisCode) {
+    if (projection.exl3) {
+      if (count != 1) throw std::logic_error("EXL3 streamed experts are staged one expert per group");
+      const Exl3Projection &s = *block.experts.exl3[z].source;
+      const std::array<const SourceTensor *, 3> tensors{s.trellis[expert], s.suh[expert], s.svh[expert]};
+      for (size_t p = 0; p < 3; ++p)
+        stored[p] = FileRows{tensors[p]->file, tensors[p]->file->dataOffset() + tensors[p]->offset};
+    } else if (projection.trellisCode) {
       if (z == 1) continue; // up follows gate within each expert
       const SourceTensor &words = *block.experts.trellis[z].source->words;
       stored[0] = FileRows{words.file, words.file->dataOffset() + words.offset + first * projection.rowBytes};
@@ -590,7 +619,7 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
       run.at = at;
       run.bytes = bytes;
       // With wholeSources any row reads all of the expert's codes, so a smaller piece would read them again.
-      const uint64_t unit = projection.rowBytes * (projection.wholeSources ? projection.rows : 1);
+      const uint64_t unit = projection.rowBytes ? projection.rowBytes * (projection.wholeSources ? projection.rows : 1) : 1;
       uint64_t piece = std::max(pieceBytes / unit, uint64_t{1}) * unit;
       if (stored[p]) {
         // Whole pages: an uncached read that starts inside a 4 KiB block of its file passes through the file cache.
@@ -714,10 +743,11 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, uint32_t room, 
   // Sampled once per batch. A read-ahead always uses the original files.
   const bool cached = decodeFiles && decodeFiles->pages->cached() && decode &&
                       !sizes[blocks[index].size].wholeFloor(shape.experts);
-  // Experts of a source each are built from uncached reads unless staged one by one.
-  const bool alone = cached && std::ranges::any_of(blocks[index].experts.projections, [](const gguf::Repack &repack) {
+  // Experts of a source each are built from uncached reads unless staged one by one; EXL3 experts are separate tensors.
+  const bool exl3Block = std::ranges::any_of(blocks[index].experts.exl3, [](const auto &p) { return p.source != nullptr; });
+  const bool alone = exl3Block || (cached && std::ranges::any_of(blocks[index].experts.projections, [](const gguf::Repack &repack) {
                        return repack.sources.size() > 1;
-                     });
+                     }));
   uint32_t place = 0;
   for (size_t at = 0; at < pending.size() && staged.size() < due;) {
     if (!waiting[pending[at].first]) {
@@ -911,18 +941,38 @@ void ExpertStore::Impl::fill() {
       const uint32_t experts = std::min(batch.count, shape.experts - expert);
       now.groups.clear();
       now.pieces.clear();
-      const Group &group = addGroup(now, index, expert, experts, 0, batch, kLoadStepBytes);
-      readers->run(now.pieces.size(), [&](size_t task) { readPiece(group, now.pieces[task]); });
-      for (const std::function<void()> &check : checks) check();
-      auto *jobSlots = static_cast<uint32_t *>(jobs.contents());
-      for (uint32_t k = 0; k < experts; ++k) {
-        const uint32_t slot = expert + k;
-        jobSlots[k] = slot;
-        setSources(k, group, k);
-        size.ownerBlock[slot] = index;
-        size.ownerExpert[slot] = slot;
-        block.slot[slot] = slot;
-        table[slot] = slot;
+      const bool exl3Size = std::ranges::any_of(size.layout, [](const auto &p) { return p.exl3; });
+      if (exl3Size) {
+        for (uint32_t k = 0; k < experts; ++k) addGroup(now, index, expert + k, 1, k, batch, kLoadStepBytes);
+        readers->run(now.pieces.size(), [&](size_t task) {
+          const Piece &piece = now.pieces[task];
+          readPiece(now.groups[piece.group], piece);
+        });
+        for (const std::function<void()> &check : checks) check();
+        auto *jobSlots = static_cast<uint32_t *>(jobs.contents());
+        for (uint32_t k = 0; k < experts; ++k) {
+          const uint32_t slot = expert + k;
+          jobSlots[k] = slot;
+          setSources(k, now.groups[k], 0);
+          size.ownerBlock[slot] = index;
+          size.ownerExpert[slot] = slot;
+          block.slot[slot] = slot;
+          table[slot] = slot;
+        }
+      } else {
+        const Group &group = addGroup(now, index, expert, experts, 0, batch, kLoadStepBytes);
+        readers->run(now.pieces.size(), [&](size_t task) { readPiece(group, now.pieces[task]); });
+        for (const std::function<void()> &check : checks) check();
+        auto *jobSlots = static_cast<uint32_t *>(jobs.contents());
+        for (uint32_t k = 0; k < experts; ++k) {
+          const uint32_t slot = expert + k;
+          jobSlots[k] = slot;
+          setSources(k, group, k);
+          size.ownerBlock[slot] = index;
+          size.ownerExpert[slot] = slot;
+          block.slot[slot] = slot;
+          table[slot] = slot;
+        }
       }
       writeGrid(size, experts);
       metal::CommandGraph graph;
@@ -1329,7 +1379,10 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                   {projection.planes[0], projection.planes[1], projection.planes[2]}};
       const auto rows = static_cast<uint32_t>(size.slots * projection.rows);
       const auto columns = static_cast<uint32_t>(projection.columns);
-      if (projection.trellisCode)
+      if (projection.exl3)
+        size.routed[z] = {{}, {}, {}, rows, columns, 0, GGUF_FMT_COUNT, ops::QuantizedSegment::Layout::Exl3,
+                          projection.trellisCode, EXL3_HAD_DIM, EXL3_HAD_DIM, projection.exl3Codebook};
+      else if (projection.trellisCode)
         size.routed[z] = {{}, {}, {}, rows, columns, 0, GGUF_FMT_COUNT, ops::QuantizedSegment::Layout::Trellis,
                           projection.trellisCode, projection.rotIn, TRELLIS_OUTPUT_BLOCK};
       else

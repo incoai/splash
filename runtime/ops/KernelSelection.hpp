@@ -52,6 +52,8 @@ struct UnitFormats final {
                                             StepKind step, LinearWorkload workload, const UnitFormats &unit) noexcept;
 [[nodiscard]] LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkload workload,
                                              uint32_t bits16) noexcept;
+[[nodiscard]] uint32_t exl3Splits(const KernelCalibration &calibration, uint32_t n, uint32_t k) noexcept;
+[[nodiscard]] LinearConfig exl3Projection(const KernelCalibration &calibration, LinearWorkload workload) noexcept;
 // Every configuration a decode plan of the workload may take when only its shape is known, for arena bounds.
 [[nodiscard]] std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibration,
                                                              Int8Activations int8Activations, StepKind step,

@@ -704,9 +704,19 @@ std::string imageFormats(const Image &image) {
                     std::to_string(source.rotOut));
   };
   for (const OqhSection &part : image.trellis) trellis(part);
+  const auto exl3 = [&](const Exl3Section &part) {
+    if (!part.source) return;
+    const Exl3Projection &source = *part.source;
+    lines.push_back(part.name + " exl3-tm/" + (source.codebook == Exl3Mcg ? "mcg/" : "mul1/") +
+                    std::to_string(source.halfwords) + " " + std::to_string(source.rows) + "x" +
+                    std::to_string(source.columns) + "x" + std::to_string(source.experts));
+  };
+  for (const Exl3Section &part : image.exl3) exl3(part);
   if (image.experts) {
     if (image.experts->trellis.front().source)
       for (const auto &part : image.experts->trellis) trellis(part);
+    else if (std::ranges::any_of(image.experts->exl3, [](const auto &p) { return p.source != nullptr; }))
+      for (const auto &part : image.experts->exl3) exl3(part);
     else
       for (const Repack &r : image.experts->projections)
         if (r.rows) repack(r);
@@ -901,6 +911,48 @@ void ImageBuilder::trellis(const std::string &name, const OqhProjection &source,
   image_.fills.push_back({section(bytes.size()), {bytes.begin(), bytes.end()}});
   image_.trellis.push_back({name, &source, first, rows, *d,
                             section(d->plane0Bytes), section(d->plane1Bytes), section(d->metaTotalBytes)});
+}
+
+void ImageBuilder::exl3(const std::string &name, std::shared_ptr<const Exl3Projection> source, bool routed) {
+  if (!source) {
+    if (!routed) throw GgufError("missing EXL3 projection source: " + name);
+    if (streamExperts_) {
+      if (!image_.experts) image_.experts.emplace();
+      if (expertProjections_ == image_.experts->exl3.size())
+        throw GgufError("a layer has more than three routed expert tensors: " + image_.name);
+      ++expertProjections_;
+    }
+    return;
+  }
+  const auto d = exl3Descriptor(source->codebook, source->halfwords, source->rows * source->experts, source->columns,
+                                source->experts);
+  if (!d) throw GgufError("invalid EXL3 projection dimensions: " + name);
+  const auto bytes = d->encode();
+  if (routed && streamExperts_) {
+    if (!image_.experts) image_.experts.emplace();
+    auto &parts = image_.experts->exl3;
+    if (expertProjections_ == parts.size())
+      throw GgufError("a layer has more than three routed expert tensors: " + image_.name);
+    for (const uint64_t size : {uint64_t{bytes.size()}, d->plane0Bytes, d->plane1Bytes, d->metaTotalBytes})
+      residentCursor_ = alignWeightOffset(residentCursor_) + size;
+    parts[expertProjections_++] = {name, std::move(source), *d, 0, 0, 0};
+    return;
+  }
+  image_.fills.push_back({section(bytes.size()), {bytes.begin(), bytes.end()}});
+  image_.exl3.push_back({name, std::move(source), *d, section(d->plane0Bytes), section(d->plane1Bytes),
+                         section(d->metaTotalBytes)});
+}
+
+void ImageBuilder::exl3Embed(const std::string &name, const Exl3EmbedSource &source, uint64_t vocab, uint64_t hidden) {
+  if (vocab > UINT32_MAX || hidden > UINT32_MAX) throw GgufError("EXL3 embedding dimensions out of range: " + name);
+  const auto d = exl3EmbedDescriptor(static_cast<uint32_t>(vocab), static_cast<uint32_t>(hidden), source.kBits,
+                                     source.rowWords);
+  if (!d) throw GgufError("invalid EXL3 embedding descriptor: " + name);
+  const auto bytes = d->encode();
+  image_.fills.push_back({section(bytes.size()), {bytes.begin(), bytes.end()}});
+  const uint64_t rowBytes = uint64_t{source.rowWords} * sizeof(uint16_t);
+  copy({name + ".trellis", ggml::kBF16, source.trellis->offset, vocab, rowBytes, {}, source.trellis->file});
+  copy({name + ".signs", ggml::kBF16, source.signs->offset, 1, d->metaTotalBytes, {}, source.signs->file});
 }
 
 Repack ImageBuilder::expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name) {

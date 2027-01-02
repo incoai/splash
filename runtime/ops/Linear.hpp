@@ -298,7 +298,7 @@ private:
   friend class Linear;
   // `block`: an oQh projection's, rotated in blocks of as many inputs.
   LinearPlan(LinearWorkload workload, LinearConfig config, FloatOutput destination = FloatOutput::BFloat16,
-             uint32_t block = 0);
+             uint32_t block = 0, bool exl3 = false);
   void requireConfiguration() const;
   LinearWorkload workload_;
   LinearConfig config_;
@@ -307,6 +307,8 @@ private:
   bool rotated_ = false;
   // The projection is oQh, rotated in blocks of block_ inputs.
   bool trellis_ = false;
+  // The projection is EXL3, with per-segment block-128 Hadamard input rotation.
+  bool exl3_ = false;
   uint32_t block_ = 0;
   LinearInput int8Input_ = LinearInput::Plain;
 };
@@ -446,6 +448,8 @@ private:
   // `buffers.input` holds the rotated rows and their block sums.
   void addTrellis(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                   const LinearPlan &plan) const;
+  void addExl3(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
+               const LinearPlan &plan, const Projection *gate) const;
   void addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
   void addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffers &buffers,
