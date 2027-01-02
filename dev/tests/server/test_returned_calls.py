@@ -9,6 +9,8 @@ from unittest import mock
 
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server import test_partial_tool_output as partial
+from dev.tests.server.test_nemochonk import family as nemochonk
+from dev.tests.server.test_quoted_tokens import family_server
 from dev.tests.tool_output import (
     Reader,
     put,
@@ -392,6 +394,39 @@ def stop_field(path, stop):
 
 
 class CutCallTests(unittest.TestCase):
+    def test_a_cut_in_mistral_s_second_call_keeps_the_first(self):
+        family = nemochonk()
+        header = "[TOOL_CALLS]weather[ARGS]"
+        first, second = '{"city":"Rome"}', '{"city":"Pa'
+        for reason, path, stream in product(ENDS, PATHS, (False, True)):
+            with self.subTest(reason=reason, path=path, stream=stream):
+                text = header + first + header + second
+                body = partial.weather_request(path, stream, False)
+                if reason == "stop":
+                    text += 'ris"}'
+                    body |= stop_field(path, "ris")
+                tokens = family.tokenizer.encode(text, add_special_tokens=False)
+                runtime = fixtures.FakeRuntime(fixtures.Plan([tokens], reason=reason))
+                with family_server(family, runtime) as harness:
+                    status, _, payload = harness.request("POST", path, body)
+                    self.assertEqual(status, 200, payload)
+                    items, end = output(path, payload, stream)
+                    self.assertEqual(
+                        calls_of(items), [first, second] if stream else [first]
+                    )
+                    self.assertEqual(text_of(items), "")
+                    self.assertEqual(end, ENDS[reason][path])
+                    self.assertEqual(
+                        harness.app.status()["tool_calls"]["rejected"],
+                        {"invalid_arguments": 0, "cut": 1},
+                    )
+                    if path == "/v1/responses" and stream:
+                        response = partial.events(payload)[-1]["response"]
+                        self.assertEqual(
+                            [item["status"] for item in response["output"]],
+                            ["completed", "incomplete"],
+                        )
+
     def test_a_call_a_stop_sequence_cuts_ends_as_each_mode_ends_one(self):
         # Dropped from a complete response, incomplete in a stream.
         text = "Checking.\n" + partial.PARIS

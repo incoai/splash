@@ -13,6 +13,7 @@ from server import protocol as wire
 from server.chat_format import NEMOCHONK
 from server.dialects import scoring
 from server.errors import APIError
+from server.output import TagMarker
 
 CITY = {
     "type": "object",
@@ -235,16 +236,21 @@ class ReadingTests(unittest.TestCase):
         )
         pieces = [text[at : at + size] for at in range(0, len(text), size)]
         reasoning, content, calls, events = reader.read(pieces, incomplete)
+        headers = [
+            delta["id"] for kind, delta in events if kind == "tool" and "id" in delta
+        ]
+        self.assertEqual(headers, [call["id"] for call in calls])
         self.assertEqual(
             streamed_arguments(events),
             "".join(call["function"]["arguments"] for call in calls),
         )
-        functions = [call["function"] for call in calls]
-        return reasoning, content, [(f["name"], f["arguments"]) for f in functions]
+        return reasoning, content, fixtures.called(calls)
 
     def test_an_answer_and_its_calls_read_as_written_in_any_pieces(self):
         braces = '{"city": "a}] {\\"b\\": 1"}'
         laid_out = '{\n  "city": "\\u0041"\n}'
+        nested = r'{"[TOOL_CALLS]":[{"city":"\"} [ARGS]\\"}]}'
+        spelled = TagMarker(NEMOCHONK.tags).put(nested)
         for text, expected in (
             ("Hello", ("", "Hello", [])),
             ("[THINK]Look.[/THINK]Hello", ("Look.", "Hello", [])),
@@ -256,6 +262,10 @@ class ReadingTests(unittest.TestCase):
             # A call ends the reasoning it opens in.
             ("[THINK]Look.[TOOL_CALLS]time[ARGS]{}", ("Look.", "", [("time", "{}")])),
             ("[TOOL_CALLS]time[ARGS]", ("", "", [("time", "{}")])),
+            (
+                f"[TOOL_CALLS]unknown[ARGS] \n{spelled}Done.",
+                ("", "Done.", [("unknown", nested)]),
+            ),
             (
                 f"[THINK]So.[/THINK]\n[TOOL_CALLS]weather[ARGS]{braces}"
                 "[TOOL_CALLS]time[ARGS]{}",
@@ -276,6 +286,10 @@ class ReadingTests(unittest.TestCase):
             # What is no name, or no object after it, is text.
             ("[TOOL_CALLS]time{}", ("", "[TOOL_CALLS]time{}", [])),
             ("[TOOL_CALLS]time[ARGS]now", ("", "[TOOL_CALLS]time[ARGS]now", [])),
+            (
+                "[THINK][TOOL_CALLS]time[ARGS][][/THINK]Ok.",
+                ("[TOOL_CALLS]time[ARGS][]", "Ok.", []),
+            ),
         ):
             for size in range(1, len(text) + 1):
                 for streaming in (False, True):
@@ -298,12 +312,59 @@ class ReadingTests(unittest.TestCase):
                         self.read(text, size, streaming=streaming), expected
                     )
 
-    def test_a_call_is_sent_whole_once_it_ends(self):
-        call = '[TOOL_CALLS]weather[ARGS]{"city": "Paris"}'
+    def test_malformed_arguments_end_at_the_root_close_or_the_end_of_output(self):
+        for arguments, after in (
+            ("{bad}", " trailing"),
+            ('{"a[TOOL', ""),
+            ('{"a":"  ', ""),
+        ):
+            text = "[TOOL_CALLS]time[ARGS]" + arguments + after
+            for size in range(1, len(text) + 1):
+                with self.subTest(text=text, size=size):
+                    self.assertEqual(self.read(text, size), ("", text, []))
+                    self.assertEqual(
+                        self.read(text, size, streaming=True),
+                        ("", after, [("time", arguments)]),
+                    )
+
+    def test_a_call_streams_from_its_open_brace_through_its_close(self):
         reader = Reader(tool_policy(SCHEMAS), chat_format=NEMOCHONK, streaming=True)
-        self.assertEqual(put(reader, call, 1), [])
-        self.assertEqual([kind for kind, _ in put(reader, call)], ["tool", "tool"])
-        self.assertEqual(self.read(call[:-1], 1, incomplete=True), ("", "", []))
+        self.assertEqual(
+            reader.put("[THINK]Look.[TOOL_CALLS]weather[ARGS] \n"),
+            [("reasoning_content", "Look.")],
+        )
+        start = reader.put("{")
+        self.assertEqual(streamed_arguments(start), "{")
+        self.assertEqual(start[0][1]["function"]["name"], "weather")
+        self.assertEqual(streamed_arguments(reader.put('"city":"Pa')), '"city":"Pa')
+        end = reader.put('ris"}\nWait.[/THINK]So.')
+        self.assertEqual(streamed_arguments(end), 'ris"}')
+        self.assertEqual(
+            end[1:], [("reasoning_content", "\nWait."), ("content", "So.")]
+        )
+        self.assertEqual(
+            reader.reasoning_tokens(range(reader.length)), len("Look.\nWait.")
+        )
+        _, calls, owed = reader.finish()
+        self.assertEqual(owed, [])
+        self.assertEqual(fixtures.called(calls), [("weather", '{"city":"Paris"}')])
+
+    def test_a_cut_keeps_only_the_arguments_already_streamed(self):
+        header = "[TOOL_CALLS]unknown[ARGS] \n"
+        arguments = '{"city": "Pa'
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                self.assertEqual(
+                    self.read(header, 1, incomplete=True, streaming=streaming),
+                    ("", "", []),
+                )
+                calls = [("unknown", arguments)] if streaming else []
+                self.assertEqual(
+                    self.read(
+                        header + arguments, 1, incomplete=True, streaming=streaming
+                    ),
+                    ("", "", calls),
+                )
 
     def test_calls_differ_in_nine_letters_of_their_ids(self):
         reader = Reader(tool_policy(SCHEMAS), "0abcde", chat_format=NEMOCHONK)
